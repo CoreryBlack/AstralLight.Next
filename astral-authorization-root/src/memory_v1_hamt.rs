@@ -1238,6 +1238,30 @@ impl HamtCandidate {
         Ok(result)
     }
 
+    // memory—v1: The prevalidated forest has one acyclic parent chain per tenant.
+    pub(crate) fn tenant_is_strict_descendant(
+        &self,
+        ancestor: BinaryId,
+        target: BinaryId,
+    ) -> Result<bool, CandidateError> {
+        if self.tenant_children(ancestor)?.is_none() || ancestor == target {
+            return Ok(false);
+        }
+        let Some(mut row) = self.tenant(target) else {
+            return Ok(false);
+        };
+        while let Some(parent) = row.parent_tenant_id {
+            if parent == ancestor {
+                return Ok(true);
+            }
+            row = self.tenant(parent).ok_or(CandidateError::UnknownId {
+                table: Table::Tenant,
+                id: parent,
+            })?;
+        }
+        Ok(false)
+    }
+
     /// memory—v1: Read one card and all its bindings, rejecting over-budget reads.
     pub fn card_candidate(&self, card_id: BinaryId) -> Result<CardCandidate<'_>, CandidateError> {
         let card = self.user_card(card_id).ok_or(CandidateError::UnknownId {
@@ -4424,6 +4448,26 @@ mod tests {
                 table: Table::Binding, id: binding_id,
             })) if binding_id == id(12)
         ));
+    }
+
+    #[test]
+    fn strict_membership_matches_descendant_enumeration() {
+        let candidate = candidate();
+        for ancestor in candidate.tenants.keys() {
+            let descendants = candidate.tenant_descendants(*ancestor).unwrap();
+            for target in candidate.tenants.keys().copied().chain([id(99)]) {
+                assert_eq!(
+                    candidate.tenant_is_strict_descendant(*ancestor, target),
+                    Ok(descendants.contains(&target))
+                );
+            }
+        }
+        assert_eq!(
+            candidate
+                .tenant_is_strict_descendant(id(99), id(7))
+                .unwrap_err(),
+            candidate.tenant_descendants(id(99)).unwrap_err()
+        );
     }
 
     #[test]

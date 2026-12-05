@@ -222,6 +222,12 @@ fn structural_plan_binds_real_evaluator_admission() {
         )
     };
     let result = evaluate(FINGERPRINT);
+    if result.decision != MemoryV1Decision::Allow {
+        eprintln!(
+            "diagnostic scenario=batch-plan initial evaluation={result:?} subsequent_policy_time={:?}",
+            session.policy_time()
+        );
+    }
     assert_eq!(result.decision, MemoryV1Decision::Allow);
     let admission = result.admission.unwrap();
     let items: Vec<_> = [(71, 42, 32), (72, 43, 33)]

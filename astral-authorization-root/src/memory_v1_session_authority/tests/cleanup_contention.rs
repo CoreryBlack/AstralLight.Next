@@ -55,7 +55,6 @@ fn bound_record_distinguishes_insertion_from_invalidation() {
         assert!(CleanupPlan::prepare(&state, NOW).unwrap().is_none());
         MemoryV1SessionIssuer::reserve_issued(&mut state, digest, None).unwrap();
         MemoryV1SessionIssuer::insert_prepared(&mut state, digest, record);
-        state.cleanup.note_expiry(NOW + LIFETIME);
         assert_eq!(
             verifier.try_with_live_record(&anchor_facts, &anchor_binding, allow),
             Ok(true)
@@ -109,8 +108,80 @@ fn bound_record_distinguishes_insertion_from_invalidation() {
     );
 }
 
-// memory—v1: Exercise the production issuer and nonblocking live-record guard
-// without password hashing, HTTP, expiry, revocation or table resizing.
+// memory—v1: Compare cleanup latency when only one expired and one revoked
+// record are eligible, while varying the retained live-session population.
+#[test]
+#[ignore = "compare invalidation cleanup cost against retained live-session count"]
+fn cleanup_cost_with_one_expired_and_one_revoked_record() {
+    const CHILD: &str = "ASTRAL_SESSION_CLEANUP_COST_CHILD";
+    const NAME: &str = "memory_v1_session_authority::tests::cleanup_contention::cleanup_cost_with_one_expired_and_one_revoked_record";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("start isolated session cleanup measurement");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        print!("{stdout}");
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated session cleanup measurement did not pass: {}",
+            output.status
+        );
+        return;
+    }
+
+    for live_count in [64, 4_096, 50_000] {
+        for round in 1..=2 {
+            let authority = MemoryV1SessionAuthority::new();
+            let adapter = authority.identity_session_adapter();
+            let verifier = authority.verifier();
+            let live = (0..live_count)
+                .map(|_| {
+                    adapter
+                        .issue_unchecked_for_test(identity(), NOW, LIFETIME)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let expired = adapter
+                .issue_unchecked_for_test(identity(), NOW, 1)
+                .unwrap();
+            let revoked = adapter
+                .issue_unchecked_for_test(identity(), NOW, LIFETIME)
+                .unwrap();
+            adapter.revoke(revoked.credential()).unwrap();
+
+            let began = Instant::now();
+            let replacement = adapter
+                .issue_unchecked_for_test(identity(), NOW + 1, LIFETIME)
+                .unwrap();
+            let cleanup_elapsed = began.elapsed();
+
+            assert_eq!(
+                authority.state.read().unwrap().records.len(),
+                live_count + 1
+            );
+            assert!(verifier.verify(replacement.credential(), NOW + 1).is_ok());
+            assert!(live
+                .iter()
+                .all(|issued| verifier.verify(issued.credential(), NOW + 1).is_ok()));
+            assert_eq!(
+                verifier.verify(expired.credential(), NOW + 1),
+                Err(MemoryV1SessionAuthorityError::InvalidCredential)
+            );
+            assert_eq!(
+                verifier.verify(revoked.credential(), NOW + 1),
+                Err(MemoryV1SessionAuthorityError::InvalidCredential)
+            );
+            eprintln!(
+                "session_cleanup live={live_count} round={round} elapsed_ns={}",
+                cleanup_elapsed.as_nanos()
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "isolated session contention measurement, run explicitly"]
 fn login_contention_at_live_session_scale() {
@@ -151,9 +222,10 @@ fn login_contention_at_live_session_scale() {
                 let mut state = authority.state.write().unwrap();
                 // All fixture records share the first issued session's absolute expiry.
                 let digest = binding.credential_digest();
-                let anchor = state.records.remove(&digest).unwrap();
-                state.records = HashMap::new();
+                let anchor = state.remove_record(&digest).unwrap();
+                state.clear_records();
                 state.records.try_reserve(live_count + ISSUES).unwrap();
+                MemoryV1SessionIssuer::reserve_issued(&mut state, digest, None).unwrap();
                 MemoryV1SessionIssuer::insert_prepared(&mut state, digest, anchor);
                 for _ in 1..live_count {
                     let (digest, record, _) = adapter
@@ -165,6 +237,7 @@ fn login_contention_at_live_session_scale() {
                         )
                         .unwrap();
                     assert!(!state.records.contains_key(&digest));
+                    MemoryV1SessionIssuer::reserve_issued(&mut state, digest, None).unwrap();
                     MemoryV1SessionIssuer::insert_prepared(&mut state, digest, record);
                 }
             }

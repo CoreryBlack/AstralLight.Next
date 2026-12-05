@@ -587,6 +587,13 @@ impl ResourceRegistry {
         self.register("notification", &["read", "create", "update", "test"]);
         // 组织
         self.register("organization", &["read", "create", "update", "delete"]);
+        // 应急调度响应（演示域）：公共事故驱动升降级与人工复核
+        self.register(
+            "emergency_incident",
+            &["read", "create", "update", "review"],
+        );
+        self.register("emergency_policy", &["read", "create", "update", "review"]);
+        self.register("emergency_dispatch_config", &["read", "update", "publish"]);
     }
 
     /// 校验资源类型和动作是否合法

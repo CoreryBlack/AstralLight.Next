@@ -8,6 +8,12 @@
 
 use std::time::{Duration, SystemTime};
 
+#[path = "proxy/login_body.rs"]
+mod login_body;
+#[cfg(test)]
+#[path = "proxy/login_contract_tests.rs"]
+mod login_contract_tests;
+
 use super::circuit_breaker::{CircuitBreaker, RequestPermit};
 
 use axum::body::Body;
@@ -20,6 +26,8 @@ use astral_authorization_root::memory_v1_request::RequestRootBudget;
 use astral_authorization_root::memory_v1_root::RootHandle;
 use astral_authorization_root::memory_v1_session_authority::MemoryV1SessionVerifier;
 use astral_common::config::AppConfig;
+use astral_common::contract::in_process::IdentityPasswordBudgetExhausted;
+use astral_common::contract::{ApiResponse, EmptyResponse};
 use astral_common::middleware::gateway_signature::{
     compute_hmac_signature_v3, InProcessGatewayIssuer,
 };
@@ -49,6 +57,15 @@ static CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::n
 /// Bounded collection cap for JSON/HTTP upstream responses. Large media and
 /// streaming endpoints need an explicit streaming proxy contract before widening.
 const MAX_UPSTREAM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+// Keep in sync with Identity's independent memory-v1 login limit. The contract
+// test below checks that limit and the route registration without widening APIs.
+const MAX_LOGIN_BODY_BYTES: usize = 8 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+// memory—v1: Only the registered login operation gets Identity's smaller bound.
+fn is_login_route(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::POST && path == "/api/v1/auth/sessions"
+}
 
 /// Client Bearer credentials are needed by Identity's session handlers, but
 /// must not become a general-purpose downstream credential forwarding path.
@@ -474,9 +491,30 @@ async fn prepare_request(
         .unwrap_or_default();
     let upstream_path_and_query = format!("{path}{query}");
 
-    // 读取请求体
-    let body_bytes = match axum::body::to_bytes(body, 10 * 1024 * 1024).await {
-        Ok(b) => b,
+    // The login bound is applied while collecting, including chunked bodies;
+    // Identity still enforces its own independent bound after dispatch.
+    let collected = if is_login_route(&method, &external_path) {
+        login_body::collect(body, MAX_LOGIN_BODY_BYTES).await
+    } else {
+        axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
+            .await
+            .map(Some)
+    };
+    let body_bytes = match collected {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            // Match Identity's size refusal without changing genuine read errors to 413.
+            let mut body = ApiResponse::<EmptyResponse>::error(413, "request body is too large");
+            body.reason_code = Some("BODY_TOO_LARGE".to_owned());
+            return Err(Box::new(
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    axum::Json(body),
+                )
+                    .into_response(),
+            ));
+        }
         Err(e) => {
             tracing::error!(error = %e, "Failed to read request body");
             return Err(Box::new(json_error(
@@ -731,30 +769,30 @@ async fn forward_in_process(
     {
         Ok(scope) => scope,
         Err(_) => {
-            return json_error(
+            return undispatched(json_error(
                 method.as_str(),
                 &path,
                 trace_id.as_deref(),
                 503,
                 "In-process request capacity exhausted",
                 "SERVICE_UNAVAILABLE",
-            )
+            ));
         }
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let prepared =
         match tokio::time::timeout_at(deadline, prepare_request(config, &path, req)).await {
             Ok(Ok(prepared)) => prepared,
-            Ok(Err(response)) => return *response,
+            Ok(Err(response)) => return undispatched(*response),
             Err(_) => {
-                return json_error(
+                return undispatched(json_error(
                     method.as_str(),
                     &path,
                     trace_id.as_deref(),
                     408,
                     "Request body timed out",
                     "REQUEST_TIMEOUT",
-                )
+                ))
             }
         };
     let mut builder = Request::builder()
@@ -766,14 +804,14 @@ async fn forward_in_process(
     let mut downstream = match builder.body(Body::from(prepared.body.clone())) {
         Ok(request) => request,
         Err(_) => {
-            return json_error(
+            return undispatched(json_error(
                 prepared.method.as_str(),
                 &prepared.external_path,
                 prepared.trace_id.as_deref(),
                 502,
                 "Invalid upstream request",
                 "BAD_GATEWAY",
-            )
+            ))
         }
     };
     downstream.headers_mut().remove("x-real-ip");
@@ -794,14 +832,14 @@ async fn forward_in_process(
         ) {
             Ok(session) => session,
             Err(_) => {
-                return json_error(
+                return undispatched(json_error(
                     prepared.method.as_str(),
                     &prepared.external_path,
                     prepared.trace_id.as_deref(),
                     503,
                     "Authenticated memory-v1 session unavailable",
                     "AUTHORIZATION_PENDING",
-                )
+                ))
             }
         };
         downstream.extensions_mut().insert(session);
@@ -849,6 +887,10 @@ async fn finish_in_process_response(
     memory_v1_session: bool,
 ) -> Response {
     let (parts, body) = response.into_parts();
+    let identity_overload = session_transport == SessionTransport::LegacyOnly
+        && is_login_route(&prepared.method, &prepared.external_path)
+        && parts.status == StatusCode::SERVICE_UNAVAILABLE
+        && IdentityPasswordBudgetExhausted::is_attached(&parts.extensions);
     let guard_refusal = session_transport == SessionTransport::MemoryV1Guarded
         && parts.status == StatusCode::SERVICE_UNAVAILABLE
         && (AuthorizationPendingRefusal::is_attached(&parts.extensions)
@@ -870,6 +912,9 @@ async fn finish_in_process_response(
     if guard_refusal && response.status() == StatusCode::SERVICE_UNAVAILABLE {
         response.extensions_mut().insert(VerifiedGuardRefusal);
     }
+    if identity_overload && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        response.extensions_mut().insert(VerifiedIdentityOverload);
+    }
     response
 }
 
@@ -877,7 +922,7 @@ async fn finish_in_process_response(
 async fn forward(config: &AppConfig, base_uri: &str, path: &str, req: Request) -> Response {
     let prepared = match prepare_request(config, path, req).await {
         Ok(prepared) => prepared,
-        Err(response) => return *response,
+        Err(response) => return undispatched(*response),
     };
     let uri = format!(
         "{}{}",
@@ -947,10 +992,38 @@ fn dependency_failure(status: reqwest::StatusCode) -> bool {
 #[derive(Clone, Copy)]
 struct VerifiedGuardRefusal;
 
+// memory—v1: A native Identity login refused solely because its bounded
+// password budget is exhausted; this is not a dependency recovery proof.
+#[derive(Clone, Copy)]
+struct VerifiedIdentityOverload;
+
+// memory—v1: Private provenance set only on local paths before dispatch, never
+// from client headers or rebuilt downstream response extensions.
+#[derive(Clone, Copy)]
+struct LocalScopeUndispatched;
+
+// memory—v1: Mark a response only before either transport dispatches.
+fn undispatched(mut response: Response) -> Response {
+    response.extensions_mut().insert(LocalScopeUndispatched);
+    response
+}
+
 /// memory—v1: Settle one upstream permit from the response it produced. A verified guard
 /// refusal is a healthy answer; every other 502-504 remains an upstream failure.
 fn settle(permit: RequestPermit<'_>, response: &Response) {
-    if circuit_failure(response) {
+    if response
+        .extensions()
+        .get::<LocalScopeUndispatched>()
+        .is_some()
+    {
+        permit.release_undispatched();
+    } else if response
+        .extensions()
+        .get::<VerifiedIdentityOverload>()
+        .is_some()
+    {
+        permit.release_overloaded();
+    } else if circuit_failure(response) {
         permit.record_failure();
     } else {
         permit.record_success();
@@ -1059,6 +1132,97 @@ mod client_header_policy_tests {
             settle(permit, &upstream_response(503, false));
         }
         assert!(breaker.acquire().is_none());
+    }
+
+    // memory—v1: Only native Identity login budget exhaustion is neutral.
+    // It must neither erase prior failures nor hide genuine backend failures.
+    #[tokio::test]
+    async fn identity_password_overload_is_neutral_only_for_native_login() {
+        let config = AppConfig::default();
+        let prepared = prepare_request(
+            &config,
+            "/api/v1/auth/sessions",
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("request preparation failed"));
+        let breaker = CircuitBreaker::new();
+        for _ in 0..4 {
+            settle(breaker.acquire().unwrap(), &upstream_response(503, false));
+        }
+        for _ in 0..12 {
+            let mut native =
+                (StatusCode::SERVICE_UNAVAILABLE, "identity unavailable").into_response();
+            IdentityPasswordBudgetExhausted::attach(&mut native);
+            let response =
+                finish_in_process_response(&prepared, native, SessionTransport::LegacyOnly, false)
+                    .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response
+                .extensions()
+                .get::<VerifiedIdentityOverload>()
+                .is_some());
+            settle(breaker.acquire().unwrap(), &response);
+        }
+        assert!(breaker.acquire().is_some());
+        settle(breaker.acquire().unwrap(), &upstream_response(503, false));
+        assert!(
+            breaker.acquire().is_none(),
+            "overload must not reset prior failures"
+        );
+
+        for (status, transport) in [
+            (503, SessionTransport::MemoryV1Guarded),
+            (502, SessionTransport::LegacyOnly),
+            (504, SessionTransport::LegacyOnly),
+        ] {
+            let mut native = StatusCode::from_u16(status).unwrap().into_response();
+            IdentityPasswordBudgetExhausted::attach(&mut native);
+            let response = finish_in_process_response(&prepared, native, transport, false).await;
+            assert!(response
+                .extensions()
+                .get::<VerifiedIdentityOverload>()
+                .is_none());
+            assert!(circuit_failure(&response));
+        }
+        let mut forged = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        forged.headers_mut().insert(
+            "x-identity-password-budget-exhausted",
+            HeaderValue::from_static("true"),
+        );
+        let response =
+            finish_in_process_response(&prepared, forged, SessionTransport::LegacyOnly, false)
+                .await;
+        assert!(response
+            .extensions()
+            .get::<VerifiedIdentityOverload>()
+            .is_none());
+        assert!(circuit_failure(&response));
+
+        let other = prepare_request(
+            &config,
+            "/api/v1/auth/sessions/logout",
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/sessions/logout")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("request preparation failed"));
+        let mut native = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        IdentityPasswordBudgetExhausted::attach(&mut native);
+        let response =
+            finish_in_process_response(&other, native, SessionTransport::LegacyOnly, false).await;
+        assert!(response
+            .extensions()
+            .get::<VerifiedIdentityOverload>()
+            .is_none());
+        assert!(circuit_failure(&response));
     }
 
     // memory—v1: Classify native responses at the same rebuild boundary used by
@@ -1224,6 +1388,10 @@ mod client_header_policy_tests {
                                 AuthorizationAuditUnavailableRefusal::attach(&mut response);
                             }
                             "pending" => AuthorizationPendingRefusal::attach(&mut response),
+                            // Even a downstream response extension is discarded on rebuild.
+                            "forged-local" => {
+                                response.extensions_mut().insert(LocalScopeUndispatched);
+                            }
                             // Simulate a peer reflecting a forged client header.
                             "forged" => {
                                 response.headers_mut().insert(
@@ -1270,6 +1438,7 @@ mod client_header_policy_tests {
             // A request extension is also discarded before downstream dispatch.
             req.extensions_mut()
                 .insert(AuthorizationAuditUnavailableRefusal);
+            req.extensions_mut().insert(LocalScopeUndispatched);
             req
         };
         // A sessionless request must not turn even a native audit mark into an
@@ -1313,6 +1482,13 @@ mod client_header_policy_tests {
                 false,
             ),
             (
+                "forged-local",
+                SessionTransport::MemoryV1Guarded,
+                503,
+                true,
+                false,
+            ),
+            (
                 "bad-connection",
                 SessionTransport::MemoryV1Guarded,
                 502,
@@ -1331,6 +1507,13 @@ mod client_header_policy_tests {
             .await;
             assert_eq!(response.status().as_u16(), status, "{case}");
             assert_eq!(circuit_failure(&response), failure, "{case}");
+            assert!(
+                response
+                    .extensions()
+                    .get::<LocalScopeUndispatched>()
+                    .is_none(),
+                "{case}"
+            );
             assert_eq!(
                 response
                     .extensions()
@@ -1340,7 +1523,125 @@ mod client_header_policy_tests {
                 "{case}"
             );
         }
-        assert_eq!(reached.load(Ordering::SeqCst), 8);
+        assert_eq!(reached.load(Ordering::SeqCst), 9);
+
+        // Exhausted admission never reaches either router and must not count as
+        // upstream success or failure, including after real failure history.
+        let exhausted = InProcessTargets::with_session_verifier_and_budget(
+            router.clone(),
+            router.clone(),
+            Arc::clone(&issuer),
+            Arc::clone(&issuer),
+            owner.handle(),
+            MemoryV1SessionVerifier::deny_all(),
+            RequestRootBudget::new(0),
+        );
+        let local_breaker = CircuitBreaker::new();
+        for _ in 0..4 {
+            settle(
+                local_breaker.acquire().unwrap(),
+                &upstream_response(503, false),
+            );
+        }
+        let before = reached.load(Ordering::SeqCst);
+        for _ in 0..6 {
+            let response = forward_in_process(
+                &config,
+                request("forged"),
+                &exhausted,
+                router.clone(),
+                &issuer,
+                SessionTransport::MemoryV1Guarded,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response
+                .extensions()
+                .get::<LocalScopeUndispatched>()
+                .is_some());
+            settle(local_breaker.acquire().unwrap(), &response);
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), before);
+        settle(
+            local_breaker.acquire().unwrap(),
+            &upstream_response(503, false),
+        );
+        assert!(local_breaker.acquire().is_none());
+
+        // A compliant-size malformed login still reaches Identity; an oversized
+        // framed one is rejected locally before the downstream can run.
+        let login_hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = Arc::clone(&login_hits);
+        let login_router = Router::new().route(
+            "/api/v1/auth/sessions",
+            axum::routing::post(move || {
+                let hits = Arc::clone(&handler_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        [("x-source", "identity")],
+                        "invalid login",
+                    )
+                }
+            }),
+        );
+        let malformed = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/sessions")
+            .body(Body::from("not json"))
+            .unwrap();
+        let response = forward_in_process(
+            &config,
+            malformed,
+            &targets,
+            login_router.clone(),
+            &issuer,
+            SessionTransport::LegacyOnly,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["x-source"], "identity");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"invalid login"
+        );
+        let chunks = futures_util::stream::iter(vec![
+            Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![b'x'; MAX_LOGIN_BODY_BYTES])),
+            Ok(bytes::Bytes::from_static(b"x")),
+        ]);
+        let oversized = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/sessions")
+            .body(Body::from_stream(chunks))
+            .unwrap();
+        let response = forward_in_process(
+            &config,
+            oversized,
+            &targets,
+            login_router,
+            &issuer,
+            SessionTransport::LegacyOnly,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!response.headers().contains_key("x-source"));
+        assert!(response
+            .extensions()
+            .get::<LocalScopeUndispatched>()
+            .is_some());
+        let breaker = CircuitBreaker::new();
+        for _ in 0..4 {
+            settle(breaker.acquire().unwrap(), &upstream_response(503, false));
+        }
+        settle(breaker.acquire().unwrap(), &response);
+        settle(breaker.acquire().unwrap(), &upstream_response(503, false));
+        assert!(breaker.acquire().is_none());
+        assert_eq!(login_hits.load(Ordering::SeqCst), 1);
+
         let before = reached.load(Ordering::SeqCst);
         let rejected = forward_in_process(
             &config,

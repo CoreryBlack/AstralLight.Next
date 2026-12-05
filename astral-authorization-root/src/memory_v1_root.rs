@@ -2648,6 +2648,19 @@ impl RequestRootReader {
             .map_err(RootError::Candidate)
     }
 
+    /// memory—v1: Test one strict descendant in this immutable, validated forest.
+    /// An absent target is not a member; a broken parent link is not evidence.
+    pub fn tenant_is_strict_descendant(
+        &self,
+        ancestor: BinaryId,
+        target: BinaryId,
+    ) -> Result<bool, RootError> {
+        self.snapshot
+            .objects
+            .tenant_is_strict_descendant(ancestor, target)
+            .map_err(RootError::Candidate)
+    }
+
     /// memory—v1 §4.7: capture the non-object dependency versions of this phase.
     pub fn dependency_versions(&self) -> Result<(u64, u64), RootError> {
         let runtime = self

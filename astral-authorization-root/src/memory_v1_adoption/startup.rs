@@ -278,12 +278,23 @@ impl AuthenticatedStartupEvidence {
 /// memory—v1: Canonical hash of the startup resource/action declarations.
 /// The root separately validates the declarations before adopting any rules.
 pub fn startup_registry_digest(declarations: &[RegistryDeclaration]) -> [u8; 32] {
+    registry_digest(
+        declarations
+            .iter()
+            .map(|entry| (entry.resource.as_str(), entry.actions.as_slice())),
+    )
+}
+
+/// memory—v1: Hash borrowed resource/action declarations using the canonical startup encoding.
+fn registry_digest<'a>(
+    declarations: impl IntoIterator<Item = (&'a str, &'a [String])>,
+) -> [u8; 32] {
     let mut ordered: Vec<_> = declarations
-        .iter()
-        .map(|entry| {
-            let mut actions: Vec<_> = entry.actions.iter().map(String::as_str).collect();
+        .into_iter()
+        .map(|(resource, actions)| {
+            let mut actions: Vec<_> = actions.iter().map(String::as_str).collect();
             actions.sort_unstable();
-            (entry.resource.as_str(), actions)
+            (resource, actions)
         })
         .collect();
     ordered.sort_unstable();
@@ -301,18 +312,17 @@ pub fn startup_registry_digest(declarations: &[RegistryDeclaration]) -> [u8; 32]
     digest.finalize().into()
 }
 
+/// memory—v1: Refuse the entire snapshot if any resource is not active.
 pub(crate) fn active_registry_digest(snapshot: &RegistrySnapshot) -> Option<[u8; 32]> {
     let declarations = snapshot
         .entries
         .iter()
         .map(|entry| {
-            (entry.status == RegistryStatus::Active).then(|| RegistryDeclaration {
-                resource: entry.resource.clone(),
-                actions: entry.actions.clone(),
-            })
+            (entry.status == RegistryStatus::Active)
+                .then_some((entry.resource.as_str(), entry.actions.as_slice()))
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(startup_registry_digest(&declarations))
+    Some(registry_digest(declarations))
 }
 
 #[cfg(test)]

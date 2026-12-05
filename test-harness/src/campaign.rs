@@ -2070,6 +2070,23 @@ exit "${FAKE_CARGO_EXIT:-0}"
                     "mt-capacity",
                 ],
             ),
+            (
+                "tests-suite/matrix/run-mt-matrix.sh",
+                vec![
+                    "--suites",
+                    "  mt_extreme_churn\tmt_extreme_capacity\nunknown",
+                ],
+                vec![
+                    "--",
+                    "--run",
+                    "--profile",
+                    "native-single-node",
+                    "--suite",
+                    "mt-churn",
+                    "--suite",
+                    "mt-capacity",
+                ],
+            ),
         ];
         for (script, args, expected_tail) in cases {
             let directory = TestDirectory::new();
@@ -2131,6 +2148,11 @@ exit "${FAKE_CARGO_EXIT:-0}"
             (
                 "tests-suite/matrix/run-mt-matrix.sh",
                 vec!["--suites", "unknown"],
+            ),
+            ("tests-suite/matrix/run-mt-matrix.sh", vec!["--suites", ""]),
+            (
+                "tests-suite/matrix/run-mt-matrix.sh",
+                vec!["--suites", "mt_extreme_*"],
             ),
         ] {
             let directory = TestDirectory::new();

@@ -1914,6 +1914,7 @@ pub fn build_router(state: AppState, integration_config: RouterIntegrationConfig
         .merge(api::user_cards::user_card_routes())
         .merge(api::card_templates::card_template_routes())
         .merge(api::global_admin::global_admin_routes())
+        .merge(api::emergency::emergency_routes())
         .merge(api::governance_routes::governance_routes())
         // 内部测试控制面（默认不注册任何路由；启用后仅只读 worker-id 探针）
         .merge(api::test_control::test_control_routes(
@@ -2730,6 +2731,7 @@ mod tests {
             "user_cards::user_card_routes",
             "card_templates::card_template_routes",
             "global_admin::global_admin_routes",
+            "emergency::emergency_routes",
             "governance_routes::governance_routes",
             "test_control::test_control_routes",
             "org_authorities::org_authority_edge_routes",

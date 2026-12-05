@@ -15,7 +15,7 @@ while [ "$#" -gt 0 ]; do
             esac
             shift 2
             ;;
-        --suites) [ "$#" -ge 2 ] || exit 2; read -r -a SUITES <<<"$2"; shift 2 ;;
+        --suites) [ "$#" -ge 2 ] || exit 2; read -r -a SUITES < <(printf '%s\n' "$2"); shift 2 ;;
         --run-id|--artifact-root) [ "$#" -ge 2 ] || exit 2; EXTRA+=("$1" "$2"); shift 2 ;;
         *) printf '[BLOCKED] unknown matrix argument: %s\n' "$1" >&2; exit 2 ;;
     esac

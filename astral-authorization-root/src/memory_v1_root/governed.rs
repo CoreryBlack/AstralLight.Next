@@ -13,7 +13,8 @@ use super::{
 };
 
 /// memory—v1: An unpublished successor and its exclusive serving write reservation.
-/// The composition owner must not publish it until the matching journal record is durable.
+/// The composition owner publishes the facts and reserved journal record together;
+/// it must confirm the durable prefix before reporting governance success.
 #[must_use]
 pub struct PreparedGovernedMutation<'a> {
     owner: &'a RootOwner,

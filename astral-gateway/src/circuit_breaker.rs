@@ -24,7 +24,7 @@ struct State {
 enum Phase {
     Closed { failures: u32 },
     Open { since: Instant },
-    HalfOpen,
+    HalfOpen { since: Instant },
     // Generation exhaustion is practically unreachable, but must fail closed.
     Exhausted,
 }
@@ -83,10 +83,10 @@ impl CircuitBreaker {
                 if !state.advance() {
                     return None;
                 }
-                state.phase = Phase::HalfOpen;
+                state.phase = Phase::HalfOpen { since };
                 PermitKind::Probe
             }
-            Phase::Open { .. } | Phase::HalfOpen | Phase::Exhausted => return None,
+            Phase::Open { .. } | Phase::HalfOpen { .. } | Phase::Exhausted => return None,
         };
         Some(RequestPermit {
             breaker: self,
@@ -94,6 +94,23 @@ impl CircuitBreaker {
             kind,
             completed: false,
         })
+    }
+
+    // memory—v1: A neutral probe restores the expired open phase; it neither
+    // proves recovery nor restarts the upstream failure cooldown.
+    fn release_neutral(&self, generation: u64, kind: PermitKind) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.generation != generation {
+            return;
+        }
+        if let (PermitKind::Probe, Phase::HalfOpen { since }) = (kind, &state.phase) {
+            let since = *since;
+            if state.advance() {
+                state.phase = Phase::Open { since };
+            }
+        }
     }
 
     // memory—v1: Apply only a result belonging to the current circuit phase.
@@ -104,7 +121,10 @@ impl CircuitBreaker {
         if state.generation != generation {
             return;
         }
-        if matches!((kind, &state.phase), (PermitKind::Probe, Phase::HalfOpen)) {
+        if matches!(
+            (kind, &state.phase),
+            (PermitKind::Probe, Phase::HalfOpen { .. })
+        ) {
             if state.advance() {
                 state.phase = if success {
                     Phase::Closed { failures: 0 }
@@ -132,6 +152,19 @@ impl CircuitBreaker {
 }
 
 impl RequestPermit<'_> {
+    /// memory—v1: Release only when the gateway proves no upstream dispatch occurred.
+    pub(super) fn release_undispatched(mut self) {
+        self.completed = true;
+        self.breaker.release_neutral(self.generation, self.kind);
+    }
+
+    /// memory—v1: A verified in-process overload neither proves recovery nor
+    /// counts as an upstream failure, and does not erase previous failures.
+    pub(super) fn release_overloaded(mut self) {
+        self.completed = true;
+        self.breaker.release_neutral(self.generation, self.kind);
+    }
+
     /// memory—v1: Record a response classified as an upstream success.
     pub(super) fn record_success(mut self) {
         self.completed = true;
@@ -285,6 +318,54 @@ mod tests {
         drop(breaker.acquire().unwrap());
         breaker.acquire().unwrap().record_failure();
         assert!(breaker.acquire().is_none());
+    }
+
+    // memory—v1: An undispatched request preserves both failure history and
+    // the elapsed recovery deadline; cancellation remains a failed probe.
+    #[test]
+    fn undispatched_permits_preserve_failures_and_release_probe() {
+        let breaker = CircuitBreaker::new();
+        for _ in 0..CB_FAILURE_THRESHOLD - 1 {
+            breaker.acquire().unwrap().record_failure();
+        }
+        for _ in 0..10 {
+            breaker.acquire().unwrap().release_undispatched();
+        }
+        breaker.acquire().unwrap().record_failure();
+        assert!(breaker.acquire().is_none());
+        expire_cooldown(&breaker);
+        breaker.acquire().unwrap().release_undispatched();
+        let probe = breaker
+            .acquire()
+            .expect("undispatched probe releases ownership");
+        assert!(breaker.acquire().is_none());
+        drop(probe);
+        assert!(breaker.acquire().is_none(), "drop restarts cooldown");
+        expire_cooldown(&breaker);
+        breaker.acquire().unwrap().record_failure();
+        assert!(breaker.acquire().is_none());
+        expire_cooldown(&breaker);
+        breaker.acquire().unwrap().record_success();
+        assert!(breaker.acquire().is_some());
+    }
+
+    // memory—v1: A classified overload cannot close a half-open circuit or
+    // extend its cooldown; an ordinary failure still starts a new cooldown.
+    #[test]
+    fn overload_is_neutral_for_half_open_probe() {
+        let breaker = CircuitBreaker::new();
+        open(&breaker);
+        expire_cooldown(&breaker);
+        breaker.acquire().unwrap().release_overloaded();
+        let probe = breaker
+            .acquire()
+            .expect("overload releases probe ownership");
+        assert!(breaker.acquire().is_none());
+        probe.record_failure();
+        assert!(breaker.acquire().is_none());
+        expire_cooldown(&breaker);
+        breaker.acquire().unwrap().record_success();
+        assert!(breaker.acquire().is_some());
     }
 
     // memory—v1: Concurrent contenders hold their permits until all have tried.

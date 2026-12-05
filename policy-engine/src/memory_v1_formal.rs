@@ -1694,16 +1694,9 @@ fn evaluate_card_candidate_with_evidence<const COLLECT_EVIDENCE: bool>(
                     }
                 }
             }
-            // memory—v1 §4.10: Only object-bearing scope checks use descendants.
-            // The card context already proves this tenant exists in the same snapshot.
-            let descendants = if request.target.is_some() {
-                match reader.tenant_descendants(tenant) {
-                    Ok(list) => list,
-                    Err(_) => return CardOutcome::Pending(MemoryV1PendingSource::RootUnavailable),
-                }
-            } else {
-                Vec::new()
-            };
+            // memory—v1: A request has one target and one immutable tenant tree.
+            // Only an effective descendant scope needs the target's parent chain.
+            let mut descendant = None;
             let (tree_version, _) = match reader.dependency_versions() {
                 Ok(versions) => versions,
                 Err(_) => return CardOutcome::Pending(MemoryV1PendingSource::RootUnavailable),
@@ -1891,17 +1884,27 @@ fn evaluate_card_candidate_with_evidence<const COLLECT_EVIDENCE: bool>(
                             },
                             MemoryV1TenantScope::SelfAndDescendants => {
                                 match request.target_tenant {
-                                    Some(object_tenant)
-                                        if object_tenant == tenant
-                                            || descendants.iter().any(|descendant| {
-                                                descendant.as_slice() == object_tenant
-                                            }) =>
-                                    {
-                                        true
-                                    }
-                                    Some(_) => {
-                                        scope_denied = true;
-                                        false
+                                    Some(object_tenant) if object_tenant == tenant => true,
+                                    Some(object_tenant) => {
+                                        match descendant.get_or_insert_with(|| match object_tenant
+                                            .try_into()
+                                        {
+                                            Ok(target) => {
+                                                reader.tenant_is_strict_descendant(tenant, target)
+                                            }
+                                            Err(_) => Ok(false),
+                                        }) {
+                                            Ok(true) => true,
+                                            Ok(false) => {
+                                                scope_denied = true;
+                                                false
+                                            }
+                                            Err(_) => {
+                                                return CardOutcome::Pending(
+                                                    MemoryV1PendingSource::RootUnavailable,
+                                                )
+                                            }
+                                        }
                                     }
                                     None => {
                                         pending =

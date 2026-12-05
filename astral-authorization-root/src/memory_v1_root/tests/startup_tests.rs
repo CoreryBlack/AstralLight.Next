@@ -115,12 +115,16 @@ fn signed_startup_adopts_only_the_exact_process_candidate() {
             "source provenance"
         )))
     ));
-    assert!(matches!(
-        owner.adopt_with_signed_startup(&facts, context([99; 32])),
-        Err(RootError::AdoptionEvidence(AdoptionEvidenceError::Startup(
-            StartupEvidenceError::SubjectMismatch
-        )))
-    ));
+    let wrong_subject = owner.adopt_with_signed_startup(&facts, context([99; 32]));
+    assert!(
+        matches!(
+            wrong_subject,
+            Err(RootError::AdoptionEvidence(AdoptionEvidenceError::Startup(
+                StartupEvidenceError::SubjectMismatch
+            )))
+        ),
+        "wrong startup subject: {wrong_subject:?}"
+    );
     let mut future_capture = facts;
     future_capture.captured_at_unix_seconds = now + 60;
     assert!(matches!(

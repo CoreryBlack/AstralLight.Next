@@ -177,3 +177,104 @@ fn a_signed_but_incomplete_or_long_lived_bundle_is_refused() {
         Err(ErrKind::InvalidEnvelope)
     ));
 }
+
+// memory—v1: Keep duplicate and empty fixture actions intact.
+fn declaration(resource: &str, actions: &[&str]) -> RegistryDeclaration {
+    RegistryDeclaration {
+        resource: resource.to_owned(),
+        actions: actions.iter().map(|a| (*a).to_owned()).collect(),
+    }
+}
+
+// memory—v1: Independent wire-format oracle; it never calls a production digest helper.
+fn independent_registry_digest(declarations: &[RegistryDeclaration]) -> [u8; 32] {
+    let mut rows = declarations
+        .iter()
+        .map(|entry| {
+            let mut actions: Vec<_> = entry
+                .actions
+                .iter()
+                .map(|action| action.as_bytes().to_vec())
+                .collect();
+            actions.sort();
+            (entry.resource.as_bytes().to_vec(), actions)
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+
+    let mut wire = b"astrallight/memory-v1/startup-registry/1\0".to_vec();
+    wire.extend_from_slice(&(rows.len() as u64).to_be_bytes());
+    for (resource, actions) in rows {
+        wire.extend_from_slice(&(resource.len() as u64).to_be_bytes());
+        wire.extend_from_slice(&resource);
+        wire.extend_from_slice(&(actions.len() as u64).to_be_bytes());
+        for action in actions {
+            wire.extend_from_slice(&(action.len() as u64).to_be_bytes());
+            wire.extend_from_slice(&action);
+        }
+    }
+    ring::digest::digest(&ring::digest::SHA256, &wire)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 output has 32 bytes")
+}
+
+// memory—v1: Check canonical bytes and declaration boundaries independently.
+#[test]
+fn startup_registry_digest_matches_independent_encoding_and_keeps_declaration_shape() {
+    let declarations = vec![
+        declaration("资源", &["é", "", "é"]),
+        declaration("alpha", &["read"]),
+        declaration("资源", &["write", "read"]),
+    ];
+    let digest = startup_registry_digest(&declarations);
+    assert_eq!(digest, independent_registry_digest(&declarations));
+
+    let reordered = vec![
+        declaration("资源", &["read", "write"]),
+        declaration("alpha", &["read"]),
+        declaration("资源", &["é", "é", ""]),
+    ];
+    assert_eq!(startup_registry_digest(&reordered), digest);
+    assert_ne!(
+        digest,
+        startup_registry_digest(&[
+            declaration("alpha", &["read"]),
+            declaration("资源", &["", "é", "é", "read", "write"]),
+        ])
+    );
+    assert_eq!(
+        startup_registry_digest(&[]),
+        independent_registry_digest(&[])
+    );
+}
+
+// memory—v1: A non-active resource cannot contribute to a startup subject.
+#[test]
+fn active_registry_digest_hashes_contents_but_rejects_every_non_active_status() {
+    let active_declaration = declaration("资源", &["", "é", "é"]);
+    let active = RegistrySnapshot {
+        version: 1,
+        entries: vec![crate::memory_v1_registry::RegistryEntryView {
+            resource: active_declaration.resource.clone(),
+            actions: active_declaration.actions.clone(),
+            status: RegistryStatus::Active,
+        }],
+    };
+    assert_eq!(
+        active_registry_digest(&active),
+        Some(independent_registry_digest(&[active_declaration]))
+    );
+
+    let snapshot = |status| RegistrySnapshot {
+        version: 2,
+        entries: vec![crate::memory_v1_registry::RegistryEntryView {
+            resource: "resource".to_owned(),
+            actions: vec!["action".to_owned()],
+            status,
+        }],
+    };
+    for status in [RegistryStatus::RetireRequested, RegistryStatus::Retired] {
+        assert_eq!(active_registry_digest(&snapshot(status)), None);
+    }
+}

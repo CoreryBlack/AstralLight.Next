@@ -185,7 +185,7 @@ fn evaluate(
 ) -> MemoryV1Evaluation {
     let tenant = id(3);
     let owner = id(1);
-    engine.evaluate_memory_v1(
+    let result = engine.evaluate_memory_v1(
         root,
         session,
         &MemoryV1Request {
@@ -197,7 +197,14 @@ fn evaluate(
             operation_id: b"retirement-contract",
             operation_fingerprint: b"retirement-contract-fingerprint",
         },
-    )
+    );
+    if result.decision == MemoryV1Decision::Pending {
+        eprintln!(
+            "diagnostic scenario={:?} evaluation={result:?}",
+            std::env::var_os(CHILD_SCENARIO)
+        );
+    }
+    result
 }
 
 // memory—v1: Read metadata immediately before an isolated CAS mutation.

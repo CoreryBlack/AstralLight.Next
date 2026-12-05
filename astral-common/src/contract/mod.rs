@@ -3,6 +3,8 @@
 //! 与 Java `ApiResponse` / `ApiContractSupport` 完全对齐。
 //! 所有 HTTP 接口统一使用此格式响应。
 
+pub mod in_process;
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;

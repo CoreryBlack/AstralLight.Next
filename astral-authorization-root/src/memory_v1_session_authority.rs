@@ -6,7 +6,7 @@
 //! revocation generation. Identity owns the issuer capability in a composed
 //! runtime; Gateway receives only the verifier capability.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use super::memory_v1_session::{
 
 mod cleanup;
 
-use cleanup::{CleanupHint, CleanupPlan};
+use cleanup::CleanupPlan;
 
 const CREDENTIAL_PREFIX: &str = "m1.";
 const MAX_ACTIVE_SESSIONS: usize = 100_000;
@@ -65,11 +65,71 @@ impl SessionRecord {
 #[derive(Clone)]
 pub(super) struct BoundSessionRecord(Weak<SessionRecord>);
 
+type SessionDigest = [u8; 32];
+
 struct SessionState {
-    records: HashMap<[u8; 32], Arc<SessionRecord>>,
+    records: HashMap<SessionDigest, Arc<SessionRecord>>,
+    expiry_index: BTreeMap<i64, BTreeSet<SessionDigest>>,
+    revoked_index: Vec<SessionDigest>,
     max_records: usize,
     last_issue_clock: Option<i64>,
-    cleanup: CleanupHint,
+}
+
+impl SessionState {
+    fn new(max_records: usize) -> Self {
+        Self {
+            records: HashMap::new(),
+            expiry_index: BTreeMap::new(),
+            revoked_index: Vec::new(),
+            max_records,
+            last_issue_clock: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn insert_record(&mut self, digest: SessionDigest, record: Arc<SessionRecord>) {
+        let expiry = record.facts.expires_at_unix_seconds();
+        debug_assert!(!self.records.contains_key(&digest));
+        self.insert_expiry_index(digest, expiry);
+        self.records.insert(digest, record);
+    }
+
+    fn insert_expiry_index(&mut self, digest: SessionDigest, expiry: i64) {
+        let inserted = self.expiry_index.entry(expiry).or_default().insert(digest);
+        debug_assert!(inserted);
+    }
+
+    #[cfg(test)]
+    fn remove_record(&mut self, digest: &SessionDigest) -> Option<Arc<SessionRecord>> {
+        let record = self.records.remove(digest)?;
+        self.remove_expiry_index(digest, record.facts.expires_at_unix_seconds());
+        if let Some(index) = self.revoked_index.iter().position(|item| item == digest) {
+            self.revoked_index.swap_remove(index);
+        }
+        Some(record)
+    }
+
+    fn remove_record_for_cleanup(&mut self, digest: &SessionDigest) -> Option<Arc<SessionRecord>> {
+        let record = self.records.remove(digest)?;
+        self.remove_expiry_index(digest, record.facts.expires_at_unix_seconds());
+        Some(record)
+    }
+
+    fn remove_expiry_index(&mut self, digest: &SessionDigest, expiry: i64) {
+        if let Some(records) = self.expiry_index.get_mut(&expiry) {
+            records.remove(digest);
+            if records.is_empty() {
+                self.expiry_index.remove(&expiry);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn clear_records(&mut self) {
+        self.records.clear();
+        self.expiry_index.clear();
+        self.revoked_index.clear();
+    }
 }
 
 struct IdentityProofState;
@@ -230,12 +290,7 @@ impl MemoryV1SessionAuthority {
     // memory—v1: Each authority owns one time history shared by all requests.
     fn from_token(token: SessionAuthorityToken) -> Self {
         Self {
-            state: Arc::new(RwLock::new(SessionState {
-                records: HashMap::new(),
-                max_records: MAX_ACTIVE_SESSIONS,
-                last_issue_clock: None,
-                cleanup: CleanupHint::default(),
-            })),
+            state: Arc::new(RwLock::new(SessionState::new(MAX_ACTIVE_SESSIONS))),
             identity_proof_state: Arc::new(IdentityProofState),
             authority_id: Arc::new(token),
         }
@@ -326,19 +381,22 @@ impl MemoryV1SessionAuthority {
             .authority_id
             .lock_session_invalidation()
             .map_err(|_| MutationError::CardDisableRequiresSessionCoordinator)?;
+        debug_assert!(state.revoked_index.capacity() >= state.records.len());
         let result = publish()?;
-        let mut revoked = false;
-        for record in state.records.values() {
+        let state = &mut *state;
+        let SessionState {
+            records,
+            revoked_index,
+            ..
+        } = state;
+        for (digest, record) in records {
             if !record.is_revoked()
                 && record.facts.candidate_identity().user_card_id.into_bytes() == user_card_id
             {
                 // The card is already disabled; generation exhaustion cannot keep its sessions live.
                 let _ = record.revoke();
-                revoked = true;
+                revoked_index.push(*digest);
             }
-        }
-        if revoked {
-            state.cleanup.note_revocation();
         }
         Ok(result)
     }
@@ -385,13 +443,20 @@ impl MemoryV1SessionAuthority {
                     .ok_or(MemoryV1SessionAuthorityError::CapacityExhausted)?;
             }
         }
+        debug_assert!(state.revoked_index.capacity() >= state.records.len());
         if exhausted {
-            state.cleanup.note_revocation();
-            for record in state.records.values() {
+            let state = &mut *state;
+            let SessionState {
+                records,
+                revoked_index,
+                ..
+            } = state;
+            for (digest, record) in records {
                 if !record.is_revoked()
                     && record.facts.candidate_identity().user_card_id == user_card_id
                 {
                     let _ = record.revoke();
+                    revoked_index.push(*digest);
                 }
             }
             return Err(MemoryV1SessionAuthorityError::RevocationGenerationExhausted.into());
@@ -401,15 +466,19 @@ impl MemoryV1SessionAuthority {
             user_card_id.into_bytes(),
             expected,
             || {
-                if count != 0 {
-                    state.cleanup.note_revocation();
-                }
-                for record in state.records.values() {
+                let state = &mut *state;
+                let SessionState {
+                    records,
+                    revoked_index,
+                    ..
+                } = state;
+                for (digest, record) in records {
                     if !record.is_revoked()
                         && record.facts.candidate_identity().user_card_id == user_card_id
                     {
                         // The same writer is still held and every addition was checked.
                         let _ = record.revoke();
+                        revoked_index.push(*digest);
                     }
                 }
             },
@@ -532,12 +601,10 @@ impl MemoryV1SessionIssuer {
             .map_err(|_| MemoryV1SessionAuthorityError::Unavailable)?;
         if let Some(cleanup) = CleanupPlan::prepare(&state, now_unix_seconds)? {
             let _invalidation = self.authority_id.lock_session_invalidation()?;
-            cleanup.apply(&mut state, None);
+            cleanup.apply(&mut state);
         }
         Self::reserve_issued(&mut state, digest, None)?;
-        let expiry = record.facts.expires_at_unix_seconds();
         Self::insert_prepared(&mut state, digest, record);
-        state.cleanup.note_expiry(expiry);
         Ok(issued)
     }
 
@@ -579,7 +646,10 @@ impl MemoryV1SessionIssuer {
                 .map(|_| self.authority_id.lock_session_invalidation())
                 .transpose()?;
             let expiry = record.facts.expires_at_unix_seconds();
-            let issued = reader
+            // Stage the allocating tree-index node under the session writer but
+            // before taking the root mutation lock. Roll it back if recheck fails.
+            state.insert_expiry_index(digest, expiry);
+            let result = reader
                 .try_with_current_login_card(identity, &self.authority_id, || {
                     let final_time = clock
                         .sample(true)
@@ -589,17 +659,23 @@ impl MemoryV1SessionIssuer {
                     if !record.facts.valid_at(final_time) {
                         return Err(MemoryV1SessionAuthorityError::Unavailable);
                     }
-                    Self::insert_prepared(&mut state, digest, record);
+                    // HashMap capacity was reserved before entering the root lock.
+                    let previous = state.records.insert(digest, record);
+                    debug_assert!(previous.is_none());
                     Ok(issued)
                 })
-                .map_err(|_| MemoryV1SessionAuthorityError::Unavailable)?
-                .ok_or(MemoryV1SessionAuthorityError::Unavailable)??;
-            // The session writer keeps the temporary extra record invisible.
-            // Cleanup occurs only after the root lock has been released.
+                .map_err(|_| MemoryV1SessionAuthorityError::Unavailable)
+                .and_then(|result| result.ok_or(MemoryV1SessionAuthorityError::Unavailable));
+            let issued = match result {
+                Ok(Ok(issued)) => issued,
+                Ok(Err(error)) | Err(error) => {
+                    state.remove_expiry_index(&digest, expiry);
+                    return Err(error);
+                }
+            };
+            // Cleanup occurs only after the root mutation lock has been released.
             if let Some(cleanup) = cleanup {
-                cleanup.apply(&mut state, Some(expiry));
-            } else {
-                state.cleanup.note_expiry(expiry);
+                cleanup.apply(&mut state);
             }
             Ok(issued)
         })
@@ -659,7 +735,12 @@ impl MemoryV1SessionIssuer {
         digest: [u8; 32],
         cleanup: Option<&CleanupPlan>,
     ) -> Result<(), MemoryV1SessionAuthorityError> {
-        if state.records.len() - cleanup.map_or(0, CleanupPlan::len) >= state.max_records {
+        let retained = state
+            .records
+            .len()
+            .checked_sub(cleanup.map_or(0, CleanupPlan::len))
+            .ok_or(MemoryV1SessionAuthorityError::Unavailable)?;
+        if retained >= state.max_records {
             return Err(MemoryV1SessionAuthorityError::CapacityExhausted);
         }
         if state.records.contains_key(&digest) {
@@ -668,12 +749,23 @@ impl MemoryV1SessionIssuer {
         state
             .records
             .try_reserve(1)
+            .map_err(|_| MemoryV1SessionAuthorityError::CapacityExhausted)?;
+        let projected_records = retained + 1;
+        let revoked_capacity = projected_records.saturating_sub(state.revoked_index.len());
+        state
+            .revoked_index
+            .try_reserve(revoked_capacity)
             .map_err(|_| MemoryV1SessionAuthorityError::CapacityExhausted)
     }
 
-    // memory—v1: Capacity was reserved while the same session writer was held.
-    fn insert_prepared(state: &mut SessionState, digest: [u8; 32], record: Arc<SessionRecord>) {
-        state.records.insert(digest, record);
+    // memory—v1: Fixtures without a root use the same reserved table and indexes.
+    #[cfg(any(test, feature = "test-support"))]
+    fn insert_prepared(
+        state: &mut SessionState,
+        digest: SessionDigest,
+        record: Arc<SessionRecord>,
+    ) {
+        state.insert_record(digest, record);
     }
 
     /// memory—v1: Revoke every non-revoked session record for one exact user card.
@@ -690,25 +782,32 @@ impl MemoryV1SessionIssuer {
             .write()
             .map_err(|_| MemoryV1SessionAuthorityError::Unavailable)?;
         let _invalidation = self.authority_id.lock_session_invalidation()?;
-        let mut count = 0;
+        let mut count = 0_usize;
         let mut exhausted = false;
         for record in state.records.values() {
             if !record.is_revoked()
                 && record.facts.candidate_identity().user_card_id == user_card_id
             {
-                count += 1;
+                count = count
+                    .checked_add(1)
+                    .ok_or(MemoryV1SessionAuthorityError::CapacityExhausted)?;
                 exhausted |= record.generation() == u64::MAX;
             }
         }
-        for record in state.records.values() {
+        debug_assert!(state.revoked_index.capacity() >= state.records.len());
+        let state = &mut *state;
+        let SessionState {
+            records,
+            revoked_index,
+            ..
+        } = state;
+        for (digest, record) in records {
             if !record.is_revoked()
                 && record.facts.candidate_identity().user_card_id == user_card_id
             {
                 let _ = record.revoke();
+                revoked_index.push(*digest);
             }
-        }
-        if count != 0 {
-            state.cleanup.note_revocation();
         }
         if exhausted {
             Err(MemoryV1SessionAuthorityError::RevocationGenerationExhausted)
@@ -725,16 +824,19 @@ impl MemoryV1SessionIssuer {
             .state
             .write()
             .map_err(|_| MemoryV1SessionAuthorityError::Unavailable)?;
-        let record = state
-            .records
-            .get(&digest)
-            .ok_or(MemoryV1SessionAuthorityError::InvalidCredential)?;
+        let record = Arc::clone(
+            state
+                .records
+                .get(&digest)
+                .ok_or(MemoryV1SessionAuthorityError::InvalidCredential)?,
+        );
         if record.is_revoked() {
             return Ok(());
         }
+        debug_assert!(state.revoked_index.capacity() >= state.records.len());
         let _invalidation = self.authority_id.lock_session_invalidation()?;
         let result = record.revoke();
-        state.cleanup.note_revocation();
+        state.revoked_index.push(digest);
         result
     }
 }
@@ -746,12 +848,7 @@ impl MemoryV1SessionVerifier {
     /// no Identity session authority. It is never an authentication fallback.
     pub fn deny_all() -> Self {
         Self {
-            state: Arc::new(RwLock::new(SessionState {
-                records: HashMap::new(),
-                max_records: MAX_ACTIVE_SESSIONS,
-                last_issue_clock: None,
-                cleanup: CleanupHint::default(),
-            })),
+            state: Arc::new(RwLock::new(SessionState::new(MAX_ACTIVE_SESSIONS))),
             authority_id: Arc::new(SessionAuthorityToken::new()),
         }
     }
@@ -2003,7 +2100,7 @@ mod tests {
             verifier.revalidate_bound_session(&bound, &root, 101),
             Err(MemoryV1SessionAuthorityError::Expired)
         );
-        authority.state.write().unwrap().records.clear();
+        authority.state.write().unwrap().clear_records();
         assert_eq!(
             verifier.revalidate_bound_session(&bound, &root, 100),
             Err(MemoryV1SessionAuthorityError::InvalidCredential)
@@ -2352,9 +2449,79 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn cleanup_reclaims_all_mixed_invalidations_and_backdated_credentials() {
+        const EXPIRED_COUNT: usize = 300;
+        const REVOKED_COUNT: usize = 19;
+        let authority = MemoryV1SessionAuthority::new();
+        let adapter = authority.identity_session_adapter();
+        let verifier = authority.verifier();
+        let expired = (0..EXPIRED_COUNT)
+            .map(|_| {
+                adapter
+                    .issue_unchecked_for_test(identity(), 100, 1)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let revoked = (0..REVOKED_COUNT)
+            .map(|_| {
+                adapter
+                    .issue_unchecked_for_test(identity(), 100, 300)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let live = adapter
+            .issue_unchecked_for_test(identity(), 100, 300)
+            .unwrap();
+        for session in &revoked {
+            adapter.revoke(session.credential()).unwrap();
+        }
+
+        assert_eq!(
+            authority.state.read().unwrap().records.len(),
+            EXPIRED_COUNT + REVOKED_COUNT + 1
+        );
+        assert!(verifier.verify(expired[0].credential(), 100).is_ok());
+        assert_eq!(
+            verifier.verify(revoked[0].credential(), 100),
+            Err(MemoryV1SessionAuthorityError::Revoked)
+        );
+
+        let fresh = adapter
+            .issue_unchecked_for_test(identity(), 102, 30)
+            .unwrap();
+        let state = authority.state.read().unwrap();
+        assert_eq!(state.records.len(), 2);
+        assert_eq!(
+            state
+                .expiry_index
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>(),
+            2
+        );
+        assert!(state.revoked_index.is_empty());
+        drop(state);
+
+        for session in &expired {
+            assert_eq!(
+                verifier.verify(session.credential(), 100),
+                Err(MemoryV1SessionAuthorityError::InvalidCredential)
+            );
+        }
+        for session in &revoked {
+            assert_eq!(
+                verifier.verify(session.credential(), 100),
+                Err(MemoryV1SessionAuthorityError::InvalidCredential)
+            );
+        }
+        assert!(verifier.verify(live.credential(), 102).is_ok());
+        assert!(verifier.verify(fresh.credential(), 102).is_ok());
+    }
+
     // memory—v1: Each revocation path must independently make cleanup eligible.
     #[test]
-    fn cleanup_hint_tracks_expiry_and_each_revocation_path() {
+    fn cleanup_indexes_track_expiry_and_each_revocation_path() {
         for path in 0..3 {
             let authority = MemoryV1SessionAuthority::new();
             let adapter = authority.identity_session_adapter();

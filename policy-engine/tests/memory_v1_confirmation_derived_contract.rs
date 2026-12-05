@@ -249,6 +249,12 @@ fn revoke_and_reconfirm() {
     let old_root = old_scope.extension();
     let old_session = session(&authority, &old_root);
     let first = evaluate(&engine, &old_root, &old_session);
+    if first.decision != MemoryV1Decision::Allow {
+        eprintln!(
+            "diagnostic scenario=revoke-reconfirm initial evaluation={first:?} subsequent_policy_time={:?}",
+            old_session.policy_time()
+        );
+    }
     assert_eq!(first.decision, MemoryV1Decision::Allow);
     let before = first.admission.expect("initial admission").root().version;
     let revoked = mutate(

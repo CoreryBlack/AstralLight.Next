@@ -309,6 +309,16 @@ pub fn resolve_permission_action(resource: &str, path: &str, method: &str) -> Op
         });
     }
 
+    if resource == "emergency_incident" && method == "POST" && path.contains("/review") {
+        return Some("review");
+    }
+    if resource == "emergency_policy" && method == "POST" && path.contains("/review") {
+        return Some("review");
+    }
+    if resource == "emergency_dispatch_config" && method == "POST" && path.contains("/publish") {
+        return Some("publish");
+    }
+
     match method {
         "GET" | "HEAD" => Some("read"),
         "POST" => Some("create"),

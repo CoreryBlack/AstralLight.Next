@@ -1,6 +1,9 @@
 //! memory—v1: Offline concurrent evaluator measurement using an isolated test root.
 //! This fixture does not establish production adoption or durable authorization.
 
+#[path = "memory_v1_load/tenant_width.rs"]
+mod tenant_width;
+
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,9 +42,22 @@ fn now() -> i64 {
 // memory—v1: One matching pair plus registered nonmatching pairs. Keep the
 // policy/result fixed while varying the size of the selected rule version.
 fn fixture(rule_count: usize) -> (CandidateRows, Vec<CurrentSelection>) {
-    let mut content = String::from(
-        r#"{"rules":[{"ruleId":"read","resource":"document","action":"read","effect":"ALLOW"}"#,
-    );
+    fixture_with_tenant_scope(rule_count, MemoryV1TenantScope::SelfTenant)
+}
+
+// memory—v1: Keep the entry and binding scopes aligned for tree-width measurements.
+fn fixture_with_tenant_scope(
+    rule_count: usize,
+    scope: MemoryV1TenantScope,
+) -> (CandidateRows, Vec<CurrentSelection>) {
+    let mut content = String::from(match scope {
+        MemoryV1TenantScope::SelfTenant => {
+            r#"{"rules":[{"ruleId":"read","resource":"document","action":"read","effect":"ALLOW"}"#
+        }
+        MemoryV1TenantScope::SelfAndDescendants => {
+            r#"{"rules":[{"ruleId":"read","resource":"document","action":"read","effect":"ALLOW","tenantScope":"self+descendants"}"#
+        }
+    });
     for rule in 1..rule_count {
         use std::fmt::Write as _;
         write!(
@@ -95,7 +111,7 @@ fn fixture(rule_count: usize) -> (CandidateRows, Vec<CurrentSelection>) {
                 valid_from: None,
                 valid_until: None,
                 owner_scope: MemoryV1OwnerScope::SelfUser,
-                tenant_scope: MemoryV1TenantScope::SelfTenant,
+                tenant_scope: scope,
                 removed_at: None,
                 removed_by: None,
             }],

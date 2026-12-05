@@ -273,9 +273,14 @@ fn decision(
     root: &RequestRootExtension,
     session: &RequestSessionExtension,
 ) -> MemoryV1Decision {
-    engine
-        .evaluate_memory_v1(root, session, &read_request())
-        .decision
+    let result = engine.evaluate_memory_v1(root, session, &read_request());
+    if result.decision == MemoryV1Decision::Pending {
+        eprintln!(
+            "diagnostic scenario={:?} evaluation={result:?}",
+            std::env::var_os(CHILD_ENV)
+        );
+    }
+    result.decision
 }
 
 /// memory—v1: One representative mutation for every variant of the management enum. Each payload is

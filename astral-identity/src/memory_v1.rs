@@ -14,6 +14,12 @@ use astral_types::memory_v1::{CandidateIdentity, MemoryId};
 
 use crate::memory_v1_service::MemoryV1FileCredentials;
 
+#[path = "memory_v1/password_verifier.rs"]
+mod password_verifier;
+use password_verifier::{
+    shared_password_verifier, PasswordHashVerifier, PasswordVerification, PasswordVerificationError,
+};
+
 const MAX_IDENTIFIER_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
 
@@ -102,6 +108,38 @@ pub enum MemoryV1CredentialAuthenticationError {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthenticationFailure {
+    Refused(MemoryV1CredentialAuthenticationError),
+    Saturated,
+}
+
+impl From<MemoryV1CredentialAuthenticationError> for AuthenticationFailure {
+    fn from(error: MemoryV1CredentialAuthenticationError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<PasswordVerificationError> for AuthenticationFailure {
+    fn from(error: PasswordVerificationError) -> Self {
+        match error {
+            PasswordVerificationError::Saturated => Self::Saturated,
+            PasswordVerificationError::WorkerFailed => {
+                Self::Refused(MemoryV1CredentialAuthenticationError::Unavailable)
+            }
+        }
+    }
+}
+
+impl From<AuthenticationFailure> for MemoryV1CredentialAuthenticationError {
+    fn from(error: AuthenticationFailure) -> Self {
+        match error {
+            AuthenticationFailure::Refused(error) => error,
+            AuthenticationFailure::Saturated => Self::Unavailable,
+        }
+    }
+}
+
 /// memory—v1: Authenticate a UUID-native credential without touching the legacy
 /// integer/JWT login service. The composed HTTP login route uses this
 /// authenticator before checking the selected card and issuing a session.
@@ -112,23 +150,35 @@ pub struct MemoryV1CredentialAuthenticator {
     /// snapshot. The public `new` constructor remains an unrestricted legacy
     /// injection point and therefore cannot satisfy a configured source pin.
     file_source: Option<Arc<MemoryV1FileCredentials>>,
+    /// Clones share one process-local, bounded verifier budget.
+    password_verifier: Arc<dyn PasswordHashVerifier>,
 }
 
 impl MemoryV1CredentialAuthenticator {
     pub fn new(repository: Arc<dyn MemoryV1CredentialRepository>) -> Self {
-        Self {
-            repository,
-            file_source: None,
-        }
+        Self::with_components(repository, None, shared_password_verifier())
     }
 
     /// memory—v1: Build the configured authenticator only from Identity's
     /// immutable, concrete FileCredentials snapshot. The snapshot is shared by
     /// Arc and cannot be replaced through the repository trait object.
     pub fn from_file_credentials(credentials: Arc<MemoryV1FileCredentials>) -> Self {
+        Self::with_components(
+            credentials.clone(),
+            Some(credentials),
+            shared_password_verifier(),
+        )
+    }
+
+    fn with_components(
+        repository: Arc<dyn MemoryV1CredentialRepository>,
+        file_source: Option<Arc<MemoryV1FileCredentials>>,
+        password_verifier: Arc<dyn PasswordHashVerifier>,
+    ) -> Self {
         Self {
-            repository: credentials.clone(),
-            file_source: Some(credentials),
+            repository,
+            file_source,
+            password_verifier,
         }
     }
 
@@ -139,32 +189,59 @@ impl MemoryV1CredentialAuthenticator {
         identifier: &str,
         password: &str,
     ) -> Result<MemoryV1AuthenticatedCredential, MemoryV1CredentialAuthenticationError> {
+        self.authenticate_detailed(identifier, password)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn authenticate_detailed(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<MemoryV1AuthenticatedCredential, AuthenticationFailure> {
         let normalized = normalize_identifier(identifier)?;
         if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
-            return Err(MemoryV1CredentialAuthenticationError::InvalidCredentials);
+            return Err(MemoryV1CredentialAuthenticationError::InvalidCredentials.into());
         }
-        let record = self
-            .repository
-            .find_by_identifier(&normalized)
-            .await
-            .map_err(|error| match error {
-                MemoryV1CredentialRepositoryError::Unavailable => {
-                    MemoryV1CredentialAuthenticationError::Unavailable
-                }
-                MemoryV1CredentialRepositoryError::InvalidRecord => {
-                    MemoryV1CredentialAuthenticationError::InvalidCredentials
-                }
-            })?
-            .ok_or(MemoryV1CredentialAuthenticationError::InvalidCredentials)?;
+        let record = match self.repository.find_by_identifier(&normalized).await {
+            Ok(Some(record)) => record,
+            Ok(None) | Err(MemoryV1CredentialRepositoryError::InvalidRecord) => {
+                return self.reject_invalid_credentials(password).await;
+            }
+            Err(MemoryV1CredentialRepositoryError::Unavailable) => {
+                return Err(MemoryV1CredentialAuthenticationError::Unavailable.into());
+            }
+        };
         if record.status != MemoryV1CredentialStatus::Active || record.credential_revision == 0 {
-            return Err(MemoryV1CredentialAuthenticationError::InvalidCredentials);
+            return self.reject_invalid_credentials(password).await;
         }
-        crate::auth::verify_password(password, &record.password_hash)
-            .map_err(|_| MemoryV1CredentialAuthenticationError::InvalidCredentials)?;
-        Ok(MemoryV1AuthenticatedCredential {
-            user_id: record.user_id,
-            credential_revision: record.credential_revision,
-        })
+        match self
+            .password_verifier
+            .verify(password.to_owned(), record.password_hash)
+            .await?
+        {
+            PasswordVerification::Matched => Ok(MemoryV1AuthenticatedCredential {
+                user_id: record.user_id,
+                credential_revision: record.credential_revision,
+            }),
+            PasswordVerification::Mismatched => {
+                Err(MemoryV1CredentialAuthenticationError::InvalidCredentials.into())
+            }
+            PasswordVerification::InvalidHash => self.reject_invalid_credentials(password).await,
+        }
+    }
+
+    async fn reject_invalid_credentials(
+        &self,
+        password: &str,
+    ) -> Result<MemoryV1AuthenticatedCredential, AuthenticationFailure> {
+        // A dummy match is intentionally indistinguishable from a mismatch here:
+        // this branch can never construct an authenticated principal.
+        let _dummy_result = self
+            .password_verifier
+            .verify_dummy(password.to_owned())
+            .await?;
+        Err(MemoryV1CredentialAuthenticationError::InvalidCredentials.into())
     }
 }
 
@@ -365,20 +442,35 @@ impl MemoryV1IdentitySession {
         request: MemoryV1LoginInput<'_>,
         clock: impl FnOnce() -> F,
     ) -> Result<(MemoryV1IssuedSession, i64), MemoryV1LoginError> {
+        self.login_with_issuance_time_detailed(authenticator, root, request, clock)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn login_with_issuance_time_detailed<
+        F: std::future::Future<Output = Option<i64>>,
+    >(
+        &self,
+        authenticator: &MemoryV1CredentialAuthenticator,
+        root: &RequestRootExtension,
+        request: MemoryV1LoginInput<'_>,
+        clock: impl FnOnce() -> F,
+    ) -> Result<(MemoryV1IssuedSession, i64), MemoryV1LoginFailure> {
         self.validate_login_configuration(authenticator, request.lifetime_seconds)?;
         let credential = authenticator
-            .authenticate(request.identifier, request.password)
+            .authenticate_detailed(request.identifier, request.password)
             .await
             .map_err(|error| match error {
-                MemoryV1CredentialAuthenticationError::InvalidIdentifier => {
-                    MemoryV1LoginError::InvalidIdentifier
-                }
-                MemoryV1CredentialAuthenticationError::InvalidCredentials => {
-                    MemoryV1LoginError::InvalidCredentials
-                }
-                MemoryV1CredentialAuthenticationError::Unavailable => {
-                    MemoryV1LoginError::Unavailable
-                }
+                AuthenticationFailure::Refused(
+                    MemoryV1CredentialAuthenticationError::InvalidIdentifier,
+                ) => MemoryV1LoginError::InvalidIdentifier.into(),
+                AuthenticationFailure::Refused(
+                    MemoryV1CredentialAuthenticationError::InvalidCredentials,
+                ) => MemoryV1LoginError::InvalidCredentials.into(),
+                AuthenticationFailure::Refused(
+                    MemoryV1CredentialAuthenticationError::Unavailable,
+                ) => MemoryV1LoginError::Unavailable.into(),
+                AuthenticationFailure::Saturated => MemoryV1LoginFailure::VerifierSaturated,
             })?;
         let user = credential.user_id();
         let identity = root
@@ -436,6 +528,26 @@ pub enum MemoryV1LoginError {
     CardNotOwned,
     #[error("memory-v1 login dependencies are unavailable")]
     Unavailable,
+}
+
+pub(crate) enum MemoryV1LoginFailure {
+    Refused(MemoryV1LoginError),
+    VerifierSaturated,
+}
+
+impl From<MemoryV1LoginError> for MemoryV1LoginFailure {
+    fn from(error: MemoryV1LoginError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<MemoryV1LoginFailure> for MemoryV1LoginError {
+    fn from(error: MemoryV1LoginFailure) -> Self {
+        match error {
+            MemoryV1LoginFailure::Refused(error) => error,
+            MemoryV1LoginFailure::VerifierSaturated => Self::Unavailable,
+        }
+    }
 }
 
 // memory—v1: Prove the selected card's dual-card and tenant relationship from one phase.

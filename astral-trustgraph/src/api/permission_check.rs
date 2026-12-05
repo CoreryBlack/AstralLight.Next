@@ -91,6 +91,10 @@ pub const TRUSTGRAPH_PATH_RESOURCE_MAP: &[(&str, &str)] = &[
     ("/user-cards", "domain"),
     ("/card-templates", "domain"),
     ("/global-admins", "authorization"),
+    // 应急调度响应（演示域）：事故、升降级策略与调度配置
+    ("/emergency/incidents", "emergency_incident"),
+    ("/emergency/policies", "emergency_policy"),
+    ("/emergency/config", "emergency_dispatch_config"),
 ];
 
 /// 放行路径：TrustGraph 业务端点统一经过 PolicyEngine；健康检查在主路由外单独暴露。

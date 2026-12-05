@@ -66,6 +66,8 @@ pub mod sod;
 pub mod stats;
 pub mod templates;
 pub mod tenants;
+// 应急调度响应（演示域）：事故、升降级策略与调度配置
+pub mod emergency;
 // DomainControl 拆分后的 7 个独立模块（对齐 Java DomainControlController 拆分）
 pub mod domains;
 pub mod level_templates;

@@ -63,10 +63,9 @@
 //!
 //! Rollback. The validator detects a clock below T0 at the sample only and keeps no history.
 //! Rollback-then-return to T0 is accepted and is sound, because I_q is fixed at T0 and the facts are
-//! unchanged. guarantee.tex premise 4 (a detectable rollback prevents admission) is therefore
-//! stronger than the model needs. A grep of the memory-v1 production modules found no clock
-//! high-water mark; the only production check on a sample below T0 is the test at
-//! policy-engine/src/memory_v1_formal.rs:2450-2453. Production rollback-then-return was not run.
+//! unchanged. This is not the production clock contract: `PolicyTime::sample_host` uses one
+//! process-wide `AdmissionClock` that latches an observed non-overlapping backstep. The model has
+//! neither that watermark nor the kernel's uncertainty interval.
 //!
 //! Fence. The model uses one global key with one revision. The governed writer in production
 //! opens one owned window over the affected existing rule set; the registry uses per-object
@@ -112,10 +111,10 @@
 //! 3. Generation exhaustion. u8 generations never reach 255 in these bounds; only the wrap mutant M15
 //!    is run.
 //! 4. Failed or contended sample, clock failure and lock discipline. Premise 4 is modelled by
-//!    detection at the sample. Production holds the session, root and registry read guards through
-//!    the sample and fails closed on contention or clock failure.
-//! 5. Per-key fence revisions, history-floor eviction, and fences opened by production writers
-//!    (none exist in the shipped composition).
+//!    detection at the sample. The production ordinary path brackets the sample with root and fence
+//!    observations under session and registry guards; it does not hold the root writer lock.
+//! 5. Per-key fence revisions, history-floor eviction, and the owned preparation fence opened by
+//!    `RootOwner::prepare_governed_mutation` on affected existing rule sets.
 //! 6. Tenant hierarchy, owner and tenant scope, target object and instance identity. The scope
 //!    conjuncts of C are omitted, so Permit is abstract at rule level.
 //! 7. Non-atomic writers. Every event is one atomic step, as premise 3 assumes.

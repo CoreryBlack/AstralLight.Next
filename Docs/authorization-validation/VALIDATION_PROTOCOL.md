@@ -1,6 +1,6 @@
 # Authorization Validation Protocol
 
-> Updated 2026-10-28. This document defines reusable validation entry points and
+> Updated 2026-12-03. This document defines reusable validation entry points and
 > record formats. The current executable inventory and exact suite commands are the
 > Rust `test-campaign` runner and [`tests-suite/MANIFEST.toml`](../../tests-suite/MANIFEST.toml).
 > This document does not authorize execution; every live run still follows the
@@ -35,6 +35,44 @@
   percentile calculations.
 - Runtime telemetry and offline reducers explain bottlenecks; they do not replace
   durable publication proof or upgrade a blocked live run.
+
+## Memory-v1: protected-read validation method
+
+Start from the [memory-v1 contract](../规范/Rust后端编码规范_V1.0.md#1510-memory-v1-单机内存权威合同2026-11-12),
+not from the projection-specific proof in the sections below. This is a method for
+new Rust tests and evidence review, not a suite registration or a run result.
+
+1. **Pair positive, refusal, and recovery controls.** Start with a valid signed
+   context and an allowed protected request. Exercise refusal of an invalid
+   context, affected requests held across a revoke, fresh affected requests, and
+   an unaffected in-scope control. If testing recovery, verify it with a fresh
+   request and the contract's recovery conditions. At the service boundary,
+   assert the decision, reason, and handler-entry count; an HTTP status alone
+   does not show that business execution was prevented.
+2. **Control the observation order.** With Rust test-only barriers, separate the
+   initial shared-root read, authoritative state change, final recheck, and
+   handler entry. Record the root instance/version and the relevant candidate or
+   scope; where the path depends on them, also record session revalidation and
+   the trusted time observation. If comparing cold and reused reads, run the
+   same scoped fixture and schedules in both arms and prove each arm was entered.
+   Separate an observed before/after ordering from overlap or missing evidence;
+   do not classify an unordered run as proof that stale access was prevented.
+3. **Correlate request and durable evidence.** Tie the decision and handler
+   observation to the request ID, and the relevant mutation and audit to stable
+   operation/message IDs and the observed root state. For a true `DENY`, verify
+   the denial audit is durable and the observed authorization state has a durable
+   continuous prefix before accepting a `403`. If either proof is unavailable,
+   assert `503` and no handler entry. An old projection pointer, outbox ACK, or
+   log footer cannot replace either proof.
+4. **Make bounded validation non-vacuous.** Declare the explored states,
+   transitions and bounds. Show that positive and recovery controls are reachable;
+   preserve and replay any witnesses for test-only omissions under the same
+   initial conditions. Replay demonstrates consistency with the model, not an
+   independent completeness proof. A cutoff, incomplete trace, or unproven
+   postcondition is `UNKNOWN`, not `PASS`.
+
+Report model, in-process router, live listener, and real dependency evidence
+separately. Passing one does not establish the others or production adoption.
 
 ## E1: full decision-path race
 

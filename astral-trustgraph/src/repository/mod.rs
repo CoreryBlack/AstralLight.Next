@@ -15,6 +15,7 @@ pub mod cross_org_grant_repository;
 pub mod delegation_repository;
 pub mod department_repository;
 pub mod domain_repository;
+pub mod emergency_repository;
 pub mod global_admin_repository;
 pub mod grading_repository;
 pub mod grant_ledger_adapter;

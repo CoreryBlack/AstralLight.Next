@@ -34,13 +34,14 @@ use thiserror::Error;
 
 use astral_authorization_root::memory_v1_request::RequestRootExtension;
 use astral_authorization_root::memory_v1_session_authority::MemoryV1SessionAuthorityError;
+use astral_common::contract::in_process::IdentityPasswordBudgetExhausted;
 use astral_common::contract::{ApiResponse, EmptyResponse};
 use astral_types::memory_v1::MemoryId;
 
 use crate::runtime::memory_v1::{
     normalize_identifier, MemoryV1CredentialAuthenticator, MemoryV1CredentialRecord,
     MemoryV1CredentialRepository, MemoryV1CredentialRepositoryError, MemoryV1CredentialStatus,
-    MemoryV1IdentitySession, MemoryV1LoginError, MemoryV1LoginInput,
+    MemoryV1IdentitySession, MemoryV1LoginError, MemoryV1LoginFailure, MemoryV1LoginInput,
 };
 
 /// The only credential-file layout this build accepts.
@@ -393,6 +394,18 @@ fn login_failure(error: MemoryV1LoginError) -> Response {
     }
 }
 
+fn login_attempt_failure(error: MemoryV1LoginFailure) -> Response {
+    match error {
+        MemoryV1LoginFailure::Refused(error) => login_failure(error),
+        MemoryV1LoginFailure::VerifierSaturated => {
+            tracing::debug!(target: "memory_v1_login_diagnostics", phase = "password_budget_exhausted", "memory-v1 login refused");
+            let mut response = unavailable();
+            IdentityPasswordBudgetExhausted::attach(&mut response);
+            response
+        }
+    }
+}
+
 fn unavailable() -> Response {
     failure(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -449,7 +462,7 @@ pub(crate) async fn login_exchange(
 ) -> Response {
     let lifetime = input.lifetime_seconds;
     match session
-        .login_with_issuance_time(authenticator, root, input, || {
+        .login_with_issuance_time_detailed(authenticator, root, input, || {
             wait_for_issuance_time(lifetime, || session.policy_time())
         })
         .await
@@ -459,7 +472,7 @@ pub(crate) async fn login_exchange(
             // Advertise only whole seconds guaranteed to remain.
             Some((sample.earliest(), sample.latest().checked_add(1)?))
         }),
-        Err(error) => login_failure(error),
+        Err(error) => login_attempt_failure(error),
     }
 }
 
@@ -798,6 +811,32 @@ mod tests {
             let response = login_failure(error);
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+    }
+
+    #[tokio::test]
+    async fn password_budget_marker_does_not_hide_dependency_failure_or_change_http_body() {
+        let overloaded = login_attempt_failure(MemoryV1LoginFailure::VerifierSaturated);
+        let failed = login_attempt_failure(MemoryV1LoginFailure::Refused(
+            MemoryV1LoginError::Unavailable,
+        ));
+        assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(IdentityPasswordBudgetExhausted::is_attached(
+            overloaded.extensions()
+        ));
+        assert!(!IdentityPasswordBudgetExhausted::is_attached(
+            failed.extensions()
+        ));
+        assert_eq!(overloaded.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(failed.headers()[header::CACHE_CONTROL], "no-store");
+        let overloaded_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(overloaded.into_body(), 1024).await.unwrap()).unwrap();
+        let failed_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(failed.into_body(), 1024).await.unwrap()).unwrap();
+        for body in [overloaded_body, failed_body] {
+            assert_eq!(body["reasonCode"], "IDENTITY_UNAVAILABLE");
+            assert_eq!(body["message"], "identity dependencies are unavailable");
         }
     }
 

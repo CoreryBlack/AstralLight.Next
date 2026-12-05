@@ -268,7 +268,15 @@ fn declaration(owner: &RootOwner) -> FenceDeclaration {
     }
 }
 
+#[track_caller]
 fn assert_allow(result: &MemoryV1Evaluation) {
+    if result.decision != MemoryV1Decision::Allow {
+        eprintln!(
+            "diagnostic scenario=fence-session caller={} evaluation={result:?} subsequent_policy_time={:?}",
+            std::panic::Location::caller(),
+            astral_authorization_root::memory_v1_policy_time::PolicyTime::sample_host()
+        );
+    }
     assert_eq!(result.decision, MemoryV1Decision::Allow);
     assert!(result.admission.is_some());
     assert!(result.deny_source.is_none());

@@ -304,7 +304,15 @@ fn evaluate(
         operation_id: b"scope-contract",
         operation_fingerprint: b"scope-contract-fingerprint",
     };
-    PolicyEngine::new().evaluate_memory_v1(&root, &session, &request)
+    let result = PolicyEngine::new().evaluate_memory_v1(&root, &session, &request);
+    if result.decision == MemoryV1Decision::Pending {
+        eprintln!(
+            "diagnostic scenario=governance-scope card={card} binding={binding} owner_present={} tenant_present={} evaluation={result:?}",
+            request.target_owner.is_some(),
+            request.target_tenant.is_some()
+        );
+    }
+    result
 }
 
 // memory—v1: Verify deterministic denial and the absence of any admission.

@@ -1,78 +1,67 @@
-//! memory—v1: Plan expired and revoked session removal under the authority writer.
+//! memory—v1: Locate expired and revoked sessions without scanning live records.
 
-use super::{MemoryV1SessionAuthorityError, SessionState};
-
-/// A conservative bound on the earliest retained expiry and a dirty bit set
-/// when a record is revoked. Neither participates in authorization.
-#[derive(Default)]
-pub(super) struct CleanupHint {
-    earliest_expiry: Option<i64>,
-    has_revoked: bool,
-}
-
-impl CleanupHint {
-    // memory—v1: Every insertion updates the hint before the writer releases.
-    pub(super) fn note_expiry(&mut self, expiry: i64) {
-        self.earliest_expiry = Some(self.earliest_expiry.map_or(expiry, |old| old.min(expiry)));
-    }
-
-    // memory—v1: Mark revocation even when its generation cannot advance.
-    pub(super) fn note_revocation(&mut self) {
-        self.has_revoked = true;
-    }
-}
+use super::{MemoryV1SessionAuthorityError, SessionDigest, SessionState};
 
 pub(super) struct CleanupPlan {
-    remove: Vec<[u8; 32]>,
-    remaining: CleanupHint,
+    remove: Vec<SessionDigest>,
 }
 
 impl CleanupPlan {
-    // memory—v1: The caller holds the authority writer from planning to apply.
-    // A normal login with no eligible rows does not scan or allocate a list.
+    // memory—v1: The caller holds the session writer from planning through apply.
+    // Exact indexes avoid scanning retained live records or accumulating tombstones.
     pub(super) fn prepare(
         state: &SessionState,
         cutoff: i64,
     ) -> Result<Option<Self>, MemoryV1SessionAuthorityError> {
-        if !state.cleanup.has_revoked
-            && state
-                .cleanup
-                .earliest_expiry
-                .is_none_or(|earliest| earliest > cutoff)
-        {
+        let expired_count = state
+            .expiry_index
+            .range(..=cutoff)
+            .map(|(_, digests)| digests.len())
+            .sum::<usize>();
+        if state.revoked_index.is_empty() && expired_count == 0 {
             return Ok(None);
         }
-        let mut plan = Self {
-            remove: Vec::new(),
-            remaining: CleanupHint::default(),
-        };
-        for (digest, record) in &state.records {
-            let expiry = record.facts.expires_at_unix_seconds();
-            if record.is_revoked() || expiry <= cutoff {
-                plan.remove
-                    .try_reserve(1)
-                    .map_err(|_| MemoryV1SessionAuthorityError::CapacityExhausted)?;
-                plan.remove.push(*digest);
-            } else {
-                plan.remaining.note_expiry(expiry);
+
+        let capacity = state
+            .revoked_index
+            .len()
+            .checked_add(expired_count)
+            .ok_or(MemoryV1SessionAuthorityError::CapacityExhausted)?
+            .min(state.records.len());
+        let mut remove = Vec::new();
+        remove
+            .try_reserve(capacity)
+            .map_err(|_| MemoryV1SessionAuthorityError::CapacityExhausted)?;
+        remove.extend(state.revoked_index.iter().copied());
+        for (_, digests) in state.expiry_index.range(..=cutoff) {
+            for digest in digests {
+                if state
+                    .records
+                    .get(digest)
+                    .is_some_and(|record| !record.is_revoked())
+                {
+                    remove.push(*digest);
+                }
             }
         }
-        Ok(Some(plan))
+        debug_assert!(!remove.is_empty());
+        Ok(Some(Self { remove }))
     }
 
     pub(super) fn len(&self) -> usize {
         self.remove.len()
     }
 
-    // memory—v1: Apply only after the caller has proved issuance. Account for
-    // a newly inserted record when rebuilding the hint from the retained set.
-    pub(super) fn apply(self, state: &mut SessionState, inserted_expiry: Option<i64>) {
+    // memory—v1: Remove each selected record from its expiry locator, then clear
+    // the revoked vector because the plan always includes every revoked record.
+    pub(super) fn apply(self, state: &mut SessionState) {
         for digest in self.remove {
-            state.records.remove(&digest);
+            let removed = state.remove_record_for_cleanup(&digest);
+            debug_assert!(
+                removed.is_some(),
+                "cleanup index referenced a missing record"
+            );
         }
-        state.cleanup = self.remaining;
-        if let Some(expiry) = inserted_expiry {
-            state.cleanup.note_expiry(expiry);
-        }
+        state.revoked_index.clear();
     }
 }

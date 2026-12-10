@@ -68,6 +68,17 @@ arch_status = "current"
 note = "含 formal loader 无投影头时不回退 permission_rule 的退役守卫断言"
 
 [[entry]]
+id = "astral-db/unified_authorization_integration"
+category = "integration"
+owner_crate = "astral-db"
+path = "tests-suite/series/CORE/unified_authorization_integration.rs"
+kind = "integration-ignored"
+requires = ["RUST_INTEGRATION_REQUIRED", "ASTRAL_UNIFIED_TEST_DATABASE_URL", "ASTRAL_UNIFIED_TEST_DATABASE", "ASTRAL_UNIFIED_TEST_SERVER_UUID", "ASTRAL_UNIFIED_TEST_RUN_ID", "ASTRAL_UNIFIED_TEST_SCHEMA_SHA256", "ASTRAL_UNIFIED_TEST_AMQP_URL"]
+arch_status = "current"
+note = "仅限 run-scoped loopback MySQL/RabbitMQ；迁移及真实进程测试执行 DDL，每个选定测试须使用新的隔离 schema，其他测试可能需要不同迁移状态。凭证 fence 11 草案要求 MySQL 8.0.22+；intent 只读权限用例会在完全可丢弃的 MySQL 实例中创建并删除随机账号，进程异常由整实例清理。SDK 读取候选测试须在产生任何 replay claim 或 clock 之前准备 05 和 12 草案；12 的迁移预检用例则使用仅有 05 的新库。SDK 映射治理与业务读取候选测试需 testsuite 默认 sdk-mapping-test-support feature，该 feature 为 Gateway/TrustGraph 开放测试构造，不得用于生产构建。以下命令只运行真实进程测试，须先构建三个服务二进制并准备新统一基础库；其他测试按名称分别准备隔离库。HTTP 使用合成批准和测试密钥，不证明真实审批、全部路由或上线条件"
+run = "cargo test -p testsuite --test unified_authorization_integration real_services_start_with_only_unified_schema_and_enforce_session_state -- --ignored --test-threads=1"
+
+[[entry]]
 id = "astral-db/local_message_stress"
 category = "integration"
 owner_crate = "astral-db"

@@ -2,8 +2,10 @@
 
 use astral_sdk_contracts::{
     ApiResponseEnvelope, AuthorizationRequest, ContractError, SignedAuthorizationDecision,
-    SignedAuthorizationRequest, VerifiedAuthorizationDecision, AUTHORIZATION_PATH,
-    MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES,
+    SignedAuthorizationRequest, SignedUnifiedAuthorizationDecision,
+    SignedUnifiedAuthorizationRequest, UnifiedAuthorizationRequest, VerifiedAuthorizationDecision,
+    VerifiedUnifiedAuthorizationDecision, AUTHORIZATION_PATH, MAX_REQUEST_BODY_BYTES,
+    MAX_REQUEST_CLOCK_SKEW_MS, MAX_RESPONSE_BODY_BYTES,
 };
 use ed25519_dalek::VerifyingKey;
 use reqwest::header::{HeaderValue, CONTENT_TYPE};
@@ -14,11 +16,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use url::Url;
 
+mod unified_business_read;
+mod unified_denial;
+mod unified_read_guard;
+mod unified_recovery;
+mod unified_write_execution;
+pub use unified_business_read::{SdkBusinessReadError, SdkBusinessReadResult};
+pub use unified_read_guard::{
+    consume_unified_locked_read, UnifiedLockedRead, UnifiedOnlineReadError, UnifiedReadContext,
+    UnifiedReadGuardError, UnifiedReadOwnerError,
+};
+pub use unified_recovery::SdkRecoveryError;
+pub use unified_write_execution::SdkWriteExecutionError;
+
 #[cfg(test)]
 #[path = "../tests.rs"]
 mod tests;
 
-const MAX_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_AUTHORIZATION_TIMEOUT: Duration = Duration::from_millis(MAX_REQUEST_CLOCK_SKEW_MS);
 
 /// Secret header value used as the Gateway-validated bearer access token.
 /// Its Debug representation is always redacted.
@@ -152,7 +167,7 @@ impl SdkClient {
             ));
         }
         if config.timeout.is_zero() || config.timeout > MAX_AUTHORIZATION_TIMEOUT {
-            return Err(SdkError::Configuration("timeout must be within 1ms..=10s"));
+            return Err(SdkError::Configuration("timeout must be within 1ms..=30s"));
         }
         if config.max_response_bytes == 0 || config.max_response_bytes > MAX_RESPONSE_BODY_BYTES {
             return Err(SdkError::Configuration(
@@ -168,7 +183,11 @@ impl SdkClient {
             .timeout(config.timeout)
             .connect_timeout(config.timeout.min(Duration::from_secs(3)))
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
+            .retry(reqwest::retry::never())
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate();
         let http = if is_literal_loopback(&config.endpoint) {
             http.no_proxy()
         } else {
@@ -192,27 +211,7 @@ impl SdkClient {
         let request_now = unix_millis()?;
         signed.request.validate_at(request_now)?;
         let body = serde_json::to_vec(signed).map_err(|_| SdkError::ResponseFormat)?;
-        if body.len() > MAX_REQUEST_BODY_BYTES {
-            return Err(SdkError::Contract(ContractError::PayloadTooLarge));
-        }
-        let url = self
-            .endpoint
-            .join(AUTHORIZATION_PATH)
-            .map_err(|_| SdkError::Configuration("invalid endpoint path"))?;
-        let response = self
-            .http
-            .post(url)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .bearer_auth(access_token.expose())
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| SdkError::Transport)?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            return Err(SdkError::HttpStatus(status));
-        }
-        let bytes = read_bounded_response(response, self.max_response_bytes).await?;
+        let bytes = self.post_authorization(body, access_token).await?;
         let envelope: ApiResponseEnvelope<SignedAuthorizationDecision> =
             serde_json::from_slice(&bytes).map_err(|_| SdkError::ResponseFormat)?;
         if !envelope.success || envelope.code != 200 {
@@ -234,12 +233,79 @@ impl SdkClient {
             .map_err(SdkError::Contract)
     }
 
+    /// Request a unified decision. A verified result remains subject to the
+    /// business owner's target and commit consistency requirements.
+    pub async fn authorize_unified(
+        &self,
+        signed: &SignedUnifiedAuthorizationRequest,
+        access_token: &AccessToken,
+    ) -> Result<VerifiedUnifiedAuthorizationDecision, SdkError> {
+        signed.request.validate_at(unix_millis()?)?;
+        let body = serde_json::to_vec(signed).map_err(|_| SdkError::ResponseFormat)?;
+        let bytes = self.post_authorization(body, access_token).await?;
+        let envelope: ApiResponseEnvelope<SignedUnifiedAuthorizationDecision> =
+            serde_json::from_slice(&bytes).map_err(|_| SdkError::ResponseFormat)?;
+        if !envelope.success
+            || envelope.code != 200
+            || envelope.trace_id.as_deref() != Some(signed.request.request_id.as_str())
+        {
+            return Err(SdkError::PlatformFailure);
+        }
+        let decision = envelope.data.ok_or(SdkError::PlatformFailure)?;
+        decision
+            .verify_current(&self.decision_key, &self.decision_key_id, &signed.request)
+            .map_err(SdkError::Contract)
+    }
+
+    async fn post_authorization(
+        &self,
+        body: Vec<u8>,
+        access_token: &AccessToken,
+    ) -> Result<Vec<u8>, SdkError> {
+        if body.len() > MAX_REQUEST_BODY_BYTES {
+            return Err(SdkError::Contract(ContractError::PayloadTooLarge));
+        }
+        let url = self
+            .endpoint
+            .join(AUTHORIZATION_PATH)
+            .map_err(|_| SdkError::Configuration("invalid endpoint path"))?;
+        let response = self
+            .http
+            .post(url)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .bearer_auth(access_token.expose())
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| SdkError::Transport)?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Err(SdkError::HttpStatus(status));
+        }
+        read_bounded_response(response, self.max_response_bytes).await
+    }
+
     /// Consume this non-Clone proof object at the local current time. This is
     /// not a cross-process replay ledger or a business commit acknowledgment.
     pub fn consume_allow(
         &self,
         verified: VerifiedAuthorizationDecision,
         request: &AuthorizationRequest,
+    ) -> Result<(), SdkError> {
+        verified
+            .require_allow_current(request)
+            .map_err(|error| match error {
+                ContractError::DecisionNotAllowed => SdkError::NotAllowed,
+                other => SdkError::Contract(other),
+            })?;
+        Ok(())
+    }
+
+    /// Consume a verified unified result; this does not commit a business write.
+    pub fn consume_unified_allow(
+        &self,
+        verified: VerifiedUnifiedAuthorizationDecision,
+        request: &UnifiedAuthorizationRequest,
     ) -> Result<(), SdkError> {
         verified
             .require_allow_current(request)

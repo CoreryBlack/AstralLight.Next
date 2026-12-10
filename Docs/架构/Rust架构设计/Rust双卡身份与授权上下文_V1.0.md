@@ -4,6 +4,7 @@
 > 核对基线：2026-08-22
 > 文档性质：当前事实 / 证据索引 / 缺口与目标决策
 > 适用范围：当前 checkout 的 Gateway、Identity、TrustGraph、公共权限上下文与认证会话链路。Learn/Chat 生产 runtime 已退役并物理移除；独立 SDK consumer sample 与历史资料不属于当前服务链路。
+> 后续目标：以[主线统一访问控制与分布式简化设计](Rust主线统一访问控制与分布式简化设计_V0.1.md)统一单用户身份卡与用户卡、显式确认和规则集绑定；保留 Gateway、Identity 的分布式可信边界。目标中的 domain/模板/等级简化不改变本文所记录的现有 schema、头或会话合同。
 
 ## 0. 阅读口径
 

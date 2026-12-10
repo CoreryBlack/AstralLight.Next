@@ -39,10 +39,13 @@ pub struct RevokeSessionRequest {
 
 /// 会话路由
 pub fn session_routes() -> Router<AppState> {
-    Router::new()
-        .route("/sessions/refresh", post(refresh_token))
-        .route("/sessions/revoke", post(revoke_session))
+    session_routes_without_unified()
         .route("/sessions/logout", post(logout))
+        .route("/sessions/refresh", post(refresh_token))
+}
+
+pub(crate) fn session_routes_without_unified() -> Router<AppState> {
+    Router::new().route("/sessions/revoke", post(revoke_session))
 }
 
 /// POST /api/v1/auth/sessions/refresh — rotate the access/refresh pair.

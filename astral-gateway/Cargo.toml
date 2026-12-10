@@ -5,6 +5,9 @@ edition = "2021"
 description = "AstralLight API Gateway — JWT 认证 + 路由转发 + 限流"
 license.workspace = true
 
+[features]
+test-support = []
+
 [[bin]]
 name = "astral-gateway"
 path = "src/main.rs"
@@ -15,6 +18,7 @@ astral-types = { path = "../astral-types" }
 # Redis-free 会话判定（strict MySQL durable facts）：Gateway 复用 astral-db 的
 # 会话状态仓储与连接池构建（astral-common::session_projection_store 组合层）。
 astral-db = { path = "../astral-db" }
+astral-sdk-contracts = { path = "../astral-sdk-contracts" }
 sqlx = { workspace = true }
 # 组合进程单写者判定（global LocalBus 安装检测）：镜像 positive allow 仅在
 # 单写者组合 runtime 下允许；独立多写者 Gateway 强制 strict DB。
@@ -40,3 +44,7 @@ bytes = "1"
 uuid = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+jsonwebtoken = { workspace = true }

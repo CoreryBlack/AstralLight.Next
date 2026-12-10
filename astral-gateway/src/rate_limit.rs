@@ -5,9 +5,9 @@
 //! TCP 对端地址（`ConnectInfo`）。bucket 带最后访问时间，周期清理防内存无限增长。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::StatusCode;
@@ -20,7 +20,12 @@ use astral_common::config::{AppConfig, RateLimitCfg};
 static RATE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 
 /// bucket 空闲清理阈值：超过该时长未访问的 key 移除（防长运行内存增长）
-const BUCKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const BUCKET_TTL: Duration = Duration::from_secs(60);
+const BUCKET_GC_INTERVAL: Duration = Duration::from_secs(1);
+const BUCKET_GC_WATERMARK: usize = 1_024;
+const MAX_BUCKETS: usize = 16_384;
+const MAX_FORWARDED_BYTES: usize = 1_024;
+const MAX_FORWARDED_HOPS: usize = 16;
 
 /// 基于 IP 的滑动窗口计数器
 struct WindowCounter {
@@ -32,14 +37,37 @@ struct WindowCounter {
 /// 速率限制器
 pub struct RateLimiter {
     config: RateLimitCfg,
-    buckets: Mutex<HashMap<String, WindowCounter>>,
+    state: Mutex<LimiterState>,
+}
+
+struct LimiterState {
+    buckets: HashMap<String, WindowCounter>,
+    last_gc: Instant,
+}
+
+/// One runtime owns its limiter and the proxy configuration frozen at startup.
+pub(super) struct RateLimitState {
+    limiter: RateLimiter,
+    trusted_proxy_ips: Vec<String>,
+}
+
+impl RateLimitState {
+    pub(super) fn new(config: &AppConfig) -> Self {
+        Self {
+            limiter: RateLimiter::new(config.rate_limit.clone()),
+            trusted_proxy_ips: config.gateway.trusted_proxy_ips.clone(),
+        }
+    }
 }
 
 impl RateLimiter {
     pub fn new(config: RateLimitCfg) -> Self {
         Self {
             config,
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(LimiterState {
+                buckets: HashMap::new(),
+                last_gc: Instant::now(),
+            }),
         }
     }
 
@@ -47,20 +75,34 @@ impl RateLimiter {
         if !self.config.enabled {
             return true;
         }
-        let mut buckets = self.buckets.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
         let now = Instant::now();
-        let window = std::time::Duration::from_secs(1);
+        let window = Duration::from_secs(1);
 
-        // 周期性清理空闲 bucket（仅在达到一定规模时执行，避免每次请求全扫）
-        if buckets.len() > 1024 {
-            buckets.retain(|_, counter| now.duration_since(counter.last_seen) < BUCKET_TTL);
+        // Bound both retained memory and the cost of scanning it. An unknown
+        // source cannot evict an active source to reset that source's budget.
+        if state.buckets.len() >= BUCKET_GC_WATERMARK
+            && now.duration_since(state.last_gc) >= BUCKET_GC_INTERVAL
+        {
+            state
+                .buckets
+                .retain(|_, counter| now.duration_since(counter.last_seen) < BUCKET_TTL);
+            state.last_gc = now;
         }
-
-        let counter = buckets.entry(key.to_string()).or_insert(WindowCounter {
-            count: 0,
-            window_start: now,
-            last_seen: now,
-        });
+        if !state.buckets.contains_key(key) && state.buckets.len() >= MAX_BUCKETS {
+            metrics::counter!("astral_gateway_rate_limit_capacity_rejected_total").increment(1);
+            return false;
+        }
+        let counter = state
+            .buckets
+            .entry(key.to_string())
+            .or_insert(WindowCounter {
+                count: 0,
+                window_start: now,
+                last_seen: now,
+            });
         counter.last_seen = now;
         if now.duration_since(counter.window_start) > window {
             counter.count = 0;
@@ -80,18 +122,27 @@ impl RateLimiter {
 }
 
 /// Resolve a trusted proxy setting as an exact address or simple CIDR prefix.
-fn trusted_proxy(remote: Option<&SocketAddr>, configured: &[String]) -> bool {
-    let Some(remote) = remote else { return false };
+fn trusted_ip(ip: IpAddr, configured: &[String]) -> bool {
     configured.iter().any(|value| {
         let value = value.trim();
-        value == remote.ip().to_string()
+        value.parse::<IpAddr>().ok() == Some(ip)
             || value
                 .strip_suffix("/32")
                 .or_else(|| value.strip_suffix("/128"))
-                .is_some_and(|network| network == remote.ip().to_string())
-            || value
-                .strip_suffix(".")
-                .is_some_and(|prefix| remote.ip().to_string().starts_with(prefix))
+                .and_then(|network| network.parse::<IpAddr>().ok())
+                .is_some_and(|network| network == ip)
+            || value.strip_suffix(".").is_some_and(|prefix| match ip {
+                IpAddr::V4(ip) => {
+                    let parts: Option<Vec<u8>> = prefix
+                        .split('.')
+                        .map(|part| part.parse::<u8>().ok())
+                        .collect();
+                    parts.is_some_and(|parts| {
+                        (1..=3).contains(&parts.len()) && ip.octets().starts_with(&parts)
+                    })
+                }
+                IpAddr::V6(_) => false,
+            })
     })
 }
 
@@ -101,28 +152,53 @@ fn client_ip(
     connect_info: Option<&SocketAddr>,
     trusted_proxy_ips: &[String],
 ) -> String {
-    if trusted_proxy(connect_info, trusted_proxy_ips) {
-        if let Some(first) = headers
-            .get("X-Forwarded-For")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|xff| xff.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return first.to_string();
+    let Some(peer) = connect_info else {
+        return "unknown".to_owned();
+    };
+    if !trusted_ip(peer.ip(), trusted_proxy_ips) {
+        return peer.ip().to_string();
+    }
+    let mut forwarded = headers.get_all("X-Forwarded-For").iter();
+    if let Some(value) = forwarded.next() {
+        if forwarded.next().is_some() {
+            return peer.ip().to_string();
         }
-        if let Some(real) = headers
-            .get("X-Real-IP")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return real.to_string();
+        let Some(value) = value
+            .to_str()
+            .ok()
+            .filter(|value| value.len() <= MAX_FORWARDED_BYTES)
+        else {
+            return peer.ip().to_string();
+        };
+        let hops: Option<Vec<IpAddr>> = value
+            .split(',')
+            .map(|item| item.trim().parse::<IpAddr>().ok())
+            .collect();
+        let Some(hops) = hops.filter(|hops| !hops.is_empty() && hops.len() <= MAX_FORWARDED_HOPS)
+        else {
+            return peer.ip().to_string();
+        };
+        return hops
+            .iter()
+            .rev()
+            .copied()
+            .find(|ip| !trusted_ip(*ip, trusted_proxy_ips))
+            .unwrap_or(hops[0])
+            .to_string();
+    }
+    let mut real = headers.get_all("X-Real-IP").iter();
+    if let Some(value) = real.next() {
+        if real.next().is_none() {
+            if let Some(ip) = value
+                .to_str()
+                .ok()
+                .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            {
+                return ip.to_string();
+            }
         }
     }
-    connect_info
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+    peer.ip().to_string()
 }
 
 fn rate_limit_error(req: &Request) -> Response {
@@ -152,9 +228,8 @@ fn rate_limit_error(req: &Request) -> Response {
     response
 }
 
-///
-/// limiter 必须是跨请求共享的单例：每请求重建会导致 bucket 恒空、限流恒不生效。
-/// 配置取自首个请求的 `AppConfig.rate_limit`（启动期确定，不随请求变化）。
+/// Compatibility middleware for callers that still supply `AppConfig`.
+/// The Gateway runtime itself uses an independently owned startup state.
 pub async fn rate_limit_middleware(
     State(config): State<AppConfig>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -162,12 +237,26 @@ pub async fn rate_limit_middleware(
     next: Next,
 ) -> Response {
     let limiter = RATE_LIMITER.get_or_init(|| RateLimiter::new(config.rate_limit.clone()));
-    let ip = client_ip(
-        req.headers(),
-        Some(&addr),
-        &config.gateway.trusted_proxy_ips,
-    );
+    admit(limiter, &config.gateway.trusted_proxy_ips, addr, req, next).await
+}
 
+pub(super) async fn owned_rate_limit_middleware(
+    State(state): State<Arc<RateLimitState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    admit(&state.limiter, &state.trusted_proxy_ips, addr, req, next).await
+}
+
+async fn admit(
+    limiter: &RateLimiter,
+    trusted_proxy_ips: &[String],
+    addr: SocketAddr,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = client_ip(req.headers(), Some(&addr), trusted_proxy_ips);
     if !limiter.check(&ip) {
         tracing::warn!(ip = %ip, "rate limit exceeded");
         metrics::counter!("astral_gateway_rate_limit_rejected_total").increment(1);
@@ -180,7 +269,8 @@ pub async fn rate_limit_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
+    use axum::{body::Body, middleware, routing::get, Router};
+    use tower::ServiceExt;
 
     fn test_config() -> RateLimitCfg {
         RateLimitCfg {
@@ -229,41 +319,163 @@ mod tests {
     }
 
     #[test]
-    fn test_xff_first_hop_is_used() {
+    fn forwarded_chain_stops_at_the_nearest_untrusted_hop() {
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert("X-Forwarded-For", "1.2.3.4, 5.6.7.8".parse().unwrap());
-        let addr: SocketAddr = "9.9.9.9:1234".parse().unwrap();
+        let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let actual = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let forged = IpAddr::V4(std::net::Ipv4Addr::from(
+            u32::from(std::net::Ipv4Addr::LOCALHOST) + 1,
+        ));
+        headers.insert(
+            "X-Forwarded-For",
+            format!("{forged}, {actual}").parse().unwrap(),
+        );
+        let addr = SocketAddr::new(peer, 1234);
         assert_eq!(
-            client_ip(&headers, Some(&addr), &["9.9.9.9".into()]),
-            "1.2.3.4"
+            client_ip(&headers, Some(&addr), &[peer.to_string()]),
+            actual.to_string()
+        );
+        assert_eq!(
+            client_ip(
+                &headers,
+                Some(&addr),
+                &[peer.to_string(), actual.to_string()]
+            ),
+            forged.to_string()
         );
     }
 
     #[test]
     fn untrusted_forwarded_headers_fall_back_to_peer() {
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert("X-Forwarded-For", "1.2.3.4".parse().unwrap());
-        headers.insert("X-Real-IP", "8.8.8.8".parse().unwrap());
-        let addr: SocketAddr = "9.9.9.9:1234".parse().unwrap();
-        assert_eq!(client_ip(&headers, Some(&addr), &[]), "9.9.9.9");
+        let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let claimed = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        headers.insert("X-Forwarded-For", claimed.to_string().parse().unwrap());
+        headers.insert("X-Real-IP", claimed.to_string().parse().unwrap());
+        let addr = SocketAddr::new(peer, 1234);
+        assert_eq!(client_ip(&headers, Some(&addr), &[]), peer.to_string());
     }
 
     #[test]
     fn trusted_proxy_accepts_x_real_ip_fallback() {
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert("X-Real-IP", "8.8.8.8".parse().unwrap());
-        let addr: SocketAddr = "9.9.9.9:1234".parse().unwrap();
+        let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let actual = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        headers.insert("X-Real-IP", actual.to_string().parse().unwrap());
+        let addr = SocketAddr::new(peer, 1234);
         assert_eq!(
-            client_ip(&headers, Some(&addr), &["9.9.9.9".into()]),
-            "8.8.8.8"
+            client_ip(&headers, Some(&addr), &[peer.to_string()]),
+            actual.to_string()
         );
     }
 
     #[test]
     fn test_xff_absent_falls_back_to_peer() {
         let headers = axum::http::HeaderMap::new();
-        let addr: SocketAddr = "9.9.9.9:1234".parse().unwrap();
-        assert_eq!(client_ip(&headers, Some(&addr), &[]), "9.9.9.9");
+        let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let addr = SocketAddr::new(peer, 1234);
+        assert_eq!(client_ip(&headers, Some(&addr), &[]), peer.to_string());
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_forwarded_headers_use_the_peer() {
+        let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let actual = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let addr = SocketAddr::new(peer, 1234);
+        let trusted = [peer.to_string()];
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("X-Forwarded-For", "not-an-ip".parse().unwrap());
+        headers.insert("X-Real-IP", actual.to_string().parse().unwrap());
+        assert_eq!(client_ip(&headers, Some(&addr), &trusted), peer.to_string());
+        headers.insert("X-Forwarded-For", actual.to_string().parse().unwrap());
+        headers.append("X-Forwarded-For", actual.to_string().parse().unwrap());
+        assert_eq!(client_ip(&headers, Some(&addr), &trusted), peer.to_string());
+        headers.remove("X-Forwarded-For");
+        headers.append("X-Real-IP", actual.to_string().parse().unwrap());
+        assert_eq!(client_ip(&headers, Some(&addr), &trusted), peer.to_string());
+        headers.remove("X-Real-IP");
+        let too_many = vec![actual.to_string(); MAX_FORWARDED_HOPS + 1].join(", ");
+        headers.insert("X-Forwarded-For", too_many.parse().unwrap());
+        assert_eq!(client_ip(&headers, Some(&addr), &trusted), peer.to_string());
+    }
+
+    #[test]
+    fn capacity_is_bounded_and_active_sources_are_not_evicted() {
+        let limiter = RateLimiter::new(RateLimitCfg {
+            enabled: true,
+            requests_per_second: 1,
+            burst_size: 0,
+        });
+        for index in 0..MAX_BUCKETS {
+            assert!(limiter.check(&format!("client-{index}")));
+        }
+        assert!(!limiter.check("new-client"));
+        assert!(!limiter.check("client-0"));
+        assert_eq!(limiter.state.lock().unwrap().buckets.len(), MAX_BUCKETS);
+
+        let mut state = limiter.state.lock().unwrap();
+        state.buckets.get_mut("client-0").unwrap().last_seen =
+            Instant::now() - BUCKET_TTL - Duration::from_secs(1);
+        state.last_gc = Instant::now() - BUCKET_GC_INTERVAL - Duration::from_secs(1);
+        drop(state);
+        assert!(limiter.check("new-client"));
+        assert_eq!(limiter.state.lock().unwrap().buckets.len(), MAX_BUCKETS);
+    }
+
+    #[tokio::test]
+    async fn runtime_limiter_keeps_proxy_identity_and_state_per_router() {
+        let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let actual = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let forged_one = IpAddr::V4(std::net::Ipv4Addr::from(
+            u32::from(std::net::Ipv4Addr::LOCALHOST) + 1,
+        ));
+        let forged_two = IpAddr::V4(std::net::Ipv4Addr::from(
+            u32::from(std::net::Ipv4Addr::LOCALHOST) + 2,
+        ));
+        let mut config = AppConfig::default();
+        config.gateway.trusted_proxy_ips = vec![peer.to_string()];
+        config.rate_limit = RateLimitCfg {
+            enabled: true,
+            requests_per_second: 1,
+            burst_size: 0,
+        };
+        let app = || {
+            Router::new()
+                .route("/", get(|| async { StatusCode::OK }))
+                .layer(middleware::from_fn_with_state(
+                    Arc::new(RateLimitState::new(&config)),
+                    owned_rate_limit_middleware,
+                ))
+        };
+        let request = |forged: IpAddr| {
+            let mut request = Request::builder()
+                .uri("/")
+                .header("X-Forwarded-For", format!("{forged}, {actual}"))
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer, 1234)));
+            request
+        };
+        let first = app();
+        assert_eq!(
+            first
+                .clone()
+                .oneshot(request(forged_one))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            first.oneshot(request(forged_two)).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            app().oneshot(request(forged_one)).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 
     #[test]

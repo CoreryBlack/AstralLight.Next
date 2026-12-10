@@ -8,12 +8,15 @@ description = "Bounded Ed25519 authorization SDK client for AstralLight integrat
 [dependencies]
 astral-sdk-contracts = { path = "../astral-sdk-contracts" }
 ed25519-dalek = "2.2.0"
+getrandom = "0.3.4"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json"] }
 serde_json = "1.0.151"
 thiserror = "2.0.20"
+tokio = { version = "1.53.1", features = ["time"] }
 url = "2.5.8"
 zeroize = "1.9.0"
 
 [dev-dependencies]
+axum = "0.8.9"
 http = "1.5.0"
-tokio = { version = "1.53.1", features = ["macros", "rt"] }
+tokio = { version = "1.53.1", features = ["macros", "net", "rt"] }

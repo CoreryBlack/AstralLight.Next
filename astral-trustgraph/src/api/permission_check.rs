@@ -57,6 +57,7 @@ pub const TRUSTGRAPH_PATH_RESOURCE_MAP: &[(&str, &str)] = &[
     ("/tenants", "platform_tenant"),
     ("/platform-packages", "platform_package"),
     ("/departments", "platform_dept"),
+    ("/users/me/authorization-contexts/current", "user_profile"),
     ("/users", "user"),
     // 内部测试控制面（api::test_control）：复用已注册资源 monitor 的 read 动作，
     // 走正常 PolicyEngine 链路；路由本身默认关闭，启用后另有常量时间 token 校验。

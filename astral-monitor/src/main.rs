@@ -70,8 +70,17 @@ async fn dashboard_summary(
     )))
 }
 
+fn validate_startup_mode(unified_distributed: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !unified_distributed,
+        "Monitor routes have not migrated to unified distributed authorization"
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    validate_startup_mode(astral_common::unified_runtime::unified_distributed_runtime_enabled()?)?;
     init_tracing();
 
     astral_common::middleware::permission_check_shared::validate_path_map(
@@ -235,6 +244,12 @@ mod router_tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[test]
+    fn legacy_monitor_cannot_start_as_unified_distributed_runtime() {
+        assert!(validate_startup_mode(false).is_ok());
+        assert!(validate_startup_mode(true).is_err());
+    }
 
     fn test_state() -> AppState {
         let db = sqlx::MySqlPool::connect_lazy("mysql://localhost:1/astral_test").unwrap();

@@ -15,11 +15,12 @@ getrandom = "0.3.4"
 thiserror = "2.0.20"
 uuid = { version = "1.24.0", features = ["v4"] }
 http = "1.5.0"
-tokio = { version = "1.53.1", features = ["time"] }
+tokio = { version = "1.53.1", features = ["sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "net"] }
 tower = { version = "0.5.3", features = ["util"] }
 http = "1.5.0"
 url = "2.5.8"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"

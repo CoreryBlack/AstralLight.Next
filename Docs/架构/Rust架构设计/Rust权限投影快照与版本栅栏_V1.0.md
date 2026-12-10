@@ -5,6 +5,7 @@
 > 适用范围：`AstralLight-Rust` 权限 source mutation、canonical durable projection、legacy 快照兼容面、strict published-evidence 读门禁与审计旁路。
 > 文档性质：**当前态事实、审计缺口与目标决策对照**。目标决策不表示已经实施。
 > 证据口径：代码级结论以文中相对路径与函数/行号为准；未做运行时故障注入的结论标注为代码级观察。
+> 后续目标：[主线统一访问控制与分布式简化设计](Rust主线统一访问控制与分布式简化设计_V0.1.md)以共享规则版本减少逐卡内容投影，但保留 source、分布式发布、依赖覆盖、撤权 fence 和严格读门。目标机制尚未取代本文的 CURRENT V6 证据链。
 
 ## 1. 阅读约定与关联文档
 

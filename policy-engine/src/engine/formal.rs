@@ -21,7 +21,7 @@ impl PolicyEngine {
     /// The ordered gates are AUTHN → CARD_CONTEXT → target ownership →
     /// GlobalAdmin (when required) → ORG_SCOPE admission (when managed) →
     /// published CARD evidence. Every failed or unavailable authority proof denies.
-    pub async fn evaluate<R: RuleRepository>(
+    pub(super) async fn evaluate_v6<R: RuleRepository>(
         &self,
         ctx: &PolicyContext,
         repo: &R,

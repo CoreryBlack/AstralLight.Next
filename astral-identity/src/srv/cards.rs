@@ -99,13 +99,16 @@ pub struct CardQuery {
 }
 
 pub fn card_routes() -> Router<AppState> {
+    card_routes_without_switch().route("/sessions/switch-card", post(switch_card))
+}
+
+pub(crate) fn card_routes_without_switch() -> Router<AppState> {
     Router::new()
         .route("/cards", post(create_card))
         .route("/cards", get(list_cards))
         .route("/cards/{id}", get(get_card))
         .route("/cards/{id}/status", put(update_card_status))
         .route("/cards/{id}", put(update_card))
-        .route("/sessions/switch-card", post(switch_card))
 }
 
 async fn create_card(

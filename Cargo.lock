@@ -190,7 +190,8 @@ dependencies = [
 name = "astral-common"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "argon2",
+ "astral-sdk-contracts",
  "astral-types",
  "async-trait",
  "axum",
@@ -213,7 +214,6 @@ dependencies = [
  "time",
  "tokio",
  "tower",
- "tower-http 0.7.0",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -223,9 +223,13 @@ dependencies = [
 name = "astral-db"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "astral-common",
+ "astral-sdk-contracts",
  "astral-types",
  "async-trait",
+ "ed25519-dalek",
+ "futures-util",
  "hex",
  "metrics",
  "moka",
@@ -249,11 +253,14 @@ dependencies = [
  "astral-common",
  "astral-db",
  "astral-mq",
+ "astral-sdk-contracts",
  "astral-types",
  "axum",
  "bytes",
  "config",
+ "ed25519-dalek",
  "futures-util",
+ "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
  "once_cell",
@@ -289,15 +296,16 @@ dependencies = [
  "base32",
  "base64",
  "config",
- "garde",
+ "ed25519-dalek",
+ "futures-util",
  "hex",
  "jsonwebtoken",
  "lapin",
+ "metrics",
  "once_cell",
  "policy-engine",
  "rand 0.8.7",
  "rand_core 0.6.4",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -310,7 +318,6 @@ dependencies = [
  "tower-http 0.7.0",
  "tracing",
  "tracing-subscriber",
- "urlencoding",
  "uuid",
 ]
 
@@ -366,7 +373,9 @@ name = "astral-sdk"
 version = "0.1.0"
 dependencies = [
  "astral-sdk-contracts",
+ "axum",
  "ed25519-dalek",
+ "getrandom 0.3.4",
  "http",
  "reqwest",
  "serde_json",
@@ -388,6 +397,7 @@ dependencies = [
  "getrandom 0.3.4",
  "http",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tower",
@@ -401,9 +411,23 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "astral-sdk-mysql"
+version = "0.1.0"
+dependencies = [
+ "astral-db",
+ "astral-sdk",
+ "astral-sdk-axum",
+ "astral-sdk-contracts",
+ "hex",
+ "sqlx",
  "thiserror",
 ]
 
@@ -428,21 +452,26 @@ name = "astral-trustgraph"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "argon2",
  "astral-common",
  "astral-db",
  "astral-mq",
+ "astral-sdk-axum",
  "astral-sdk-contracts",
  "astral-types",
  "async-trait",
  "axum",
+ "base64",
  "ed25519-dalek",
  "futures-util",
+ "getrandom 0.3.4",
  "hex",
  "lapin",
  "metrics",
  "metrics-exporter-prometheus",
  "once_cell",
  "policy-engine",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -460,7 +489,6 @@ dependencies = [
 name = "astral-types"
 version = "0.1.0"
 dependencies = [
- "garde",
  "hex",
  "serde",
  "serde_json",
@@ -792,15 +820,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
-name = "castaway"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -936,20 +955,6 @@ checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "compact_str"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dfdd1c2274d9aa354115b09dc9a901d6c5576818cdf70d14cae2bdb47df00ab"
-dependencies = [
- "castaway",
- "cfg-if",
- "itoa",
- "rustversion",
- "ryu",
- "static_assertions",
 ]
 
 [[package]]
@@ -1761,28 +1766,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "garde"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d7f479d28d1daedf23970890723b8774d120aa627abcb33c1d7c93d0965e6c3"
-dependencies = [
- "compact_str",
- "garde_derive",
- "smallvec",
-]
-
-[[package]]
-name = "garde_derive"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b0252cacdca8e6f30a900e6d436fbf294e23f674b9288ca4a5bd35976bef87c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -3207,12 +3190,12 @@ dependencies = [
 name = "policy-engine"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "arc-swap",
  "astral-types",
  "async-trait",
  "criterion",
  "divan",
+ "ed25519-dalek",
  "iai-callgrind",
  "im",
  "metrics",
@@ -3220,6 +3203,7 @@ dependencies = [
  "mockall",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "time",
  "tokio",
@@ -4429,12 +4413,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
 name = "stringprep"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4590,16 +4568,24 @@ dependencies = [
  "astral-identity",
  "astral-monitor",
  "astral-mq",
+ "astral-sdk",
+ "astral-sdk-axum",
+ "astral-sdk-contracts",
  "astral-trustgraph",
  "astral-types",
  "async-trait",
  "axum",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "hmac",
+ "jsonwebtoken",
  "lapin",
+ "libc",
+ "metrics",
  "moka",
  "policy-engine",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -4607,6 +4593,7 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -5109,12 +5096,6 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
-
-[[package]]
-name = "urlencoding"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "utf8_iter"

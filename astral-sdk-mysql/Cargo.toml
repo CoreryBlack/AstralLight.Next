@@ -1,0 +1,15 @@
+[package]
+name = "astral-sdk-mysql"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Optional MySQL recovery claim adapter for AstralLight SDK hosts"
+
+[dependencies]
+astral-db = { path = "../astral-db" }
+astral-sdk = { path = "../astral-sdk" }
+astral-sdk-axum = { path = "../astral-sdk-axum" }
+astral-sdk-contracts = { path = "../astral-sdk-contracts" }
+hex = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }

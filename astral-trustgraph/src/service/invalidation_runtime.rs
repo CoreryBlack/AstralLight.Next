@@ -1700,7 +1700,8 @@ mod tests {
         NORMALIZED.get_or_init(|| {
             include_str!("../runtime.rs")
                 .replace("\r\n", "\n")
-                .split("#[cfg(test)]")
+                .replace("#[cfg(test)]\nmod unified_route_registry_tests;\n", "")
+                .split("\n#[cfg(test)]\nmod tests {")
                 .next()
                 .expect("production source must precede tests")
                 .to_string()

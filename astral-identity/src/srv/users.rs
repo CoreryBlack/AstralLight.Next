@@ -19,8 +19,22 @@ use crate::AppState;
 
 /// 用户管理路由
 pub fn user_routes() -> Router<AppState> {
+    user_routes_for_creation(false)
+}
+
+/// Keep legacy reads while the unified owner handles the POST collection.
+pub fn user_routes_without_create() -> Router<AppState> {
+    user_routes_for_creation(true)
+}
+
+fn user_routes_for_creation(unified: bool) -> Router<AppState> {
+    let collection = if unified {
+        get(list_users)
+    } else {
+        get(list_users).post(create_user)
+    };
     Router::new()
-        .route("/users", get(list_users).post(create_user))
+        .route("/users", collection)
         .route("/users/{id}", get(get_user).put(update_user))
         .route("/users/{id}/status", put(update_user_status))
         .route("/users/{id}", delete(delete_user))

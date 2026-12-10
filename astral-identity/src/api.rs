@@ -20,8 +20,12 @@ pub use crate::srv::auth_service::LoginRequest;
 
 /// 构建认证路由
 pub fn auth_routes() -> Router<AppState> {
+    auth_routes_without_login().route("/sessions", post(login))
+}
+
+/// Preserve the other Identity endpoints when the unified session owner is selected.
+pub(crate) fn auth_routes_without_login() -> Router<AppState> {
     Router::new()
-        .route("/sessions", post(login))
         .route("/register", post(register))
         .route("/profile", get(get_profile))
         .route("/profile", put(update_profile))

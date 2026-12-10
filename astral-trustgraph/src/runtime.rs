@@ -100,6 +100,75 @@ use crate::service::tenant_service::TenantService;
 use crate::service::user_card_service::UserCardService;
 use crate::AppState;
 
+#[path = "unified_runtime.rs"]
+mod unified_runtime;
+pub use unified_runtime::{
+    run_unified_with_sdk_and_shutdown_and_drain,
+    run_unified_with_sdk_configs_and_shutdown_and_drain,
+};
+
+fn unified_routes(
+    authority: Arc<crate::service::unified_bootstrap_authority::UnifiedBootstrapSelfAuthority>,
+    registry: &astral_types::unified_authorization::RegistrySnapshot,
+) -> anyhow::Result<Router> {
+    validate_unified_route_resources(registry)?;
+    Ok(authority
+        .clone()
+        .self_read_router()
+        .merge(authority.clone().governance_router())
+        .merge(authority.clone().card_issuance_router())
+        .merge(authority.clone().user_card_read_router())
+        .merge(authority.clone().rule_set_creation_router())
+        .merge(authority.rule_set_read_router()))
+}
+
+fn validate_unified_route_resources(
+    registry: &astral_types::unified_authorization::RegistrySnapshot,
+) -> anyhow::Result<()> {
+    use astral_types::unified_authorization::RegistryLookup;
+    let reg = ResourceRegistry::global();
+    let validate = |resource: &str, action: &str| -> anyhow::Result<()> {
+        reg.validate(resource, action)?;
+        anyhow::ensure!(
+            registry.lookup(resource, action) == RegistryLookup::Active,
+            "unified route resource or action is not active: {resource}/{action}"
+        );
+        Ok(())
+    };
+    validate(
+        astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_RESOURCE,
+        "read",
+    )?;
+    validate("user_card", "create")?;
+    validate("user_card", "read")?;
+    validate("rule_set", "create")?;
+    validate("rule_set", "read")?;
+    use policy_engine::unified_governance::GovernancePermission;
+    for permission in [
+        GovernancePermission::BindingCreate,
+        GovernancePermission::BindingConfirm,
+        GovernancePermission::BindingRemove,
+        GovernancePermission::BindingCreateOverlayOnly,
+        GovernancePermission::RuleSetVersionPublish,
+        GovernancePermission::RuleSetConfirmChange,
+    ] {
+        validate(permission.resource(), permission.action())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod unified_route_registry_tests;
+
+async fn wait_unified_publication_death(
+    worker: &mut Option<crate::service::unified_bootstrap_authority::UnifiedPublicationWorker>,
+) -> &'static str {
+    match worker {
+        Some(worker) => worker.wait_unexpected_exit().await,
+        None => std::future::pending().await,
+    }
+}
+
 #[derive(Default)]
 struct RuntimeWorkerOwnership(Vec<tokio::task::AbortHandle>);
 
@@ -230,6 +299,22 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
     D: std::future::Future<Output = ()> + Send + 'static,
 {
+    let distributed_runtime =
+        astral_common::unified_runtime::unified_distributed_runtime_enabled()?;
+    if astral_common::unified_gateway::unified_sdk_mapping_enabled_from_env()?
+        && !distributed_runtime
+    {
+        return Err(anyhow::anyhow!(
+            "SDK mapping requires the unified distributed runtime"
+        ));
+    }
+    if distributed_runtime {
+        let config = Arc::new(AppConfig::from_files_for(
+            "application",
+            JwtValidationRole::Gateway,
+        )?);
+        return unified_runtime::run(config, addr, shutdown, producers_drained, None).await;
+    }
     astral_common::middleware::permission_check_shared::validate_path_map(
         crate::api::permission_check::TRUSTGRAPH_PATH_RESOURCE_MAP,
         "trustgraph",
@@ -261,6 +346,16 @@ where
         "application",
         JwtValidationRole::Gateway,
     )?);
+    let (unified_self_routes, unified_authority) =
+        match crate::service::unified_bootstrap_authority::startup::from_env(&config).await? {
+            Some(authority) => {
+                authority.verify_sensitive_read_schema().await?;
+                let registry = authority.startup_registry().await?;
+                let routes = unified_routes(authority.clone(), &registry)?;
+                (routes, Some(authority))
+            }
+            None => (Router::new(), None),
+        };
     crate::repository::invalidation_repository::install_origin_region(config.region_id.clone())
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     // ORG_SCOPE 部署旗标：由 AppConfig 在启动期经 astral-common 共享严格解析器
@@ -1073,7 +1168,11 @@ where
     // 并在其上应用权限检查中间件（对齐 Java PermissionAspect.enforce()）
     let api_routes = Router::new()
         .merge(api::rules::rule_routes())
-        .merge(api::rule_sets::rule_set_routes())
+        .merge(if unified_authority.is_some() {
+            api::rule_sets::rule_set_routes_without_unified_methods()
+        } else {
+            api::rule_sets::rule_set_routes()
+        })
         .merge(api::audit::audit_routes())
         .merge(api::audit_replay::audit_replay_routes())
         .merge(api::simulation::simulation_routes())
@@ -1135,9 +1234,10 @@ where
             state.clone(),
             gateway_signature_middleware,
         ))
+        .with_state(state)
+        .merge(unified_self_routes)
         .layer(axum::middleware::from_fn(global_exception_handler))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state);
+        .layer(tower_http::trace::TraceLayer::new_for_http());
 
     tracing::info!(addr = %addr, "trustgraph service starting");
 
@@ -1298,6 +1398,8 @@ where
                 ));
             }
         };
+    let mut unified_publication_worker = unified_authority
+        .map(crate::service::unified_bootstrap_authority::UnifiedPublicationWorker::start);
     let (serve_stop_tx, serve_stop_rx) = tokio::sync::oneshot::channel();
     let (drain_started_tx, mut drain_started_rx) = tokio::sync::oneshot::channel();
     let server_result = axum::serve(listener, app)
@@ -1341,6 +1443,20 @@ where
             }
             Err(anyhow::anyhow!("cross-city runtime worker failed: {failure}"))
         }
+        failure = wait_unified_publication_death(&mut unified_publication_worker) => {
+            let _ = serve_stop_tx.send(());
+            let drain = tokio::time::timeout(
+                std::time::Duration::from_secs(SHUTDOWN_JOIN_TIMEOUT_SECS),
+                &mut server_result,
+            ).await;
+            Err(anyhow::anyhow!(
+                "required unified publication worker stopped: {failure}; HTTP drain outcome: {drain:?}"
+            ))
+        }
+    };
+    let unified_shutdown_result = match unified_publication_worker {
+        Some(worker) => Some(worker.shutdown(std::time::Duration::from_secs(60)).await),
+        None => None,
     };
     let batch_shutdown_result = api::async_tracker::tracker()
         .shutdown_tasks(std::time::Duration::from_secs(30))
@@ -1492,6 +1608,11 @@ where
         return Err(anyhow::anyhow!(
             "local consumer drain failed: {}",
             local_consumer_failures.join("; ")
+        ));
+    }
+    if let Some(Err(failure)) = unified_shutdown_result {
+        return Err(anyhow::anyhow!(
+            "unified publication worker shutdown failed: {failure}"
         ));
     }
     // fanout runtime：最后启动 → 关闭失败最先转为进程错误（严格逆序）。
@@ -2041,6 +2162,24 @@ async fn init_superadmin_template(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unified_rule_set_routes_merge_with_legacy_methods() {
+        let legacy = axum::Router::<crate::AppState>::new()
+            .merge(crate::api::rule_sets::rule_set_routes_without_unified_methods());
+        let unified = axum::Router::<crate::AppState>::new()
+            .route(
+                astral_common::unified_gateway::UNIFIED_RULE_SET_CREATION_PATH,
+                axum::routing::get(|| async { "collection" }).post(|| async { "unified" }),
+            )
+            .route(
+                astral_common::unified_gateway::UNIFIED_RULE_SET_DETAIL_ROUTE,
+                axum::routing::get(|| async { "detail" }),
+            );
+        let _combined = axum::Router::<crate::AppState>::new()
+            .nest("/main/api/v1", legacy)
+            .merge(unified);
+    }
+
     #[tokio::test]
     async fn local_consumer_cooperative_shutdown_closes_admission() {
         let bus = astral_mq::local_bus::LocalBus::new(Default::default()).unwrap();
@@ -2152,11 +2291,31 @@ mod tests {
         NORMALIZED.get_or_init(|| {
             include_str!("runtime.rs")
                 .replace("\r\n", "\n")
-                .split("#[cfg(test)]")
+                .replace("#[cfg(test)]\nmod unified_route_registry_tests;\n", "")
+                .split("\n#[cfg(test)]\nmod tests {")
                 .next()
                 .expect("production source must precede tests")
                 .to_string()
         })
+    }
+
+    #[test]
+    fn unified_rule_set_read_is_registered_before_its_router() {
+        let source = production_source();
+        assert!(source.contains("validate(\"rule_set\", \"read\")?"));
+        assert!(source.contains("reg.validate(resource, action)?"));
+        assert!(source.contains("registry.lookup(resource, action) == RegistryLookup::Active"));
+        let routes = source
+            .find("fn unified_routes(")
+            .expect("unified route construction must remain explicit");
+        let route = source[routes..]
+            .find(".rule_set_read_router()")
+            .map(|offset| routes + offset)
+            .expect("the unified read route must remain registered");
+        assert!(source[routes..route].contains("validate_unified_route_resources(registry)?"));
+        astral_types::registry::ResourceRegistry::global()
+            .validate("rule_set", "read")
+            .unwrap();
     }
 
     #[test]
@@ -2179,9 +2338,11 @@ mod tests {
         assert!(gateway_layer > 0);
 
         let merge_block = &source[routes_start..nest];
+        assert!(merge_block.contains(
+            ".merge(if unified_authority.is_some() {\n            api::rule_sets::rule_set_routes_without_unified_methods()\n        } else {\n            api::rule_sets::rule_set_routes()\n        })"
+        ));
         let expected_merges = [
             "rules::rule_routes",
-            "rule_sets::rule_set_routes",
             "audit::audit_routes",
             "audit_replay::audit_replay_routes",
             "simulation::simulation_routes",

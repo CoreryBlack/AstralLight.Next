@@ -201,10 +201,23 @@ pub struct BindCardRequestDto {
 }
 
 pub fn rule_set_routes() -> Router<crate::AppState> {
-    Router::new()
-        .route("/rule-sets", get(list_rule_sets))
-        .route("/rule-sets", post(create_rule_set))
-        .route("/rule-sets/{id}", get(get_rule_set))
+    build_rule_set_routes(true)
+}
+
+/// The unified authority owns collection GET/POST and detail GET on canonical paths.
+pub(crate) fn rule_set_routes_without_unified_methods() -> Router<crate::AppState> {
+    build_rule_set_routes(false)
+}
+
+fn build_rule_set_routes(legacy_methods: bool) -> Router<crate::AppState> {
+    let routes = if legacy_methods {
+        Router::new()
+            .route("/rule-sets", get(list_rule_sets).post(create_rule_set))
+            .route("/rule-sets/{id}", get(get_rule_set))
+    } else {
+        Router::new()
+    };
+    routes
         .route("/rule-sets/{id}", put(update_rule_set))
         .route("/rule-sets/{id}", delete(delete_rule_set))
         .route("/rule-sets/{id}/entries", get(list_entries))

@@ -171,7 +171,7 @@ pub const MAX_ACTION_NAME_BYTES: usize = 64;
 pub const RESOURCE_RETIREMENT_REQUIRES_PUBLISHED_REVOKE: &str =
     "RESOURCE_RETIREMENT_REQUIRES_PUBLISHED_REVOKE";
 
-fn valid_registry_identifier(value: &str) -> bool {
+pub(crate) fn valid_registry_identifier(value: &str) -> bool {
     let mut bytes = value.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -551,11 +551,29 @@ impl ResourceRegistry {
         );
         // 系统管理
         self.register("user_card", &["read", "create", "update", "delete"]);
+        self.register("sdk_application", &["create", "update", "delete"]);
+        self.register("sdk_subject_mapping", &["create", "update", "delete"]);
+        self.register("sdk_tenant_mapping", &["create", "update", "delete"]);
+        self.register("sdk_business_operation", &["read"]);
         self.register(
             "user_card_template",
             &["read", "create", "update", "delete"],
         );
-        self.register("rule_set", &["read", "create", "update", "delete"]);
+        self.register(
+            "binding",
+            &["create", "confirm", "remove", "create-overlay-only"],
+        );
+        self.register(
+            "rule_set",
+            &[
+                "read",
+                "create",
+                "update",
+                "delete",
+                "version-publish",
+                "confirm-change",
+            ],
+        );
         self.register("menu", &["read", "create", "update", "delete"]);
         self.register(
             "migration",

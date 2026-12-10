@@ -12,6 +12,7 @@ pub mod error;
 pub mod experiment_observation;
 pub mod metrics_runtime;
 pub mod middleware;
+pub mod password_hash;
 pub mod service;
 pub mod session_projection_store;
 pub mod session_revocation_registry;
@@ -20,6 +21,9 @@ pub mod task_scheduling;
 mod task_scheduling_probe;
 pub mod token_contract;
 pub mod tracing;
+pub mod unified_gateway;
+pub mod unified_login_transport;
+pub mod unified_runtime;
 
 pub use astral_types::ResourceRegistry;
 pub use cross_city_runtime::{

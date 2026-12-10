@@ -8,6 +8,9 @@
 //!
 //! Java 基线: JJWT + RSA（公钥分发到 Gateway，私钥仅在 Identity）
 
+#[path = "auth/unified.rs"]
+pub mod unified;
+
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};

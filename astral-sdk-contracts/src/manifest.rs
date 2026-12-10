@@ -191,29 +191,57 @@ impl ApplicationManifest {
     /// Validate and authorize a complete signed request against one exact route
     /// declaration, including resolver-to-target equality.
     pub fn permits_request(&self, request: &crate::AuthorizationRequest) -> bool {
+        if request.validate().is_err() {
+            return false;
+        }
+        self.permits_resolved_target(
+            &request.facts.resource_type,
+            &request.action,
+            &request.method,
+            &request.path,
+            request.facts.operation,
+            &request.facts.target_id,
+        )
+    }
+
+    /// Check the unified request against the exact approved app, manifest and
+    /// resolver. This does not authenticate the app or prove resource facts.
+    pub fn permits_unified_request(&self, request: &crate::UnifiedAuthorizationRequest) -> bool {
         if request.validate().is_err()
-            || !self.permits(
-                &request.facts.resource_type,
-                &request.action,
-                &request.method,
-                &request.path,
-                request.facts.operation,
-            )
+            || self.app_id != request.app_id
+            || self.revision != request.manifest_revision
+            || self.digest().ok().as_deref() != Some(request.manifest_digest.as_str())
         {
             return false;
         }
+        self.permits_resolved_target(
+            &request.facts.resource_type,
+            &request.action,
+            &request.method,
+            &request.path,
+            request.facts.operation,
+            &request.facts.target_id,
+        )
+    }
+
+    fn permits_resolved_target(
+        &self,
+        resource_type: &str,
+        action: &str,
+        method: &str,
+        path: &str,
+        operation: ResourceOperation,
+        target_id: &str,
+    ) -> bool {
+        if !self.permits(resource_type, action, method, path, operation) {
+            return false;
+        }
         let Some(route) = self.routes.iter().find(|route| {
-            route.resource_type == request.facts.resource_type
-                && route.action == request.action
-                && route.method == request.method
-                && route.operation == request.facts.operation
-                && route_path_matches(
-                    &route.path,
-                    request
-                        .path
-                        .split_once('?')
-                        .map_or(request.path.as_str(), |(path, _)| path),
-                )
+            route.resource_type == resource_type
+                && route.action == action
+                && route.method == method
+                && route.operation == operation
+                && route_path_matches(&route.path, path.split_once('?').map_or(path, |(p, _)| p))
         }) else {
             return false;
         };
@@ -223,10 +251,7 @@ impl ApplicationManifest {
         };
         let parameter = resolver.trim_start_matches("/{").trim_end_matches('}');
         let template_segments: Vec<_> = route.path.split('/').collect();
-        let request_path = request
-            .path
-            .split_once('?')
-            .map_or(request.path.as_str(), |(path, _)| path);
+        let request_path = path.split_once('?').map_or(path, |(p, _)| p);
         let path_segments: Vec<_> = request_path.split('/').collect();
         template_segments
             .iter()
@@ -234,7 +259,7 @@ impl ApplicationManifest {
             .find_map(|(template, actual)| {
                 (*template == format!("{{{parameter}}}")).then_some(*actual)
             })
-            == Some(request.facts.target_id.as_str())
+            == Some(target_id)
     }
 
     /// Deny by default. Resource, action, method, template and operation must

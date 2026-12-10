@@ -16,6 +16,7 @@
 
 ## 访问控制、身份与授权决策
 
+- [主线统一访问控制与分布式简化设计](Rust主线统一访问控制与分布式简化设计_V0.1.md)：采用 DarkStar 双卡、分层租户、规则集、绑定与确认统一模型，以外部持久组件为权威，保留分布式发布、消息和恢复，不采用单机共享授权根；不以 main 旧生产行为和数据兼容为目标，设计投影简化及全适用分支 DENY 优先。**2026-12-07 目标设计；不代表源码或验收已完成。**
 - [Rust 访问控制总览与调整路线](Rust访问控制总览与调整路线_V1.0.md)：分析 Gateway、Identity、TrustGraph、owner resolver、`PolicyEngine::evaluate()` 与 published-evidence 之间的职责链；生产 strict gate 与兼容/诊断面分开描述。**当前基线 + 调整路线；不代表全链部署验收。**
 - [Rust 权限判定与规则集语义](Rust权限判定与规则集语义_V1.0.md)：解释 AUTHN、双卡资格、规则集匹配、strict published-evidence、委托和 legacy/test 阶段的判定差别。**当前实现事实与未闭合边界并列。**
 - [Rust 双卡身份与授权上下文](Rust双卡身份与授权上下文_V1.0.md)：分析 `identity_card` 身份事实与 `user_card` 授权载体、会话签发/刷新/切卡和上下文传递；区分已有资格读时检查与未闭合的身份状态/资格 fan-out。**当前基线与缺口索引。**

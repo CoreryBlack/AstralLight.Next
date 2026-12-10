@@ -1,0 +1,205 @@
+//! Bounded, locked discovery of tenant-owned rule sets.
+//!
+//! A collection scope and its members are candidates only. Its owner must
+//! evaluate the collection request, check every returned publication, and
+//! evaluate again before returning while this transaction remains held.
+
+use std::{num::NonZeroU64, time::Duration};
+
+use astral_common::unified_gateway::{
+    parse_unified_rule_set_collection_path, UnifiedGatewayContext, UnifiedTargetCandidate,
+    VerifiedUnifiedGatewayContext,
+};
+use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
+use policy_engine::unified_rules::{CandidateTokenSession, TenantRelation};
+use sqlx::{MySql, Row, Transaction};
+
+use super::{
+    generation, id, identity_lock_error, rule_set_read::lock_rule_set_read_target,
+    GovernanceBindingLockError as Error, LockedAuthenticatedActorPolicyScope,
+    LockedRuleSetReadScope,
+};
+use crate::{unified_session_candidate::identity_lock, UnifiedDatabaseAuthority};
+
+const PAGE_SIZE: usize = 8;
+
+/// Holds the exact tenant, ordered page and actor transaction together.
+pub struct LockedRuleSetCollectionScope<'a, 'db> {
+    transaction: &'a mut Transaction<'db, MySql>,
+    context: UnifiedGatewayContext,
+    token: CandidateTokenSession,
+    rule_sets: Vec<AuthorizationId>,
+    ids: Vec<AuthorizationId>,
+    next_after: Option<AuthorizationId>,
+    tree_generation: NonZeroU64,
+    observed_at: i64,
+}
+
+impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
+    pub async fn lock_rule_set_collection<'a>(
+        &'a mut self,
+        authority: &UnifiedDatabaseAuthority,
+        gateway: &VerifiedUnifiedGatewayContext,
+        timeout: Duration,
+    ) -> Result<LockedRuleSetCollectionScope<'a, 'db>, Error> {
+        let context = gateway.context().clone();
+        let token = self.token();
+        let cursor = parse_unified_rule_set_collection_path(&context.path_and_query)
+            .ok_or(Error::InvalidRequest)?;
+        if timeout.is_zero()
+            || timeout > Duration::from_secs(30)
+            || context.identity != self.actor()
+            || gateway.candidate_token_session() != token
+            || context.method != "GET"
+            || context.operation_id.is_some()
+        {
+            return Err(Error::InvalidRequest);
+        }
+        let rule_sets = self.rule_sets().to_vec();
+        let tx = self.transaction();
+        let (tree_generation, observed_at, ids, next_after) = tokio::time::timeout(timeout, async {
+            authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
+            let now = crate::unified_authority::database_time(tx)
+                .await
+                .map_err(|_| Error::Unknown)?;
+            identity_lock::lock_tenant_row(tx, context.identity.tenant_id)
+                .await
+                .map_err(identity_lock_error)?;
+            let tree: u64 = sqlx::query_scalar(
+                "SELECT generation FROM unified_auth_tenant_tree_head WHERE singleton_id=1 FOR SHARE",
+            )
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .ok_or(Error::Conflict)?;
+            let tree_generation = generation(tree).map_err(|_| Error::Conflict)?;
+            let rows = if let Some(cursor) = cursor {
+                sqlx::query("SELECT rule_set_id,owner_tenant_id FROM unified_auth_rule_set WHERE owner_tenant_id=? AND rule_set_id>? ORDER BY rule_set_id LIMIT 8 FOR UPDATE")
+                    .bind(context.identity.tenant_id.as_bytes().as_slice())
+                    .bind(cursor.as_bytes().as_slice())
+                    .fetch_all(&mut **tx)
+                    .await
+            } else {
+                sqlx::query("SELECT rule_set_id,owner_tenant_id FROM unified_auth_rule_set WHERE owner_tenant_id=? ORDER BY rule_set_id LIMIT 8 FOR UPDATE")
+                    .bind(context.identity.tenant_id.as_bytes().as_slice())
+                    .fetch_all(&mut **tx)
+                    .await
+            }
+            .map_err(|_| Error::Unknown)?;
+            let mut ids = Vec::with_capacity(rows.len());
+            for row in rows {
+                let tenant = id(row.try_get("owner_tenant_id").map_err(|_| Error::Unknown)?)
+                    .map_err(|_| Error::Conflict)?;
+                let set = id(row.try_get("rule_set_id").map_err(|_| Error::Unknown)?)
+                    .map_err(|_| Error::Conflict)?;
+                if tenant != context.identity.tenant_id
+                    || cursor.is_some_and(|cursor| set <= cursor)
+                    || ids.last().is_some_and(|previous| set <= *previous)
+                {
+                    return Err(Error::Conflict);
+                }
+                ids.push(set);
+            }
+            // A full page offers a continuation without observing an
+            // unverified ninth object; the next page may be empty.
+            let next_after = (ids.len() == PAGE_SIZE).then(|| ids.last().copied()).flatten();
+            let later = crate::unified_authority::database_time(tx)
+                .await
+                .map_err(|_| Error::Unknown)?;
+            if later < now {
+                return Err(Error::Conflict);
+            }
+            authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
+            Ok((tree_generation, later, ids, next_after))
+        })
+        .await
+        .map_err(|_| Error::Unknown)??;
+        Ok(LockedRuleSetCollectionScope {
+            transaction: tx,
+            context,
+            token,
+            rule_sets,
+            ids,
+            next_after,
+            tree_generation,
+            observed_at,
+        })
+    }
+}
+
+impl<'db> LockedRuleSetCollectionScope<'_, 'db> {
+    pub fn actor(&self) -> CandidateIdentity {
+        self.context.identity
+    }
+    pub fn token(&self) -> CandidateTokenSession {
+        self.token
+    }
+    pub fn context(&self) -> &UnifiedGatewayContext {
+        &self.context
+    }
+    pub fn rule_sets(&self) -> &[AuthorizationId] {
+        &self.rule_sets
+    }
+    pub fn ids(&self) -> &[AuthorizationId] {
+        &self.ids
+    }
+    /// A full page supplies a cursor; the subsequent page can be empty.
+    pub fn next_after(&self) -> Option<AuthorizationId> {
+        self.next_after
+    }
+    pub fn transaction(&mut self) -> &mut Transaction<'db, MySql> {
+        self.transaction
+    }
+
+    /// A tenant-owned collection has the same supported rule scope as its
+    /// tenant-owned members; the locked page is not a grant or membership
+    /// proof outside this transaction.
+    pub fn target(&self) -> UnifiedTargetCandidate {
+        UnifiedTargetCandidate::TenantObject {
+            object_key: b"rule-set-collection-v1".to_vec(),
+            tenant: self.context.identity.tenant_id,
+            relation: TenantRelation::Unknown,
+            revision: self.tree_generation,
+            valid_until: None,
+        }
+    }
+
+    /// Only a member discovered in this exact locked page can be loaded.
+    pub async fn lock_item<'a>(
+        &'a mut self,
+        authority: &UnifiedDatabaseAuthority,
+        set: AuthorizationId,
+        timeout: Duration,
+    ) -> Result<LockedRuleSetReadScope<'a, 'db>, Error> {
+        if self.ids.binary_search(&set).is_err() {
+            return Err(Error::InvalidRequest);
+        }
+        lock_rule_set_read_target(
+            self.transaction,
+            authority,
+            self.context.clone(),
+            self.token,
+            self.rule_sets.clone(),
+            set,
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn verify_current(
+        &mut self,
+        authority: &UnifiedDatabaseAuthority,
+    ) -> Result<(), Error> {
+        authority
+            .verify_in_tx(self.transaction)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        let now = crate::unified_authority::database_time(self.transaction)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if now < self.observed_at {
+            return Err(Error::Unknown);
+        }
+        Ok(())
+    }
+}

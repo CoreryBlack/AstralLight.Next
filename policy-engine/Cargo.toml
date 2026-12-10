@@ -10,13 +10,15 @@ astral-types = { path = "../astral-types" }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
 time = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 tokio = { workspace = true }
-uuid = { workspace = true, optional = true }
+uuid = { workspace = true }
 arc-swap = { workspace = true }
 im = { workspace = true }
 async-trait = "0.1"
@@ -33,7 +35,7 @@ divan = { workspace = true }
 
 [features]
 iai = ["dep:iai-callgrind"]
-e1-observability = ["dep:uuid"]
+e1-observability = []
 performance-attribution = []
 
 [[bench]]

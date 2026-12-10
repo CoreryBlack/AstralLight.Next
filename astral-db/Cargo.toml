@@ -16,6 +16,8 @@ performance-attribution = ["policy-engine/performance-attribution"]
 policy-engine = { path = "../policy-engine" }
 astral-types = { path = "../astral-types" }
 astral-common = { path = "../astral-common" }
+astral-sdk-contracts = { path = "../astral-sdk-contracts" }
+ed25519-dalek = { workspace = true }
 
 sqlx = { workspace = true }
 serde = { workspace = true }
@@ -30,7 +32,9 @@ time = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+futures-util = "0.3"
 
 [dev-dependencies]
 tokio = { workspace = true }
 astral-common = { path = "../astral-common" }
+argon2 = { workspace = true }

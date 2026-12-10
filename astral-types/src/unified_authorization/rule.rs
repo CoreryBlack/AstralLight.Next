@@ -1,0 +1,420 @@
+//! Closed rule grammar and DarkStar-compatible rule-set version hashing.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const HASH_DOMAIN: &[u8] = b"astrallight/memory-v1/rule-set-version/1\0";
+const MAX_RULES: usize = 4096;
+const MAX_RULE_ID_BYTES: usize = 64;
+const MAX_TEXT_BYTES: usize = 256;
+const MAX_VERSION_FIELD_BYTES: usize = 255;
+const MAX_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RuleEffect {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum OwnerScope {
+    #[default]
+    #[serde(rename = "self")]
+    SelfUser,
+    #[serde(rename = "all")]
+    AllUsers,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum TenantScope {
+    #[default]
+    #[serde(rename = "self")]
+    SelfTenant,
+    #[serde(rename = "self+descendants")]
+    SelfAndDescendants,
+}
+
+/// An inclusive start and exclusive end in trusted Unix seconds.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ValidityWindow {
+    #[serde(default)]
+    pub from: Option<i64>,
+    #[serde(default)]
+    pub until: Option<i64>,
+}
+
+impl ValidityWindow {
+    /// SQL stores an unbounded window as two NULLs. Keep one representation
+    /// wherever a window is persisted in separate start/end columns.
+    pub fn normalize_optional(value: Option<Self>) -> Option<Self> {
+        value.filter(|window| window.from.is_some() || window.until.is_some())
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !matches!((self.from, self.until), (Some(from), Some(until)) if from >= until)
+    }
+
+    /// Invalid windows never match, even when constructed outside the parser.
+    pub fn contains(&self, at: i64) -> bool {
+        self.is_valid()
+            && self.from.is_none_or(|from| from <= at)
+            && self.until.is_none_or(|until| at < until)
+    }
+}
+
+/// Rule fields do not prove resource registration or a valid authorization.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    #[serde(rename = "ruleId")]
+    pub rule_id: String,
+    pub resource: String,
+    pub action: String,
+    pub effect: RuleEffect,
+    #[serde(default)]
+    pub validity: Option<ValidityWindow>,
+    #[serde(default, rename = "ownerScope")]
+    pub owner_scope: OwnerScope,
+    #[serde(default, rename = "tenantScope")]
+    pub tenant_scope: TenantScope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleSetContentWire {
+    rules: Vec<Rule>,
+}
+
+#[derive(Serialize)]
+struct RuleSetContentEncode<'a> {
+    rules: &'a [Rule],
+}
+
+/// A rule-set body whose structure has been checked, but not authorized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleSetContent {
+    rules: Vec<Rule>,
+}
+
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RuleSetContentError {
+    #[error("invalid rule-set content: {0}")]
+    InvalidContent(String),
+    #[error("too many rules")]
+    TooManyRules,
+    #[error("rule identifier, resource, or action is invalid")]
+    InvalidRule,
+    #[error("rule identifiers must be unique within a version")]
+    DuplicateRuleId,
+    #[error("rule validity window is invalid")]
+    InvalidValidity,
+    #[error("rule-set version, content, and timestamp must be nonempty")]
+    EmptyVersionField,
+    #[error("rule-set content or version field exceeds its size limit")]
+    FieldTooLarge,
+    #[error("stored hash input does not match the canonical fields")]
+    HashInputMismatch,
+    #[error("rule-set version digest does not match the canonical fields")]
+    HashMismatch,
+}
+
+impl RuleSetContent {
+    pub fn parse(bytes: &[u8]) -> Result<Self, RuleSetContentError> {
+        if bytes.len() > MAX_CONTENT_BYTES {
+            return Err(RuleSetContentError::FieldTooLarge);
+        }
+        let wire: RuleSetContentWire = serde_json::from_slice(bytes)
+            .map_err(|error| RuleSetContentError::InvalidContent(error.to_string()))?;
+        Self::from_rules(wire.rules)
+    }
+
+    /// Construct content without allowing a writer to bypass grammar checks.
+    pub fn from_rules(rules: Vec<Rule>) -> Result<Self, RuleSetContentError> {
+        if rules.len() > MAX_RULES {
+            return Err(RuleSetContentError::TooManyRules);
+        }
+        let mut ids = BTreeSet::new();
+        for rule in &rules {
+            if rule.rule_id.is_empty()
+                || rule.rule_id.len() > MAX_RULE_ID_BYTES
+                || rule.resource.is_empty()
+                || rule.resource.len() > MAX_TEXT_BYTES
+                || rule.action.is_empty()
+                || rule.action.len() > MAX_TEXT_BYTES
+            {
+                return Err(RuleSetContentError::InvalidRule);
+            }
+            if !ids.insert(rule.rule_id.as_str()) {
+                return Err(RuleSetContentError::DuplicateRuleId);
+            }
+            if rule.validity.is_some_and(|window| !window.is_valid()) {
+                return Err(RuleSetContentError::InvalidValidity);
+            }
+        }
+        Ok(Self { rules })
+    }
+
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// Serialize these validated rules; version hashes bind the returned bytes.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, RuleSetContentError> {
+        let bytes = serde_json::to_vec(&RuleSetContentEncode { rules: &self.rules })
+            .map_err(|error| RuleSetContentError::InvalidContent(error.to_string()))?;
+        if bytes.len() > MAX_CONTENT_BYTES {
+            return Err(RuleSetContentError::FieldTooLarge);
+        }
+        Ok(bytes)
+    }
+}
+
+/// Encode the first three fields of a rule-set version as DarkStar does.
+/// Identity, tenant, confirmation and publication are bound separately.
+pub fn canonical_rule_set_version_bytes(
+    version: &[u8],
+    content: &[u8],
+    timestamp: &[u8],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(
+        HASH_DOMAIN.len() + version.len() + content.len() + timestamp.len() + 24,
+    );
+    bytes.extend_from_slice(HASH_DOMAIN);
+    for field in [version, content, timestamp] {
+        bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(field);
+    }
+    bytes
+}
+
+pub fn rule_set_version_digest(version: &[u8], content: &[u8], timestamp: &[u8]) -> [u8; 32] {
+    Sha256::digest(canonical_rule_set_version_bytes(
+        version, content, timestamp,
+    ))
+    .into()
+}
+
+/// A structurally valid, hash-checked version, not a published or approved one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegrityCheckedRuleSetVersion {
+    version: Vec<u8>,
+    content: Vec<u8>,
+    timestamp: Vec<u8>,
+    hash: [u8; 32],
+    rules: RuleSetContent,
+}
+
+impl IntegrityCheckedRuleSetVersion {
+    pub fn verify(
+        version: &[u8],
+        content: &[u8],
+        timestamp: &[u8],
+        stored_hash_input: &[u8],
+        stored_hash: &[u8],
+    ) -> Result<Self, RuleSetContentError> {
+        if version.is_empty() || content.is_empty() || timestamp.is_empty() {
+            return Err(RuleSetContentError::EmptyVersionField);
+        }
+        if version.len() > MAX_VERSION_FIELD_BYTES
+            || timestamp.len() > MAX_VERSION_FIELD_BYTES
+            || content.len() > MAX_CONTENT_BYTES
+        {
+            return Err(RuleSetContentError::FieldTooLarge);
+        }
+        let canonical = canonical_rule_set_version_bytes(version, content, timestamp);
+        if stored_hash_input != canonical {
+            return Err(RuleSetContentError::HashInputMismatch);
+        }
+        let hash: [u8; 32] = Sha256::digest(&canonical).into();
+        if stored_hash != hash {
+            return Err(RuleSetContentError::HashMismatch);
+        }
+        let rules = RuleSetContent::parse(content)?;
+        Ok(Self {
+            version: version.to_vec(),
+            content: content.to_vec(),
+            timestamp: timestamp.to_vec(),
+            hash,
+            rules,
+        })
+    }
+
+    pub fn version(&self) -> &[u8] {
+        &self.version
+    }
+
+    pub fn content(&self) -> &[u8] {
+        &self.content
+    }
+
+    pub fn timestamp(&self) -> &[u8] {
+        &self.timestamp
+    }
+
+    pub fn hash(&self) -> &[u8; 32] {
+        &self.hash
+    }
+
+    pub fn rules(&self) -> &RuleSetContent {
+        &self.rules
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_both_effects_with_strict_scope_defaults() {
+        let content = RuleSetContent::parse(
+            br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"ALLOW"},{"ruleId":"d","resource":"invoice","action":"read","effect":"DENY","ownerScope":"all","tenantScope":"self+descendants"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(content.rules().len(), 2);
+        assert_eq!(content.rules()[0].effect, RuleEffect::Allow);
+        assert_eq!(content.rules()[0].owner_scope, OwnerScope::SelfUser);
+        assert_eq!(content.rules()[0].tenant_scope, TenantScope::SelfTenant);
+        assert_eq!(content.rules()[1].effect, RuleEffect::Deny);
+        assert_eq!(content.rules()[1].owner_scope, OwnerScope::AllUsers);
+        assert_eq!(
+            content.rules()[1].tenant_scope,
+            TenantScope::SelfAndDescendants
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_fields_effects_and_scopes() {
+        for input in [
+            br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"ALLOW","priority":1}]}"#.as_slice(),
+            br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"ALLOW","condition":{}}]}"#.as_slice(),
+            br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"MAYBE"}]}"#.as_slice(),
+            br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"ALLOW","tenantScope":"everyone"}]}"#.as_slice(),
+            br#"{"rules":[],"unknown":true}"#.as_slice(),
+        ] {
+            assert!(matches!(RuleSetContent::parse(input), Err(RuleSetContentError::InvalidContent(_))));
+        }
+    }
+
+    #[test]
+    fn validates_rule_identity_and_validity_before_exposing_content() {
+        let duplicate = br#"{"rules":[{"ruleId":"a","resource":"r","action":"read","effect":"ALLOW"},{"ruleId":"a","resource":"r","action":"write","effect":"DENY"}]}"#;
+        assert_eq!(
+            RuleSetContent::parse(duplicate),
+            Err(RuleSetContentError::DuplicateRuleId)
+        );
+        let invalid_window = br#"{"rules":[{"ruleId":"a","resource":"r","action":"read","effect":"ALLOW","validity":{"from":10,"until":10}}]}"#;
+        assert_eq!(
+            RuleSetContent::parse(invalid_window),
+            Err(RuleSetContentError::InvalidValidity)
+        );
+        let empty_id =
+            br#"{"rules":[{"ruleId":"","resource":"r","action":"read","effect":"ALLOW"}]}"#;
+        assert_eq!(
+            RuleSetContent::parse(empty_id),
+            Err(RuleSetContentError::InvalidRule)
+        );
+        assert!(RuleSetContent::parse(br#"{"rules":[]}"#)
+            .unwrap()
+            .rules()
+            .is_empty());
+    }
+
+    #[test]
+    fn validity_window_is_half_open_and_invalid_windows_never_match() {
+        let window = ValidityWindow {
+            from: Some(10),
+            until: Some(20),
+        };
+        assert!(!window.contains(9));
+        assert!(window.contains(10));
+        assert!(window.contains(19));
+        assert!(!window.contains(20));
+        assert!(!ValidityWindow {
+            from: Some(20),
+            until: Some(10)
+        }
+        .contains(15));
+        assert!(ValidityWindow {
+            from: None,
+            until: None
+        }
+        .contains(i64::MIN));
+    }
+
+    #[test]
+    fn canonical_hash_matches_darkstar_wire_encoding_and_detects_tampering() {
+        let version = b"1";
+        let content = br#"{"rules":[]}"#;
+        let timestamp = b"2";
+        let canonical = canonical_rule_set_version_bytes(version, content, timestamp);
+        let digest = rule_set_version_digest(version, content, timestamp);
+        assert_eq!(
+            hex::encode(digest),
+            "acfa2484faff30734536148117ab55cce5a3101ffc029ac40ccc6fe2238d1d0a"
+        );
+        let checked = IntegrityCheckedRuleSetVersion::verify(
+            version, content, timestamp, &canonical, &digest,
+        )
+        .unwrap();
+        assert_eq!(checked.version(), version);
+        assert_eq!(checked.content(), content);
+        assert!(checked.rules().rules().is_empty());
+        assert_eq!(
+            IntegrityCheckedRuleSetVersion::verify(
+                version,
+                br#"{"rules":[ ]}"#,
+                timestamp,
+                &canonical,
+                &digest
+            ),
+            Err(RuleSetContentError::HashInputMismatch)
+        );
+        assert_eq!(
+            IntegrityCheckedRuleSetVersion::verify(
+                version, content, timestamp, &canonical, &[0; 32]
+            ),
+            Err(RuleSetContentError::HashMismatch)
+        );
+        assert_ne!(
+            canonical_rule_set_version_bytes(b"ab", b"c", b"d"),
+            canonical_rule_set_version_bytes(b"a", b"bc", b"d")
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_input_before_decoding_or_hashing() {
+        let oversized = vec![b' '; MAX_CONTENT_BYTES + 1];
+        assert_eq!(
+            RuleSetContent::parse(&oversized),
+            Err(RuleSetContentError::FieldTooLarge)
+        );
+        assert_eq!(
+            IntegrityCheckedRuleSetVersion::verify(&[1; 256], b"{}", b"1", &[], &[]),
+            Err(RuleSetContentError::FieldTooLarge)
+        );
+    }
+
+    #[test]
+    fn constructed_rules_are_validated_and_round_trip_as_version_content() {
+        let rule = Rule {
+            rule_id: "invoice_read".into(),
+            resource: "invoice".into(),
+            action: "read".into(),
+            effect: RuleEffect::Deny,
+            validity: None,
+            owner_scope: OwnerScope::SelfUser,
+            tenant_scope: TenantScope::SelfTenant,
+        };
+        let content = RuleSetContent::from_rules(vec![rule.clone()]).unwrap();
+        let bytes = content.to_json_bytes().unwrap();
+        assert_eq!(RuleSetContent::parse(&bytes).unwrap(), content);
+        assert_eq!(
+            RuleSetContent::from_rules(vec![rule.clone(), rule]),
+            Err(RuleSetContentError::DuplicateRuleId)
+        );
+    }
+}

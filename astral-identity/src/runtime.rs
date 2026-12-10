@@ -13,6 +13,13 @@ mod integration_mappings;
 pub mod middleware;
 #[path = "srv/mod.rs"]
 pub mod srv;
+#[path = "unified_identity_authority.rs"]
+pub mod unified_identity_authority;
+#[path = "unified_login_http.rs"]
+pub mod unified_login_http;
+#[path = "unified_runtime.rs"]
+mod unified_runtime;
+pub use unified_runtime::run_unified_with_credential_revocation_and_shutdown_and_drain;
 
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -60,6 +67,26 @@ async fn wait_required_worker_death(
             return "session recovery worker death channel closed".to_owned();
         }
     }
+}
+
+async fn wait_unified_relay_death(
+    worker: &mut Option<auth::unified::SessionFenceRelayWorker>,
+) -> String {
+    match worker {
+        Some(worker) => worker.wait_unexpected_exit().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn validate_unified_relay_prerequisites(
+    enabled: bool,
+    unified_login: bool,
+    transport: astral_common::config::MessageTransport,
+) -> Result<(), &'static str> {
+    if enabled && (!unified_login || transport != astral_common::config::MessageTransport::Rabbit) {
+        return Err("unified session fence relay requires unified login and Rabbit transport");
+    }
+    Ok(())
 }
 
 impl IdentityRuntimeTaskHandle {
@@ -362,6 +389,29 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
     D: std::future::Future<Output = ()> + Send + 'static,
 {
+    let credential_revocation =
+        astral_common::unified_login_transport::unified_credential_revocation_enabled_from_env()?;
+    let distributed_runtime =
+        astral_common::unified_runtime::unified_distributed_runtime_enabled()?;
+    if credential_revocation && !distributed_runtime {
+        return Err(anyhow::anyhow!(
+            "credential revocation requires the unified distributed runtime"
+        ));
+    }
+    if distributed_runtime {
+        let config = Arc::new(AppConfig::from_files_for(
+            "application",
+            JwtValidationRole::Identity,
+        )?);
+        return unified_runtime::run(
+            config,
+            addr,
+            shutdown,
+            producers_drained,
+            credential_revocation,
+        )
+        .await;
+    }
     astral_common::middleware::permission_check_shared::validate_path_map(
         middleware::IDENTITY_PATH_MAP,
         "identity",
@@ -391,6 +441,18 @@ where
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let identity_mapping_enabled =
         integration_mappings::enabled_from_env().map_err(anyhow::Error::msg)?;
+    let unified_relay_enabled =
+        auth::unified::relay_enabled_from_env().map_err(anyhow::Error::msg)?;
+    let unified_login = unified_login_http::from_env(&config, false).await?;
+    let message_transport = config.message_transport().map_err(anyhow::Error::msg)?;
+    validate_unified_relay_prerequisites(
+        unified_relay_enabled,
+        unified_login.is_some(),
+        message_transport,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let unified_identity_creation =
+        unified_identity_authority::startup::from_env(&config, unified_login.is_some()).await?;
     let db = connect_and_validate_schema(&config.database_url).await?;
     astral_db::validate_projection_owned_schema(&db).await?;
     if identity_mapping_enabled {
@@ -444,12 +506,10 @@ where
     // receive a bounded shutdown on every exit path.
     let mut local_owner_tasks: Vec<IdentityRuntimeTaskHandle> = Vec::new();
     let mut rabbit_connection: Option<IdentityRabbitConnectionGuard> = None;
+    let mut unified_relay_worker: Option<auth::unified::SessionFenceRelayWorker> = None;
     let (local_stop_tx, local_stop_rx) = tokio::sync::watch::channel(false);
     if matches!(
-        state
-            .config
-            .message_transport()
-            .map_err(anyhow::Error::msg)?,
+        message_transport,
         astral_common::config::MessageTransport::Local
     ) {
         let bus = astral_mq::local_bus::global_local_bus().ok_or_else(|| {
@@ -490,7 +550,47 @@ where
             if let Ok((producer, connection)) = init_mq(&mq_url, &db).await {
                 // Retain a shutdown owner before registering the global producer:
                 // channel clones outlive this function's local bindings.
-                rabbit_connection = Some(IdentityRabbitConnectionGuard::new(connection));
+                rabbit_connection = Some(IdentityRabbitConnectionGuard::new(connection.clone()));
+                if unified_relay_enabled {
+                    let login = unified_login
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("unified login unavailable"))?;
+                    let channel =
+                        tokio::time::timeout(Duration::from_secs(10), connection.create_channel())
+                            .await
+                            .map_err(|_| anyhow::anyhow!("unified relay channel timed out"))?
+                            .map_err(|_| anyhow::anyhow!("unified relay channel unavailable"))?;
+                    let publisher = Arc::new(
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            astral_mq::unified_session_fence::LapinSessionFencePublisher::new(
+                                channel,
+                            ),
+                        )
+                        .await
+                        .map_err(|_| anyhow::anyhow!("unified relay setup timed out"))?
+                        .map_err(|_| anyhow::anyhow!("unified relay setup unavailable"))?,
+                    );
+                    let owner =
+                        format!("{}-{}", state.config.node_id, uuid::Uuid::new_v4().simple())
+                            .into_bytes();
+                    let runner = auth::unified::SessionFenceRelayRunner::new(
+                        login.pool.clone(),
+                        login.authority.clone(),
+                        publisher.clone(),
+                        owner,
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                    )?;
+                    let worker = auth::unified::SessionFenceRelayWorker::start(runner, publisher)
+                        .await
+                        .map_err(anyhow::Error::msg)?;
+                    tracing::info!(
+                        observation = ?*worker.observation().borrow(),
+                        "unified session fence relay owner started"
+                    );
+                    unified_relay_worker = Some(worker);
+                }
                 register_mq_producer(Arc::new(producer));
                 tracing::info!(
                     service = "identity",
@@ -528,10 +628,26 @@ where
     // 将所有 /api/v1/auth 路由合并到子路由，应用权限检查中间件
     let auth_routes = Router::new()
         .merge(identity_mapping_routes)
-        .merge(api::auth_routes())
-        .merge(srv::users::user_routes())
-        .merge(srv::cards::card_routes())
-        .merge(srv::session::session_routes())
+        .merge(if unified_login.is_some() {
+            api::auth_routes_without_login()
+        } else {
+            api::auth_routes()
+        })
+        .merge(if unified_identity_creation.is_some() {
+            srv::users::user_routes_without_create()
+        } else {
+            srv::users::user_routes()
+        })
+        .merge(if unified_login.is_some() {
+            srv::cards::card_routes_without_switch()
+        } else {
+            srv::cards::card_routes()
+        })
+        .merge(if unified_login.is_some() {
+            srv::session::session_routes_without_unified()
+        } else {
+            srv::session::session_routes()
+        })
         .merge(srv::password::password_reset_routes())
         .merge(srv::admin::admin_routes())
         .merge(srv::verification::verification_routes())
@@ -551,9 +667,15 @@ where
 
     let app = Router::new()
         .merge(public_routes)
+        .with_state(state)
+        .merge(
+            unified_login
+                .map(|login| login.router)
+                .unwrap_or_else(Router::new),
+        )
+        .merge(unified_identity_creation.unwrap_or_else(Router::new))
         .layer(axum::middleware::from_fn(global_exception_handler))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state);
+        .layer(tower_http::trace::TraceLayer::new_for_http());
 
     tracing::info!(addr = %addr, "identity service starting");
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -594,6 +716,17 @@ where
                 "required session recovery worker died: {reason}; HTTP drain outcome: {drain:?}"
             ))
         }
+        reason = wait_unified_relay_death(&mut unified_relay_worker) => {
+            let _ = serve_stop_tx.send(());
+            let drain = tokio::time::timeout(std::time::Duration::from_secs(30), &mut serve).await;
+            Err(anyhow::anyhow!(
+                "required unified session fence relay died: {reason}; HTTP drain outcome: {drain:?}"
+            ))
+        }
+    };
+    let relay_result = match unified_relay_worker.take() {
+        Some(worker) => worker.shutdown_join().await,
+        None => Ok(()),
     };
     let worker_result = session_projection_worker.shutdown_join().await;
     // ORG events may have a frozen deadline of almost one hour on the peer.
@@ -617,6 +750,9 @@ where
         }
     }
     if let Err(failure) = worker_result {
+        failures.push(failure);
+    }
+    if let Err(failure) = relay_result {
         failures.push(failure);
     }
     if let Some(connection) = rabbit_connection {
@@ -710,6 +846,60 @@ async fn init_mq(
 mod tests {
     use std::sync::Arc;
 
+    #[test]
+    fn unified_relay_requires_unified_login_and_rabbit_when_enabled() {
+        use astral_common::config::MessageTransport::{Local, Rabbit};
+
+        assert!(super::validate_unified_relay_prerequisites(false, false, Local).is_ok());
+        assert!(super::validate_unified_relay_prerequisites(true, false, Rabbit).is_err());
+        assert!(super::validate_unified_relay_prerequisites(true, true, Local).is_err());
+        assert!(super::validate_unified_relay_prerequisites(true, true, Rabbit).is_ok());
+    }
+
+    #[test]
+    fn unified_session_route_can_be_merged_with_legacy_identity_routes() {
+        use astral_common::unified_login_transport::{
+            UNIFIED_LOGIN_PATH, UNIFIED_LOGOUT_PATH, UNIFIED_REFRESH_PATH, UNIFIED_SWITCH_PATH,
+        };
+        let legacy = axum::Router::new().nest(
+            "/api/v1/auth",
+            super::api::auth_routes_without_login()
+                .merge(super::srv::cards::card_routes_without_switch())
+                .merge(super::srv::session::session_routes_without_unified()),
+        );
+        let unified = axum::Router::new()
+            .route(
+                UNIFIED_LOGIN_PATH,
+                axum::routing::post(|| async { "unified" }),
+            )
+            .route(
+                UNIFIED_LOGOUT_PATH,
+                axum::routing::post(|| async { "unified" }),
+            )
+            .route(
+                UNIFIED_REFRESH_PATH,
+                axum::routing::post(|| async { "unified" }),
+            )
+            .route(
+                UNIFIED_SWITCH_PATH,
+                axum::routing::post(|| async { "unified" }),
+            );
+        let _app: axum::Router<super::AppState> = legacy.merge(unified);
+    }
+
+    #[test]
+    fn unified_creation_can_be_merged_with_legacy_user_reads() {
+        let legacy = axum::Router::new().nest(
+            "/api/v1/auth",
+            super::srv::users::user_routes_without_create(),
+        );
+        let unified = axum::Router::new().route(
+            astral_common::unified_gateway::UNIFIED_USER_CREATION_PATH,
+            axum::routing::post(|| async { "unified" }),
+        );
+        let _app: axum::Router<super::AppState> = legacy.merge(unified);
+    }
+
     #[tokio::test]
     async fn dropping_rabbit_guard_schedules_bounded_close_reaper() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -768,7 +958,7 @@ mod tests {
     fn identity_rabbit_guard_precedes_global_producer_and_bind_error_paths() {
         let source = include_str!("runtime.rs");
         let guard = source
-            .find("rabbit_connection = Some(IdentityRabbitConnectionGuard::new(connection))")
+            .find("IdentityRabbitConnectionGuard::new(connection.clone())")
             .expect("successful bootstrap must immediately install its close owner");
         let producer = source[guard..]
             .find("register_mq_producer(Arc::new(producer))")
@@ -872,7 +1062,7 @@ mod tests {
                 offset = call_end;
             }
         }
-        assert_eq!(calls.len(), 3, "review every Identity MQ tracing call");
+        assert_eq!(calls.len(), 4, "review every Identity MQ tracing call");
         for call in calls {
             for forbidden in [
                 "rabbitmq_url",

@@ -17,6 +17,8 @@ mod projection;
 mod publication;
 pub mod registry;
 mod rule_set;
+/// Types for the unified authorization model; these values are not admission proof.
+pub mod unified_authorization;
 
 pub use context::*;
 pub use cross_city::*;

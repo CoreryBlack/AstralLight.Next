@@ -1,0 +1,4 @@
+-- Unified authorization schema draft is maintained in one place:
+-- ../../astral-db/unified-migrations/20261207000001_unified_authorization.sql
+-- It has isolated test coverage and is deliberately excluded from the V6 migration runner.
+-- It does not establish a published authorization or an adoption decision.

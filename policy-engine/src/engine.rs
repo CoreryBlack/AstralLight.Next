@@ -15,15 +15,22 @@ use crate::hit_stats::{AtomicHitStats, HitStats, TimingBreakdown};
 use astral_types::{PolicyContext, PolicyDecision};
 
 mod decision;
+mod dispatch;
 mod formal;
 mod ports;
 mod published;
+mod unified;
 
+pub use dispatch::PolicyInput;
 pub use ports::RuleRepository;
+pub use unified::*;
 
 /// PolicyEngine（线程安全，统计采用原子快照，断路器按资源隔离）
 pub struct PolicyEngine {
     stats: AtomicHitStats,
+    /// Trusted verification key for unified authority observations. Absence is
+    /// fail-closed and preserves the existing V6 engine configuration.
+    unified_authority_key: Option<ed25519_dalek::VerifyingKey>,
     #[cfg(feature = "performance-attribution")]
     breaker_attribution: AtomicBreakerAttribution,
     /// per-resource 断路器（对齐 Java Resilience4j per-endpoint 隔离），
@@ -41,10 +48,26 @@ impl PolicyEngine {
         );
         Self {
             stats: AtomicHitStats::default(),
+            unified_authority_key: None,
             #[cfg(feature = "performance-attribution")]
             breaker_attribution: AtomicBreakerAttribution::default(),
             circuit_breakers: std::sync::RwLock::new(breakers),
         }
+    }
+
+    /// Configure the deployment-owned authority verifier for unified reads.
+    /// The caller is responsible for provisioning and rotating this pinned key.
+    pub fn new_with_unified_authority(
+        public_key: [u8; 32],
+    ) -> Result<Self, UnifiedAuthorityKeyError> {
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
+            .map_err(|_| UnifiedAuthorityKeyError)?;
+        if key.is_weak() {
+            return Err(UnifiedAuthorityKeyError);
+        }
+        let mut engine = Self::new();
+        engine.unified_authority_key = Some(key);
+        Ok(engine)
     }
 
     #[cfg(not(feature = "performance-attribution"))]

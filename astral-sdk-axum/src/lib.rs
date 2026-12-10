@@ -17,6 +17,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+mod unified_owner;
+mod unified_read;
+mod unified_request;
+mod unified_write;
+pub use unified_owner::{
+    ResolvedUnifiedTarget, UnifiedTargetLookupError, UnifiedTargetOwner, UnifiedTargetOwnerConfig,
+    UnifiedTargetOwnerError, UnifiedTargetResolver, UNIFIED_TARGET_OBSERVATION_PATH,
+};
+pub use unified_read::{PreparedUnifiedRead, UnifiedReadSigningError, UnifiedReadSigningInput};
+pub use unified_request::{UnifiedRequestBuildError, UnifiedRequestBuildInput};
+pub use unified_write::{
+    PreparedUnifiedWrite, PreparedUnifiedWriteError, UnifiedWriteRecoveryClaim,
+    UnifiedWriteRecoveryClaimError, UnifiedWriteRecoveryStore, UnifiedWriteSigningError,
+    UnifiedWriteSigningInput,
+};
+
 #[cfg(test)]
 mod tests;
 

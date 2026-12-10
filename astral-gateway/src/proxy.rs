@@ -278,6 +278,30 @@ pub async fn forward_to_trustgraph(
     Path(path): Path<String>,
     req: Request,
 ) -> Response {
+    forward_to_trustgraph_path(config, format!("/main/api/v1/{path}"), req).await
+}
+
+/// Preserve the legacy GET collection route when unified POST has the same
+/// exact path and therefore takes precedence over the wildcard router.
+pub async fn forward_rule_set_collection(
+    State(config): State<AppConfig>,
+    req: Request,
+) -> Response {
+    forward_to_trustgraph_path(config, "/main/api/v1/rule-sets".into(), req).await
+}
+
+/// Preserve legacy detail writes and the static templates route alongside the
+/// unified detail GET route, forwarding the original path.
+pub async fn forward_rule_set_detail(State(config): State<AppConfig>, req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+    forward_to_trustgraph_path(config, path, req).await
+}
+
+async fn forward_to_trustgraph_path(
+    config: AppConfig,
+    full_path: String,
+    req: Request,
+) -> Response {
     if CB_TRUSTGRAPH.is_open() {
         tracing::warn!("circuit breaker open for trustgraph service");
         return json_error(
@@ -289,7 +313,6 @@ pub async fn forward_to_trustgraph(
             "SERVICE_UNAVAILABLE",
         );
     }
-    let full_path = format!("/main/api/v1/{path}");
     let trustgraph_uri = config.trust_graph_uri.as_str();
     let response = forward(&config, trustgraph_uri, &full_path, req).await;
     if dependency_failure(response.status()) {

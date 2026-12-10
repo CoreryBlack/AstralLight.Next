@@ -23,6 +23,8 @@ pub mod invalidation_fanout;
 pub mod invalidation_fanout_worker;
 pub mod local_bus;
 pub mod producer;
+pub mod unified_credential_fence;
+pub mod unified_session_fence;
 
 pub use config::*;
 pub use consumer::*;

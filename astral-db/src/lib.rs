@@ -33,6 +33,14 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 
+#[cfg(test)]
+#[path = "unified_governance_write/commit_fault_proxy.rs"]
+mod commit_fault_proxy;
+
+#[cfg(test)]
+#[path = "unified_sdk_replay/test_support.rs"]
+mod unified_sdk_test_support;
+
 mod authorization_projection_repository;
 mod authorization_snapshot;
 mod auxiliary_authorization_mirror;
@@ -65,6 +73,36 @@ mod repository;
 mod resource_ownership;
 mod session_state_repository;
 mod sod_check;
+mod unified_authority;
+pub mod unified_credential_fence_schema;
+mod unified_credential_operation_schema;
+pub use unified_authority::{UnifiedAuthorityError, UnifiedDatabaseAuthority};
+/// Bounded read-only observations for the new model; not authorization proof.
+pub mod unified_bootstrap_manifest;
+pub mod unified_candidate;
+pub mod unified_deny_audit;
+pub mod unified_governance_admission;
+pub mod unified_governance_ledger;
+pub mod unified_governance_reconcile;
+pub mod unified_governance_write;
+pub mod unified_identity_creation_schema;
+pub mod unified_identity_security_schema;
+pub mod unified_initialization;
+pub mod unified_policy_snapshot;
+pub mod unified_publication;
+pub mod unified_publication_lease;
+pub mod unified_publication_pending;
+mod unified_schema_check;
+pub mod unified_sdk_business_operation;
+pub mod sdk_host_claim;
+pub mod unified_sdk_mapping;
+pub mod unified_sdk_replay;
+pub mod unified_sensitive_read_audit;
+pub mod unified_session_candidate;
+pub mod unified_session_operation;
+pub mod unified_session_operation_schema;
+pub mod unified_snapshot;
+pub mod unified_tenant_tree;
 
 pub use authorization_projection_repository::*;
 pub use authorization_snapshot::{

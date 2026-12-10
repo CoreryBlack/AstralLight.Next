@@ -31,15 +31,124 @@ pub mod observability;
 pub mod proxy;
 #[path = "rate_limit.rs"]
 pub mod rate_limit;
+#[path = "unified_runtime.rs"]
+mod unified_runtime;
 
+use self::rate_limit::{owned_rate_limit_middleware, RateLimitState};
 use crate::middleware::{jwt_auth_middleware, sanitize_internal_auth_headers};
-use crate::rate_limit::rate_limit_middleware;
+
+type UnifiedGatewayRoutes = (Router, Router, bool, Router);
+
+/// Explicit unified-distributed extensions. Defaults keep both paths closed.
+#[derive(Clone, Copy, Default)]
+pub struct UnifiedGatewayExtensions {
+    /// `None` disables SDK routes; `Some(true)` additionally allows only a
+    /// literal loopback HTTP upstream, otherwise HTTPS is required.
+    pub sdk_allow_insecure_loopback: Option<bool>,
+    pub credential_revocation: bool,
+}
+
+fn prepare_unified_routes(
+    config: &AppConfig,
+    unified_login_enabled: bool,
+    unified_identity_creation_enabled: bool,
+    unified_sdk_mapping_enabled: bool,
+    sdk_business_loopback_http: Option<bool>,
+    credential_revocation: bool,
+) -> anyhow::Result<UnifiedGatewayRoutes> {
+    if (unified_identity_creation_enabled
+        || unified_sdk_mapping_enabled
+        || sdk_business_loopback_http.is_some()
+        || credential_revocation)
+        && !unified_login_enabled
+    {
+        return Err(anyhow::anyhow!(
+            "unified identity, SDK and credential routes require unified login"
+        ));
+    }
+    match std::env::var("ASTRAL_UNIFIED_GATEWAY_HMAC_SECRET") {
+        Ok(secret) => {
+            astral_common::config::validate_gateway_hmac_secret(&secret)?;
+            if secret == config.gateway.hmac_secret
+                || (!config.jwt.refresh.secret.is_empty() && secret == config.jwt.refresh.secret)
+            {
+                return Err(anyhow::anyhow!("unified Gateway key must be independent"));
+            }
+            let gateway = crate::unified_self_read::UnifiedSelfReadGateway::new(
+                &config.jwt.access,
+                secret.as_bytes().to_vec(),
+                &config.trust_graph_uri,
+                astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH.into(),
+            )?;
+            let governance =
+                std::sync::Arc::new(crate::unified_governance::UnifiedGovernanceGateway::new(
+                    &config.jwt.access,
+                    secret.as_bytes().to_vec(),
+                    &config.trust_graph_uri,
+                )?);
+            let mut reads = std::sync::Arc::new(gateway)
+                .router()
+                .merge(governance.clone().router());
+            if unified_sdk_mapping_enabled {
+                reads = reads.merge(governance.sdk_mapping_router());
+            }
+            if let Some(allow_loopback_http) = sdk_business_loopback_http {
+                let sdk = crate::CandidateUnifiedSdkBusinessGateway::new(
+                    &config.jwt.access,
+                    secret.as_bytes().to_vec(),
+                    &config.trust_graph_uri,
+                    allow_loopback_http,
+                )
+                .map_err(anyhow::Error::msg)?;
+                reads = reads.merge(sdk.router());
+            }
+            let identity_creation = if unified_identity_creation_enabled {
+                let gateway = crate::unified_governance::UnifiedGovernanceGateway::new_identity(
+                    &config.jwt.access,
+                    secret.as_bytes().to_vec(),
+                    &config.identity_service_uri,
+                )?;
+                std::sync::Arc::new(gateway).identity_creation_router()
+            } else {
+                Router::new()
+            };
+            let login = if unified_login_enabled {
+                let login = std::sync::Arc::new(crate::unified_login::UnifiedLoginGateway::new(
+                    secret.into_bytes(),
+                    &config.identity_service_uri,
+                )?);
+                login.runtime_router(credential_revocation)
+            } else {
+                Router::new()
+            };
+            Ok((reads, login, true, identity_creation))
+        }
+        Err(std::env::VarError::NotPresent) if !unified_login_enabled => {
+            Ok((Router::new(), Router::new(), false, Router::new()))
+        }
+        Err(std::env::VarError::NotPresent) => {
+            Err(anyhow::anyhow!("unified Gateway key unavailable"))
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(anyhow::anyhow!("invalid unified Gateway configuration"))
+        }
+    }
+}
 
 /// Identity 用户管理的 canonical 外部路由。
 ///
 /// Identity 已注册同一组 `/api/v1/auth/users` handler；Gateway 必须逐路由暴露，
 /// 不能用未约束的 wildcard 把 Identity 未注册的路径一并代理出去。
 fn identity_user_routes() -> Router<AppConfig> {
+    identity_user_routes_for_creation(false)
+}
+
+fn identity_user_routes_for_creation(unified: bool) -> Router<AppConfig> {
+    let collection = if unified {
+        axum::routing::get(proxy::forward_to_identity_static)
+    } else {
+        any(proxy::forward_to_identity_static)
+    };
     Router::new()
         .route(
             "/api/v1/auth/integrations/identity-mappings",
@@ -49,7 +158,7 @@ fn identity_user_routes() -> Router<AppConfig> {
             "/api/v1/auth/integrations/identity-mappings/status",
             any(proxy::forward_to_identity_static),
         )
-        .route("/api/v1/auth/users", any(proxy::forward_to_identity_static))
+        .route("/api/v1/auth/users", collection)
         .route(
             "/api/v1/auth/users/{id}",
             any(proxy::forward_to_identity_static),
@@ -98,34 +207,58 @@ fn identity_me_routes() -> Router<AppConfig> {
 /// Do not use a wildcard here: `session-operations/*` is not registered by
 /// Identity and must remain an explicit unsupported/404 capability.
 fn identity_session_routes() -> Router<AppConfig> {
-    Router::new()
-        .route(
-            "/api/v1/auth/sessions",
-            post(proxy::forward_to_identity_sessions_root),
-        )
-        .route(
-            "/api/v1/auth/sessions/refresh",
-            post(proxy::forward_to_identity_static),
-        )
-        .route(
-            "/api/v1/auth/sessions/revoke",
-            post(proxy::forward_to_identity_static),
-        )
-        .route(
-            "/api/v1/auth/sessions/logout",
-            post(proxy::forward_to_identity_static),
-        )
-        .route(
-            "/api/v1/auth/sessions/switch-card",
-            post(proxy::forward_to_identity_static),
-        )
+    identity_session_routes_for_login(false)
+}
+
+fn identity_session_routes_for_login(unified: bool) -> Router<AppConfig> {
+    let routes = Router::new().route(
+        "/api/v1/auth/sessions/revoke",
+        post(proxy::forward_to_identity_static),
+    );
+    if unified {
+        routes
+    } else {
+        routes
+            .route(
+                "/api/v1/auth/sessions/switch-card",
+                post(proxy::forward_to_identity_static),
+            )
+            .route(
+                "/api/v1/auth/sessions",
+                post(proxy::forward_to_identity_sessions_root),
+            )
+            .route(
+                "/api/v1/auth/sessions/refresh",
+                post(proxy::forward_to_identity_static),
+            )
+            .route(
+                "/api/v1/auth/sessions/logout",
+                post(proxy::forward_to_identity_static),
+            )
+    }
 }
 
 fn gateway_routes() -> Router<AppConfig> {
-    Router::new()
-        .merge(identity_user_routes())
+    gateway_routes_for_login(false)
+}
+
+fn gateway_routes_for_login(unified: bool) -> Router<AppConfig> {
+    gateway_routes_for_profiles(unified, false)
+}
+
+fn gateway_routes_for_profiles(unified: bool, unified_rule_set_create: bool) -> Router<AppConfig> {
+    gateway_routes_for_creation(unified, unified_rule_set_create, false)
+}
+
+fn gateway_routes_for_creation(
+    unified: bool,
+    unified_rule_set_create: bool,
+    unified_identity_creation: bool,
+) -> Router<AppConfig> {
+    let routes = Router::new()
+        .merge(identity_user_routes_for_creation(unified_identity_creation))
         .merge(identity_me_routes())
-        .merge(identity_session_routes())
+        .merge(identity_session_routes_for_login(unified))
         .route(
             "/api/v1/auth/register",
             any(proxy::forward_to_identity_static),
@@ -167,7 +300,21 @@ fn gateway_routes() -> Router<AppConfig> {
             any(proxy::forward_to_identity_static),
         )
         .route("/main/api/v1/{*path}", any(proxy::forward_to_trustgraph))
-        .route("/api/v1/monitor/{*path}", any(proxy::forward_to_monitor))
+        .route("/api/v1/monitor/{*path}", any(proxy::forward_to_monitor));
+    if unified_rule_set_create {
+        routes
+            .route(
+                "/main/api/v1/rule-sets/templates",
+                axum::routing::get(proxy::forward_rule_set_detail),
+            )
+            .route(
+                astral_common::unified_gateway::UNIFIED_RULE_SET_DETAIL_ROUTE,
+                axum::routing::put(proxy::forward_rule_set_detail)
+                    .delete(proxy::forward_rule_set_detail),
+            )
+    } else {
+        routes
+    }
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -198,10 +345,52 @@ pub async fn run_with_listen_addr_and_shutdown<F>(addr: &str, shutdown: F) -> an
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    run_with_listen_addr_and_shutdown_inner(addr, shutdown).await
+    run_with_listen_addr_and_shutdown_inner(addr, shutdown, UnifiedGatewayExtensions::default())
+        .await
 }
 
-async fn run_with_listen_addr_and_shutdown_inner<F>(addr: &str, shutdown: F) -> anyhow::Result<()>
+/// Explicitly mount the SDK business transport in the unified distributed
+/// Gateway, using the same access profile and HMAC as its other routes.
+pub async fn run_unified_with_sdk_and_shutdown<F>(
+    addr: &str,
+    shutdown: F,
+    allow_insecure_loopback: bool,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_with_listen_addr_and_shutdown_inner(
+        addr,
+        shutdown,
+        UnifiedGatewayExtensions {
+            sdk_allow_insecure_loopback: Some(allow_insecure_loopback),
+            credential_revocation: false,
+        },
+    )
+    .await
+}
+
+/// Explicitly configure unified SDK and/or credential revocation routes.
+pub async fn run_unified_with_extensions_and_shutdown<F>(
+    addr: &str,
+    shutdown: F,
+    extensions: UnifiedGatewayExtensions,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    anyhow::ensure!(
+        extensions.sdk_allow_insecure_loopback.is_some() || extensions.credential_revocation,
+        "at least one unified Gateway extension is required"
+    );
+    run_with_listen_addr_and_shutdown_inner(addr, shutdown, extensions).await
+}
+
+async fn run_with_listen_addr_and_shutdown_inner<F>(
+    addr: &str,
+    shutdown: F,
+    extensions: UnifiedGatewayExtensions,
+) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -221,6 +410,60 @@ where
     }
 
     let config = AppConfig::from_files_for("application", JwtValidationRole::Gateway)?;
+    // This exact new route has its own unified-token verifier and must not
+    // pass through the legacy i64 JWT adapter. Other routes retain their
+    // existing middleware until their own migration is complete.
+    let unified_login_enabled =
+        astral_common::unified_login_transport::unified_login_enabled_from_env()?;
+    let unified_identity_creation_enabled =
+        astral_common::unified_gateway::unified_identity_creation_enabled_from_env()?;
+    let unified_sdk_mapping_enabled =
+        astral_common::unified_gateway::unified_sdk_mapping_enabled_from_env()?;
+    let configured_revocation =
+        astral_common::unified_login_transport::unified_credential_revocation_enabled_from_env()?;
+    let credential_revocation = extensions.credential_revocation || configured_revocation;
+    let distributed_runtime =
+        astral_common::unified_runtime::unified_distributed_runtime_enabled()?;
+    if (extensions.sdk_allow_insecure_loopback.is_some() || credential_revocation)
+        && !distributed_runtime
+    {
+        return Err(anyhow::anyhow!(
+            "Gateway extensions require the unified distributed runtime"
+        ));
+    }
+    if unified_sdk_mapping_enabled && !distributed_runtime {
+        return Err(anyhow::anyhow!(
+            "SDK mapping requires the unified distributed runtime"
+        ));
+    }
+    let (
+        unified_self_routes,
+        unified_login_routes,
+        unified_rule_set_create,
+        unified_identity_routes,
+    ) = prepare_unified_routes(
+        &config,
+        unified_login_enabled,
+        unified_identity_creation_enabled,
+        unified_sdk_mapping_enabled,
+        extensions.sdk_allow_insecure_loopback,
+        credential_revocation,
+    )?;
+    if distributed_runtime {
+        if !unified_login_enabled || !unified_identity_creation_enabled || !unified_rule_set_create
+        {
+            return Err(anyhow::anyhow!("unified Gateway routes are incomplete"));
+        }
+        return unified_runtime::run(
+            config,
+            addr,
+            shutdown,
+            unified_self_routes,
+            unified_login_routes,
+            unified_identity_routes,
+        )
+        .await;
+    }
     let session_db = astral_db::connect_and_validate_schema(&config.database_url)
         .await
         .map_err(|error| anyhow::Error::msg(error.to_string()))?;
@@ -286,35 +529,42 @@ where
         .allow_headers(Any)
         .allow_credentials(config.cors.allow_credentials);
 
-    let app = gateway_routes()
-        // JWT 中间件（公共路径放行 + strict MySQL 会话判定（可选已证明镜像）+
-        // 租户状态严格校验 + 身份头注入）
-        .route_layer(axum_middleware::from_fn_with_state(
-            config.clone(),
-            jwt_auth_middleware,
-        ))
-        // 内部身份头清洗（JWT 之前执行，剥离伪造头）
-        .layer(axum_middleware::from_fn(sanitize_internal_auth_headers))
-        .layer(axum_middleware::from_fn_with_state(
-            config.clone(),
-            rate_limit_middleware,
-        ))
-        .layer(axum_middleware::from_fn(global_exception_handler))
-        .layer(cors)
-        .layer(
-            tower_http::trace::TraceLayer::new_for_http().make_span_with(
-                |request: &axum::http::Request<axum::body::Body>| {
-                    tracing::info_span!(
-                        "http_request",
-                        method = %request.method(),
-                        path = %request.uri().path(),
-                    )
-                },
-            ),
-        )
-        // 最外层指标中间件：看到最终状态码（JWT 401/403、限流 429、404）。
-        .layer(axum_middleware::from_fn(observability::metrics_middleware))
-        .with_state(config);
+    let app = gateway_routes_for_creation(
+        unified_login_enabled,
+        unified_rule_set_create,
+        unified_identity_creation_enabled,
+    )
+    // JWT 中间件（公共路径放行 + strict MySQL 会话判定（可选已证明镜像）+
+    // 租户状态严格校验 + 身份头注入）
+    .route_layer(axum_middleware::from_fn_with_state(
+        config.clone(),
+        jwt_auth_middleware,
+    ))
+    .with_state(config.clone())
+    .merge(unified_self_routes)
+    .merge(unified_login_routes)
+    .merge(unified_identity_routes)
+    // 内部身份头清洗（JWT 之前执行，剥离伪造头）
+    .layer(axum_middleware::from_fn(sanitize_internal_auth_headers))
+    .layer(axum_middleware::from_fn_with_state(
+        std::sync::Arc::new(RateLimitState::new(&config)),
+        owned_rate_limit_middleware,
+    ))
+    .layer(axum_middleware::from_fn(global_exception_handler))
+    .layer(cors)
+    .layer(
+        tower_http::trace::TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<axum::body::Body>| {
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                )
+            },
+        ),
+    )
+    // 最外层指标中间件：看到最终状态码（JWT 401/403、限流 429、404）。
+    .layer(axum_middleware::from_fn(observability::metrics_middleware));
 
     tracing::info!(addr = %addr, "gateway listening");
 
@@ -340,6 +590,200 @@ mod tests {
 
     use super::axum_middleware;
     use astral_common::config::AppConfig;
+
+    #[tokio::test]
+    async fn unified_session_routes_replace_their_legacy_handlers() {
+        use astral_common::unified_login_transport::{
+            UNIFIED_LOGIN_PATH, UNIFIED_LOGOUT_PATH, UNIFIED_REFRESH_PATH, UNIFIED_SWITCH_PATH,
+        };
+        let new_route = Router::new()
+            .route(
+                UNIFIED_LOGIN_PATH,
+                axum::routing::post(|| async { "unified" }),
+            )
+            .route(
+                UNIFIED_LOGOUT_PATH,
+                axum::routing::post(|| async { "unified" }),
+            )
+            .route(
+                UNIFIED_REFRESH_PATH,
+                axum::routing::post(|| async { "unified" }),
+            )
+            .route(
+                UNIFIED_SWITCH_PATH,
+                axum::routing::post(|| async { "unified" }),
+            );
+        let app = super::gateway_routes_for_login(true)
+            .with_state(AppConfig::default())
+            .merge(new_route);
+        for path in [
+            UNIFIED_LOGIN_PATH,
+            UNIFIED_LOGOUT_PATH,
+            UNIFIED_REFRESH_PATH,
+            UNIFIED_SWITCH_PATH,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(to_bytes(response.into_body(), 64).await.unwrap(), "unified");
+        }
+    }
+
+    #[tokio::test]
+    async fn unified_self_context_route_coexists_with_legacy_wildcard() {
+        let config = AppConfig::default();
+        let new_route = Router::new().route(
+            astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH,
+            axum::routing::get(|| async { "unified" }),
+        );
+        let app = super::gateway_routes()
+            .route_layer(axum_middleware::from_fn_with_state(
+                config.clone(),
+                super::jwt_auth_middleware,
+            ))
+            .with_state(config)
+            .merge(new_route);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(to_bytes(response.into_body(), 64).await.unwrap(), "unified");
+        let legacy = app
+            .oneshot(
+                Request::builder()
+                    .uri("/main/api/v1/rules")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn unified_rule_set_routes_preserve_other_legacy_auth_gates() {
+        let path = astral_common::unified_gateway::UNIFIED_RULE_SET_CREATION_PATH;
+        let detail_route = astral_common::unified_gateway::UNIFIED_RULE_SET_DETAIL_ROUTE;
+        let detail_path = "/main/api/v1/rule-sets/00112233-4455-6677-8899-aabbccddeeff";
+        let config = AppConfig::default();
+        let app = super::gateway_routes_for_profiles(true, true)
+            .route_layer(axum_middleware::from_fn_with_state(
+                config.clone(),
+                super::jwt_auth_middleware,
+            ))
+            .with_state(config)
+            .merge(
+                Router::new()
+                    .route(
+                        path,
+                        axum::routing::get(|| async { "collection" }).post(|| async { "unified" }),
+                    )
+                    .route(detail_route, axum::routing::get(|| async { "detail" })),
+            );
+        let get = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(get.status(), 200);
+        assert_eq!(to_bytes(get.into_body(), 64).await.unwrap(), "collection");
+        let post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post.status(), 200);
+        assert_eq!(to_bytes(post.into_body(), 64).await.unwrap(), "unified");
+        let detail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(detail_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), 200);
+        assert_eq!(to_bytes(detail.into_body(), 64).await.unwrap(), "detail");
+        for method in ["PUT", "DELETE"] {
+            let legacy = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(detail_path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(legacy.status(), 401);
+        }
+        let templates = app
+            .oneshot(
+                Request::builder()
+                    .uri("/main/api/v1/rule-sets/templates")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(templates.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn unified_identity_creation_preserves_legacy_read_gate() {
+        let path = astral_common::unified_gateway::UNIFIED_USER_CREATION_PATH;
+        let config = AppConfig::default();
+        let app = super::gateway_routes_for_creation(true, true, true)
+            .route_layer(axum_middleware::from_fn_with_state(
+                config.clone(),
+                super::jwt_auth_middleware,
+            ))
+            .with_state(config)
+            .merge(Router::new().route(path, axum::routing::post(|| async { "unified" })));
+        let get = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(get.status(), 401);
+        let post = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post.status(), 200);
+        assert_eq!(to_bytes(post.into_body(), 64).await.unwrap(), "unified");
+    }
 
     #[test]
     fn os_signal_failure_is_retained_after_runtime_cleanup() {

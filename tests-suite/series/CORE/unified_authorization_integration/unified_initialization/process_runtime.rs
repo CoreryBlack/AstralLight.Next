@@ -1,0 +1,1131 @@
+//! Real service processes against an isolated writer with no legacy schema.
+
+use super::*;
+use std::{
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Instant,
+};
+use tokio::{net::TcpListener, process::Child};
+
+const IDENTITY_MIGRATION: &str = include_str!(
+    "../../../../../astral-db/unified-migrations/20261208000002_unified_identity_creation.sql"
+);
+const SESSION_MIGRATION: &str = include_str!("../../../../../astral-db/unified-migrations/20261208000003_unified_session_operation_identity.sql");
+const IDENTITY_SECURITY_MIGRATION: &str = include_str!(
+    "../../../../../astral-db/unified-migrations/20261208000004_unified_identity_security_audit.sql"
+);
+const SENSITIVE_READ_MIGRATION: &str = include_str!(
+    "../../../../../astral-db/unified-migrations/20261209000008_unified_sensitive_read_audit.sql"
+);
+
+struct TemporaryFiles(PathBuf);
+
+impl TemporaryFiles {
+    fn new() -> Self {
+        let path = env::temp_dir().join(format!(
+            "astral-unified-process-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, contents: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(contents).unwrap();
+        path
+    }
+}
+
+impl Drop for TemporaryFiles {
+    fn drop(&mut self) {
+        for name in [
+            "manifest.json",
+            "trustgraph.log",
+            "trustgraph-two.log",
+            "identity.log",
+            "identity-two.log",
+            "gateway.log",
+            "gateway-two.log",
+            "invalid.log",
+            "invalid-schema.log",
+            "invalid-credential-identity.log",
+            "invalid-credential-trustgraph.log",
+            "invalid-fence-identity.log",
+            "invalid-fence-trustgraph.log",
+            "invalid-revocation-profile-identity.log",
+            "invalid-revocation-profile-gateway.log",
+        ] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+struct Service {
+    name: &'static str,
+    child: Child,
+    log: PathBuf,
+    redactions: Arc<Vec<String>>,
+}
+
+impl Service {
+    fn diagnostics(&self) -> String {
+        let mut text = std::fs::read_to_string(&self.log).unwrap_or_default();
+        for value in self.redactions.iter().filter(|value| !value.is_empty()) {
+            text = text.replace(value, "[redacted]");
+        }
+        text.chars()
+            .rev()
+            .take(3000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    }
+
+    async fn ready(&mut self, address: std::net::SocketAddr) {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!(
+                    "{} exited before serving ({status}): {}",
+                    self.name,
+                    self.diagnostics()
+                );
+            }
+            if client
+                .get(format!("http://{address}/__unified-startup-probe"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} did not start: {}",
+                self.name,
+                self.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn stop(mut self) {
+        let pid = self.child.id().expect("owned service has a process id");
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "{} exited before shutdown: {}",
+            self.name,
+            self.diagnostics()
+        );
+        // SAFETY: the PID is obtained from this still-owned child immediately
+        // above; SIGINT requests its ordinary bounded shutdown path.
+        assert_eq!(
+            unsafe { libc::kill(i32::try_from(pid).unwrap(), libc::SIGINT) },
+            0
+        );
+        let status = tokio::time::timeout(Duration::from_secs(90), self.child.wait())
+            .await
+            .expect("service shutdown timed out")
+            .unwrap();
+        assert!(
+            status.success(),
+            "{} shutdown failed ({status}): {}",
+            self.name,
+            self.diagnostics()
+        );
+    }
+}
+
+fn binary(name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"))
+        .join("debug")
+        .canonicalize()
+        .unwrap();
+    let path = target
+        .join(name)
+        .canonicalize()
+        .expect("build the service binaries before this test");
+    assert_eq!(path.parent(), Some(target.as_path()));
+    path
+}
+
+fn spawn(
+    temporary: &TemporaryFiles,
+    name: &'static str,
+    executable: &str,
+    address: std::net::SocketAddr,
+    variables: &[(String, String)],
+    redactions: Arc<Vec<String>>,
+) -> Service {
+    let path = temporary.0.join(format!("{name}.log"));
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let mut command = tokio::process::Command::new(binary(executable));
+    command
+        .env_clear()
+        .current_dir(&temporary.0)
+        .envs(variables.iter().map(|(key, value)| (key, value)))
+        .env("LISTEN_ADDR", address.to_string())
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .kill_on_drop(true);
+    Service {
+        name,
+        child: command.spawn().unwrap(),
+        log: path,
+        redactions,
+    }
+}
+
+async fn free_addresses() -> [std::net::SocketAddr; 7] {
+    let mut listeners = Vec::with_capacity(7);
+    for _ in 0..7 {
+        listeners.push(
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+    }
+    std::array::from_fn(|index| listeners[index].local_addr().unwrap())
+}
+
+async fn migrate(pool: &MySqlPool, sql: &str, call: &str, drop: &str) {
+    let body = sql
+        .split_once("DELIMITER $$\n")
+        .unwrap()
+        .1
+        .split_once("END$$\nDELIMITER ;")
+        .unwrap()
+        .0;
+    let routine = format!("{body}END");
+    let mut connection = pool.acquire().await.unwrap();
+    sqlx::query("SET @unified_expected_database=?, @unified_expected_server_uuid=?, @unified_run_id=?, @unified_artifact_sha256=?, @unified_base_artifact_sha256=?, @unified_approval_ref=?, @unified_backup_ref=?, @unified_recovery_ref=?")
+        .bind(env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap())
+        .bind(env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap())
+        .bind(env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap())
+        .bind(hex::encode(Sha256::digest(sql.as_bytes())))
+        .bind(env::var("ASTRAL_UNIFIED_TEST_SCHEMA_SHA256").unwrap())
+        .bind("isolated-rehearsal").bind("disposable-empty").bind("discard-container")
+        .execute(&mut *connection).await.unwrap();
+    sqlx::raw_sql(&routine)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::raw_sql(call).execute(&mut *connection).await.unwrap();
+    sqlx::raw_sql(drop).execute(&mut *connection).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires fresh guarded MySQL 8/RabbitMQ and built service binaries"]
+async fn real_services_start_with_only_unified_schema_and_enforce_session_state() {
+    let pool = isolated_pool().await;
+    let database = env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap();
+    let server = env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
+    let db_url = env::var("ASTRAL_UNIFIED_TEST_DATABASE_URL").unwrap();
+    let rabbit_url = env::var("ASTRAL_UNIFIED_TEST_AMQP_URL").unwrap();
+    let authority =
+        UnifiedDatabaseAuthority::new(server.parse().unwrap(), database.clone()).unwrap();
+    let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let password = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let mut spec = initial_spec(now, &password);
+    let mut rules: serde_json::Value = serde_json::from_str(&spec.rule_content).unwrap();
+    for (rule, resource, action) in [
+        ("create-rule-set", "rule_set", "create"),
+        ("read-rule-set", "rule_set", "read"),
+        ("create-identity", "identity_users", "create"),
+        ("read-user-card", "user_card", "read"),
+    ] {
+        rules["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "ruleId": rule, "resource": resource, "action": action,
+                "effect": "ALLOW", "ownerScope": "all"
+            }));
+    }
+    spec.rule_content = rules.to_string();
+    spec.resources.push(UnifiedInitialResource {
+        resource: "identity_users".into(),
+        actions: vec!["create".into()],
+    });
+    let plan = UnifiedInitialPlan::prepare(authority, spec.clone()).unwrap();
+    apply_unified_initialization(&pool, &plan, &plan.digest(), Duration::from_secs(120))
+        .await
+        .unwrap();
+    migrate(
+        &pool,
+        IDENTITY_MIGRATION,
+        "CALL unified_identity_migrate_20261208000002()",
+        "DROP PROCEDURE unified_identity_migrate_20261208000002",
+    )
+    .await;
+    migrate(
+        &pool,
+        SESSION_MIGRATION,
+        "CALL unified_session_op_migrate_20261208000003()",
+        "DROP PROCEDURE unified_session_op_migrate_20261208000003",
+    )
+    .await;
+    migrate(
+        &pool,
+        IDENTITY_SECURITY_MIGRATION,
+        "CALL unified_identity_security_migrate_20261208000004()",
+        "DROP PROCEDURE unified_identity_security_migrate_20261208000004",
+    )
+    .await;
+    migrate(
+        &pool,
+        SENSITIVE_READ_MIGRATION,
+        "CALL unified_sensitive_read_migrate_20261209000008()",
+        "DROP PROCEDURE unified_sensitive_read_migrate_20261209000008",
+    )
+    .await;
+    crate::credential_operation_fixture::migrate(&pool).await;
+    let legacy_tables: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('permission_rule','_sqlx_migrations')")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(legacy_tables, 0);
+
+    let temporary = TemporaryFiles::new();
+    let manifest = temporary.write(
+        "manifest.json",
+        &serde_json::to_vec(&plan.manifest()).unwrap(),
+    );
+    let access_secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let refresh_secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let gateway_secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let legacy_secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let mut seed = [0u8; 32];
+    seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let signing_seed = hex::encode(seed);
+    let governance_public = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes(),
+    );
+    let redactions = Arc::new(vec![
+        db_url.clone(),
+        rabbit_url.clone(),
+        password.clone(),
+        access_secret.clone(),
+        refresh_secret.clone(),
+        gateway_secret.clone(),
+        legacy_secret.clone(),
+        signing_seed.clone(),
+    ]);
+    let [trustgraph_addr, identity_addr, gateway_addr, invalid_addr, trustgraph_two_addr, gateway_two_addr, identity_two_addr] =
+        free_addresses().await;
+    let variables: Vec<(String, String)> = [
+        ("APP_PROFILE", "test".into()),
+        ("RUST_LOG", "error".into()),
+        ("METRICS_LISTEN_ADDR", "".into()),
+        ("ASTRAL_UNIFIED_DISTRIBUTED_RUNTIME_ENABLED", "true".into()),
+        ("ASTRAL_UNIFIED_AUTHORITY_TIMEOUT_MS", "25000".into()),
+        ("ASTRAL_UNIFIED_LOGIN_ENABLED", "true".into()),
+        (
+            "ASTRAL_UNIFIED_CREDENTIAL_REVOCATION_ENABLED",
+            "true".into(),
+        ),
+        ("ASTRAL_UNIFIED_IDENTITY_CREATION_ENABLED", "true".into()),
+        ("ASTRAL_UNIFIED_SESSION_FENCE_RELAY_ENABLED", "true".into()),
+        ("ASTRAL_MESSAGE_TRANSPORT", "rabbit".into()),
+        ("ASTRAL_REGION_ID", "process-test".into()),
+        (
+            "ASTRAL_NODE_ID",
+            format!("node-{}", Uuid::new_v4().simple()),
+        ),
+        ("DATABASE_URL", db_url.clone()),
+        ("RABBITMQ_URL", rabbit_url),
+        ("ASTRAL_UNIFIED_DATABASE_URL", db_url),
+        ("ASTRAL_UNIFIED_DATABASE_NAME", database),
+        ("ASTRAL_UNIFIED_DATABASE_SERVER_ID", server),
+        (
+            "ASTRAL_UNIFIED_BOOTSTRAP_MANIFEST",
+            manifest.to_string_lossy().into_owned(),
+        ),
+        ("ASTRAL_UNIFIED_GATEWAY_HMAC_SECRET", gateway_secret),
+        ("GATEWAY_HMAC_SECRET", legacy_secret),
+        ("ASTRAL_UNIFIED_AUTHORITY_SIGNING_SEED", signing_seed),
+        ("ASTRAL_UNIFIED_GOVERNANCE_PUBLIC_KEY", governance_public),
+        ("JWT_ACCESS_SECRET", access_secret),
+        ("JWT_REFRESH_SECRET", refresh_secret),
+        ("JWT_ACCESS_ISSUER", "identity".into()),
+        ("JWT_REFRESH_ISSUER", "identity".into()),
+        ("JWT_ACCESS_AUDIENCE", "gateway".into()),
+        ("JWT_REFRESH_AUDIENCE", "session".into()),
+        ("JWT_ACCESS_KID", "process-access".into()),
+        ("JWT_REFRESH_KID", "process-refresh".into()),
+        ("IDENTITY_SERVICE_URI", format!("http://{identity_addr}")),
+        ("TRUST_GRAPH_URI", format!("http://{trustgraph_addr}")),
+        (
+            "CORS_ALLOWED_ORIGINS",
+            format!("http://{}", std::net::Ipv4Addr::LOCALHOST),
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
+
+    let mut invalid_variables = variables.clone();
+    invalid_variables.push(("ASTRAL_UNIFIED_LOGIN_ENABLED".into(), "false".into()));
+    let mut invalid = spawn(
+        &temporary,
+        "invalid",
+        "astral-identity",
+        invalid_addr,
+        &invalid_variables,
+        redactions.clone(),
+    );
+    let status = tokio::time::timeout(Duration::from_secs(60), invalid.child.wait())
+        .await
+        .expect("invalid configuration did not stop")
+        .unwrap();
+    assert!(
+        !status.success(),
+        "missing unified login unexpectedly started"
+    );
+
+    let mut wrong_profile = variables.clone();
+    wrong_profile.push((
+        "ASTRAL_UNIFIED_DISTRIBUTED_RUNTIME_ENABLED".into(),
+        "false".into(),
+    ));
+    for (name, executable) in [
+        ("invalid-revocation-profile-identity", "astral-identity"),
+        ("invalid-revocation-profile-gateway", "astral-gateway"),
+    ] {
+        let mut service = spawn(
+            &temporary,
+            name,
+            executable,
+            invalid_addr,
+            &wrong_profile,
+            redactions.clone(),
+        );
+        let status = tokio::time::timeout(Duration::from_secs(60), service.child.wait())
+            .await
+            .expect("invalid revocation profile did not stop")
+            .unwrap();
+        assert!(
+            !status.success(),
+            "legacy profile must reject explicit revocation"
+        );
+    }
+
+    sqlx::query("ALTER TABLE unified_auth_identity_security_audit DROP CHECK ck_unified_identity_sec_output")
+        .execute(&pool).await.unwrap();
+    let mut invalid_schema = spawn(
+        &temporary,
+        "invalid-schema",
+        "astral-identity",
+        invalid_addr,
+        &variables,
+        redactions.clone(),
+    );
+    let status = tokio::time::timeout(Duration::from_secs(60), invalid_schema.child.wait())
+        .await
+        .expect("unverified Identity security schema did not stop")
+        .unwrap();
+    assert!(
+        !status.success(),
+        "Identity started without the required audit constraint"
+    );
+    sqlx::query("ALTER TABLE unified_auth_identity_security_audit ADD CONSTRAINT ck_unified_identity_sec_output CHECK (OCTET_LENGTH(output_bytes) BETWEEN 1 AND 16384)")
+        .execute(&pool).await.unwrap();
+
+    let original_artifact: Vec<u8> =
+        sqlx::query_scalar("SELECT artifact_sha256 FROM unified_auth_credential_op_schema_run")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE unified_auth_credential_op_schema_run SET artifact_sha256=?")
+            .bind([0u8; 32].as_slice())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    for (name, executable, expected) in [
+        (
+            "invalid-credential-identity",
+            "astral-identity",
+            "unified credential fence schema unavailable",
+        ),
+        (
+            "invalid-credential-trustgraph",
+            "astral-trustgraph",
+            "unified credential fence schema is not verified",
+        ),
+    ] {
+        let mut service = spawn(
+            &temporary,
+            name,
+            executable,
+            invalid_addr,
+            &variables,
+            redactions.clone(),
+        );
+        let status = tokio::time::timeout(Duration::from_secs(60), service.child.wait())
+            .await
+            .expect("unverified credential operation schema did not stop")
+            .unwrap();
+        assert!(!status.success(), "{name} started with a corrupted marker");
+        assert!(
+            service.diagnostics().contains(expected),
+            "{name} failed for an unexpected reason: {}",
+            service.diagnostics()
+        );
+    }
+    assert_eq!(
+        sqlx::query("UPDATE unified_auth_credential_op_schema_run SET artifact_sha256=?")
+            .bind(original_artifact)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+
+    let original_fence_artifact: Vec<u8> =
+        sqlx::query_scalar("SELECT artifact_sha256 FROM unified_auth_credential_fence_schema_run")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE unified_auth_credential_fence_schema_run SET artifact_sha256=?")
+        .bind([1u8; 32].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (name, executable, expected) in [
+        (
+            "invalid-fence-identity",
+            "astral-identity",
+            "unified credential fence schema unavailable",
+        ),
+        (
+            "invalid-fence-trustgraph",
+            "astral-trustgraph",
+            "unified credential fence schema is not verified",
+        ),
+    ] {
+        let mut service = spawn(
+            &temporary,
+            name,
+            executable,
+            invalid_addr,
+            &variables,
+            redactions.clone(),
+        );
+        let status = tokio::time::timeout(Duration::from_secs(60), service.child.wait())
+            .await
+            .expect("unverified credential fence schema did not stop")
+            .unwrap();
+        assert!(
+            !status.success(),
+            "{name} started with a corrupted fence marker"
+        );
+        assert!(
+            service.diagnostics().contains(expected),
+            "{name} failed for an unexpected reason: {}",
+            service.diagnostics()
+        );
+    }
+    sqlx::query("UPDATE unified_auth_credential_fence_schema_run SET artifact_sha256=?")
+        .bind(original_fence_artifact)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut trustgraph = spawn(
+        &temporary,
+        "trustgraph",
+        "astral-trustgraph",
+        trustgraph_addr,
+        &variables,
+        redactions.clone(),
+    );
+    trustgraph.ready(trustgraph_addr).await;
+    let mut second_variables = variables.clone();
+    second_variables.push((
+        "TRUST_GRAPH_URI".into(),
+        format!("http://{trustgraph_two_addr}"),
+    ));
+    second_variables.push((
+        "ASTRAL_NODE_ID".into(),
+        format!("node-{}", Uuid::new_v4().simple()),
+    ));
+    second_variables.push((
+        "IDENTITY_SERVICE_URI".into(),
+        format!("http://{identity_two_addr}"),
+    ));
+    let mut trustgraph_two = spawn(
+        &temporary,
+        "trustgraph-two",
+        "astral-trustgraph",
+        trustgraph_two_addr,
+        &second_variables,
+        redactions.clone(),
+    );
+    trustgraph_two.ready(trustgraph_two_addr).await;
+
+    // Leave a committed session fence pending before Identity starts. A
+    // different already-bound node makes Rabbit confirm the publication even
+    // if the starting node has failed to declare its own queue first.
+    let broker_url = env::var("ASTRAL_UNIFIED_TEST_AMQP_URL").unwrap();
+    let broker_uri: AMQPUri = broker_url.parse().unwrap();
+    assert!(
+        broker_uri.authority.host == "localhost"
+            || broker_uri
+                .authority
+                .host
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    );
+    let broker = Connection::connect(&broker_url, ConnectionProperties::default())
+        .await
+        .unwrap();
+    let channel = broker.create_channel().await.unwrap();
+    let other_node = astral_mq::config::NodeIdentity::try_from_parts(
+        "process-test",
+        format!("decoy-{}", Uuid::new_v4().simple()),
+    )
+    .unwrap();
+    astral_mq::unified_session_fence::declare_session_fence_node(&channel, &other_node)
+        .await
+        .unwrap();
+    let seed_access = JwtTokenProfile {
+        algorithm: "HS256".into(),
+        secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        kid: "prestart-access".into(),
+        issuer: "identity".into(),
+        audience: "gateway".into(),
+        expiry_seconds: 600,
+        ..Default::default()
+    };
+    let seed_refresh = JwtTokenProfile {
+        algorithm: "HS256".into(),
+        secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        kid: "prestart-refresh".into(),
+        issuer: "identity".into(),
+        audience: "session".into(),
+        expiry_seconds: 900,
+        ..Default::default()
+    };
+    let seed_authority = UnifiedDatabaseAuthority::new(
+        env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
+    )
+    .unwrap();
+    let seed_service = astral_identity::auth::unified::UnifiedLoginService::new(
+        pool.clone(),
+        seed_authority,
+        &seed_access,
+        &seed_refresh,
+        Duration::from_secs(25),
+    )
+    .unwrap();
+    let seed_session = seed_service
+        .issue(
+            id(),
+            &spec.login_name,
+            password.clone(),
+            spec.admin_user_card_id,
+        )
+        .await
+        .unwrap();
+    let prestart_operation = id();
+    let seed_context = astral_mq::unified_session_fence::SessionFenceContext::new(
+        "process-test".into(),
+        prestart_operation.to_string(),
+    )
+    .unwrap();
+    seed_service
+        .logout(
+            prestart_operation,
+            seed_session.refresh_token(),
+            &seed_context,
+        )
+        .await
+        .unwrap();
+    let node_name = &variables
+        .iter()
+        .find(|(name, _)| name == "ASTRAL_NODE_ID")
+        .unwrap()
+        .1;
+    let mut identity = spawn(
+        &temporary,
+        "identity",
+        "astral-identity",
+        identity_addr,
+        &variables,
+        redactions.clone(),
+    );
+    identity.ready(identity_addr).await;
+    let receipt_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let applied: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_session_fence_inbox WHERE node_region=? AND node_id=? AND message_id=? AND receipt_state='APPLIED'")
+            .bind(b"process-test".as_slice()).bind(node_name.as_bytes()).bind(prestart_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
+        if applied == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < receipt_deadline,
+            "starting Identity missed its committed pre-start fence"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for queue in [
+        astral_mq::unified_session_fence::session_fence_queue_name(&other_node),
+        astral_mq::unified_session_fence::session_fence_dead_queue_name(&other_node),
+    ] {
+        channel
+            .queue_delete(
+                queue.as_str().into(),
+                lapin::options::QueueDeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    broker
+        .close(200, "prestart test complete".into())
+        .await
+        .unwrap();
+    let mut identity_two = spawn(
+        &temporary,
+        "identity-two",
+        "astral-identity",
+        identity_two_addr,
+        &second_variables,
+        redactions.clone(),
+    );
+    identity_two.ready(identity_two_addr).await;
+    let mut gateway = spawn(
+        &temporary,
+        "gateway",
+        "astral-gateway",
+        gateway_addr,
+        &variables,
+        redactions.clone(),
+    );
+    gateway.ready(gateway_addr).await;
+    let mut gateway_two = spawn(
+        &temporary,
+        "gateway-two",
+        "astral-gateway",
+        gateway_two_addr,
+        &second_variables,
+        redactions,
+    );
+    gateway_two.ready(gateway_two_addr).await;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let base = format!("http://{gateway_addr}");
+    let second_base = format!("http://{gateway_two_addr}");
+    let discovery_operation = id();
+    let discovery = client
+        .post(format!("{base}/api/v1/auth/sessions/card-options"))
+        .json(&serde_json::json!({
+            "operationId": discovery_operation,
+            "loginName": spec.login_name,
+            "password": password,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(discovery.status(), reqwest::StatusCode::OK);
+    assert_eq!(discovery.headers()["cache-control"], "no-store");
+    let options: serde_json::Value = discovery.json().await.unwrap();
+    assert_eq!(options["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        options["cards"][0]["userCardId"],
+        spec.admin_user_card_id.to_string()
+    );
+    assert_eq!(options["cards"][0]["tenantId"], spec.tenant_id.to_string());
+    assert!(options.get("accessToken").is_none());
+    let audited: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_identity_security_audit WHERE operation_id=? AND event_kind='CARD_OPTIONS'")
+        .bind(discovery_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
+    assert_eq!(audited, 1);
+    let wrong_password = client
+        .post(format!("{base}/api/v1/auth/sessions/card-options"))
+        .json(&serde_json::json!({
+            "operationId": id(), "loginName": spec.login_name, "password": "invalid",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_password.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let login = client.post(format!("{base}/api/v1/auth/sessions"))
+        .json(&serde_json::json!({"operationId": id(), "loginName": spec.login_name, "password": password, "userCardId": spec.admin_user_card_id}))
+        .send().await.unwrap();
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let tokens: serde_json::Value = login.json().await.unwrap();
+    let access = tokens["accessToken"].as_str().unwrap();
+    let refresh = tokens["refreshToken"].as_str().unwrap();
+    let context = format!("{base}{UNIFIED_SELF_CONTEXT_PATH}");
+    let read = client
+        .get(&context)
+        .bearer_auth(access)
+        .header("x-user-id", id().to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = read.json().await.unwrap();
+    assert_eq!(body["userId"], spec.admin_user_id.to_string());
+    let second_context = format!("{second_base}{UNIFIED_SELF_CONTEXT_PATH}");
+    assert_eq!(
+        client
+            .get(&second_context)
+            .bearer_auth(access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // The initial administrator can create a user and an empty card through
+    // the running Gateway/Identity/TrustGraph, without granting that card.
+    let beneficiary = id();
+    let identity_card = id();
+    let credential = id();
+    let beneficiary_card = id();
+    let identity_operation = id();
+    let beneficiary_password = Uuid::new_v4().to_string();
+    let identity_body = serde_json::json!({
+        "schemaVersion": 1, "operationId": identity_operation, "userId": beneficiary,
+        "identityCardId": identity_card, "credentialId": credential,
+        "loginName": format!("created-{}", Uuid::new_v4().simple()),
+        "passwordHash": astral_identity::auth::hash_password(&beneficiary_password).unwrap(),
+    });
+    let identity_started = Instant::now();
+    let created_user = client
+        .post(format!("{base}/api/v1/auth/users"))
+        .bearer_auth(access)
+        .json(&identity_body)
+        .send()
+        .await
+        .unwrap();
+    if created_user.status() != reqwest::StatusCode::CREATED {
+        let committed: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_identity_creation WHERE operation_id=?",
+        )
+        .bind(identity_operation.as_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("creation outcome must be read from the isolated writer");
+        panic!(
+            "identity creation returned {} after {:?}; owner returned operation: {}; committed records: {}; gateway: {}; identity: {}",
+            created_user.status(),
+            identity_started.elapsed(),
+            created_user.headers().contains_key("x-operation-id"),
+            committed,
+            gateway.diagnostics(),
+            identity.diagnostics(),
+        );
+    }
+    let issued_card = client
+        .post(format!("{base}{UNIFIED_USER_CARD_ISSUANCE_PATH}"))
+        .bearer_auth(access)
+        .json(&serde_json::json!({
+            "schemaVersion": 1, "operationId": id(),
+            "beneficiaryUserId": beneficiary, "userCardId": beneficiary_card,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued_card.status(), reqwest::StatusCode::CREATED);
+    let card_receipt: serde_json::Value = issued_card.json().await.unwrap();
+    assert_eq!(card_receipt["initialState"], "UNBOUND");
+
+    // The formal read route must use each running node's authorization and
+    // commit the exact returned metadata digest to the external writer.
+    for gateway_base in [&base, &second_base] {
+        let response = client
+            .get(format!(
+                "{gateway_base}/main/api/v1/user-cards/{beneficiary_card}"
+            ))
+            .bearer_auth(access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let audit_id = Uuid::parse_str(
+            response.headers()["x-authorization-audit-id"]
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let body = response.bytes().await.unwrap();
+        let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["userCardId"], beneficiary_card.to_string());
+        assert_eq!(detail["userId"], beneficiary.to_string());
+        assert_eq!(detail["tenantId"], spec.tenant_id.to_string());
+        let output: Vec<u8> = sqlx::query_scalar(
+            "SELECT output_sha256 FROM unified_auth_sensitive_read_audit WHERE audit_id=? AND actor_user_id=? AND target_id=?",
+        )
+        .bind(audit_id.as_bytes().as_slice())
+        .bind(spec.admin_user_id.as_bytes().as_slice())
+        .bind(beneficiary_card.as_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(output, Sha256::digest(&body).as_slice());
+    }
+
+    // A rule set created through one node must be verifiable through the other.
+    let rule_set = id();
+    let created_set = client
+        .post(format!("{base}{UNIFIED_RULE_SET_CREATION_PATH}"))
+        .bearer_auth(access)
+        .json(&serde_json::json!({
+            "schemaVersion": 1, "operationId": id(), "ruleSetId": rule_set,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_set.status(), reqwest::StatusCode::CREATED);
+    let detail = client
+        .get(format!("{second_base}/main/api/v1/rule-sets/{rule_set}"))
+        .bearer_auth(access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), reqwest::StatusCode::OK);
+    let detail: serde_json::Value = detail.json().await.unwrap();
+    assert_eq!(detail["ruleSetId"], rule_set.to_string());
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/auth/users/1/cards"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let logout_operation = id();
+    let logout = client
+        .post(format!("{base}/api/v1/auth/sessions/logout"))
+        .json(&serde_json::json!({"operationId": logout_operation, "refreshToken": refresh}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), reqwest::StatusCode::OK);
+    let second_node_name = &second_variables
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "ASTRAL_NODE_ID")
+        .unwrap()
+        .1;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let applied: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_session_fence_inbox WHERE node_region=? AND node_id IN (?,?) AND message_id=? AND receipt_state='APPLIED'")
+                .bind(b"process-test".as_slice()).bind(node_name.as_bytes()).bind(second_node_name.as_bytes()).bind(logout_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
+            if applied == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.expect("both Identity nodes did not apply the logout fence");
+    let after = client
+        .get(&context)
+        .bearer_auth(access)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        after.status(),
+        reqwest::StatusCode::OK,
+        "revoked session must not be authorized"
+    );
+    let second_after = client
+        .get(&second_context)
+        .bearer_auth(access)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        second_after.status(),
+        reqwest::StatusCode::OK,
+        "the other node must reject the revoked session"
+    );
+    for gateway_base in [&base, &second_base] {
+        assert_ne!(
+            client
+                .get(format!(
+                    "{gateway_base}/main/api/v1/user-cards/{beneficiary_card}"
+                ))
+                .bearer_auth(access)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK,
+            "revoked session must not read user-card metadata"
+        );
+    }
+
+    // A published DENY must be enforced by both independently running
+    // TrustGraph nodes, including while the publication worker catches up.
+    let login = client.post(format!("{base}/api/v1/auth/sessions"))
+        .json(&serde_json::json!({"operationId": id(), "loginName": spec.login_name, "password": password, "userCardId": spec.admin_user_card_id}))
+        .send().await.unwrap();
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let tokens: serde_json::Value = login.json().await.unwrap();
+    let access = tokens["accessToken"].as_str().unwrap();
+    let refresh = tokens["refreshToken"].as_str().unwrap();
+    let timestamp = now.to_string();
+    let original_hash = rule_set_version_digest(
+        spec.rule_version.as_bytes(),
+        spec.rule_content.as_bytes(),
+        timestamp.as_bytes(),
+    );
+    rules["rules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|rule| rule["ruleId"] == "profile")
+        .unwrap()["effect"] = "DENY".into();
+    let content = rules.to_string();
+    let version = "v2";
+    let next_hash =
+        rule_set_version_digest(version.as_bytes(), content.as_bytes(), timestamp.as_bytes());
+    let confirmed_at: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let batch_id = id();
+    let change = serde_json::json!({
+        "schemaVersion": 1, "batchId": batch_id, "targetTenantId": spec.tenant_id,
+        "changes": [{"operationId": id(), "messageId": id(),
+            "expectedRuleSet": {"ruleSetId": spec.rule_set_id, "generation": 1,
+                "currentVersion": spec.rule_version, "currentHash": hex::encode(original_hash)},
+            "expectedBindingSet": null,
+            "action": {"kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": spec.rule_set_id,
+                "version": version, "content": content, "timestamp": timestamp,
+                "hash": hex::encode(next_hash), "confirmation": {
+                    "confirmationId": id(), "affectedScope": "tenant", "confirmedAt": confirmed_at.to_string()
+                }}
+        }]
+    });
+    let accepted = client
+        .post(format!("{base}{UNIFIED_GOVERNANCE_BATCH_PATH}"))
+        .bearer_auth(access)
+        .json(&change)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+    for url in [&context, &second_context] {
+        let response = client.get(url).bearer_auth(access).send().await.unwrap();
+        assert_ne!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "a committed DENY must not allow while publication is pending"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='RULE_SET_VERSION_CHANGED' AND aggregate_id=?")
+                .bind(spec.tenant_id.as_bytes().as_slice()).bind(spec.rule_set_id.as_bytes().as_slice())
+                .fetch_one(&pool).await.unwrap();
+            if generation == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }).await.expect("both running publication workers failed to publish the committed version");
+    for url in [&context, &second_context] {
+        let response = client.get(url).bearer_auth(access).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+    let logout = client
+        .post(format!("{second_base}/api/v1/auth/sessions/logout"))
+        .json(&serde_json::json!({"operationId": id(), "refreshToken": refresh}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), reqwest::StatusCode::OK);
+
+    let final_login = client.post(format!("{base}/api/v1/auth/sessions"))
+        .json(&serde_json::json!({"operationId": id(), "loginName": spec.login_name, "password": password, "userCardId": spec.admin_user_card_id}))
+        .send().await.unwrap();
+    assert_eq!(final_login.status(), reqwest::StatusCode::OK);
+    let final_tokens: serde_json::Value = final_login.json().await.unwrap();
+    let final_refresh = final_tokens["refreshToken"].as_str().unwrap();
+    let credential_operation = id();
+    let revoke_body =
+        serde_json::json!({"operationId": credential_operation, "refreshToken": final_refresh});
+    let revoke_path = astral_common::unified_login_transport::UNIFIED_CREDENTIAL_REVOCATION_PATH;
+    let revoked = client
+        .post(format!("{base}{revoke_path}"))
+        .json(&revoke_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        revoked.json::<serde_json::Value>().await.unwrap()["revoked"],
+        true
+    );
+    let reconcile_path = astral_common::unified_login_transport::UNIFIED_CREDENTIAL_RECONCILE_PATH;
+    let reconciled = client
+        .post(format!("{second_base}{reconcile_path}"))
+        .json(&revoke_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reconciled.status(), reqwest::StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let applied: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_credential_fence_inbox WHERE node_region=? AND node_id IN (?,?) AND message_id=? AND receipt_state='APPLIED'")
+                .bind(b"process-test".as_slice()).bind(node_name.as_bytes()).bind(second_node_name.as_bytes()).bind(credential_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
+            if applied == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.expect("both Identity nodes did not apply the credential fence");
+
+    gateway_two.stop().await;
+    gateway.stop().await;
+    identity_two.stop().await;
+    identity.stop().await;
+    trustgraph_two.stop().await;
+    trustgraph.stop().await;
+}

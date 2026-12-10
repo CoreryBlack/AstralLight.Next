@@ -177,6 +177,17 @@ fn is_placeholder_secret(secret: &str) -> bool {
             .is_some_and(|first| normalized.chars().all(|value| value == first))
 }
 
+/// Validate an internal Gateway HMAC secret supplied at service startup.
+pub fn validate_gateway_hmac_secret(secret: &str) -> Result<(), ConfigValidationError> {
+    if secret.len() < 32 {
+        return Err(ConfigValidationError::GatewayHmacSecretTooShort);
+    }
+    if is_placeholder_secret(secret) {
+        return Err(ConfigValidationError::GatewayHmacSecretPlaceholder);
+    }
+    Ok(())
+}
+
 /// 全局应用配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -477,7 +488,7 @@ fn default_tolerance() -> i64 {
 }
 
 /// 限流配置
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RateLimitCfg {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -485,6 +496,16 @@ pub struct RateLimitCfg {
     pub requests_per_second: u32,
     #[serde(default = "default_burst")]
     pub burst_size: u32,
+}
+
+impl Default for RateLimitCfg {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled(),
+            requests_per_second: default_requests_per_second(),
+            burst_size: default_burst(),
+        }
+    }
 }
 
 fn default_enabled() -> bool {
@@ -678,6 +699,12 @@ fn apply_flat_env_overrides(cfg: &mut AppConfig) -> Result<(), config::ConfigErr
     }
     if let Some(value) = optional_env("JWT_REFRESH_SECRET") {
         cfg.jwt.refresh.secret = value;
+    }
+    if let Some(value) = optional_env("JWT_ACCESS_KID") {
+        cfg.jwt.access.kid = value.trim().to_string();
+    }
+    if let Some(value) = optional_env("JWT_REFRESH_KID") {
+        cfg.jwt.refresh.kid = value.trim().to_string();
     }
     if let Some(value) = optional_env("JWT_ACCESS_ISSUER") {
         cfg.jwt.access.issuer = value.trim().to_string();
@@ -896,12 +923,7 @@ impl AppConfig {
             role,
             JwtValidationRole::Gateway | JwtValidationRole::Identity
         ) {
-            if self.gateway.hmac_secret.len() < 32 {
-                return Err(ConfigValidationError::GatewayHmacSecretTooShort);
-            }
-            if is_placeholder_secret(&self.gateway.hmac_secret) {
-                return Err(ConfigValidationError::GatewayHmacSecretPlaceholder);
-            }
+            validate_gateway_hmac_secret(&self.gateway.hmac_secret)?;
         }
         if self.gateway.timestamp_tolerance_secs <= 0 {
             return Err(ConfigValidationError::GatewayTimestampToleranceInvalid);
@@ -1056,6 +1078,20 @@ fn is_private_or_link_local(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_defaults_match_empty_configuration() {
+        let from_default = RateLimitCfg::default();
+        let from_empty: RateLimitCfg = serde_json::from_str("{}").unwrap();
+        let from_app = AppConfig::default().rate_limit;
+        for config in [from_default, from_empty, from_app] {
+            assert!(config.enabled);
+            assert_eq!(config.requests_per_second, 100);
+            assert_eq!(config.burst_size, 200);
+        }
+        let disabled: RateLimitCfg = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!disabled.enabled);
+    }
     use rand::rngs::OsRng;
     use rsa::{
         pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
@@ -1122,6 +1158,8 @@ mod tests {
         "JWT_REFRESH_ISSUER",
         "JWT_ACCESS_AUDIENCE",
         "JWT_REFRESH_AUDIENCE",
+        "JWT_ACCESS_KID",
+        "JWT_REFRESH_KID",
         "GATEWAY_HMAC_SECRET",
         "CORS_ALLOWED_ORIGINS",
         "CORS_ALLOW_CREDENTIALS",
@@ -2021,6 +2059,8 @@ cors:
     #[test]
     fn flat_env_config_overrides_reach_fields_and_fileless_identity_validation_passes() {
         let guard = FlatEnvGuard::acquire();
+        guard.set("JWT_ACCESS_KID", "access-key-identity");
+        guard.set("JWT_REFRESH_KID", "refresh-key-identity");
         guard.set(
             "IDENTITY_SERVICE_URI",
             " http://identity.example.invalid:9004 ",
@@ -2099,6 +2139,8 @@ cors:
         assert_eq!(config.jwt.refresh.issuer, "dist-test-refresh-issuer");
         assert_eq!(config.jwt.access.audience, "dist-test-astral-api");
         assert_eq!(config.jwt.refresh.audience, "dist-test-astral-session");
+        assert_eq!(config.jwt.access.kid, "access-key-identity");
+        assert_eq!(config.jwt.refresh.kid, "refresh-key-identity");
         assert_eq!(
             config.gateway.hmac_secret,
             "gateway-hmac-override-secret-0123456789"

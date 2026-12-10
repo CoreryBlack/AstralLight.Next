@@ -5,6 +5,7 @@
 > 适用：`AstralLight-Rust` workspace 的 Gateway、Identity、TrustGraph、PolicyEngine、数据库投影、进程内缓存、消息与审计链路。
 > 文档性质：**非规范性架构设计/证据材料**。本文记录当前事实、缺口和目标决策，不替代 [Docs/规范/](../../规范/) 或仓库根目录 [AGENTS.md](../../../AGENTS.md)。
 > 说明：本文不表示本次会话修改了 Rust 代码。原 §12–14 的调整路线、状态和验收清单是 2026-09-09 历史快照，已被 CURRENT V6 现状取代，仅供历史追溯。
+> 2026-12-07 目标补充：[主线统一访问控制与分布式简化设计](Rust主线统一访问控制与分布式简化设计_V0.1.md)以 DarkStar 的双卡、规则集、确认和精简模型替换旧授权结构，同时保留分布式发布及外部权威，不要求旧生产行为和数据兼容；全适用分支 DENY 优先是新目标，不是 CURRENT V6 的已实现行为。
 
 ## 1. 阅读边界
 
@@ -17,7 +18,7 @@
 - **JSA/历史材料**：解释规则模型的来源和演进，不作为当前 Rust 已实现能力的证明。
 - **跨专题技术分析与运行测量**：[技术专题解析与架构取舍（2026-10-25）](../../技术专题解析与架构取舍_2026-10-25.md)区分迁移决策、当前实现与候选方案；[授权执行期能力曲线（2026-10-25）](../../实验/基准测试/授权执行期能力曲线_20261025.md)只说明本机 fixture 下的完整 `PolicyEngine::evaluate()` CPU 测量，不替代本文引用的授权源码、迁移或集成证据。
 
-当前 workspace 明确 exclude `astral-learn` 与 `astral-chat`；它们的源码仍在仓库中，但不参加默认 workspace 编译和测试。依据见 [`Cargo.toml`](../../../Cargo.toml#L1-L15)。因此，本文对 Learn/Chat 的实现描述必须注明“源码存在、默认验证边界之外”。
+`astral-learn` 与 `astral-chat` 的生产 runtime 已从当前 checkout 退役并物理移除；历史资料不构成当前服务或路由。独立 SDK consumer 样例 `integrations/` 位于 workspace 的 exclude 范围，须单独验证；依据见 [`Cargo.toml`](../../../Cargo.toml)。
 
 ## 2. 当前结论（CURRENT V6）
 

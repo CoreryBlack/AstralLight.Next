@@ -15,14 +15,10 @@ astral-db = { path = "../astral-db" }
 ed25519-dalek = { workspace = true }
 tracing-subscriber = { workspace = true }
 astral-mq = { path = "../astral-mq" }
-astral-gateway = { path = "../astral-gateway" }
-astral-identity = { path = "../astral-identity" }
-astral-monitor = { path = "../astral-monitor" }
 policy-engine = { path = "../policy-engine" }
 astral-trustgraph = { path = "../astral-trustgraph" }
 astral-sdk = { path = "../astral-sdk" }
 astral-sdk-contracts = { path = "../astral-sdk-contracts" }
-astral-sdk-axum = { path = "../astral-sdk-axum" }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -42,6 +38,12 @@ jsonwebtoken = { workspace = true }
 futures-util = "0.3"
 reqwest = { workspace = true }
 metrics = { workspace = true }
+
+[dev-dependencies]
+astral-gateway = { path = "../astral-gateway" }
+astral-identity = { path = "../astral-identity" }
+astral-monitor = { path = "../astral-monitor" }
+astral-sdk-axum = { path = "../astral-sdk-axum" }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

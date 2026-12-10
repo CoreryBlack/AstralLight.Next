@@ -16,8 +16,6 @@ astral-sdk-contracts = { path = "../astral-sdk-contracts" }
 axum = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
-tower-http = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 config = { workspace = true }
@@ -40,6 +38,7 @@ metrics-exporter-prometheus = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+reqwest = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 rand = "0.8"

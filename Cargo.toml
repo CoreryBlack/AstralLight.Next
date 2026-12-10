@@ -23,7 +23,6 @@ resolver = "2"
 
 [workspace.package]
 license = "AGPL-3.0-or-later"
-readme = "README.md"
 
 [workspace.dependencies]
 # 框架与运行时
@@ -69,12 +68,8 @@ config = { version = "0.15", features = ["yaml"] }
 # 可观测性
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-tracing-opentelemetry = "0.33"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
-
-# 弹性
-governor = "0.10"
 
 # 工具
 # 持久化数据结构（policy-engine authorization_compiler HotState：O(1) 结构共享 clone）
@@ -93,7 +88,6 @@ mockall = "0.13"
 criterion = "0.5"
 # 分配 norms 微基准（policy-engine benches：factored 共享层内存证据）
 divan = "0.1"
-testcontainers = "0.27"
 
 # ═══════════════════════════════════════════════════════════════
 # 编译 Profile 配置（缩小 target/ 体积）

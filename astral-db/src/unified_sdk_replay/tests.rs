@@ -275,7 +275,6 @@ async fn isolated_mysql_replay_claim_is_unique_and_lost_commit_reconciles() {
         ));
     }
     guard.recheck().await.unwrap();
-    drop(guard);
     locked_tx.rollback().await.unwrap();
     let released = sqlx::query("SELECT claim_token FROM unified_auth_sdk_replay_claim WHERE app_id=? AND nonce_digest=? FOR UPDATE")
         .bind(app.as_bytes()).bind(receipt.intent.nonce_digest.as_slice())

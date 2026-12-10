@@ -80,20 +80,26 @@ pub trait UnifiedWriteRecoveryStore: Send + Sync {
 #[derive(Debug, thiserror::Error)]
 pub enum PreparedUnifiedWriteError {
     #[error("invalid recovery claim time budget")]
-    InvalidBudget { claim: UnifiedWriteRecoveryClaim },
+    InvalidBudget {
+        claim: Box<UnifiedWriteRecoveryClaim>,
+    },
     #[error("recovery claim timed out; reconcile the original claim")]
-    RecoveryUnknown { claim: UnifiedWriteRecoveryClaim },
+    RecoveryUnknown {
+        claim: Box<UnifiedWriteRecoveryClaim>,
+    },
     #[error("recovery claim receipt does not match the original intent")]
-    RecoveryMismatch { claim: UnifiedWriteRecoveryClaim },
+    RecoveryMismatch {
+        claim: Box<UnifiedWriteRecoveryClaim>,
+    },
     #[error("recovery claim failed: {source}")]
     Recovery {
-        claim: UnifiedWriteRecoveryClaim,
+        claim: Box<UnifiedWriteRecoveryClaim>,
         #[source]
         source: UnifiedWriteRecoveryClaimError,
     },
     #[error("write execution failed: {source}")]
     Execution {
-        claim: UnifiedWriteRecoveryClaim,
+        claim: Box<UnifiedWriteRecoveryClaim>,
         #[source]
         source: SdkWriteExecutionError,
     },
@@ -145,7 +151,7 @@ impl PreparedUnifiedWrite<'_> {
         recovery: &dyn UnifiedWriteRecoveryStore,
         claim_timeout: Duration,
     ) -> Result<UnifiedSdkBusinessRecoveryObservation, PreparedUnifiedWriteError> {
-        let claim = self.claim.clone();
+        let claim = Box::new(self.claim.clone());
         if claim_timeout.is_zero() || claim_timeout > Duration::from_secs(30) {
             return Err(PreparedUnifiedWriteError::InvalidBudget { claim });
         }

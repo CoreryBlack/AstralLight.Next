@@ -365,16 +365,16 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
     assert_eq!(write.request().bound().kind(), UnifiedRequestKind::Mutation);
     assert_eq!(write.bundle(), &bundle);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let request = &bundle.authorization.request;
+    let write_bound_request = &bundle.authorization.request;
     let owner_facts = facts();
     let context = || UnifiedWriteContext {
         app_id: "sample_app",
-        subject: &request.subject,
-        session_token_id: &request.session_token_id,
+        subject: &write_bound_request.subject,
+        session_token_id: &write_bound_request.session_token_id,
         method: "POST",
         path_and_query: "/items/7",
         action: "create",
-        operation_id: &request.operation_id,
+        operation_id: &write_bound_request.operation_id,
         facts: &owner_facts,
     };
     let local = admission

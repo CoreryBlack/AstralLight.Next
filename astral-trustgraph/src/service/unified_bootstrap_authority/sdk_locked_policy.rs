@@ -217,7 +217,6 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Unavailable);
         }
-        drop(repository);
         Ok(UnifiedSdkLockedPolicy {
             authority: self,
             target,

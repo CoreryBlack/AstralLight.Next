@@ -546,7 +546,7 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
         platform_key_id: "platform_key".into(),
         platform_key: harness.platform_key.clone(),
         owner_key_id: "owner_key".into(),
-        owner_key: harness.owner_public_key.clone(),
+        owner_key: harness.owner_public_key,
         endpoint: harness.owner_endpoint.clone(),
         timeout: Duration::from_secs(2),
         allow_insecure_loopback: true,

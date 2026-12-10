@@ -208,10 +208,17 @@ async fn fixture_with_registered_rules(
         resource,
         actions,
         registered_actions,
-        all_owners,
-        false,
+        FixtureOptions {
+            all_owners,
+            sdk_recovery: false,
+        },
     )
     .await
+}
+
+struct FixtureOptions {
+    all_owners: bool,
+    sdk_recovery: bool,
 }
 
 async fn fixture_with_recovery_option(
@@ -221,9 +228,12 @@ async fn fixture_with_recovery_option(
     resource: String,
     actions: &[&str],
     registered_actions: &[&str],
-    all_owners: bool,
-    sdk_recovery: bool,
+    options: FixtureOptions,
 ) -> Fixture {
+    let FixtureOptions {
+        all_owners,
+        sdk_recovery,
+    } = options;
     assert!(matches!(effect, "ALLOW" | "DENY"));
     assert!(!actions.is_empty());
     assert!(actions

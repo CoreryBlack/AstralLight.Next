@@ -139,7 +139,6 @@ impl UnifiedBootstrapSelfAuthority {
             authority_digest,
         };
         let decision = engine.evaluate(&request, &repository).await;
-        drop(repository);
         let (validity, owner_scope, tenant_scope) = match decision {
             UnifiedPolicyDecision::Allow {
                 validity,

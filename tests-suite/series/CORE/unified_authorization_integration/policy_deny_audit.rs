@@ -322,10 +322,7 @@ async fn lost_audit_commit_reply_is_reconciled_once_without_another_insert() {
                 let bytes = packet(&mut server_read).await?;
                 if commit.load(Ordering::SeqCst) {
                     if bytes.get(4) != Some(&0) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            "COMMIT did not succeed",
-                        ));
+                        return Err(std::io::Error::other("COMMIT did not succeed"));
                     }
                     return Ok::<(), std::io::Error>(());
                 }

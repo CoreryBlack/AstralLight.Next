@@ -94,37 +94,6 @@ fn bounded_signed_expiry(
     (expiry > i64::try_from(now_ms / 1_000).ok()?).then_some(expiry)
 }
 
-#[cfg(test)]
-mod expiry_tests {
-    use super::*;
-
-    #[test]
-    fn signed_expiry_never_exceeds_shortest_window_or_protocol_limit() {
-        let now = 100_123;
-        let long = Duration::from_secs(20);
-        let short = Duration::from_secs(2);
-        assert_eq!(
-            bounded_signed_expiry(now, short, long, long, 200),
-            Some(102)
-        );
-        assert_eq!(
-            bounded_signed_expiry(now, long, short, long, 200),
-            Some(102)
-        );
-        assert_eq!(
-            bounded_signed_expiry(now, long, long, short, 200),
-            Some(102)
-        );
-        assert_eq!(bounded_signed_expiry(now, long, long, long, 200), Some(105));
-        assert_eq!(bounded_signed_expiry(now, long, long, long, 103), Some(103));
-        assert_eq!(
-            bounded_signed_expiry(now, long, Duration::from_millis(1), long, 200),
-            None
-        );
-        assert_eq!(bounded_signed_expiry(u64::MAX, long, long, long, 200), None);
-    }
-}
-
 impl UnifiedBootstrapSelfAuthority {
     /// Consume the admitted request exactly once and perform the actual read
     /// while holding the actor, mapping, replay, target and policy locks. The
@@ -240,5 +209,36 @@ fn map_policy_error(error: UnifiedSdkLockedReadError) -> UnifiedSdkBusinessReadE
         UnifiedSdkLockedReadError::AuditUnknown(audit_id) => {
             UnifiedSdkBusinessReadError::AuditUnknown(audit_id)
         }
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    #[test]
+    fn signed_expiry_never_exceeds_shortest_window_or_protocol_limit() {
+        let now = 100_123;
+        let long = Duration::from_secs(20);
+        let short = Duration::from_secs(2);
+        assert_eq!(
+            bounded_signed_expiry(now, short, long, long, 200),
+            Some(102)
+        );
+        assert_eq!(
+            bounded_signed_expiry(now, long, short, long, 200),
+            Some(102)
+        );
+        assert_eq!(
+            bounded_signed_expiry(now, long, long, short, 200),
+            Some(102)
+        );
+        assert_eq!(bounded_signed_expiry(now, long, long, long, 200), Some(105));
+        assert_eq!(bounded_signed_expiry(now, long, long, long, 103), Some(103));
+        assert_eq!(
+            bounded_signed_expiry(now, long, Duration::from_millis(1), long, 200),
+            None
+        );
+        assert_eq!(bounded_signed_expiry(u64::MAX, long, long, long, 200), None);
     }
 }

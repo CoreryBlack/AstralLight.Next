@@ -125,7 +125,8 @@ impl SdkClient {
                 audit_id: Some(audit_id),
             });
         }
-        let wire_limit = ((max_output_bytes * 4 + 2) / 3)
+        let wire_limit = (max_output_bytes * 4)
+            .div_ceil(3)
             .saturating_add(8192)
             .min(MAX_UNIFIED_SDK_READ_RESPONSE_BYTES);
         let bytes = read_bounded_response(response, wire_limit)

@@ -116,51 +116,6 @@ impl UnifiedLoginGateway {
     }
 }
 
-#[cfg(test)]
-mod runtime_route_tests {
-    use super::*;
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-
-    #[tokio::test]
-    async fn credential_revocation_is_mounted_only_by_explicit_runtime_option() {
-        let secret = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        )
-        .into_bytes();
-        let upstream = format!("http://{}:1234/", std::net::Ipv4Addr::LOCALHOST);
-        let gateway = Arc::new(UnifiedLoginGateway::new(secret, &upstream).unwrap());
-        let request = || {
-            Request::builder()
-                .method("POST")
-                .uri(UNIFIED_CREDENTIAL_REVOCATION_PATH)
-                .body(Body::empty())
-                .unwrap()
-        };
-        assert_eq!(
-            gateway
-                .clone()
-                .runtime_router(false)
-                .oneshot(request())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            gateway
-                .runtime_router(true)
-                .oneshot(request())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-}
-
 async fn forward(State(gateway): State<Arc<UnifiedLoginGateway>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let content_type = parts.headers.get_all(CONTENT_TYPE);
@@ -273,4 +228,49 @@ fn status(status: StatusCode) -> Response {
         .headers_mut()
         .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
     response
+}
+
+#[cfg(test)]
+mod runtime_route_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn credential_revocation_is_mounted_only_by_explicit_runtime_option() {
+        let secret = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+        .into_bytes();
+        let upstream = format!("http://{}:1234/", std::net::Ipv4Addr::LOCALHOST);
+        let gateway = Arc::new(UnifiedLoginGateway::new(secret, &upstream).unwrap());
+        let request = || {
+            Request::builder()
+                .method("POST")
+                .uri(UNIFIED_CREDENTIAL_REVOCATION_PATH)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            gateway
+                .clone()
+                .runtime_router(false)
+                .oneshot(request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            gateway
+                .runtime_router(true)
+                .oneshot(request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

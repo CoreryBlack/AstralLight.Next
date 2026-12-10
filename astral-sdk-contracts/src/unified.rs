@@ -214,7 +214,7 @@ impl UnifiedSdkBusinessReadResponse {
             || now_ms >= expiry
             || expiry > now_ms.saturating_add(MAX_DECISION_TTL_MS + 1_000)
             || !canonical_read_audit_id(&self.audit_id)
-            || self.body_base64.len() > (MAX_UNIFIED_SDK_READ_OUTPUT_BYTES * 4 + 2) / 3
+            || self.body_base64.len() > (MAX_UNIFIED_SDK_READ_OUTPUT_BYTES * 4).div_ceil(3)
         {
             return Err(invalid(
                 "business_read",
@@ -246,7 +246,7 @@ fn read_response_signing_bytes(
     response: &UnifiedSdkBusinessReadResponse,
 ) -> Result<Vec<u8>, ContractError> {
     bounded_identifier(key_id, "key_id", 64)?;
-    if response.body_base64.len() > (MAX_UNIFIED_SDK_READ_OUTPUT_BYTES * 4 + 2) / 3
+    if response.body_base64.len() > (MAX_UNIFIED_SDK_READ_OUTPUT_BYTES * 4).div_ceil(3)
         || !canonical_read_audit_id(&response.audit_id)
     {
         return Err(invalid("business_read", "invalid response shape"));

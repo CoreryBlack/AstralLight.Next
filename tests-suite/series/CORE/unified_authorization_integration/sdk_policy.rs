@@ -605,8 +605,10 @@ async fn harness(pool: &MySqlPool, effect: &str) -> Harness {
         resource.clone(),
         &["read"],
         &["read"],
-        true,
-        true,
+        FixtureOptions {
+            all_owners: true,
+            sdk_recovery: true,
+        },
     )
     .await;
     let (context, _) = database_clock::live_context(pool, &fixture, 600).await;
@@ -1091,7 +1093,6 @@ async fn sdk_write_transaction_locks_the_same_actor_mapping_and_nonce() {
     drop(target);
     drop(mappings);
     drop(actor);
-    drop(session);
     tx.rollback().await.unwrap();
     drop(connection);
     assert_eq!(
@@ -1224,7 +1225,6 @@ async fn sdk_read_transaction_locks_only_the_original_actor_mapping_and_nonce() 
     drop(target);
     drop(mappings);
     drop(actor);
-    drop(session);
     tx.rollback().await.unwrap();
     let revision: u64 =
         sqlx::query_scalar("SELECT generation FROM unified_rehearsal_sdk_target WHERE target_id=7")

@@ -267,7 +267,7 @@ impl UnifiedSdkWriteExecution {
     /// owner must separately verify keys, session, policy and real target.
     pub fn decode_inputs(&self) -> Result<(Vec<u8>, Vec<u8>), ContractError> {
         fn decode(value: &str, max: usize) -> Result<Vec<u8>, ContractError> {
-            if value.len() > (max * 4 + 2) / 3 {
+            if value.len() > (max * 4).div_ceil(3) {
                 return Err(ContractError::PayloadTooLarge);
             }
             let bytes = URL_SAFE_NO_PAD
@@ -279,8 +279,8 @@ impl UnifiedSdkWriteExecution {
             Ok(bytes)
         }
         // Reject oversized strings before serializing the complete object.
-        if self.body_base64.len() > (MAX_UNIFIED_WRITE_BODY_BYTES * 4 + 2) / 3
-            || self.metadata_base64.len() > (MAX_UNIFIED_WRITE_METADATA_BYTES * 4 + 2) / 3
+        if self.body_base64.len() > (MAX_UNIFIED_WRITE_BODY_BYTES * 4).div_ceil(3)
+            || self.metadata_base64.len() > (MAX_UNIFIED_WRITE_METADATA_BYTES * 4).div_ceil(3)
         {
             return Err(ContractError::PayloadTooLarge);
         }

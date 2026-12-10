@@ -77,6 +77,7 @@ mod unified_authority;
 pub mod unified_credential_fence_schema;
 mod unified_credential_operation_schema;
 pub use unified_authority::{UnifiedAuthorityError, UnifiedDatabaseAuthority};
+pub mod sdk_host_claim;
 /// Bounded read-only observations for the new model; not authorization proof.
 pub mod unified_bootstrap_manifest;
 pub mod unified_candidate;
@@ -94,7 +95,6 @@ pub mod unified_publication_lease;
 pub mod unified_publication_pending;
 mod unified_schema_check;
 pub mod unified_sdk_business_operation;
-pub mod sdk_host_claim;
 pub mod unified_sdk_mapping;
 pub mod unified_sdk_replay;
 pub mod unified_sensitive_read_audit;

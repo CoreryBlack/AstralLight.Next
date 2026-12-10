@@ -17,7 +17,6 @@ tracing-subscriber = { workspace = true }
 astral-mq = { path = "../astral-mq" }
 policy-engine = { path = "../policy-engine" }
 astral-trustgraph = { path = "../astral-trustgraph" }
-astral-sdk = { path = "../astral-sdk" }
 astral-sdk-contracts = { path = "../astral-sdk-contracts" }
 sqlx = { workspace = true }
 tokio = { workspace = true }
@@ -40,6 +39,7 @@ reqwest = { workspace = true }
 metrics = { workspace = true }
 
 [dev-dependencies]
+astral-sdk = { path = "../astral-sdk" }
 astral-gateway = { path = "../astral-gateway" }
 astral-identity = { path = "../astral-identity" }
 astral-monitor = { path = "../astral-monitor" }

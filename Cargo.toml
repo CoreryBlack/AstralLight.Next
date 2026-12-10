@@ -79,7 +79,6 @@ uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 typed-builder = "0.23"
 thiserror = "2"
 anyhow = "1"
-garde = { version = "0.23", features = ["derive"] }
 arc-swap = "1"
 
 # 测试

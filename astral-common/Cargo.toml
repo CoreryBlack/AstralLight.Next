@@ -23,7 +23,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 time = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 async-trait = "0.1"
 jsonwebtoken = { workspace = true }
 futures-util = "0.3"

@@ -287,8 +287,9 @@ mod tests {
             "bindingOwnerScope": "all", "bindingTenantScope": "self", "confirmedAt": 100,
             "evidenceReference": "isolated-review", "resources": [
                 {"resource":"user_profile","actions":["read"]},
+                {"resource":"user_card","actions":["create","read"]},
                 {"resource":"binding","actions":["create","confirm","remove","create-overlay-only"]},
-                {"resource":"rule_set","actions":["version-publish","confirm-change"]}
+                {"resource":"rule_set","actions":["version-publish","confirm-change","create","read"]}
             ]
         });
         let authority = UnifiedDatabaseAuthority::new(

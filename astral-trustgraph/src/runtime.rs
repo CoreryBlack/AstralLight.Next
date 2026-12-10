@@ -2291,7 +2291,8 @@ mod tests {
         NORMALIZED.get_or_init(|| {
             include_str!("runtime.rs")
                 .replace("\r\n", "\n")
-                .split("#[cfg(test)]")
+                .replace("#[cfg(test)]\nmod unified_route_registry_tests;\n", "")
+                .split("\n#[cfg(test)]\nmod tests {")
                 .next()
                 .expect("production source must precede tests")
                 .to_string()
@@ -2301,13 +2302,17 @@ mod tests {
     #[test]
     fn unified_rule_set_read_is_registered_before_its_router() {
         let source = production_source();
-        let validation = source
-            .find("reg.validate(\"rule_set\", \"read\")?")
-            .expect("rule-set read must be validated during unified startup");
-        let route = source
+        assert!(source.contains("validate(\"rule_set\", \"read\")?"));
+        assert!(source.contains("reg.validate(resource, action)?"));
+        assert!(source.contains("registry.lookup(resource, action) == RegistryLookup::Active"));
+        let routes = source
+            .find("fn unified_routes(")
+            .expect("unified route construction must remain explicit");
+        let route = source[routes..]
             .find(".rule_set_read_router()")
+            .map(|offset| routes + offset)
             .expect("the unified read route must remain registered");
-        assert!(validation < route);
+        assert!(source[routes..route].contains("validate_unified_route_resources(registry)?"));
         astral_types::registry::ResourceRegistry::global()
             .validate("rule_set", "read")
             .unwrap();

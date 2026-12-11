@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -42,14 +43,34 @@ use uuid::Uuid;
 
 mod card_issuance;
 mod card_issuance_http;
+mod commit_uncertainty;
 mod dynamic_card;
 mod dynamic_rule_set;
 mod governance;
+mod governance_advance;
 mod governance_commit;
+mod governance_completion;
+mod governance_coordinator;
+mod governance_delivery;
+mod governance_fence;
+mod governance_fenced_commit;
+mod governance_fenced_coordinator;
+mod governance_fenced_reconcile;
 mod governance_http;
 mod governance_preflight;
+mod governance_prepare_fence;
+mod governance_prepare_reconcile;
+mod governance_publication_advance;
+mod governance_publication_recovery;
+mod governance_published;
+mod governance_published_content;
+mod governance_published_reconcile;
 mod governance_reconcile;
+mod governance_recovery;
+mod governance_start;
+mod guarded_response;
 mod http;
+mod mirror_policy;
 mod publication_worker;
 mod rule_set_collection;
 mod rule_set_creation;
@@ -75,9 +96,44 @@ pub(crate) mod startup;
 mod transaction_probe;
 mod user_card_read;
 pub use governance::TrustedUnifiedGovernanceRequest;
+pub use governance_advance::FenceReadinessBudget;
 pub use governance_commit::UnifiedGovernanceCommitError;
+pub use governance_completion::{FenceCompletionObservationError, LockedPublishedAllApplied};
+pub use governance_coordinator::FencePublicationCoordinatorError;
+pub use governance_delivery::{
+    FenceDeliveryAttempt, FenceDeliveryError, FenceDeliveryLease, FenceDeliveryState,
+    FenceNoticeContext,
+};
+pub use governance_fenced_commit::{FencedCommitStageError, UncommittedFencedGovernance};
+pub use governance_fenced_coordinator::PreparedFencedCommit;
+pub use governance_fenced_reconcile::FencedCommitReconcileError;
 pub use governance_preflight::{UnifiedGovernancePreflight, UnifiedGovernancePreflightError};
+pub use governance_prepare_fence::{FencePrepareError, UncommittedFencePrepare};
+pub use governance_prepare_reconcile::{
+    FencePrepareDeliveryObservation, FencePrepareReceipt, FencePrepareReconcileError,
+};
+pub use governance_publication_advance::{
+    FencePublicationAdvanceOutcome, FencePublicationDeliveryOutcome,
+    PreparedFencePublicationAdvance, PublishedNoticeDispatch,
+};
+pub use governance_publication_recovery::PreparedRecoveredFencePublication;
+pub use governance_published::{
+    FencePublishedStageError, UncommittedFencePublished, UncommittedRecoveredFencePublished,
+};
+pub use governance_published_content::{
+    FenceContentAppliedCandidate, FenceContentApplyError, FenceContentBounds,
+};
+pub use governance_published_reconcile::{
+    FencePublishedReceipt, FencePublishedReconcileError, RecoveredFencePublishedReceipt,
+};
 pub use governance_reconcile::{PublishedGovernanceBatchReceipt, UnifiedGovernanceReconcileError};
+pub use governance_recovery::{
+    FencedRecoveryBoundary, FencedRecoveryComparison, LockedCandidateNodeRecovery,
+    LockedRecoveryComparison,
+};
+pub use governance_start::{
+    GovernancePrepareDispatch, StartedGovernanceAdvance, StartedGovernancePrepare,
+};
 pub use publication_worker::{
     UnifiedPublicationRunner, UnifiedPublicationTick, UnifiedPublicationWorker,
 };
@@ -205,6 +261,12 @@ pub struct UnifiedBootstrapSelfAuthority {
     max_gateway_skew_ms: u64,
     authority_digest: [u8; 32],
     instance_id: AuthorizationId,
+    local_request_fence: Option<Arc<policy_engine::unified_request_fence::LocalRequestFence>>,
+    candidate_content_mirror: Option<Arc<astral_db::unified_content_mirror::ContentMirror>>,
+    snapshot_guard_domain: Option<policy_engine::UnifiedSnapshotGuardDomain>,
+    governance_fence_verifier:
+        Option<Arc<astral_db::unified_governance_fence::GovernanceFenceVerifier>>,
+    distributed_governance_required: bool,
 }
 
 impl UnifiedBootstrapSelfAuthority {
@@ -259,13 +321,78 @@ impl UnifiedBootstrapSelfAuthority {
             max_gateway_skew_ms: config.max_gateway_skew_ms,
             authority_digest: hash.finalize().into(),
             instance_id: AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
+            local_request_fence: None,
+            candidate_content_mirror: None,
+            snapshot_guard_domain: None,
+            governance_fence_verifier: None,
+            distributed_governance_required: false,
         })
+    }
+
+    /// Production distributed assembly must not fall back to the local-only
+    /// governance commit when distributed fencing is not yet available.
+    pub(crate) fn require_distributed_governance(mut self) -> Self {
+        self.distributed_governance_required = true;
+        self
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn require_distributed_governance_for_test(self) -> Self {
+        self.require_distributed_governance()
+    }
+
+    /// Attach a shared local deny-only gate before wrapping this authority in
+    /// `Arc`. This does not enable a distributed fence protocol and never
+    /// replaces the current database and owner freshness checks.
+    pub fn with_local_request_fence(
+        mut self,
+        fence: Arc<policy_engine::unified_request_fence::LocalRequestFence>,
+    ) -> Self {
+        self.local_request_fence = Some(fence);
+        self
+    }
+
+    /// Install the deployment-owned node membership pin before creating a
+    /// barrier admission. Pinning itself does not prove topology completeness.
+    pub fn with_governance_fence_verifier(
+        mut self,
+        verifier: Arc<astral_db::unified_governance_fence::GovernanceFenceVerifier>,
+    ) -> Result<Self, UnifiedBootstrapAuthorityError> {
+        if verifier.database_fingerprint() != &self.database.fingerprint() {
+            return Err(UnifiedBootstrapAuthorityError::Configuration);
+        }
+        self.governance_fence_verifier = Some(verifier);
+        Ok(self)
+    }
+
+    /// Add a deny-only identity consistency check to supported snapshot
+    /// attestations. This partial mirror is not the policy authority and does
+    /// not replace either database read or the other request/commit checks.
+    pub fn with_candidate_content_mirror(
+        mut self,
+        mirror: Arc<astral_db::unified_content_mirror::ContentMirror>,
+    ) -> Result<Self, UnifiedBootstrapAuthorityError> {
+        if self.local_request_fence.is_none() || self.governance_fence_verifier.is_none() {
+            return Err(UnifiedBootstrapAuthorityError::Configuration);
+        }
+        self.candidate_content_mirror = Some(mirror);
+        self.snapshot_guard_domain = Some(policy_engine::UnifiedSnapshotGuardDomain::new());
+        Ok(self)
     }
 
     /// Construct the only engine that trusts this configured signer.
     pub fn policy_engine(&self) -> Result<PolicyEngine, UnifiedBootstrapAuthorityError> {
-        PolicyEngine::new_with_unified_authority(self.signer.verifying_key().to_bytes())
-            .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)
+        let engine =
+            PolicyEngine::new_with_unified_authority(self.signer.verifying_key().to_bytes())
+                .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)?;
+        let engine = match &self.local_request_fence {
+            Some(fence) => engine.with_unified_local_fence(Arc::clone(fence)),
+            None => engine,
+        };
+        Ok(match &self.snapshot_guard_domain {
+            Some(domain) => engine.with_unified_snapshot_guard_domain(domain.clone()),
+            None => engine,
+        })
     }
 
     /// Verify the actual request with the pinned Gateway key. The resulting
@@ -417,6 +544,24 @@ impl UnifiedBootstrapSelfAuthority {
         fresh_target_observation: Option<(i64, u64, u64)>,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let authority = self;
+        let mirror_observation = if let Some(mirror) = &authority.candidate_content_mirror {
+            let remaining = request
+                .timeout()
+                .checked_sub(nonce.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(UnifiedPolicyRepositoryError)?;
+            let deadline = std::time::Instant::now()
+                .checked_add(remaining)
+                .ok_or(UnifiedPolicyRepositoryError)?;
+            Some((
+                mirror,
+                mirror
+                    .observe_policy_scope(mirror.observe(), snapshot, request, deadline)
+                    .map_err(|_| UnifiedPolicyRepositoryError)?,
+            ))
+        } else {
+            None
+        };
         let registry = snapshot
             .source()
             .registry
@@ -464,11 +609,24 @@ impl UnifiedBootstrapSelfAuthority {
             )?;
         }
         let message = unified_authority_attestation_message(request, &evidence, nonce)?;
-        Ok(
-            evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
-                authority.signer.sign(&message).to_bytes(),
-            )),
-        )
+        let mut evidence = evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
+            authority.signer.sign(&message).to_bytes(),
+        ));
+        if let Some((mirror, observation)) = mirror_observation {
+            let domain = authority
+                .snapshot_guard_domain
+                .as_ref()
+                .ok_or(UnifiedPolicyRepositoryError)?;
+            let guard = astral_db::unified_content_mirror::ScopedPolicyGuard::new(
+                Arc::clone(mirror),
+                observation,
+            )
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+            evidence = evidence.with_local_snapshot_guard(domain, Arc::new(guard));
+        } else if authority.snapshot_guard_domain.is_some() {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        Ok(evidence)
     }
 }
 

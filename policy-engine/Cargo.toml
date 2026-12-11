@@ -33,6 +33,7 @@ criterion = { workspace = true }
 divan = { workspace = true }
 
 [features]
+test-support = []
 iai = ["dep:iai-callgrind"]
 e1-observability = []
 performance-attribution = []

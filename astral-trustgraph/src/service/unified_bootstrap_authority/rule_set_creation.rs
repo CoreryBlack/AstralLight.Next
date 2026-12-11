@@ -65,7 +65,7 @@ pub(super) struct RuleSetCreationReceipt {
 pub(super) enum RuleSetCreationError {
     BadRequest,
     Unauthenticated,
-    Denied(Box<UnifiedPolicyDecision>),
+    Denied(Box<UnifiedPolicyDecision>, Instant),
     Conflict,
     Unknown,
 }
@@ -178,7 +178,14 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<RuleSetCreationReceipt, RuleSetCreationError> {
+    ) -> Result<
+        (
+            RuleSetCreationReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        RuleSetCreationError,
+    > {
         self.process_rule_set_creation(headers, actual, false).await
     }
 
@@ -186,7 +193,14 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<RuleSetCreationReceipt, RuleSetCreationError> {
+    ) -> Result<
+        (
+            RuleSetCreationReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        RuleSetCreationError,
+    > {
         self.process_rule_set_creation(headers, actual, true).await
     }
 
@@ -195,7 +209,14 @@ impl UnifiedBootstrapSelfAuthority {
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
         reconcile_only: bool,
-    ) -> Result<RuleSetCreationReceipt, RuleSetCreationError> {
+    ) -> Result<
+        (
+            RuleSetCreationReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        RuleSetCreationError,
+    > {
         let trusted = self.bind_rule_set_creation(headers, actual, reconcile_only)?;
         let started = Instant::now();
         let result = tokio::time::timeout(
@@ -213,7 +234,7 @@ impl UnifiedBootstrapSelfAuthority {
             Ok(_) => "verified",
             Err(RuleSetCreationError::BadRequest) => "invalid",
             Err(RuleSetCreationError::Unauthenticated) => "unauthenticated",
-            Err(RuleSetCreationError::Denied(_)) => "denied",
+            Err(RuleSetCreationError::Denied(..)) => "denied",
             Err(RuleSetCreationError::Conflict) => "conflict",
             Err(RuleSetCreationError::Unknown) => "unknown",
         };
@@ -228,7 +249,14 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         trusted: &TrustedRuleSetCreation,
         reconcile_only: bool,
-    ) -> Result<RuleSetCreationReceipt, RuleSetCreationError> {
+    ) -> Result<
+        (
+            RuleSetCreationReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        RuleSetCreationError,
+    > {
         if trusted.authority_digest != self.authority_digest
             || trusted.instance_id != self.instance_id
         {
@@ -253,6 +281,7 @@ impl UnifiedBootstrapSelfAuthority {
                 PublicationBootstrapAnchor,
                 DynamicRuleSetBootstrapMaterial,
                 bool,
+                Box<policy_engine::UnifiedMutationCandidate>,
             ),
             RuleSetCreationError,
         > = async {
@@ -307,7 +336,12 @@ impl UnifiedBootstrapSelfAuthority {
                 UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
                 UnifiedMutationProbeDecision::Rejected(
                     decision @ UnifiedPolicyDecision::Deny { .. },
-                ) => return Err(RuleSetCreationError::Denied(Box::new(decision))),
+                ) => {
+                    return Err(RuleSetCreationError::Denied(
+                        Box::new(decision),
+                        trusted.gateway_deadline,
+                    ))
+                }
                 UnifiedMutationProbeDecision::Rejected(_) => {
                     return Err(RuleSetCreationError::Unknown)
                 }
@@ -412,10 +446,10 @@ impl UnifiedBootstrapSelfAuthority {
             {
                 return Err(RuleSetCreationError::Conflict);
             }
-            Ok((anchor, material, existing))
+            Ok((anchor, material, existing, candidate))
         }
         .await;
-        let (anchor, material, existing) = match staged {
+        let (anchor, material, existing, candidate) = match staged {
             Ok(staged) => staged,
             Err(error) => {
                 return match tx.rollback().await {
@@ -424,17 +458,21 @@ impl UnifiedBootstrapSelfAuthority {
                 }
             }
         };
-        if Instant::now() >= trusted.gateway_deadline {
+        if Instant::now() >= trusted.gateway_deadline || candidate.remaining().is_none() {
             tx.rollback()
                 .await
                 .map_err(|_| RuleSetCreationError::Unknown)?;
             return Err(RuleSetCreationError::Unknown);
         }
+        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
+            self.local_request_fence.as_ref(),
+        );
         if existing {
             tx.rollback()
                 .await
                 .map_err(|_| RuleSetCreationError::Unknown)?;
         } else {
+            pending_commit.arm();
             tx.commit()
                 .await
                 .map_err(|_| RuleSetCreationError::Unknown)?;
@@ -452,14 +490,19 @@ impl UnifiedBootstrapSelfAuthority {
         if receipt.anchor() != &anchor || receipt.material() != &material {
             return Err(RuleSetCreationError::Unknown);
         }
-        Ok(RuleSetCreationReceipt {
-            operation_id: trusted.command.operation_id,
-            rule_set_id: trusted.command.rule_set_id,
-            tenant_id: trusted.gateway.context().identity.tenant_id,
-            initial_version: "1",
-            initial_timestamp: material.issued_at.to_string(),
-            initial_hash: hex::encode(material.initial_version().hash),
-            initial_state: "EMPTY_UNCONFIRMED",
-        })
+        pending_commit.resolved();
+        Ok((
+            RuleSetCreationReceipt {
+                operation_id: trusted.command.operation_id,
+                rule_set_id: trusted.command.rule_set_id,
+                tenant_id: trusted.gateway.context().identity.tenant_id,
+                initial_version: "1",
+                initial_timestamp: material.issued_at.to_string(),
+                initial_hash: hex::encode(material.initial_version().hash),
+                initial_state: "EMPTY_UNCONFIRMED",
+            },
+            candidate,
+            trusted.gateway_deadline,
+        ))
     }
 }

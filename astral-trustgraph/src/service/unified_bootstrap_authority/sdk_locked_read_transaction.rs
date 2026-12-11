@@ -39,6 +39,13 @@ pub struct UnifiedSdkBusinessReadObservation {
 }
 
 impl UnifiedSdkBusinessReadObservation {
+    pub(super) fn into_response_guard(self) -> (UnifiedDecisionValidity, Instant) {
+        (
+            self.validity,
+            self.gateway_deadline.min(self.session_deadline),
+        )
+    }
+
     /// Recheck after encoding; this never extends the original read deadline.
     pub fn is_current(&self) -> bool {
         Instant::now() < self.gateway_deadline

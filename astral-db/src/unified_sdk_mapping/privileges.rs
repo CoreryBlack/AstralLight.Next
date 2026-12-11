@@ -31,11 +31,6 @@ const SOURCES: [&str; 3] = [
     "unified_auth_sdk_mapping_subject",
     "unified_auth_sdk_mapping_tenant",
 ];
-const MARKERS: [&str; 3] = [
-    "unified_auth_schema_run",
-    "unified_auth_sdk_mapping_schema_run",
-    "unified_auth_sdk_mapping_history_run",
-];
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SdkMappingPrivilegeError {
@@ -226,7 +221,7 @@ fn validate_grants(database: &str, grants: &[String]) -> Result<(), SdkMappingPr
                 .ok_or(Error::Mismatch)?;
             let allowed: &[&str] = if APPEND_ONLY.contains(&table) {
                 &["SELECT", "INSERT"]
-            } else if MARKERS.contains(&table) || table.ends_with("_run") {
+            } else if table.ends_with("_run") {
                 &["SELECT"]
             } else if SOURCES.contains(&table) {
                 &["SELECT", "INSERT", "UPDATE"]
@@ -260,11 +255,6 @@ fn validate_grants(database: &str, grants: &[String]) -> Result<(), SdkMappingPr
             return Err(Error::Mismatch);
         }
     }
-    for table in MARKERS {
-        if !has(table, "SELECT") {
-            return Err(Error::Mismatch);
-        }
-    }
     Ok(())
 }
 
@@ -282,11 +272,6 @@ mod tests {
         for table in SOURCES {
             lines.push(format!(
                 "GRANT SELECT, INSERT, UPDATE ON `test_db`.`{table}` TO `writer`@`%`"
-            ));
-        }
-        for table in MARKERS {
-            lines.push(format!(
-                "GRANT SELECT ON `test_db`.`{table}` TO `writer`@`%`"
             ));
         }
         lines

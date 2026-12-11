@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
+    time::Instant,
 };
 
 use astral_common::unified_gateway::BoundUnifiedRequest;
@@ -17,6 +18,9 @@ use policy_engine::{UnifiedPolicyEvidence, UnifiedPolicyRepositoryError, Unified
 use sqlx::{MySql, Transaction};
 
 use crate::{
+    unified_content_mirror::{
+        compare_policy_snapshot_content, ContentMirror, ContentObservation, ScopedContentStamp,
+    },
     unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
     unified_publication::{
         resolve_dynamic_card_bootstrap_in_transaction,
@@ -49,6 +53,26 @@ pub struct UnifiedPolicySnapshotPins<'a> {
     pub max_gateway_skew_ms: u64,
 }
 
+/// The exact card and shared rule-set publication scopes requested together.
+#[derive(Clone, Copy)]
+pub struct UnifiedPolicyScopes<'a> {
+    pub card: PublicationScope,
+    pub rule_sets: &'a [PublicationScope],
+}
+
+/// A bounded local comparison; it does not establish authorization.
+#[derive(Clone, Copy)]
+pub struct UnifiedPolicyMirror<'a> {
+    pub mirror: &'a ContentMirror,
+    pub deadline: Instant,
+}
+
+enum MirrorMode<'a> {
+    None,
+    Whole(UnifiedPolicyMirror<'a>),
+    Scoped(UnifiedPolicyMirror<'a>),
+}
+
 /// Verify the requested card and rule-set publications against fixed pins and
 /// a single transaction's source facts. The returned evidence is explicitly
 /// unverified by PolicyEngine: an owning service must sign its fresh challenge
@@ -62,6 +86,100 @@ pub async fn capture_pinned_policy_evidence_in_transaction(
     rule_set_scopes: &[PublicationScope],
     authority_digest: [u8; 32],
 ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+    capture_pinned_inner(
+        transaction,
+        pins,
+        bound,
+        request,
+        UnifiedPolicyScopes {
+            card: card_scope,
+            rule_sets: rule_set_scopes,
+        },
+        authority_digest,
+        MirrorMode::None,
+    )
+    .await
+    .map(|(evidence, _, _)| evidence)
+}
+
+/// Same snapshot owner with an additional deny-only local-content comparison.
+/// The caller must keep and recheck the observation after signing and through
+/// its own transaction boundary; matching does not itself authorize a write.
+pub async fn capture_pinned_policy_evidence_with_mirror_in_transaction(
+    transaction: &mut Transaction<'_, MySql>,
+    pins: &UnifiedPolicySnapshotPins<'_>,
+    bound: &BoundUnifiedRequest,
+    request: &UnifiedPolicyRequest,
+    scopes: UnifiedPolicyScopes<'_>,
+    authority_digest: [u8; 32],
+    mirror: UnifiedPolicyMirror<'_>,
+) -> Result<(UnifiedPolicyEvidence, ContentObservation), UnifiedPolicyRepositoryError> {
+    let (evidence, observation, _) = capture_pinned_inner(
+        transaction,
+        pins,
+        bound,
+        request,
+        scopes,
+        authority_digest,
+        MirrorMode::Whole(mirror),
+    )
+    .await?;
+    Ok((evidence, observation.ok_or(UnifiedPolicyRepositoryError)?))
+}
+
+/// As above, but retain the complete represented policy read set and its
+/// per-row/collection generations. A stamp is still not a commit permit.
+pub async fn capture_pinned_policy_evidence_with_scoped_mirror_in_transaction(
+    transaction: &mut Transaction<'_, MySql>,
+    pins: &UnifiedPolicySnapshotPins<'_>,
+    bound: &BoundUnifiedRequest,
+    request: &UnifiedPolicyRequest,
+    scopes: UnifiedPolicyScopes<'_>,
+    authority_digest: [u8; 32],
+    mirror: UnifiedPolicyMirror<'_>,
+) -> Result<(UnifiedPolicyEvidence, ScopedContentStamp), UnifiedPolicyRepositoryError> {
+    let (evidence, _, stamp) = capture_pinned_inner(
+        transaction,
+        pins,
+        bound,
+        request,
+        scopes,
+        authority_digest,
+        MirrorMode::Scoped(mirror),
+    )
+    .await?;
+    Ok((evidence, stamp.ok_or(UnifiedPolicyRepositoryError)?))
+}
+
+async fn capture_pinned_inner(
+    transaction: &mut Transaction<'_, MySql>,
+    pins: &UnifiedPolicySnapshotPins<'_>,
+    bound: &BoundUnifiedRequest,
+    request: &UnifiedPolicyRequest,
+    scopes: UnifiedPolicyScopes<'_>,
+    authority_digest: [u8; 32],
+    mode: MirrorMode<'_>,
+) -> Result<
+    (
+        UnifiedPolicyEvidence,
+        Option<ContentObservation>,
+        Option<ScopedContentStamp>,
+    ),
+    UnifiedPolicyRepositoryError,
+> {
+    let UnifiedPolicyScopes {
+        card: card_scope,
+        rule_sets: rule_set_scopes,
+    } = scopes;
+    let (mirror, scoped) = match mode {
+        MirrorMode::None => (None, false),
+        MirrorMode::Whole(UnifiedPolicyMirror { mirror, deadline }) => {
+            (Some((mirror, deadline)), false)
+        }
+        MirrorMode::Scoped(UnifiedPolicyMirror { mirror, deadline }) => {
+            (Some((mirror, deadline)), true)
+        }
+    };
     let identity = bound.identity();
     if pins.limits.validate().is_err()
         || pins.registry_generation.get() == u64::MAX
@@ -75,6 +193,7 @@ pub async fn capture_pinned_policy_evidence_in_transaction(
     {
         return Err(UnifiedPolicyRepositoryError);
     }
+    let observation = mirror.map(|(owner, _)| owner.observe());
     let verifier =
         UnifiedGovernanceAdmissionVerifier::new(pins.database.clone(), pins.governance_public_key)
             .map_err(|_| UnifiedPolicyRepositoryError)?;
@@ -122,6 +241,23 @@ pub async fn capture_pinned_policy_evidence_in_transaction(
     )
     .await
     .map_err(|_| UnifiedPolicyRepositoryError)?;
+    let mut scope_stamp = None;
+    if let (Some((owner, deadline)), Some(observed)) = (mirror, observation.as_ref()) {
+        let image = observed.image().ok_or(UnifiedPolicyRepositoryError)?;
+        if scoped {
+            scope_stamp = Some(
+                owner
+                    .observe_policy_scope(observed.clone(), &snapshot, request, deadline)
+                    .map_err(|_| UnifiedPolicyRepositoryError)?,
+            );
+        } else {
+            compare_policy_snapshot_content(image, &snapshot, request, deadline)
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            if !owner.is_current(observed) {
+                return Err(UnifiedPolicyRepositoryError);
+            }
+        }
+    }
     let registry = snapshot
         .source()
         .registry
@@ -148,5 +284,18 @@ pub async fn capture_pinned_policy_evidence_in_transaction(
     {
         return Err(UnifiedPolicyRepositoryError);
     }
-    snapshot.unverified_policy_evidence(bound, request, authority_digest)
+    let evidence = snapshot.unverified_policy_evidence(bound, request, authority_digest)?;
+    if let (Some((owner, deadline)), Some(observed)) = (mirror, observation.as_ref()) {
+        let current = if scoped {
+            scope_stamp
+                .as_ref()
+                .is_some_and(|stamp| owner.scoped_content_is_current(stamp))
+        } else {
+            owner.is_current(observed)
+        };
+        if Instant::now() >= deadline || !current {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+    }
+    Ok((evidence, observation, scope_stamp))
 }

@@ -60,7 +60,7 @@ pub(super) struct CardIssuanceReceipt {
 pub(super) enum CardIssuanceError {
     BadRequest,
     Unauthenticated,
-    Denied(Box<UnifiedPolicyDecision>),
+    Denied(Box<UnifiedPolicyDecision>, Instant),
     Conflict,
     Unknown,
 }
@@ -177,7 +177,14 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<CardIssuanceReceipt, CardIssuanceError> {
+    ) -> Result<
+        (
+            CardIssuanceReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        CardIssuanceError,
+    > {
         self.process_card_issuance(headers, actual, false).await
     }
 
@@ -185,7 +192,14 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<CardIssuanceReceipt, CardIssuanceError> {
+    ) -> Result<
+        (
+            CardIssuanceReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        CardIssuanceError,
+    > {
         self.process_card_issuance(headers, actual, true).await
     }
 
@@ -194,7 +208,14 @@ impl UnifiedBootstrapSelfAuthority {
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
         reconcile_only: bool,
-    ) -> Result<CardIssuanceReceipt, CardIssuanceError> {
+    ) -> Result<
+        (
+            CardIssuanceReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        CardIssuanceError,
+    > {
         let trusted = self.bind_card_issuance(headers, actual, reconcile_only)?;
         let started = Instant::now();
         let result = tokio::time::timeout(
@@ -212,7 +233,7 @@ impl UnifiedBootstrapSelfAuthority {
             Ok(_) => "verified",
             Err(CardIssuanceError::BadRequest) => "invalid",
             Err(CardIssuanceError::Unauthenticated) => "unauthenticated",
-            Err(CardIssuanceError::Denied(_)) => "denied",
+            Err(CardIssuanceError::Denied(..)) => "denied",
             Err(CardIssuanceError::Conflict) => "conflict",
             Err(CardIssuanceError::Unknown) => "unknown",
         };
@@ -226,7 +247,14 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         trusted: &TrustedCardIssuance,
         reconcile_only: bool,
-    ) -> Result<CardIssuanceReceipt, CardIssuanceError> {
+    ) -> Result<
+        (
+            CardIssuanceReceipt,
+            Box<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        CardIssuanceError,
+    > {
         if trusted.authority_digest != self.authority_digest
             || trusted.instance_id != self.instance_id
         {
@@ -251,6 +279,7 @@ impl UnifiedBootstrapSelfAuthority {
                 PublicationBootstrapAnchor,
                 DynamicCardBootstrapMaterial,
                 bool,
+                Box<policy_engine::UnifiedMutationCandidate>,
             ),
             CardIssuanceError,
         > = async {
@@ -306,7 +335,12 @@ impl UnifiedBootstrapSelfAuthority {
                 UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
                 UnifiedMutationProbeDecision::Rejected(
                     decision @ UnifiedPolicyDecision::Deny { .. },
-                ) => return Err(CardIssuanceError::Denied(Box::new(decision))),
+                ) => {
+                    return Err(CardIssuanceError::Denied(
+                        Box::new(decision),
+                        trusted.gateway_deadline,
+                    ))
+                }
                 UnifiedMutationProbeDecision::Rejected(_) => {
                     return Err(CardIssuanceError::Unknown)
                 }
@@ -410,10 +444,10 @@ impl UnifiedBootstrapSelfAuthority {
             {
                 return Err(CardIssuanceError::Conflict);
             }
-            Ok((anchor, material, existing))
+            Ok((anchor, material, existing, candidate))
         }
         .await;
-        let (anchor, material, existing) = match staged {
+        let (anchor, material, existing, candidate) = match staged {
             Ok(staged) => staged,
             Err(error) => {
                 return match tx.rollback().await {
@@ -422,17 +456,21 @@ impl UnifiedBootstrapSelfAuthority {
                 }
             }
         };
-        if Instant::now() >= trusted.gateway_deadline {
+        if Instant::now() >= trusted.gateway_deadline || candidate.remaining().is_none() {
             tx.rollback()
                 .await
                 .map_err(|_| CardIssuanceError::Unknown)?;
             return Err(CardIssuanceError::Unknown);
         }
+        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
+            self.local_request_fence.as_ref(),
+        );
         if existing {
             tx.rollback()
                 .await
                 .map_err(|_| CardIssuanceError::Unknown)?;
         } else {
+            pending_commit.arm();
             tx.commit().await.map_err(|_| CardIssuanceError::Unknown)?;
         }
         drop(connection);
@@ -448,11 +486,16 @@ impl UnifiedBootstrapSelfAuthority {
         if receipt.anchor() != &anchor || receipt.material() != &material {
             return Err(CardIssuanceError::Unknown);
         }
-        Ok(CardIssuanceReceipt {
-            operation_id: trusted.command.operation_id,
-            user_card_id: trusted.command.user_card_id,
-            tenant_id: trusted.gateway.context().identity.tenant_id,
-            initial_state: "UNBOUND",
-        })
+        pending_commit.resolved();
+        Ok((
+            CardIssuanceReceipt {
+                operation_id: trusted.command.operation_id,
+                user_card_id: trusted.command.user_card_id,
+                tenant_id: trusted.gateway.context().identity.tenant_id,
+                initial_state: "UNBOUND",
+            },
+            candidate,
+            trusted.gateway_deadline,
+        ))
     }
 }

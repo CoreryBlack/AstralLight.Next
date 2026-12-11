@@ -8,8 +8,8 @@
 use std::{num::NonZeroU64, time::Duration};
 
 use astral_types::unified_authorization::{
-    governance_batch_digest, verify_governance_change_material, AuthorizationId, CandidateIdentity,
-    GovernanceEvent, GovernanceEventKind, MAX_GOVERNANCE_CHANGE_PREIMAGE_BYTES,
+    governance_batch_digest, verify_governance_change_confirmation, AuthorizationId,
+    CandidateIdentity, GovernanceEvent, GovernanceEventKind, MAX_GOVERNANCE_CHANGE_PREIMAGE_BYTES,
 };
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
@@ -256,6 +256,30 @@ pub(crate) async fn capture_batch_ledger_in_tx_with_budget(
     batch_id: AuthorizationId,
     max_audit_bytes: usize,
 ) -> Result<BatchLedgerCapture, BatchLedgerError> {
+    capture_batch_ledger_inner(tx, batch_id, max_audit_bytes, false).await
+}
+
+/// Exact signed-ledger capture additionally checks that the audit association
+/// matches the confirmation encoded in each verified change material.
+pub(crate) async fn capture_batch_ledger_with_signed_confirmations(
+    tx: &mut Transaction<'_, MySql>,
+    batch_id: AuthorizationId,
+) -> Result<BatchLedgerCapture, BatchLedgerError> {
+    capture_batch_ledger_inner(
+        tx,
+        batch_id,
+        MAX_BATCH_ROWS * MAX_GOVERNANCE_CHANGE_PREIMAGE_BYTES,
+        true,
+    )
+    .await
+}
+
+async fn capture_batch_ledger_inner(
+    tx: &mut Transaction<'_, MySql>,
+    batch_id: AuthorizationId,
+    max_audit_bytes: usize,
+    require_exact_confirmation: bool,
+) -> Result<BatchLedgerCapture, BatchLedgerError> {
     if !nonzero(batch_id) {
         return Err(BatchLedgerError::InvalidRequest);
     }
@@ -357,9 +381,14 @@ pub(crate) async fn capture_batch_ledger_in_tx_with_budget(
         let change_bytes: Option<Vec<u8>> = row.try_get("audit_change_bytes")?;
         let audit_change_len = change_bytes.as_ref().map(|bytes| bytes.len() as u64);
         let committed_at: i64 = row.try_get("committed_at")?;
+        let confirmation_id = optional_id(row.try_get("confirmation_id")?)?;
         let audit_change_hash = if let Some(bytes) = change_bytes {
-            verify_governance_change_material(&bytes, actor, &event, committed_at)
-                .map_err(|_| BatchLedgerError::Conflict)?;
+            let material_confirmation =
+                verify_governance_change_confirmation(&bytes, actor, &event, committed_at)
+                    .map_err(|_| BatchLedgerError::Conflict)?;
+            if require_exact_confirmation && confirmation_id != material_confirmation {
+                return Err(BatchLedgerError::Conflict);
+            }
             Some(event.change_digest)
         } else {
             None
@@ -372,7 +401,7 @@ pub(crate) async fn capture_batch_ledger_in_tx_with_budget(
             audit_scope_digest: optional_digest(row.try_get("audit_scope_digest")?)?,
             audit_change_hash,
             audit_change_len,
-            confirmation_id: optional_id(row.try_get("confirmation_id")?)?,
+            confirmation_id,
             outbox_message_id: optional_id(row.try_get("outbox_message_id")?)?,
             outbox_state: state.as_deref().map(outbox_state).transpose()?,
             committed_at,

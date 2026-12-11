@@ -11,7 +11,7 @@ use astral_types::unified_authorization::{
 use ed25519_dalek::Signer;
 use policy_engine::{
     unified_governance::{DelegationCoverageCandidate, GovernanceRequirement},
-    UnifiedMutationCandidate, UnifiedMutationProbe, UnifiedMutationProbeDecision,
+    PolicyEngine, UnifiedMutationCandidate, UnifiedMutationProbe, UnifiedMutationProbeDecision,
     UnifiedMutationRecheck, UnifiedMutationRecheckDecision, UnifiedPolicyDecision,
     UnifiedPolicyRequest,
 };
@@ -58,6 +58,43 @@ impl UnifiedGovernancePreflight {
             .map(|item| item.candidate.valid_until())
             .min()
     }
+
+    /// Local guard and trusted-time recheck only; transaction locks and
+    /// authority checks remain the owning coordinator's responsibility.
+    pub(super) fn is_current_at(&self, observed_at: i64) -> bool {
+        !self.actions.is_empty()
+            && self.actions.iter().all(|item| {
+                item.candidate
+                    .matches_request_at(&item.request, observed_at)
+            })
+    }
+
+    pub(super) fn is_locally_current(&self) -> bool {
+        !self.actions.is_empty()
+            && self
+                .actions
+                .iter()
+                .all(|item| item.candidate.remaining().is_some())
+    }
+
+    pub(super) fn local_observations(
+        &self,
+    ) -> Option<Vec<&policy_engine::unified_request_fence::LocalFenceObservation>> {
+        if !self.is_locally_current() {
+            return None;
+        }
+        self.actions
+            .iter()
+            .map(|item| item.candidate.local_fence_observation())
+            .collect()
+    }
+
+    pub(super) fn into_candidates(self) -> Vec<UnifiedMutationCandidate> {
+        self.actions
+            .into_iter()
+            .map(|item| *item.candidate)
+            .collect()
+    }
 }
 
 fn audit_id(batch_id: AuthorizationId, requirement: &GovernanceRequirement) -> AuthorizationId {
@@ -89,9 +126,22 @@ impl UnifiedBootstrapSelfAuthority {
         scope: &mut LockedGovernanceScope<'_, '_>,
         trusted: &TrustedUnifiedGovernanceRequest,
     ) -> Result<UnifiedGovernancePreflight, UnifiedGovernancePreflightError> {
+        let engine = self
+            .policy_engine()
+            .map_err(|_| UnifiedGovernancePreflightError::Unavailable)?;
+        self.preflight_governance_with_engine(scope, trusted, &engine)
+            .await
+    }
+
+    pub(super) async fn preflight_governance_with_engine(
+        &self,
+        scope: &mut LockedGovernanceScope<'_, '_>,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        engine: &PolicyEngine,
+    ) -> Result<UnifiedGovernancePreflight, UnifiedGovernancePreflightError> {
         tokio::time::timeout(
             self.limits.timeout,
-            self.preflight_governance_inner(scope, trusted),
+            self.preflight_governance_inner(scope, trusted, engine),
         )
         .await
         .map_err(|_| UnifiedGovernancePreflightError::Unavailable)?
@@ -101,6 +151,7 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         scope: &mut LockedGovernanceScope<'_, '_>,
         trusted: &TrustedUnifiedGovernanceRequest,
+        engine: &PolicyEngine,
     ) -> Result<UnifiedGovernancePreflight, UnifiedGovernancePreflightError> {
         use UnifiedGovernancePreflightError as Error;
         if trusted.authority_digest != self.authority_digest
@@ -118,7 +169,6 @@ impl UnifiedBootstrapSelfAuthority {
         ) {
             return Err(Error::Delegation(delegation));
         }
-        let engine = self.policy_engine().map_err(|_| Error::Unavailable)?;
         let plan = trusted.request().requirements();
         let batch = trusted.request().batch();
         if !plan.matches_batch(batch) || plan.requirements().is_empty() {
@@ -182,9 +232,12 @@ impl UnifiedBootstrapSelfAuthority {
         trusted: &TrustedUnifiedGovernanceRequest,
         preflight: &UnifiedGovernancePreflight,
     ) -> Result<(), UnifiedGovernancePreflightError> {
+        let engine = self
+            .policy_engine()
+            .map_err(|_| UnifiedGovernancePreflightError::Unavailable)?;
         tokio::time::timeout(
             self.limits.timeout,
-            self.recheck_governance_preflight_inner(scope, trusted, preflight),
+            self.recheck_governance_preflight_inner(scope, trusted, preflight, &engine),
         )
         .await
         .map_err(|_| UnifiedGovernancePreflightError::Unavailable)?
@@ -195,6 +248,7 @@ impl UnifiedBootstrapSelfAuthority {
         scope: &mut LockedGovernanceScope<'_, '_>,
         trusted: &TrustedUnifiedGovernanceRequest,
         preflight: &UnifiedGovernancePreflight,
+        engine: &PolicyEngine,
     ) -> Result<(), UnifiedGovernancePreflightError> {
         use UnifiedGovernancePreflightError as Error;
         let batch = trusted.request().batch();
@@ -228,7 +282,6 @@ impl UnifiedBootstrapSelfAuthority {
         if delegation != preflight.delegation {
             return Err(Error::Changed);
         }
-        let engine = self.policy_engine().map_err(|_| Error::Unavailable)?;
         for item in &preflight.actions {
             let repository = self
                 .governance_policy_repository(scope, trusted, &item.requirement, &item.action)
@@ -264,9 +317,23 @@ impl UnifiedBootstrapSelfAuthority {
         trusted: &TrustedUnifiedGovernanceRequest,
         preflight: &UnifiedGovernancePreflight,
     ) -> Result<SignedGovernanceAdmission, UnifiedGovernancePreflightError> {
+        let engine = self
+            .policy_engine()
+            .map_err(|_| UnifiedGovernancePreflightError::Unavailable)?;
+        self.sign_governance_admission_with_engine(scope, trusted, preflight, &engine)
+            .await
+    }
+
+    pub(super) async fn sign_governance_admission_with_engine(
+        &self,
+        scope: &mut LockedGovernanceScope<'_, '_>,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        preflight: &UnifiedGovernancePreflight,
+        engine: &PolicyEngine,
+    ) -> Result<SignedGovernanceAdmission, UnifiedGovernancePreflightError> {
         tokio::time::timeout(self.limits.timeout, async {
             use UnifiedGovernancePreflightError as Error;
-            self.recheck_governance_preflight_inner(scope, trusted, preflight)
+            self.recheck_governance_preflight_inner(scope, trusted, preflight, engine)
                 .await?;
             let now = scope
                 .database_time(&self.database, self.limits.timeout)

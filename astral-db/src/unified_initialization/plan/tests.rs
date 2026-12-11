@@ -50,6 +50,7 @@ fn plan_binds_every_sensitive_fact_and_emits_no_verifier() {
     let original = UnifiedInitialPlan::prepare(authority.clone(), source.clone()).unwrap();
     let preview = serde_json::to_string(&original.preview()).unwrap();
     assert!(!preview.contains(&source.password_hash));
+    assert!(!preview.contains("schemaSha256"));
     assert!(preview.contains(&source.login_name));
     let manifest = serde_json::to_value(original.manifest()).unwrap();
     assert_eq!(manifest["anchors"].as_array().unwrap().len(), 2);

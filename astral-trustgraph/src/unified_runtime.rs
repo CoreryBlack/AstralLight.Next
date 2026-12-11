@@ -116,7 +116,7 @@ where
             }
         }
     }
-    let authority = startup::from_env(&config)
+    let authority = startup::from_env(&config, true)
         .await?
         .ok_or_else(|| anyhow::anyhow!("unified authorization manifest is required"))?;
     authority.verify_runtime_schema().await?;

@@ -39,12 +39,48 @@ mod invalidation_proof;
 mod refresh;
 #[path = "login/revocation.rs"]
 mod revocation;
+#[path = "login/session_fence_coordinator.rs"]
+mod session_fence_coordinator;
+#[path = "login/session_fence_delivery.rs"]
+mod session_fence_delivery;
+#[path = "login/session_fence_prepare.rs"]
+mod session_fence_prepare;
+#[path = "login/session_fence_publish.rs"]
+mod session_fence_publish;
+#[path = "login/session_fence_reconcile.rs"]
+mod session_fence_reconcile;
+#[path = "login/session_fence_source.rs"]
+mod session_fence_source;
+#[path = "login/session_fence_source_reconcile.rs"]
+mod session_fence_source_reconcile;
 #[path = "login/switch.rs"]
 mod switch;
 #[path = "login/switch_proof.rs"]
 mod switch_proof;
 
 pub use card_options::{UnifiedCardOption, UnifiedCardOptions};
+pub use session_fence_coordinator::RefreshFenceCoordinatorAuthorities;
+pub use session_fence_delivery::{
+    SessionNoticeDeliveryAttempt, SessionNoticeDeliveryError, SessionNoticeDeliveryObservation,
+    SessionNoticeDeliveryProof, SessionNoticeDeliveryState,
+};
+pub use session_fence_prepare::{
+    RefreshFencePrepareError, RefreshFencePrepareRequest, UnifiedSessionFenceSigner,
+};
+pub use session_fence_publish::{
+    RefreshFencePublicationError, RefreshFencePublicationReceipt, RefreshFencePublicationRequest,
+    UncommittedRefreshFencePublication,
+};
+pub use session_fence_reconcile::{
+    RefreshFencePrepareReceipt, RefreshFenceReconcileAuthorities, RefreshFenceReconcileRequest,
+};
+pub use session_fence_source::{
+    RefreshFencedSourceError, RefreshFencedSourceRequest, UncommittedFencedRefreshSource,
+};
+pub use session_fence_source_reconcile::{
+    CommittedFencedRefreshSource, RefreshFencedSourceReconcileError,
+    RefreshFencedSourceReconcileRequest,
+};
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum UnifiedLoginError {

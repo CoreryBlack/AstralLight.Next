@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 use astral_common::unified_gateway::BoundUnifiedRequest;
 use astral_db::{
     unified_deny_audit::UnifiedPolicyDenyAuditStore,
-    unified_policy_snapshot::{
-        capture_pinned_policy_evidence_in_transaction, UnifiedPolicySnapshotPins,
-    },
+    unified_policy_snapshot::UnifiedPolicySnapshotPins,
     unified_sdk_business_operation::{
         UnifiedSdkBusinessOperation, UnifiedSdkBusinessOperationStore,
     },
@@ -79,6 +77,10 @@ pub(super) struct SdkCommitDeadline {
 }
 
 impl SdkCommitDeadline {
+    pub(super) fn into_response_guard(self) -> UnifiedMutationCandidate {
+        *self.candidate
+    }
+
     pub(super) fn is_current(&self) -> bool {
         self.candidate
             .matches_request_at(&self.request, self.candidate.observed_at())
@@ -348,16 +350,23 @@ impl UnifiedPolicyRepository for LockedRepository<'_, '_, '_, '_, '_> {
             limits: self.authority.limits,
             max_gateway_skew_ms: self.authority.max_gateway_skew_ms,
         };
-        let evidence = capture_pinned_policy_evidence_in_transaction(
-            target.transaction(),
-            &pins,
-            self.bound,
-            request,
-            self.card_scope,
-            self.rule_scopes,
-            self.authority_digest,
-        )
-        .await?;
+        let (evidence, mirror_observation) = self
+            .authority
+            .capture_locked_candidate(
+                target.transaction(),
+                &pins,
+                super::mirror_policy::LockedCandidateInput {
+                    bound: self.bound,
+                    request,
+                    scopes: astral_db::unified_policy_snapshot::UnifiedPolicyScopes {
+                        card: self.card_scope,
+                        rule_sets: self.rule_scopes,
+                    },
+                    authority_digest: self.authority_digest,
+                    nonce,
+                },
+            )
+            .await?;
         // Start the short target window only after the source snapshot. The
         // owner must use this transaction and must not perform RPC here.
         let offset =
@@ -377,10 +386,17 @@ impl UnifiedPolicyRepository for LockedRepository<'_, '_, '_, '_, '_> {
             .ok_or(UnifiedPolicyRepositoryError)?;
         let evidence =
             evidence.with_fresh_target_observation(target_until, offset, LOCAL_TARGET_TTL_MS)?;
+        self.authority
+            .recheck_locked_candidate(&mirror_observation)?;
         let message = unified_authority_attestation_message(request, &evidence, nonce)?;
         let evidence = evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
             self.authority.signer.sign(&message).to_bytes(),
         ));
+        let evidence = self
+            .authority
+            .attach_locked_candidate(evidence, &mirror_observation)?;
+        self.authority
+            .recheck_locked_candidate(&mirror_observation)?;
         metrics::histogram!("astral_unified_sdk_locked_policy_capture_seconds")
             .record(started.elapsed().as_secs_f64());
         Ok(evidence)

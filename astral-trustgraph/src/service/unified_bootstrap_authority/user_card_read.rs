@@ -130,19 +130,19 @@ impl UnifiedBootstrapSelfAuthority {
                     Err(ReadError::AuditUnknown(audit_id))
                 }
                 Ok((body, validity)) => Ok((body, validity, audit_id, deadline)),
-                Err(error) => Err(error),
+                Err(error) => Err(error.bind_decision_deadline(deadline)),
             }
         };
         let outcome = match &result {
             Ok(_) => "allow",
             Err(ReadError::BadRequest) => "invalid",
             Err(ReadError::Unauthenticated) => "unauthenticated",
-            Err(ReadError::Decision(decision))
+            Err(ReadError::Decision(decision) | ReadError::GuardedDecision(decision, _))
                 if matches!(**decision, UnifiedPolicyDecision::Deny { .. }) =>
             {
                 "deny"
             }
-            Err(ReadError::Decision(_))
+            Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
             | Err(ReadError::Unknown) => "pending",
         };
@@ -347,11 +347,8 @@ async fn read_user_card(
                     .headers_mut()
                     .insert("x-authorization-audit-id", value);
             }
-            if Instant::now() < deadline && validity.remaining().is_some() {
-                result
-            } else {
-                read_error_response(ReadError::AuditUnknown(audit_id))
-            }
+            super::guarded_response::hold_buffered_response(result, validity, deadline)
+                .unwrap_or_else(|_| read_error_response(ReadError::AuditUnknown(audit_id)))
         }
         Err(error) => read_error_response(error),
     }

@@ -96,6 +96,339 @@ fn signed_collection_request(
     request
 }
 
+async fn response_fenced_authority(
+    pool: &MySqlPool,
+    f: &Fixture,
+    observed_at: i64,
+) -> (
+    Arc<UnifiedBootstrapSelfAuthority>,
+    Arc<policy_engine::unified_request_fence::LocalRequestFence>,
+) {
+    use astral_db::unified_content_mirror::{
+        capture_content_snapshot_with_signed_dynamic_publications, ContentMirror,
+        ContentMirrorLimits, ContentPublicationBudget,
+    };
+    use astral_db::unified_governance_admission::UnifiedGovernanceAdmissionVerifier;
+    use astral_db::unified_governance_fence::GovernanceFenceVerifier;
+    use astral_types::unified_authorization::{FenceMember, FenceMembership};
+    use ed25519_dalek::SigningKey;
+    use policy_engine::unified_request_fence::LocalRequestFence;
+
+    let database = authority();
+    let key = SigningKey::from_bytes(&[61; 32]);
+    let membership = FenceMembership::prepare(
+        id(),
+        database.fingerprint(),
+        NonZeroU64::MIN,
+        [FenceMember::new(id(), key.verifying_key().to_bytes()).unwrap()],
+    )
+    .unwrap();
+    let fence = Arc::new(LocalRequestFence::new(32, 32).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let mirror = Arc::new(ContentMirror::new());
+    let authority = configured(pool, f, observed_at)
+        .await
+        .with_local_request_fence(Arc::clone(&fence))
+        .with_governance_fence_verifier(Arc::new(
+            GovernanceFenceVerifier::new(database.fingerprint(), membership).unwrap(),
+        ))
+        .unwrap()
+        .with_candidate_content_mirror(Arc::clone(&mirror))
+        .unwrap();
+    let verifier = UnifiedGovernanceAdmissionVerifier::new(
+        database.clone(),
+        SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
+        pool,
+        &database,
+        ContentMirrorLimits::new(100_000, 64 * 1024 * 1024, Duration::from_secs(60)).unwrap(),
+        CAPTURE_DEADLINE,
+        &f.anchors,
+        &verifier,
+        ContentPublicationBudget::new(8, 32, 32, 16, 64, 1024 * 1024).unwrap(),
+    )
+    .await
+    .unwrap();
+    mirror
+        .publish(
+            &mirror.observe(),
+            snapshot.into_snapshot().into_image().unwrap(),
+        )
+        .unwrap();
+    (Arc::new(authority), fence)
+}
+
+async fn assert_http_response_holds_fence(
+    router: axum::Router,
+    context: &UnifiedGatewayContext,
+    path: &str,
+    fence: &policy_engine::unified_request_fence::LocalRequestFence,
+    identity: CandidateIdentity,
+) {
+    use policy_engine::unified_request_fence::LocalFenceScope;
+    let response = router
+        .oneshot(signed_collection_request(context, path))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let operation = id();
+    let scope = LocalFenceScope::Card {
+        tenant: identity.tenant_id,
+        card: identity.user_card_id,
+    };
+    fence.begin(operation, [81; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [81; 32]), Ok(false));
+    assert!(!axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(fence.operation_drained(operation, [81; 32]), Ok(true));
+    fence
+        .finish_after_external_reconciliation(operation, [81; 32])
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MySQL with sensitive audit and governance migrations"]
+async fn fenced_user_card_response_holds_registration_until_body_emission() {
+    let pool = isolated_pool().await;
+    let f = fixture_with_rules(&pool, false, "ALLOW", "user_card".into(), &["read"], false).await;
+    let (context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let (authority, fence) =
+        response_fenced_authority(&pool, &f, context.issued_at_ms / 1_000).await;
+    let path = format!("/main/api/v1/user-cards/{}", f.identity.user_card_id);
+    assert_http_response_holds_fence(
+        authority.user_card_read_router(),
+        &context,
+        &path,
+        &fence,
+        f.identity,
+    )
+    .await;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM unified_auth_sensitive_read_audit WHERE actor_user_id=?",
+    )
+    .bind(f.identity.user_id.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MySQL with governance migrations"]
+async fn fenced_rule_set_responses_hold_registration_until_body_emission() {
+    let pool = isolated_pool().await;
+    let f = fixture_with_rules(&pool, false, "ALLOW", "rule_set".into(), &["read"], true).await;
+    let (context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let (authority, fence) =
+        response_fenced_authority(&pool, &f, context.issued_at_ms / 1_000).await;
+    let router = authority.rule_set_read_router();
+    for path in [
+        "/main/api/v1/rule-sets".to_owned(),
+        format!("/main/api/v1/rule-sets/{}", f.rule_set),
+    ] {
+        assert_http_response_holds_fence(router.clone(), &context, &path, &fence, f.identity).await;
+    }
+}
+
+async fn assert_denial_holds_fence(
+    pool: &MySqlPool,
+    router: axum::Router,
+    context: &UnifiedGatewayContext,
+    path: &str,
+    fence: &policy_engine::unified_request_fence::LocalRequestFence,
+    identity: CandidateIdentity,
+) {
+    use policy_engine::unified_request_fence::LocalFenceScope;
+    let response = router
+        .oneshot(signed_collection_request(context, path))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    let audit: AuthorizationId = response.headers()["x-authorization-audit-id"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM unified_auth_deny_audit WHERE audit_id=? AND tenant_id=?",
+    )
+    .bind(audit.as_bytes().as_slice())
+    .bind(identity.tenant_id.as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
+    let operation = id();
+    let scope = LocalFenceScope::Card {
+        tenant: identity.tenant_id,
+        card: identity.user_card_id,
+    };
+    fence.begin(operation, [86; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [86; 32]), Ok(false));
+    let _ = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(fence.operation_drained(operation, [86; 32]), Ok(true));
+    fence
+        .finish_after_external_reconciliation(operation, [86; 32])
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MySQL with governance migrations"]
+async fn fenced_user_card_denial_holds_registration_until_body_emission() {
+    let pool = isolated_pool().await;
+    let f = fixture_with_rules(&pool, false, "DENY", "user_card".into(), &["read"], false).await;
+    let (context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let (authority, fence) =
+        response_fenced_authority(&pool, &f, context.issued_at_ms / 1_000).await;
+    let path = format!("/main/api/v1/user-cards/{}", f.identity.user_card_id);
+    assert_denial_holds_fence(
+        &pool,
+        authority.user_card_read_router(),
+        &context,
+        &path,
+        &fence,
+        f.identity,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MySQL with governance migrations"]
+async fn fenced_rule_set_denials_hold_registration_until_body_emission() {
+    let pool = isolated_pool().await;
+    let f = fixture_with_rules(&pool, false, "DENY", "rule_set".into(), &["read"], true).await;
+    let (context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let (authority, fence) =
+        response_fenced_authority(&pool, &f, context.issued_at_ms / 1_000).await;
+    let router = authority.rule_set_read_router();
+    for path in [
+        "/main/api/v1/rule-sets".to_owned(),
+        format!("/main/api/v1/rule-sets/{}", f.rule_set),
+    ] {
+        assert_denial_holds_fence(&pool, router.clone(), &context, &path, &fence, f.identity).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MySQL with governance migrations"]
+async fn fenced_self_denial_holds_registration_until_body_emission() {
+    use policy_engine::unified_request_fence::LocalFenceScope;
+    let pool = isolated_pool().await;
+    let f = fixture_with_rules(&pool, false, "DENY", "user_card".into(), &["read"], false).await;
+    let (context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let (authority, fence) =
+        response_fenced_authority(&pool, &f, context.issued_at_ms / 1_000).await;
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let bound = authority.bind(&headers, &observed()).unwrap();
+    let request = bound.policy_request(id(), CAPTURE_DEADLINE).unwrap();
+    let direct = authority
+        .policy_engine()
+        .unwrap()
+        .evaluate(&request, &bound)
+        .await;
+    let UnifiedPolicyDecision::Deny { ref validity, .. } = direct else {
+        panic!("expected direct audited denial")
+    };
+    assert!(validity.has_local_request_fence());
+    let direct_op = id();
+    let scope = LocalFenceScope::Card {
+        tenant: f.identity.tenant_id,
+        card: f.identity.user_card_id,
+    };
+    fence.begin(direct_op, [84; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(direct_op, [84; 32]), Ok(false));
+    drop(direct);
+    assert_eq!(fence.operation_drained(direct_op, [84; 32]), Ok(true));
+    fence
+        .finish_after_external_reconciliation(direct_op, [84; 32])
+        .unwrap();
+    let response = authority
+        .self_read_router()
+        .oneshot(signed_collection_request(&context, "/main/api/v1/test"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    let operation = id();
+    fence
+        .begin(
+            operation,
+            [83; 32],
+            &[LocalFenceScope::Card {
+                tenant: f.identity.tenant_id,
+                card: f.identity.user_card_id,
+            }],
+        )
+        .unwrap();
+    assert_eq!(fence.operation_drained(operation, [83; 32]), Ok(false));
+    let _ = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(fence.operation_drained(operation, [83; 32]), Ok(true));
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_deny_audit WHERE tenant_id=?")
+            .bind(f.identity.tenant_id.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MySQL with governance migrations"]
+async fn response_expires_at_original_service_lease_even_after_renewal() {
+    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+    let pool = isolated_pool().await;
+    let fixture = fixture(&pool).await;
+    let (context, _) = database_clock::live_context(&pool, &fixture, 600).await;
+    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    let observed_at = std::time::Instant::now();
+    let original_deadline = observed_at + Duration::from_secs(3);
+    fence
+        .install_recovery_service_lease(&checkpoint, observed_at, Duration::from_secs(3))
+        .unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let authority = Arc::new(
+        configured(&pool, &fixture, context.issued_at_ms / 1_000)
+            .await
+            .with_local_request_fence(Arc::clone(&fence)),
+    );
+    let response = authority
+        .self_read_router()
+        .oneshot(signed_collection_request(&context, "/main/api/v1/test"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let epoch = fence.service_lease_epoch().unwrap();
+    fence
+        .renew_service_lease_for_plans(
+            &epoch,
+            std::time::Instant::now(),
+            Duration::from_secs(5),
+            &[],
+        )
+        .unwrap();
+    let operation = id();
+    let scope = LocalFenceScope::Card {
+        tenant: fixture.identity.tenant_id,
+        card: fixture.identity.user_card_id,
+    };
+    fence.begin(operation, [95; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [95; 32]), Ok(false));
+    tokio::time::sleep_until((original_deadline + Duration::from_millis(100)).into()).await;
+    assert_eq!(fence.operation_drained(operation, [95; 32]), Ok(true));
+    assert!(axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .is_err());
+}
+
 #[tokio::test]
 #[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
 async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
@@ -1026,8 +1359,18 @@ async fn locked_governance_probe_and_recheck_use_the_same_authoritative_transact
         capture_pinned_policy_evidence_in_transaction, unified_policy_scope_key,
         UnifiedPolicySnapshotPins,
     };
+    use astral_db::{
+        unified_content_mirror::{
+            capture_content_snapshot_with_signed_dynamic_publications, ContentMirror,
+            ContentMirrorLimits, ContentPublicationBudget,
+        },
+        unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
+        unified_governance_fence::GovernanceFenceVerifier,
+    };
+    use astral_types::unified_authorization::{FenceMember, FenceMembership};
     use astral_types::unified_authorization::{PublicationScope, PublicationScopeKind};
     use ed25519_dalek::SigningKey;
+    use policy_engine::unified_request_fence::LocalRequestFence;
     use policy_engine::{
         UnifiedMutationProbe, UnifiedMutationProbeDecision, UnifiedMutationRecheck,
         UnifiedMutationRecheckDecision,
@@ -1067,7 +1410,49 @@ async fn locked_governance_probe_and_recheck_use_the_same_authoritative_transact
     .unwrap();
     let request = bound.policy_request(id(), CAPTURE_DEADLINE).unwrap();
     let owner = authority();
-    let service_authority = configured(&pool, &f, context.issued_at_ms / 1_000).await;
+    let fence = Arc::new(LocalRequestFence::new(32, 32).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    // Synthetic ready state in this isolated fixture only.
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let mirror = Arc::new(ContentMirror::new());
+    let node = SigningKey::from_bytes(&[61; 32]);
+    let membership = FenceMembership::prepare(
+        id(),
+        owner.fingerprint(),
+        NonZeroU64::MIN,
+        [FenceMember::new(id(), node.verifying_key().to_bytes()).unwrap()],
+    )
+    .unwrap();
+    let verifier = GovernanceFenceVerifier::new(owner.fingerprint(), membership).unwrap();
+    let governance = UnifiedGovernanceAdmissionVerifier::new(
+        owner.clone(),
+        SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let content_limits =
+        ContentMirrorLimits::new(100_000, 64 * 1024 * 1024, Duration::from_secs(60)).unwrap();
+    let publication_budget = ContentPublicationBudget::new(8, 32, 32, 16, 64, 1024 * 1024).unwrap();
+    let seed = capture_content_snapshot_with_signed_dynamic_publications(
+        &pool,
+        &owner,
+        content_limits,
+        CAPTURE_DEADLINE,
+        &f.anchors,
+        &governance,
+        publication_budget,
+    )
+    .await
+    .unwrap()
+    .into_snapshot()
+    .into_image()
+    .unwrap();
+    let service_authority = configured(&pool, &f, context.issued_at_ms / 1_000)
+        .await
+        .with_local_request_fence(fence)
+        .with_governance_fence_verifier(Arc::new(verifier))
+        .unwrap()
+        .with_candidate_content_mirror(Arc::clone(&mirror))
+        .unwrap();
     let captured = capture_card_candidates(
         &pool,
         f.identity,
@@ -1105,6 +1490,11 @@ async fn locked_governance_probe_and_recheck_use_the_same_authoritative_transact
             .transaction_policy_repository(&mut scope, &bound)
             .unwrap();
         let probe = UnifiedMutationProbe::new(&request).unwrap();
+        assert!(matches!(
+            engine.evaluate(&probe, &repository).await,
+            UnifiedMutationProbeDecision::Rejected(UnifiedPolicyDecision::Pending { .. })
+        ));
+        mirror.publish(&mirror.observe(), seed).unwrap();
         let UnifiedMutationProbeDecision::Candidate(candidate) =
             engine.evaluate(&probe, &repository).await
         else {
@@ -2400,4 +2790,875 @@ async fn real_login_gateway_and_policy_engine_form_one_authorization_chain() {
     policy_task.await.unwrap();
     identity_stop.send(()).unwrap();
     identity_task.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly guarded, run-owned MySQL schema"]
+async fn configured_candidate_mirror_blocks_missing_and_mismatched_identity() {
+    use astral_db::{
+        unified_content_mirror::{
+            capture_content_snapshot_with_signed_dynamic_publications, ContentMirror,
+            ContentMirrorLimits, ContentPublicationBudget,
+        },
+        unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
+        unified_governance_fence::GovernanceFenceVerifier,
+    };
+    use astral_types::unified_authorization::{FenceMember, FenceMembership};
+    use ed25519_dalek::SigningKey;
+    use policy_engine::unified_request_fence::LocalRequestFence;
+
+    let pool = isolated_pool().await;
+    let f = fixture(&pool).await;
+    let (context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let database = authority();
+    let node = SigningKey::from_bytes(&[61; 32]);
+    let membership = FenceMembership::prepare(
+        id(),
+        database.fingerprint(),
+        NonZeroU64::MIN,
+        [FenceMember::new(id(), node.verifying_key().to_bytes()).unwrap()],
+    )
+    .unwrap();
+    let fence = Arc::new(LocalRequestFence::new(32, 32).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    // Test setup only; this is not a production recovery proof.
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let mirror = Arc::new(ContentMirror::new());
+    let authority = Arc::new(
+        configured(&pool, &f, context.issued_at_ms / 1_000)
+            .await
+            .with_local_request_fence(Arc::clone(&fence))
+            .with_governance_fence_verifier(Arc::new(
+                GovernanceFenceVerifier::new(database.fingerprint(), membership).unwrap(),
+            ))
+            .unwrap()
+            .with_candidate_content_mirror(Arc::clone(&mirror))
+            .unwrap(),
+    );
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let bound = authority.bind(&headers, &observed()).unwrap();
+    let request = bound.policy_request(id(), CAPTURE_DEADLINE).unwrap();
+    let engine = authority.policy_engine().unwrap();
+    assert!(matches!(
+        engine.evaluate(&request, &bound).await,
+        UnifiedPolicyDecision::Pending { .. }
+    ));
+
+    let verifier = UnifiedGovernanceAdmissionVerifier::new(
+        database.clone(),
+        SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let limits =
+        ContentMirrorLimits::new(100_000, 64 * 1024 * 1024, Duration::from_secs(60)).unwrap();
+    let budget = ContentPublicationBudget::new(8, 32, 32, 16, 64, 1024 * 1024).unwrap();
+    let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+        &f.anchors,
+        &verifier,
+        budget,
+    )
+    .await
+    .unwrap();
+    mirror
+        .publish(
+            &mirror.observe(),
+            snapshot.into_snapshot().into_image().unwrap(),
+        )
+        .unwrap();
+    let token = policy_engine::unified_rules::CandidateTokenSession {
+        binding: policy_engine::unified_rules::CandidateSessionBinding {
+            session_id: context.session_id,
+            token_id: context.token_id,
+            family_id: context.family_id,
+            generation: context.session_generation,
+            epoch: context.session_epoch,
+        },
+        token_expires_at: context.token_expires_at,
+        token_digest: context.token_digest,
+    };
+    let mut session = astral_db::unified_session_candidate::capture_session_candidate(
+        &pool,
+        f.identity,
+        token,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap()
+    .dependency_candidate(context.issued_at_ms / 1_000)
+    .unwrap();
+    let local = mirror.observe();
+    let image = local.image().unwrap();
+    let session_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let (local_identity, identity_stamp) = mirror
+        .observe_identity_scope(local.clone(), f.identity, session_deadline)
+        .unwrap();
+    let database_identity = capture_card_candidates(
+        &pool,
+        f.identity,
+        context.issued_at_ms / 1_000,
+        CaptureBudget::new(8, CAPTURE_DEADLINE).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(database_identity.user.as_ref(), Some(&local_identity.user));
+    assert_eq!(
+        database_identity.identity_card.as_ref(),
+        Some(&local_identity.identity_card)
+    );
+    assert_eq!(
+        database_identity.user_card.as_ref(),
+        Some(&local_identity.user_card)
+    );
+    assert_eq!(
+        database_identity.tenant.as_ref(),
+        Some(&local_identity.tenant)
+    );
+    assert_eq!(
+        database_identity.generations.identity,
+        Some(local_identity.identity_generation)
+    );
+    assert_eq!(
+        database_identity.generations.binding_set,
+        Some(local_identity.binding_set_generation)
+    );
+    assert_eq!(local_identity.coverage, CaptureCoverage::Unknown);
+    assert!(mirror.scoped_content_is_current(&identity_stamp));
+    let expected_registry = database_identity.registry.as_ref().unwrap();
+    let (local_registry, registry_stamp) = mirror
+        .observe_registry_scope(
+            local.clone(),
+            expected_registry.generation(),
+            *expected_registry.content_hash(),
+            false,
+            session_deadline,
+        )
+        .unwrap();
+    assert_eq!(local_registry.registry.as_ref(), expected_registry);
+    assert_eq!(local_registry.tenant_tree_generation, None);
+    assert_eq!(local_registry.coverage, CaptureCoverage::Unknown);
+    let (local_tree, tree_stamp) = mirror
+        .observe_registry_scope(
+            local.clone(),
+            expected_registry.generation(),
+            *expected_registry.content_hash(),
+            true,
+            session_deadline,
+        )
+        .unwrap();
+    assert_eq!(
+        local_tree.tenant_tree_generation,
+        database_identity.generations.tenant_tree
+    );
+    let mut wrong_registry_hash = *expected_registry.content_hash();
+    wrong_registry_hash[0] ^= 1;
+    assert!(mirror
+        .observe_registry_scope(
+            local.clone(),
+            expected_registry.generation(),
+            wrong_registry_hash,
+            false,
+            session_deadline,
+        )
+        .is_err());
+    let (local_bindings, binding_stamp) = mirror
+        .observe_binding_scope(
+            local.clone(),
+            f.identity.user_card_id,
+            context.issued_at_ms / 1_000,
+            8,
+            session_deadline,
+        )
+        .unwrap();
+    assert_eq!(local_bindings.bindings, database_identity.bindings);
+    assert_eq!(local_bindings.coverage, CaptureCoverage::Unknown);
+    assert!(mirror.scoped_content_is_current(&binding_stamp));
+    let rule_limits =
+        astral_db::unified_content_mirror::LocalRulesReadLimits::new(8, 8, 1024 * 1024).unwrap();
+    let (local_rules, rules_stamp) = mirror
+        .observe_rules_scope(
+            local.clone(),
+            f.identity.tenant_id,
+            f.identity.user_card_id,
+            context.issued_at_ms / 1_000,
+            rule_limits,
+            session_deadline,
+        )
+        .unwrap();
+    assert_eq!(local_rules.bindings, database_identity.bindings);
+    assert_eq!(local_rules.coverage, CaptureCoverage::Unknown);
+    assert_eq!(
+        local_rules.rules.binding_confirmations,
+        database_identity.rules.binding_confirmations
+    );
+    assert_eq!(
+        local_rules.rules.rule_sets.len(),
+        database_identity.rules.rule_sets.len()
+    );
+    for (id, actual) in &local_rules.rules.rule_sets {
+        let expected = database_identity.rules.rule_sets.get(id).unwrap();
+        assert_eq!(actual.rule_set, expected.rule_set);
+        assert_eq!(actual.generation, expected.generation);
+        assert_eq!(actual.current_version, expected.current_version);
+        assert_eq!(actual.change_confirmations, expected.change_confirmations);
+    }
+    assert!(mirror.scoped_content_is_current(&rules_stamp));
+    assert!(!mirror.scoped_contents_are_current(&[]));
+    assert!(!ContentMirror::new().scoped_contents_are_current(&[&identity_stamp]));
+    let target_tenant = match request.target() {
+        CandidateTarget::Object {
+            tenant: Some(tenant),
+            ..
+        }
+        | CandidateTarget::TenantObject {
+            tenant: Some(tenant),
+            ..
+        } => tenant,
+        _ => panic!("this fixture requires an object target with a tenant"),
+    };
+    let policy_source = mirror
+        .observe_policy_source(astral_db::unified_content_mirror::LocalPolicySourceInput {
+            identity: f.identity,
+            token,
+            observed_at: context.issued_at_ms / 1_000,
+            registry_generation: expected_registry.generation(),
+            registry_hash: *expected_registry.content_hash(),
+            target_tenant: Some(target_tenant),
+            rules: rule_limits,
+            deadline: session_deadline,
+        })
+        .unwrap();
+    assert!(policy_source.is_current());
+    let tenant_relation = astral_db::unified_tenant_tree::capture_unified_tenant_relation(
+        &pool,
+        &database,
+        f.identity.tenant_id,
+        target_tenant,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        Some(tenant_relation.tree_generation()),
+        database_identity.generations.tenant_tree
+    );
+    assert_eq!(policy_source.tenant_relation(), Some(&tenant_relation));
+    let verified = astral_common::unified_gateway::verify_unified_gateway_headers(
+        &[42; 32],
+        &headers,
+        &observed(),
+        context.issued_at_ms,
+        30_000,
+        1,
+    )
+    .unwrap();
+    let candidate_bound = prepare_unified_authorization_request(
+        &verified,
+        request.resource(),
+        request.action(),
+        UnifiedTargetCandidate::Object {
+            object_key: f.identity.user_id.as_bytes().to_vec(),
+            owner: f.identity.user_id,
+            tenant: f.identity.tenant_id,
+            relation: policy_engine::unified_rules::TenantRelation::Unknown,
+            revision: NonZeroU64::MIN,
+            valid_until: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(candidate_bound.digest(), request.request_digest());
+    let wrong_target = prepare_unified_authorization_request(
+        &verified,
+        request.resource(),
+        request.action(),
+        UnifiedTargetCandidate::Object {
+            object_key: f.identity.user_id.as_bytes().to_vec(),
+            owner: f.identity.user_id,
+            tenant: id(),
+            relation: policy_engine::unified_rules::TenantRelation::Unknown,
+            revision: NonZeroU64::MIN,
+            valid_until: None,
+        },
+    )
+    .unwrap();
+    let wrong_request = wrong_target.policy_request(id(), CAPTURE_DEADLINE).unwrap();
+    assert!(policy_source
+        .unverified_policy_evidence(&wrong_target, &request, [0; 32])
+        .is_err());
+    assert!(policy_source
+        .unverified_policy_evidence(&wrong_target, &wrong_request, [0; 32])
+        .is_err());
+    let evidence = policy_source
+        .unverified_policy_evidence(&candidate_bound, &request, [0; 32])
+        .unwrap();
+    assert!(matches!(
+        evidence.coverage(),
+        policy_engine::UnifiedEvidenceCoverage::Unknown
+    ));
+    struct LocalCandidateRepository<'a> {
+        source: &'a astral_db::unified_content_mirror::LocalPolicySourceObservation,
+        bound: &'a astral_common::unified_gateway::BoundUnifiedRequest,
+    }
+    #[async_trait::async_trait]
+    impl policy_engine::UnifiedPolicyRepository for LocalCandidateRepository<'_> {
+        async fn capture(
+            &self,
+            request: &policy_engine::UnifiedPolicyRequest,
+            _: policy_engine::UnifiedCaptureNonce,
+        ) -> Result<policy_engine::UnifiedPolicyEvidence, policy_engine::UnifiedPolicyRepositoryError>
+        {
+            self.source
+                .unverified_policy_evidence(self.bound, request, [0; 32])
+        }
+        async fn persist_deny(
+            &self,
+            _: &policy_engine::UnifiedDenyAuditIntent,
+        ) -> Result<
+            policy_engine::UnifiedDenyAuditReceipt,
+            policy_engine::UnifiedPolicyRepositoryError,
+        > {
+            Err(policy_engine::UnifiedPolicyRepositoryError)
+        }
+    }
+    let local_repository = LocalCandidateRepository {
+        source: &policy_source,
+        bound: &candidate_bound,
+    };
+    assert!(matches!(
+        engine.evaluate(&request, &local_repository).await,
+        UnifiedPolicyDecision::Pending { .. }
+    ));
+    let database_snapshot =
+        astral_db::unified_snapshot::capture_bound_unified_snapshot_at_database_time(
+            &pool,
+            &database,
+            &candidate_bound,
+            &f.anchors,
+            super::limits(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        policy_source.publication_heads().len(),
+        database_snapshot.publications().len()
+    );
+    for chain in database_snapshot.publications() {
+        assert!(policy_source.publication_heads().contains(chain.head()));
+    }
+    let mut wrong_publication_scope = policy_source.publication_heads()[0].scope;
+    wrong_publication_scope.tenant_id = id();
+    assert!(mirror
+        .observe_publication_scopes(local.clone(), &[wrong_publication_scope], session_deadline)
+        .is_err());
+    let tenant_path_hash = Some(*tenant_relation.path_hash());
+    let expected_dependency = database_identity
+        .dependency_candidate(
+            *request.request_digest(),
+            &session,
+            request.target_dependency().clone(),
+            tenant_path_hash,
+            context.issued_at_ms / 1_000,
+        )
+        .unwrap();
+    let local_dependency = policy_source
+        .source()
+        .dependency_candidate(
+            *request.request_digest(),
+            policy_source.session(),
+            request.target_dependency().clone(),
+            Some(*policy_source.tenant_relation().unwrap().path_hash()),
+            context.issued_at_ms / 1_000,
+        )
+        .unwrap();
+    assert_eq!(local_dependency.snapshot, expected_dependency.snapshot);
+    assert_eq!(local_dependency.coverage, CaptureCoverage::Unknown);
+    assert!(mirror
+        .observe_rules_scope(
+            local.clone(),
+            id(),
+            f.identity.user_card_id,
+            context.issued_at_ms / 1_000,
+            rule_limits,
+            session_deadline,
+        )
+        .is_err());
+    let too_small = astral_db::unified_content_mirror::LocalRulesReadLimits::new(8, 8, 1).unwrap();
+    assert!(mirror
+        .observe_rules_scope(
+            local.clone(),
+            f.identity.tenant_id,
+            f.identity.user_card_id,
+            context.issued_at_ms / 1_000,
+            too_small,
+            session_deadline,
+        )
+        .is_err());
+    assert!(mirror
+        .observe_binding_scope(
+            local.clone(),
+            f.identity.user_card_id,
+            context.issued_at_ms / 1_000,
+            0,
+            session_deadline,
+        )
+        .is_err());
+    let (local_session, session_stamp) = mirror
+        .observe_session_scope(
+            local.clone(),
+            f.identity,
+            token,
+            context.issued_at_ms / 1_000,
+            session_deadline,
+        )
+        .unwrap();
+    assert!(mirror.scoped_content_is_current(&session_stamp));
+    assert!(mirror.scoped_contents_are_current(&[
+        &identity_stamp,
+        &session_stamp,
+        &registry_stamp,
+        &rules_stamp,
+    ]));
+    assert_eq!(local_session.identity, session.identity);
+    assert_eq!(local_session.dependency, session.dependency);
+    assert_eq!(
+        local_session.coverage,
+        astral_db::unified_candidate::CaptureCoverage::Unknown
+    );
+    assert!(mirror
+        .observe_session_scope(
+            local.clone(),
+            f.identity,
+            token,
+            local_session.dependency.valid_until,
+            session_deadline,
+        )
+        .is_err());
+    let mut wrong_identity = f.identity;
+    wrong_identity.tenant_id = id();
+    assert!(mirror
+        .observe_identity_scope(local.clone(), wrong_identity, session_deadline)
+        .is_err());
+    assert!(mirror
+        .observe_session_scope(
+            local.clone(),
+            wrong_identity,
+            token,
+            context.issued_at_ms / 1_000,
+            session_deadline,
+        )
+        .is_err());
+    let mut wrong_token = token;
+    wrong_token.token_digest[0] ^= 1;
+    assert!(mirror
+        .observe_session_scope(
+            local.clone(),
+            f.identity,
+            wrong_token,
+            context.issued_at_ms / 1_000,
+            session_deadline,
+        )
+        .is_err());
+    astral_db::unified_content_mirror::compare_policy_session(
+        image,
+        &session,
+        context.issued_at_ms / 1_000,
+    )
+    .unwrap();
+    session.dependency.source_facts_hash[0] ^= 1;
+    assert!(astral_db::unified_content_mirror::compare_policy_session(
+        image,
+        &session,
+        context.issued_at_ms / 1_000
+    )
+    .is_err());
+    session.dependency.source_facts_hash[0] ^= 1;
+    session.dependency.token.token_digest[0] ^= 1;
+    assert!(astral_db::unified_content_mirror::compare_policy_session(
+        image,
+        &session,
+        context.issued_at_ms / 1_000
+    )
+    .is_err());
+    assert!(matches!(
+        engine.evaluate(&request, &bound).await,
+        UnifiedPolicyDecision::Allow { .. }
+    ));
+    // A buffered HTTP body owns the same local request registration after the
+    // handler returns, until emission, cancellation, or its bounded deadline.
+    use policy_engine::unified_request_fence::LocalFenceScope;
+    let scope = LocalFenceScope::Card {
+        tenant: f.identity.tenant_id,
+        card: f.identity.user_card_id,
+    };
+    let router = Arc::clone(&authority).self_read_router();
+    let response = router
+        .clone()
+        .oneshot(signed_collection_request(&context, "/main/api/v1/test"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let operation = id();
+    fence.begin(operation, [71; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [71; 32]), Ok(false));
+    assert!(!axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(fence.operation_drained(operation, [71; 32]), Ok(true));
+    fence
+        .finish_after_external_reconciliation(operation, [71; 32])
+        .unwrap();
+
+    let response = router
+        .clone()
+        .oneshot(signed_collection_request(&context, "/main/api/v1/test"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let operation = id();
+    fence.begin(operation, [72; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [72; 32]), Ok(false));
+    drop(response);
+    assert_eq!(fence.operation_drained(operation, [72; 32]), Ok(true));
+    fence
+        .finish_after_external_reconciliation(operation, [72; 32])
+        .unwrap();
+
+    let mut expiring = context.clone();
+    expiring.issued_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 58_000;
+    let mut expiring_request = axum::http::Request::builder()
+        .uri("/main/api/v1/test")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    *expiring_request.headers_mut() = encode_unified_gateway_headers(&[42; 32], &expiring).unwrap();
+    let response = router.oneshot(expiring_request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let operation = id();
+    fence.begin(operation, [73; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [73; 32]), Ok(false));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fence.operation_drained(operation, [73; 32]) != Ok(true) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .is_err());
+    fence
+        .finish_after_external_reconciliation(operation, [73; 32])
+        .unwrap();
+    sqlx::query("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?")
+        .bind(f.identity.user_card_id.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine.evaluate(&request, &bound).await,
+        UnifiedPolicyDecision::Pending { .. }
+    ));
+    let disabled_publication = capture_content_snapshot_with_signed_dynamic_publications(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+        &f.anchors,
+        &verifier,
+        budget,
+    )
+    .await;
+    // A direct source change is not an authorized publication. Use a raw
+    // candidate only to exercise local revision invalidation below.
+    assert!(disabled_publication.is_err());
+    let disabled = astral_db::unified_content_mirror::capture_content_snapshot(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert!(mirror.scoped_content_is_current(&identity_stamp));
+    mirror
+        .publish(&mirror.observe(), disabled.into_image().unwrap())
+        .unwrap();
+    assert!(!mirror.scoped_content_is_current(&identity_stamp));
+    assert!(!policy_source.is_current());
+    assert!(policy_source
+        .unverified_policy_evidence(&candidate_bound, &request, [0; 32])
+        .is_err());
+    assert!(!mirror.scoped_contents_are_current(&[&identity_stamp, &session_stamp]));
+    assert!(mirror.scoped_content_is_current(&session_stamp));
+    assert!(mirror.scoped_content_is_current(&binding_stamp));
+    assert!(mirror.scoped_content_is_current(&rules_stamp));
+    let (disabled_identity, _) = mirror
+        .observe_identity_scope(mirror.observe(), f.identity, session_deadline)
+        .unwrap();
+    assert_eq!(
+        disabled_identity.user_card.state,
+        astral_types::unified_authorization::UserCardState::Disabled
+    );
+    sqlx::query("UPDATE unified_auth_user_card SET card_state='ACTIVE' WHERE user_card_id=?")
+        .bind(f.identity.user_card_id.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE unified_auth_access_token SET token_state='REVOKED' WHERE token_id=?")
+        .bind(context.token_id.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let revoked = capture_content_snapshot_with_signed_dynamic_publications(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+        &f.anchors,
+        &verifier,
+        budget,
+    )
+    .await
+    .unwrap();
+    assert!(mirror.scoped_content_is_current(&session_stamp));
+    mirror
+        .publish(
+            &mirror.observe(),
+            revoked.into_snapshot().into_image().unwrap(),
+        )
+        .unwrap();
+    assert!(!mirror.scoped_content_is_current(&session_stamp));
+    assert!(mirror.scoped_content_is_current(&binding_stamp));
+    assert!(mirror
+        .observe_session_scope(
+            mirror.observe(),
+            f.identity,
+            token,
+            context.issued_at_ms / 1_000,
+            std::time::Instant::now() + CAPTURE_DEADLINE,
+        )
+        .is_err());
+    sqlx::query(
+        "UPDATE unified_auth_card_rule_set_binding SET owner_scope='all' WHERE binding_id=?",
+    )
+    .bind(f.binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let changed_bindings = astral_db::unified_content_mirror::capture_content_snapshot(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert!(mirror.scoped_content_is_current(&binding_stamp));
+    mirror
+        .publish(&mirror.observe(), changed_bindings.into_image().unwrap())
+        .unwrap();
+    assert!(!mirror.scoped_content_is_current(&binding_stamp));
+    assert!(!mirror.scoped_content_is_current(&rules_stamp));
+    let (changed, _) = mirror
+        .observe_binding_scope(
+            mirror.observe(),
+            f.identity.user_card_id,
+            context.issued_at_ms / 1_000,
+            8,
+            session_deadline,
+        )
+        .unwrap();
+    assert_eq!(changed.bindings[0].owner_scope, OwnerScope::AllUsers);
+    let (_, current_rules_stamp) = mirror
+        .observe_rules_scope(
+            mirror.observe(),
+            f.identity.tenant_id,
+            f.identity.user_card_id,
+            context.issued_at_ms / 1_000,
+            rule_limits,
+            session_deadline,
+        )
+        .unwrap();
+    let changed = sqlx::query("UPDATE unified_auth_rule_set_change_confirmation SET affected_scope_bytes=? WHERE rule_set_id=?")
+        .bind(b"changed-scope".as_slice())
+        .bind(f.rule_set.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(changed.rows_affected() > 0);
+    let changed_confirmation = astral_db::unified_content_mirror::capture_content_snapshot(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert!(mirror.scoped_content_is_current(&current_rules_stamp));
+    mirror
+        .publish(
+            &mirror.observe(),
+            changed_confirmation.into_image().unwrap(),
+        )
+        .unwrap();
+    assert!(!mirror.scoped_content_is_current(&current_rules_stamp));
+    assert!(mirror.scoped_content_is_current(&registry_stamp));
+    assert!(mirror.scoped_content_is_current(&tree_stamp));
+    sqlx::query(
+        "INSERT INTO unified_auth_resource_action (resource_type,action_code) VALUES (?,?)",
+    )
+    .bind(&f.resource)
+    .bind("codex-test-action")
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE unified_auth_registry_head SET generation=generation+1 WHERE singleton_id=1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let changed_registry = astral_db::unified_content_mirror::capture_content_snapshot(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    mirror
+        .publish(&mirror.observe(), changed_registry.into_image().unwrap())
+        .unwrap();
+    assert!(!mirror.scoped_content_is_current(&registry_stamp));
+    assert!(!mirror.scoped_content_is_current(&tree_stamp));
+    assert!(mirror
+        .observe_registry_scope(
+            mirror.observe(),
+            expected_registry.generation(),
+            *expected_registry.content_hash(),
+            false,
+            session_deadline,
+        )
+        .is_err());
+    let tenant_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let (_, old_tenant_stamp) = mirror
+        .observe_tenant_relation_scope(
+            mirror.observe(),
+            f.identity.tenant_id,
+            f.identity.tenant_id,
+            tenant_deadline,
+        )
+        .unwrap();
+    let child = id();
+    let other = id();
+    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,?,'ACTIVE'),(?,NULL,'ACTIVE')")
+        .bind(child.as_bytes().as_slice())
+        .bind(f.identity.tenant_id.as_bytes().as_slice())
+        .bind(other.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE unified_auth_tenant_tree_head SET generation=generation+1 WHERE singleton_id=1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let changed_tree = astral_db::unified_content_mirror::capture_content_snapshot(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    mirror
+        .publish(&mirror.observe(), changed_tree.into_image().unwrap())
+        .unwrap();
+    assert!(!mirror.scoped_content_is_current(&old_tenant_stamp));
+    for (target, expected) in [
+        (
+            f.identity.tenant_id,
+            astral_db::unified_tenant_tree::UnifiedTenantRelationship::Same,
+        ),
+        (
+            child,
+            astral_db::unified_tenant_tree::UnifiedTenantRelationship::Descendant,
+        ),
+        (
+            other,
+            astral_db::unified_tenant_tree::UnifiedTenantRelationship::Unrelated,
+        ),
+    ] {
+        let (local_relation, _) = mirror
+            .observe_tenant_relation_scope(
+                mirror.observe(),
+                f.identity.tenant_id,
+                target,
+                tenant_deadline,
+            )
+            .unwrap();
+        let database_relation = astral_db::unified_tenant_tree::capture_unified_tenant_relation(
+            &pool,
+            &database,
+            f.identity.tenant_id,
+            target,
+            CAPTURE_DEADLINE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(local_relation, database_relation);
+        assert_eq!(local_relation.relationship(), expected);
+    }
+    let (_, child_stamp) = mirror
+        .observe_tenant_relation_scope(
+            mirror.observe(),
+            f.identity.tenant_id,
+            child,
+            tenant_deadline,
+        )
+        .unwrap();
+    sqlx::query("UPDATE unified_auth_tenant SET tenant_state='DISABLED' WHERE tenant_id=?")
+        .bind(child.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let disabled_tree = astral_db::unified_content_mirror::capture_content_snapshot(
+        &pool,
+        &database,
+        limits,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    mirror
+        .publish(&mirror.observe(), disabled_tree.into_image().unwrap())
+        .unwrap();
+    assert!(!mirror.scoped_content_is_current(&child_stamp));
+    assert!(mirror
+        .observe_tenant_relation_scope(
+            mirror.observe(),
+            f.identity.tenant_id,
+            child,
+            tenant_deadline
+        )
+        .is_err());
+    assert!(matches!(
+        astral_db::unified_tenant_tree::capture_unified_tenant_relation(
+            &pool,
+            &database,
+            f.identity.tenant_id,
+            child,
+            CAPTURE_DEADLINE,
+        )
+        .await,
+        Err(astral_db::unified_tenant_tree::UnifiedTenantRelationError::Incomplete)
+    ));
 }

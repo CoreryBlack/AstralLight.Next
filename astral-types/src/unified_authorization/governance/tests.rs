@@ -129,7 +129,9 @@ fn canonical_change_material_matches_the_committed_event_digest() {
 
 #[test]
 fn audit_material_rejects_self_consistent_but_invalid_changes() {
-    use crate::unified_authorization::verify_governance_change_material;
+    use crate::unified_authorization::{
+        verify_governance_change_confirmation, verify_governance_change_material,
+    };
 
     let bind = PreparedGovernanceChange::prepare(binding_draft()).unwrap();
     let replace = PreparedGovernanceChange::prepare(replace_draft()).unwrap();
@@ -147,6 +149,25 @@ fn audit_material_rejects_self_consistent_but_invalid_changes() {
     let unbind = PreparedGovernanceChange::prepare(unbind_draft).unwrap();
     for prepared in [&bind, &replace, &unbind] {
         let bytes = prepared.canonical_change_bytes();
+        let confirmation = match &prepared.draft().action {
+            GovernanceAction::BindRuleSet { confirmation, .. } => {
+                Some(confirmation.confirmation_id)
+            }
+            GovernanceAction::ReplaceRuleSetVersion { confirmation, .. } => {
+                Some(confirmation.confirmation_id)
+            }
+            GovernanceAction::UnbindRuleSet { .. } => None,
+        };
+        assert_eq!(
+            verify_governance_change_confirmation(
+                &bytes,
+                prepared.draft().actor,
+                prepared.event(),
+                100
+            )
+            .unwrap(),
+            confirmation,
+        );
         assert!(verify_governance_change_material(
             &bytes,
             prepared.draft().actor,

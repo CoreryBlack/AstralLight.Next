@@ -302,10 +302,19 @@ async fn handle_bounded(api: &CandidateUnifiedSdkWriteApi, request: Request) -> 
                 Ok(value) => value,
                 Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
             };
-            no_store(
+            let response = no_store(
                 Json(ApiResponse::success(signed).with_trace_id(request.operation_id.clone()))
                     .into_response(),
+            );
+            let Some(guard) = attempt.take_response_guard() else {
+                return status(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            return super::guarded_response::hold_mutation_response(
+                response,
+                guard,
+                gateway_deadline,
             )
+            .unwrap_or_else(|_| status(StatusCode::SERVICE_UNAVAILABLE));
         }
         Err(UnifiedSdkWriteAttemptError::Denied(decision)) => super::sdk_denial_http::response(
             &decision,

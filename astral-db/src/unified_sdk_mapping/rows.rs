@@ -64,6 +64,17 @@ pub(super) async fn committed(
     verified(tx, verifier, record, observed_at, true).await
 }
 
+/// Read-only before-image verification in the caller's single consistent
+/// snapshot. This conveys no row lock or permission to use the mapping.
+pub(super) async fn committed_in_snapshot(
+    tx: &mut Transaction<'_, MySql>,
+    verifier: &SdkMappingAdmissionVerifier,
+    record: SdkMappingRecord,
+    observed_at: i64,
+) -> Result<VerifiedSdkMapping, Error> {
+    verified(tx, verifier, record, observed_at, true).await
+}
+
 async fn verified(
     tx: &mut Transaction<'_, MySql>,
     verifier: &SdkMappingAdmissionVerifier,
@@ -169,7 +180,7 @@ pub(super) async fn application(
     admitted(tx, verifier, record, observed_at).await
 }
 
-fn decode_application(row: &MySqlRow, app_id: &str) -> Result<SdkMappingRecord, Error> {
+pub(super) fn decode_application(row: &MySqlRow, app_id: &str) -> Result<SdkMappingRecord, Error> {
     let record = SdkMappingRecord {
         app_id: text(row.try_get("app_id").map_err(|_| Error::Unknown)?)?,
         generation: generation(row.try_get("generation").map_err(|_| Error::Unknown)?)?,
@@ -205,7 +216,7 @@ pub(super) async fn subject(
     admitted(tx, verifier, record, observed_at).await
 }
 
-fn decode_subject(
+pub(super) fn decode_subject(
     row: &MySqlRow,
     app_id: &str,
     scope: AuthorizationId,
@@ -256,7 +267,7 @@ pub(super) async fn tenant(
     admitted(tx, verifier, record, observed_at).await
 }
 
-fn decode_tenant(
+pub(super) fn decode_tenant(
     row: &MySqlRow,
     app_id: &str,
     external_tenant: &str,

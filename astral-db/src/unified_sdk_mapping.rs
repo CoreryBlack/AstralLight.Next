@@ -10,6 +10,7 @@ mod model;
 mod privileges;
 mod reader;
 mod reconcile;
+mod recovery_proof;
 mod rows;
 mod schema;
 mod schema_inspection;
@@ -39,6 +40,7 @@ pub use reader::{
 pub use reconcile::{
     reconcile_sdk_mapping, SdkMappingCommitReceipt, SdkMappingReconcileExpectation,
 };
+pub(crate) use recovery_proof::{verify_sdk_mapping_recovery_snapshot, MappingRecoveryCounts};
 pub use schema::{verify_unified_sdk_mapping_schema, UnifiedSdkMappingSchemaError};
 pub use schema_inspection::{
     inspect_sdk_mapping_trigger_absence, SdkMappingTriggerObservation,

@@ -3,8 +3,11 @@
 //! A snapshot has no mutation capability and does not establish that its
 //! generation was read from the authoritative database or remains current.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,7 +74,7 @@ struct ValidatedEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegistrySnapshot {
     generation: NonZeroU64,
-    entries: BTreeMap<String, ValidatedEntry>,
+    entries: Arc<BTreeMap<String, ValidatedEntry>>,
     content_hash: [u8; 32],
 }
 
@@ -120,7 +123,7 @@ impl RegistrySnapshot {
         let content_hash = registry_content_hash(&entries);
         Ok(Self {
             generation,
-            entries,
+            entries: Arc::new(entries),
             content_hash,
         })
     }
@@ -200,6 +203,20 @@ mod tests {
         assert_eq!(registry.lookup("Invoice", "read"), RegistryLookup::Missing);
         assert_eq!(registry.lookup("*", "read"), RegistryLookup::Missing);
         assert_eq!(registry.lookup("old", "read"), RegistryLookup::Inactive);
+    }
+
+    #[test]
+    fn cloned_snapshot_shares_immutable_entries_and_retains_lookup() {
+        let original = RegistrySnapshot::new(
+            NonZeroU64::MIN,
+            [entry("invoice", &["read"], RegistrationState::Active)],
+        )
+        .unwrap();
+        let clone = original.clone();
+        assert!(Arc::ptr_eq(&original.entries, &clone.entries));
+        drop(original);
+        assert_eq!(clone.lookup("invoice", "read"), RegistryLookup::Active);
+        assert_eq!(clone.lookup("invoice", "write"), RegistryLookup::Missing);
     }
 
     #[test]

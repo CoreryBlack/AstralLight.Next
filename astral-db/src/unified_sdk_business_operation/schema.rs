@@ -1,31 +1,23 @@
-//! Strict, read-only shape and marker checks for the business ledger draft.
+//! Read-only shape checks for the fresh business ledger schema.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
 
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySqlPool, Row};
 
 use super::UnifiedSdkBusinessOperationError as Error;
 use crate::{unified_schema_check::normalize_check, UnifiedDatabaseAuthority};
 
-const BASE: &[u8] =
-    include_bytes!("../../unified-migrations/20261207000001_unified_authorization.sql");
-const REPLAY: &[u8] =
-    include_bytes!("../../unified-migrations/20261209000005_unified_sdk_replay.sql");
-const BUSINESS: &[u8] =
-    include_bytes!("../../unified-migrations/20261210000013_unified_sdk_business_operation.sql");
-const TABLES: &str = "'unified_auth_sdk_business_run','unified_auth_sdk_business_operation','unified_auth_sdk_recovery_budget','unified_auth_sdk_recovery_ticket'";
+const TABLES: &str = "'unified_auth_sdk_business_operation','unified_auth_sdk_recovery_budget','unified_auth_sdk_recovery_ticket'";
 
 pub(super) async fn verify(
     pool: &MySqlPool,
     authority: &UnifiedDatabaseAuthority,
     timeout: Duration,
 ) -> Result<(), Error> {
-    // Both checks share one deadline. The ledger depends on the exact replay
-    // increment, not merely on a copied hash in its own marker.
+    // Both structural checks share one deadline.
     tokio::time::timeout(timeout, async {
         crate::unified_sdk_replay::verify_unified_sdk_replay_schema(pool, authority, timeout)
             .await
@@ -44,56 +36,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    let base_hash: [u8; 32] = Sha256::digest(BASE).into();
-    let replay_hash: [u8; 32] = Sha256::digest(REPLAY).into();
-    let business_hash: [u8; 32] = Sha256::digest(BUSINESS).into();
-    for (sql, expected) in [
-        ("SELECT server_uuid,database_name,artifact_sha256,run_state FROM unified_auth_schema_run LIMIT 2", base_hash),
-        ("SELECT server_uuid,database_name,artifact_sha256,run_state FROM unified_auth_sdk_replay_schema_run LIMIT 2", replay_hash),
-        ("SELECT server_uuid,database_name,artifact_sha256,run_state FROM unified_auth_sdk_business_run LIMIT 2", business_hash),
-    ] {
-        let rows = sqlx::query(sql).fetch_all(&mut *tx).await.map_err(|_| Error::Unknown)?;
-        if rows.len() != 1 { return Err(Error::Unknown); }
-        let row = &rows[0];
-        let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
-        let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-        let hash: Vec<u8> = row.try_get("artifact_sha256").map_err(|_| Error::Unknown)?;
-        let state: Vec<u8> = row.try_get("run_state").map_err(|_| Error::Unknown)?;
-        if server != authority.server_id().to_string().as_bytes()
-            || database != authority.database_name().as_bytes()
-            || hash != expected || state != b"APPLIED" { return Err(Error::Unknown); }
-    }
-    let marker = sqlx::query("SELECT run_id,base_artifact_sha256,replay_artifact_sha256,approval_ref,backup_ref,recovery_ref,started_at,finished_at FROM unified_auth_sdk_business_run LIMIT 2")
-        .fetch_one(&mut *tx).await.map_err(|_| Error::Unknown)?;
-    let run: Vec<u8> = marker.try_get("run_id").map_err(|_| Error::Unknown)?;
-    let base: Vec<u8> = marker
-        .try_get("base_artifact_sha256")
-        .map_err(|_| Error::Unknown)?;
-    let replay: Vec<u8> = marker
-        .try_get("replay_artifact_sha256")
-        .map_err(|_| Error::Unknown)?;
-    let started: i64 = marker.try_get("started_at").map_err(|_| Error::Unknown)?;
-    let finished: Option<i64> = marker.try_get("finished_at").map_err(|_| Error::Unknown)?;
-    if !(8..=64).contains(&run.len())
-        || !run
-            .first()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        || !run
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(b))
-        || base != base_hash
-        || replay != replay_hash
-        || started <= 0
-        || finished.is_none_or(|end| end < started)
-    {
-        return Err(Error::Unknown);
-    }
-    for key in ["approval_ref", "backup_ref", "recovery_ref"] {
-        let value: Vec<u8> = marker.try_get(key).map_err(|_| Error::Unknown)?;
-        if !(8..=512).contains(&value.len()) {
-            return Err(Error::Unknown);
-        }
-    }
     let query = format!("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ({TABLES})");
     let mut tables = BTreeSet::new();
     for row in sqlx::query(&query)
@@ -109,7 +51,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     }
     if tables
         != [
-            "unified_auth_sdk_business_run",
             "unified_auth_sdk_business_operation",
             "unified_auth_sdk_recovery_budget",
             "unified_auth_sdk_recovery_ticket",
@@ -144,23 +85,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     }
     let mut expected = BTreeSet::new();
     for (table, specs) in [
-        (
-            "unified_auth_sdk_business_run",
-            &[
-                ("run_id", "varbinary(64)", "NO", ""),
-                ("server_uuid", "varbinary(64)", "NO", ""),
-                ("database_name", "varbinary(64)", "NO", ""),
-                ("artifact_sha256", "binary(32)", "NO", ""),
-                ("base_artifact_sha256", "binary(32)", "NO", ""),
-                ("replay_artifact_sha256", "binary(32)", "NO", ""),
-                ("approval_ref", "varbinary(512)", "NO", ""),
-                ("backup_ref", "varbinary(512)", "NO", ""),
-                ("recovery_ref", "varbinary(512)", "NO", ""),
-                ("run_state", "varchar(16)", "NO", "ascii_bin"),
-                ("started_at", "bigint", "NO", ""),
-                ("finished_at", "bigint", "YES", ""),
-            ][..],
-        ),
         (
             "unified_auth_sdk_business_operation",
             &[
@@ -228,7 +152,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
         }
     }
     let expected: BTreeSet<_> = [
-        "unified_auth_sdk_business_run|PRIMARY|0|1|run_id",
         "unified_auth_sdk_business_operation|PRIMARY|0|1|app_id",
         "unified_auth_sdk_business_operation|PRIMARY|0|2|operation_id",
         "unified_auth_sdk_recovery_budget|PRIMARY|0|1|app_id",
@@ -261,7 +184,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     }
     let mut expected = BTreeMap::new();
     for (name,clause) in [
-        ("ck_sdk_business_run_state", "(((run_state='STARTED') AND (finished_at IS NULL)) OR ((run_state='APPLIED') AND (finished_at IS NOT NULL)))"),
         ("ck_sdk_business_identifiers", "((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (OCTET_LENGTH(operation_id) BETWEEN 1 AND 64))"),
         ("ck_sdk_business_actor", "((actor_user_id<>0x00000000000000000000000000000000) AND (actor_identity_card_id<>0x00000000000000000000000000000000) AND (actor_user_card_id<>0x00000000000000000000000000000000) AND (actor_tenant_id<>0x00000000000000000000000000000000))"),
         ("ck_sdk_business_digests", "((operation_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (request_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (result_digest<>0x0000000000000000000000000000000000000000000000000000000000000000))"),

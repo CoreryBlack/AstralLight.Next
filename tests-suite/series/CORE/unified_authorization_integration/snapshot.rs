@@ -53,8 +53,12 @@ mod bootstrap_authority;
 mod database_clock;
 #[path = "governance_grant.rs"]
 mod governance_grant;
+#[path = "governance_recovery.rs"]
+mod governance_recovery;
 #[path = "governance_version.rs"]
 mod governance_version;
+#[path = "identity_content_capture.rs"]
+mod identity_content_capture;
 #[path = "identity_creation_migration.rs"]
 mod identity_creation_migration;
 #[path = "publication_writer.rs"]

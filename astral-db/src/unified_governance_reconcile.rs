@@ -18,9 +18,13 @@ use crate::{
 };
 
 mod signed;
+mod signed_recovery;
 pub use signed::{
     reconcile_signed_governance, reconcile_signed_governance_in_transaction,
     SignedGovernanceLedgerReceipt,
+};
+pub use signed_recovery::{
+    recover_signed_governance_in_transaction, RecoveredSignedGovernanceLedger,
 };
 
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);

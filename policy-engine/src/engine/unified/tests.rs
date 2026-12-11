@@ -220,6 +220,7 @@ fn evidence(effects: &[&str]) -> UnifiedPolicyEvidence {
         target_observation: None,
         source_clock_offset_ms: None,
         capture_started_at: Instant::now(),
+        local_snapshot_guard: None,
     }
 }
 
@@ -303,6 +304,386 @@ impl Repository {
             audit_calls: AtomicUsize::new(0),
         }
     }
+}
+
+struct FenceDuringSecondCapture {
+    inner: Repository,
+    fence: std::sync::Arc<crate::unified_request_fence::LocalRequestFence>,
+    scope: crate::unified_request_fence::LocalFenceScope,
+    calls: AtomicUsize,
+}
+
+struct FenceDuringDenyAudit {
+    inner: Repository,
+    fence: std::sync::Arc<crate::unified_request_fence::LocalRequestFence>,
+}
+
+#[async_trait::async_trait]
+impl UnifiedPolicyRepository for FenceDuringDenyAudit {
+    async fn capture(
+        &self,
+        request: &UnifiedPolicyRequest,
+        nonce: UnifiedCaptureNonce,
+    ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        self.inner.capture(request, nonce).await
+    }
+
+    async fn persist_deny(
+        &self,
+        intent: &UnifiedDenyAuditIntent,
+    ) -> Result<UnifiedDenyAuditReceipt, UnifiedPolicyRepositoryError> {
+        let receipt = self.inner.persist_deny(intent).await?;
+        let scope = crate::unified_request_fence::LocalFenceScope::Card {
+            tenant: id(4),
+            card: id(3),
+        };
+        self.fence.begin(id(91), [42; 32], &[scope]).unwrap();
+        self.fence
+            .finish_after_external_reconciliation(id(91), [42; 32])
+            .unwrap();
+        Ok(receipt)
+    }
+}
+
+#[async_trait::async_trait]
+impl UnifiedPolicyRepository for FenceDuringSecondCapture {
+    async fn capture(
+        &self,
+        request: &UnifiedPolicyRequest,
+        nonce: UnifiedCaptureNonce,
+    ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        let evidence = self.inner.capture(request, nonce).await?;
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.fence.begin(id(91), [42; 32], &[self.scope]).unwrap();
+            self.fence
+                .finish_after_external_reconciliation(id(91), [42; 32])
+                .unwrap();
+        }
+        Ok(evidence)
+    }
+
+    async fn persist_deny(
+        &self,
+        intent: &UnifiedDenyAuditIntent,
+    ) -> Result<UnifiedDenyAuditReceipt, UnifiedPolicyRepositoryError> {
+        self.inner.persist_deny(intent).await
+    }
+}
+
+fn ready_local_fence() -> std::sync::Arc<crate::unified_request_fence::LocalRequestFence> {
+    let fence =
+        std::sync::Arc::new(crate::unified_request_fence::LocalRequestFence::new(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    fence
+}
+
+#[tokio::test]
+async fn decision_and_mutation_lifetimes_do_not_exceed_observed_service_lease() {
+    use crate::unified_request_fence::LocalRequestFence;
+    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence
+        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(2))
+        .unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let engine = engine().with_unified_local_fence(fence);
+    let mut request = request();
+    request.timeout = Duration::from_secs(4);
+    for effect in ["ALLOW", "DENY"] {
+        let sample = evidence(&[effect]);
+        let repository = Repository::new(vec![sample.clone(), sample.clone(), sample]);
+        let validity = match engine.evaluate(&request, &repository).await {
+            UnifiedPolicyDecision::Allow { validity, .. }
+            | UnifiedPolicyDecision::Deny { validity, .. } => validity,
+            other => panic!("expected a decision, got {other:?}"),
+        };
+        assert!(validity
+            .remaining()
+            .is_some_and(|remaining| remaining <= Duration::from_secs(2)));
+    }
+    request.kind = UnifiedRequestKind::Mutation;
+    let sample = evidence(&["ALLOW"]);
+    let repository = Repository::new(vec![sample.clone(), sample]);
+    let UnifiedMutationProbeDecision::Candidate(candidate) = engine
+        .evaluate(&UnifiedMutationProbe::new(&request).unwrap(), &repository)
+        .await
+    else {
+        panic!("expected mutation candidate")
+    };
+    assert!(candidate
+        .remaining()
+        .is_some_and(|remaining| remaining <= Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn local_fence_blocks_only_relevant_changes_during_unified_evaluation() {
+    use crate::unified_request_fence::LocalFenceScope;
+    for (scope, should_block) in [
+        (
+            LocalFenceScope::Card {
+                tenant: id(4),
+                card: id(3),
+            },
+            true,
+        ),
+        (LocalFenceScope::GlobalRuleSet { rule_set: id(10) }, true),
+        (LocalFenceScope::Session { session: id(5) }, true),
+        (LocalFenceScope::SessionFamily { family: id(7) }, true),
+        (LocalFenceScope::PrincipalSessions { user: id(1) }, true),
+        (LocalFenceScope::Session { session: id(99) }, false),
+        (LocalFenceScope::SessionFamily { family: id(99) }, false),
+        (LocalFenceScope::PrincipalSessions { user: id(99) }, false),
+        (
+            LocalFenceScope::Card {
+                tenant: id(4),
+                card: id(99),
+            },
+            false,
+        ),
+    ] {
+        let fence = ready_local_fence();
+        let engine = engine().with_unified_local_fence(fence.clone());
+        let sample = evidence(&["ALLOW"]);
+        let repo = FenceDuringSecondCapture {
+            inner: Repository::new(vec![sample.clone(), sample]),
+            fence,
+            scope,
+            calls: AtomicUsize::new(0),
+        };
+        let decision = engine.evaluate(&request(), &repo).await;
+        if should_block {
+            assert!(matches!(
+                decision,
+                UnifiedPolicyDecision::Pending {
+                    reason: UnifiedPendingReason::Changed,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(decision, UnifiedPolicyDecision::Allow { .. }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mutation_candidate_retains_local_fence_observation_until_recheck() {
+    use crate::unified_request_fence::LocalFenceScope;
+    let fence = ready_local_fence();
+    let engine = engine().with_unified_local_fence(fence.clone());
+    let mut request = request();
+    request.kind = UnifiedRequestKind::Mutation;
+    let sample = evidence(&["ALLOW"]);
+    let repo = Repository::new(vec![sample.clone(), sample.clone()]);
+    let UnifiedMutationProbeDecision::Candidate(candidate) = engine
+        .evaluate(&UnifiedMutationProbe::new(&request).unwrap(), &repo)
+        .await
+    else {
+        panic!("expected candidate")
+    };
+    let recheck = UnifiedMutationRecheck::new(&request, &candidate).unwrap();
+    fence
+        .begin(
+            id(91),
+            [42; 32],
+            &[LocalFenceScope::Card {
+                tenant: id(4),
+                card: id(3),
+            }],
+        )
+        .unwrap();
+    fence
+        .finish_after_external_reconciliation(id(91), [42; 32])
+        .unwrap();
+    assert!(candidate.remaining().is_none());
+    let repo = Repository::new(vec![sample]);
+    assert_eq!(
+        engine.evaluate(&recheck, &repo).await,
+        UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed)
+    );
+}
+
+#[tokio::test]
+async fn returned_decision_retains_fence_until_the_request_finishes() {
+    use crate::unified_request_fence::LocalFenceScope;
+    let fence = ready_local_fence();
+    let engine = engine().with_unified_local_fence(fence.clone());
+    let sample = evidence(&["ALLOW"]);
+    let repository = Repository::new(vec![sample.clone(), sample]);
+    let UnifiedPolicyDecision::Allow { validity, .. } =
+        engine.evaluate(&request(), &repository).await
+    else {
+        panic!("expected allow")
+    };
+    assert!(validity.remaining().is_some());
+    let other = LocalFenceScope::Card {
+        tenant: id(4),
+        card: id(99),
+    };
+    fence.begin(id(91), [42; 32], &[other]).unwrap();
+    assert!(validity.remaining().is_some());
+    let affected = LocalFenceScope::GlobalRuleSet { rule_set: id(10) };
+    fence.begin(id(92), [43; 32], &[affected]).unwrap();
+    assert!(validity.remaining().is_none());
+    fence
+        .finish_after_external_reconciliation(id(92), [43; 32])
+        .unwrap();
+    assert!(validity.remaining().is_none());
+}
+
+#[tokio::test]
+async fn session_changes_wait_for_allow_and_audited_deny_responses() {
+    use crate::unified_request_fence::LocalFenceScope;
+
+    for effect in ["ALLOW", "DENY"] {
+        for scope in [
+            LocalFenceScope::Session { session: id(5) },
+            LocalFenceScope::SessionFamily { family: id(7) },
+            LocalFenceScope::PrincipalSessions { user: id(1) },
+        ] {
+            let fence = ready_local_fence();
+            let engine = engine().with_unified_local_fence(fence.clone());
+            let sample = evidence(&[effect]);
+            let repository = Repository::new(vec![sample.clone(), sample.clone(), sample]);
+            let validity = match engine.evaluate(&request(), &repository).await {
+                UnifiedPolicyDecision::Allow { validity, .. } if effect == "ALLOW" => validity,
+                UnifiedPolicyDecision::Deny { validity, .. } if effect == "DENY" => validity,
+                _ => panic!("expected an attested {effect} decision"),
+            };
+            fence.begin(id(92), [43; 32], &[scope]).unwrap();
+            assert_eq!(fence.operation_drained(id(92), [43; 32]), Ok(false));
+            drop(validity);
+            assert_eq!(fence.operation_drained(id(92), [43; 32]), Ok(true));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cloned_decision_keeps_request_registered_until_last_owner_drops() {
+    use crate::unified_request_fence::LocalFenceScope;
+    let fence = ready_local_fence();
+    let engine = engine().with_unified_local_fence(fence.clone());
+    let sample = evidence(&["ALLOW"]);
+    let repository = Repository::new(vec![sample.clone(), sample]);
+    let UnifiedPolicyDecision::Allow { validity, .. } =
+        engine.evaluate(&request(), &repository).await
+    else {
+        panic!("expected allow")
+    };
+    let clone = validity.clone();
+    let scope = LocalFenceScope::GlobalRuleSet { rule_set: id(10) };
+    fence.begin(id(92), [43; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(id(92), [43; 32]), Ok(false));
+    drop(validity);
+    assert_eq!(fence.operation_drained(id(92), [43; 32]), Ok(false));
+    drop(clone);
+    assert_eq!(fence.operation_drained(id(92), [43; 32]), Ok(true));
+}
+
+#[tokio::test]
+async fn mutation_recheck_can_cross_only_its_own_active_fence() {
+    use crate::unified_request_fence::{LocalFenceBegin, LocalFenceScope};
+    use std::sync::Arc;
+    let fence = ready_local_fence();
+    let scope = LocalFenceScope::Card {
+        tenant: id(4),
+        card: id(3),
+    };
+    let LocalFenceBegin::Opened(lease) = fence.begin(id(91), [42; 32], &[scope]).unwrap() else {
+        panic!("expected owned attempt")
+    };
+    let lease = Arc::new(lease);
+    let normal = engine().with_unified_local_fence(Arc::clone(&fence));
+    let owned = engine().with_owned_unified_local_fence(Arc::clone(&fence), Arc::clone(&lease));
+    let mut request = request();
+    request.kind = UnifiedRequestKind::Mutation;
+    let sample = evidence(&["ALLOW"]);
+    let blocked = Repository::new(vec![sample.clone()]);
+    assert!(matches!(
+        normal
+            .evaluate(&UnifiedMutationProbe::new(&request).unwrap(), &blocked)
+            .await,
+        UnifiedMutationProbeDecision::Rejected(UnifiedPolicyDecision::Pending { .. })
+    ));
+    let repository = Repository::new(vec![sample.clone(), sample.clone()]);
+    let UnifiedMutationProbeDecision::Candidate(candidate) = owned
+        .evaluate(&UnifiedMutationProbe::new(&request).unwrap(), &repository)
+        .await
+    else {
+        panic!("expected owned candidate")
+    };
+    let recheck = UnifiedMutationRecheck::new(&request, &candidate).unwrap();
+    let wrong_engine = Repository::new(vec![sample.clone()]);
+    assert_eq!(
+        normal.evaluate(&recheck, &wrong_engine).await,
+        UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed)
+    );
+    let exact_engine = Repository::new(vec![sample]);
+    assert_eq!(
+        owned.evaluate(&recheck, &exact_engine).await,
+        UnifiedMutationRecheckDecision::Unchanged
+    );
+    assert_eq!(fence.operation_drained(id(91), [42; 32]), Ok(false));
+    drop(candidate);
+    assert_eq!(fence.operation_drained(id(91), [42; 32]), Ok(true));
+    use astral_types::unified_authorization::{
+        FenceMember, FenceMembership, FencePlan, FenceScope, FenceScopes,
+    };
+    let membership = FenceMembership::prepare(
+        id(70),
+        [71; 32],
+        std::num::NonZeroU64::MIN,
+        [FenceMember::new(id(72), [73; 32]).unwrap()],
+    )
+    .unwrap();
+    let scopes = FenceScopes::recover([FenceScope::Card {
+        tenant: id(4),
+        card: id(3),
+    }])
+    .unwrap();
+    let plan = FencePlan::recover(id(91), [42; 32], membership, scopes).unwrap();
+    let permit = fence.evaluation_permit_for_plan(&plan).unwrap();
+    let permitted = engine()
+        .with_unified_local_fence_permit(Arc::clone(&fence), &permit, &[*request.request_digest()])
+        .unwrap();
+    let allowed = Repository::new(vec![evidence(&["ALLOW"]), evidence(&["ALLOW"])]);
+    let result = permitted
+        .evaluate(&UnifiedMutationProbe::new(&request).unwrap(), &allowed)
+        .await;
+    assert!(matches!(
+        &result,
+        UnifiedMutationProbeDecision::Candidate(_)
+    ));
+    drop(result);
+    request.request_digest = [99; 32];
+    let wrong = Repository::new(vec![evidence(&["ALLOW"])]);
+    assert!(matches!(
+        permitted
+            .evaluate(&UnifiedMutationProbe::new(&request).unwrap(), &wrong)
+            .await,
+        UnifiedMutationProbeDecision::Rejected(UnifiedPolicyDecision::Pending { .. })
+    ));
+    fence.abort_after_confirmed_rollback(&lease).unwrap();
+}
+
+#[tokio::test]
+async fn deny_audit_does_not_hide_a_fence_change() {
+    let fence = ready_local_fence();
+    let engine = engine().with_unified_local_fence(fence.clone());
+    let sample = evidence(&["DENY"]);
+    let repo = FenceDuringDenyAudit {
+        inner: Repository::new(vec![sample.clone(), sample.clone(), sample]),
+        fence,
+    };
+    assert!(matches!(
+        engine.evaluate(&request(), &repo).await,
+        UnifiedPolicyDecision::Pending {
+            reason: UnifiedPendingReason::Changed,
+            audit: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(repo.inner.audit_calls.load(Ordering::SeqCst), 1);
 }
 
 #[async_trait::async_trait]
@@ -1182,4 +1563,117 @@ async fn unpinned_signers_and_replayed_challenges_cannot_authorize() {
     ));
     assert!(UnifiedCaptureNonce::from_bytes([0; 16]).is_err());
     assert!(PolicyEngine::new_with_unified_authority([0; 32]).is_err());
+}
+
+#[tokio::test]
+async fn configured_snapshot_guard_is_required_and_remains_bound_to_decisions() {
+    use std::sync::atomic::AtomicBool;
+    struct Guard(AtomicBool);
+    impl UnifiedSnapshotGuard for Guard {
+        fn is_current(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    let domain = UnifiedSnapshotGuardDomain::new();
+    let engine = engine().with_unified_snapshot_guard_domain(domain.clone());
+    let source = evidence(&["ALLOW"]);
+    let missing = Repository::new(vec![source.clone()]);
+    assert!(matches!(
+        engine.evaluate(&request(), &missing).await,
+        UnifiedPolicyDecision::Pending {
+            reason: UnifiedPendingReason::Changed,
+            ..
+        }
+    ));
+    let other = UnifiedSnapshotGuardDomain::new();
+    let guard = Arc::new(Guard(AtomicBool::new(true)));
+    let wrong = source
+        .clone()
+        .with_local_snapshot_guard(&other, guard.clone());
+    let wrong_repo = Repository::new(vec![wrong]);
+    assert!(matches!(
+        engine.evaluate(&request(), &wrong_repo).await,
+        UnifiedPolicyDecision::Pending {
+            reason: UnifiedPendingReason::Changed,
+            ..
+        }
+    ));
+    let guarded = source
+        .clone()
+        .with_local_snapshot_guard(&domain, guard.clone());
+    let repo = Repository::new(vec![guarded.clone(), guarded.clone()]);
+    let UnifiedPolicyDecision::Allow { validity, .. } = engine.evaluate(&request(), &repo).await
+    else {
+        panic!("current guarded evidence must allow");
+    };
+    assert!(validity.remaining().is_some());
+    guard.0.store(false, Ordering::Release);
+    assert!(validity.remaining().is_none());
+
+    guard.0.store(true, Ordering::Release);
+    let mut mutation = request();
+    mutation.kind = UnifiedRequestKind::Mutation;
+    let probe = UnifiedMutationProbe::new(&mutation).unwrap();
+    let repo = Repository::new(vec![guarded.clone(), guarded.clone()]);
+    let UnifiedMutationProbeDecision::Candidate(candidate) = engine.evaluate(&probe, &repo).await
+    else {
+        panic!("current guarded mutation must produce a candidate");
+    };
+    assert!(candidate.remaining().is_some());
+    guard.0.store(false, Ordering::Release);
+    assert!(candidate.remaining().is_none());
+    assert!(!candidate.matches_request_at(&mutation, candidate.observed_at()));
+}
+
+#[tokio::test]
+async fn snapshot_guard_change_during_second_capture_is_pending() {
+    use std::sync::atomic::AtomicBool;
+    struct Guard(AtomicBool);
+    impl UnifiedSnapshotGuard for Guard {
+        fn is_current(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    struct DuringCapture {
+        inner: Repository,
+        count: AtomicUsize,
+        guard: Arc<Guard>,
+    }
+    #[async_trait::async_trait]
+    impl UnifiedPolicyRepository for DuringCapture {
+        async fn capture(
+            &self,
+            request: &UnifiedPolicyRequest,
+            nonce: UnifiedCaptureNonce,
+        ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+            if self.count.fetch_add(1, Ordering::AcqRel) == 1 {
+                self.guard.0.store(false, Ordering::Release);
+            }
+            self.inner.capture(request, nonce).await
+        }
+        async fn persist_deny(
+            &self,
+            intent: &UnifiedDenyAuditIntent,
+        ) -> Result<UnifiedDenyAuditReceipt, UnifiedPolicyRepositoryError> {
+            self.inner.persist_deny(intent).await
+        }
+    }
+    let domain = UnifiedSnapshotGuardDomain::new();
+    let guard = Arc::new(Guard(AtomicBool::new(true)));
+    let facts = evidence(&["ALLOW"]).with_local_snapshot_guard(&domain, guard.clone());
+    let repo = DuringCapture {
+        inner: Repository::new(vec![facts.clone(), facts]),
+        count: AtomicUsize::new(0),
+        guard,
+    };
+    assert!(matches!(
+        engine()
+            .with_unified_snapshot_guard_domain(domain)
+            .evaluate(&request(), &repo)
+            .await,
+        UnifiedPolicyDecision::Pending {
+            reason: UnifiedPendingReason::Changed,
+            ..
+        }
+    ));
 }

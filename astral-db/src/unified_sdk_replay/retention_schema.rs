@@ -1,20 +1,13 @@
-//! Strict shape check for the unvalidated SDK replay retention increment.
+//! Read-only shape checks for the fresh SDK replay retention schema.
 use super::UnifiedSdkReplaySchemaError as Error;
 use crate::{unified_schema_check::normalize_check, UnifiedDatabaseAuthority};
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySqlPool, Row};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
 
-const BASE: &[u8] =
-    include_bytes!("../../unified-migrations/20261207000001_unified_authorization.sql");
-const REPLAY: &[u8] =
-    include_bytes!("../../unified-migrations/20261209000005_unified_sdk_replay.sql");
-const RETENTION: &[u8] =
-    include_bytes!("../../unified-migrations/20261209000012_unified_sdk_replay_retention.sql");
-const TABLES: &str = "'unified_auth_sdk_replay_retention_run','unified_auth_sdk_replay_budget','unified_auth_sdk_replay_gc'";
+const TABLES: &str = "'unified_auth_sdk_replay_budget','unified_auth_sdk_replay_gc'";
 
 pub(super) async fn verify(
     pool: &MySqlPool,
@@ -34,48 +27,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    let rows = sqlx::query("SELECT run_id,server_uuid,database_name,artifact_sha256,base_artifact_sha256,replay_artifact_sha256,approval_ref,backup_ref,recovery_ref,run_state,started_at,finished_at FROM unified_auth_sdk_replay_retention_run LIMIT 2")
-        .fetch_all(&mut *tx).await.map_err(|_| Error::Unknown)?;
-    if rows.len() != 1 {
-        return Err(Error::Mismatch);
-    }
-    let row = &rows[0];
-    let run: Vec<u8> = row.try_get("run_id").map_err(|_| Error::Unknown)?;
-    let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
-    let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-    let state: Vec<u8> = row.try_get("run_state").map_err(|_| Error::Unknown)?;
-    let started: i64 = row.try_get("started_at").map_err(|_| Error::Unknown)?;
-    let finished: Option<i64> = row.try_get("finished_at").map_err(|_| Error::Unknown)?;
-    if !(8..=64).contains(&run.len())
-        || !(run[0].is_ascii_lowercase() || run[0].is_ascii_digit())
-        || !run
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(b))
-        || server != authority.server_id().to_string().as_bytes()
-        || database != authority.database_name().as_bytes()
-        || state != b"APPLIED"
-        || started <= 0
-        || finished.is_none_or(|v| v < started)
-    {
-        return Err(Error::Mismatch);
-    }
-    for (name, bytes) in [
-        ("artifact_sha256", RETENTION),
-        ("base_artifact_sha256", BASE),
-        ("replay_artifact_sha256", REPLAY),
-    ] {
-        let value: Vec<u8> = row.try_get(name).map_err(|_| Error::Unknown)?;
-        let hash: [u8; 32] = Sha256::digest(bytes).into();
-        if value != hash {
-            return Err(Error::Mismatch);
-        }
-    }
-    for name in ["approval_ref", "backup_ref", "recovery_ref"] {
-        let value: Vec<u8> = row.try_get(name).map_err(|_| Error::Unknown)?;
-        if !(8..=512).contains(&value.len()) {
-            return Err(Error::Mismatch);
-        }
-    }
     let query = format!("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ({TABLES})");
     let mut tables = BTreeSet::new();
     for row in sqlx::query(&query)
@@ -91,7 +42,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     }
     if tables
         != [
-            "unified_auth_sdk_replay_retention_run",
             "unified_auth_sdk_replay_budget",
             "unified_auth_sdk_replay_gc",
         ]
@@ -131,23 +81,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     }
     let mut expected = BTreeSet::new();
     for (table, specs) in [
-        (
-            "unified_auth_sdk_replay_retention_run",
-            &[
-                ("run_id", "varbinary(64)", "NO", ""),
-                ("server_uuid", "varbinary(64)", "NO", ""),
-                ("database_name", "varbinary(64)", "NO", ""),
-                ("artifact_sha256", "binary(32)", "NO", ""),
-                ("base_artifact_sha256", "binary(32)", "NO", ""),
-                ("replay_artifact_sha256", "binary(32)", "NO", ""),
-                ("approval_ref", "varbinary(512)", "NO", ""),
-                ("backup_ref", "varbinary(512)", "NO", ""),
-                ("recovery_ref", "varbinary(512)", "NO", ""),
-                ("run_state", "varchar(16)", "NO", "ascii_bin"),
-                ("started_at", "bigint", "NO", ""),
-                ("finished_at", "bigint", "YES", ""),
-            ][..],
-        ),
         (
             "unified_auth_sdk_replay_budget",
             &[
@@ -202,7 +135,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
         }
     }
     let expected: BTreeSet<_> = [
-        "unified_auth_sdk_replay_retention_run|PRIMARY|0|1|run_id",
         "unified_auth_sdk_replay_budget|PRIMARY|0|1|app_id",
         "unified_auth_sdk_replay_gc|PRIMARY|0|1|operation_id",
         "unified_auth_sdk_replay_gc|ix_sdk_replay_gc_app|1|1|app_id",
@@ -235,7 +167,6 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     }
     let mut expected = BTreeMap::new();
     for (name,clause) in [
-        ("ck_sdk_retention_run_state","(((run_state='STARTED') AND (finished_at IS NULL)) OR ((run_state='APPLIED') AND (finished_at IS NOT NULL)))"),
         ("ck_sdk_replay_budget","((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (claim_count<=8192))"),
         ("ck_sdk_replay_gc_ids","((operation_id<>0x00000000000000000000000000000000) AND (OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (deleted_sha256<>0x0000000000000000000000000000000000000000000000000000000000000000))"),
         ("ck_sdk_replay_gc_times","((cutoff>0) AND (committed_at>=cutoff))"),

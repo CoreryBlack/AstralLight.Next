@@ -212,6 +212,10 @@ impl LapinSessionFenceSubscription {
         }
     }
 
+    pub(crate) fn channel_status(&self) -> lapin::ChannelStatus {
+        self.channel.status().clone()
+    }
+
     /// Close this channel so outstanding unacknowledged deliveries requeue.
     pub async fn close(self) -> Result<(), MqError> {
         self.channel

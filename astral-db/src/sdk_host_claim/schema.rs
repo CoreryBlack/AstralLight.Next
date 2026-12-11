@@ -3,14 +3,11 @@
 
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
 use super::{actual_count, SdkHostClaimError as Error, MAX_CLAIMS};
 use crate::UnifiedDatabaseAuthority;
 
-const ARTIFACT: &[u8] =
-    include_bytes!("../../sdk-host-migrations/20261210000001_sdk_host_claim.sql");
 const TABLES: &str = "'sdk_host_claim','sdk_host_claim_control'";
 
 pub(super) async fn verify(
@@ -47,11 +44,6 @@ pub(super) async fn verify(
             ("sdk_host_claim_control","app_id","varbinary",Some(64)),
             ("sdk_host_claim_control","server_uuid","varbinary",Some(64)),
             ("sdk_host_claim_control","database_name","varbinary",Some(64)),
-            ("sdk_host_claim_control","artifact_sha256","binary",Some(32)),
-            ("sdk_host_claim_control","run_id","varbinary",Some(64)),
-            ("sdk_host_claim_control","approval_ref","varbinary",Some(512)),
-            ("sdk_host_claim_control","backup_ref","varbinary",Some(512)),
-            ("sdk_host_claim_control","recovery_ref","varbinary",Some(512)),
             ("sdk_host_claim_control","claim_count","int",None),
         ];
         if columns.len()!=expected.len() { return Err(Error::Unknown); }
@@ -103,9 +95,9 @@ pub(super) async fn check_control(
     lock: bool,
 ) -> Result<u32, Error> {
     let sql = if lock {
-        "SELECT singleton_id,app_id,server_uuid,database_name,artifact_sha256,run_id,approval_ref,backup_ref,recovery_ref,claim_count FROM sdk_host_claim_control LIMIT 2 FOR UPDATE"
+        "SELECT singleton_id,app_id,server_uuid,database_name,claim_count FROM sdk_host_claim_control LIMIT 2 FOR UPDATE"
     } else {
-        "SELECT singleton_id,app_id,server_uuid,database_name,artifact_sha256,run_id,approval_ref,backup_ref,recovery_ref,claim_count FROM sdk_host_claim_control LIMIT 2"
+        "SELECT singleton_id,app_id,server_uuid,database_name,claim_count FROM sdk_host_claim_control LIMIT 2"
     };
     let rows = sqlx::query(sql)
         .fetch_all(&mut **tx)
@@ -119,29 +111,12 @@ pub(super) async fn check_control(
     let actual_app: Vec<u8> = row.try_get("app_id").map_err(|_| Error::Unknown)?;
     let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
     let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-    let artifact: Vec<u8> = row.try_get("artifact_sha256").map_err(|_| Error::Unknown)?;
-    let run: Vec<u8> = row.try_get("run_id").map_err(|_| Error::Unknown)?;
-    let approval: Vec<u8> = row.try_get("approval_ref").map_err(|_| Error::Unknown)?;
-    let backup: Vec<u8> = row.try_get("backup_ref").map_err(|_| Error::Unknown)?;
-    let recovery: Vec<u8> = row.try_get("recovery_ref").map_err(|_| Error::Unknown)?;
     let count: u32 = row.try_get("claim_count").map_err(|_| Error::Unknown)?;
-    let digest: [u8; 32] = Sha256::digest(ARTIFACT).into();
     if singleton != 1
         || actual_app != app.as_bytes()
         || server != authority.server_id().to_string().as_bytes()
         || database != authority.database_name().as_bytes()
-        || artifact != digest
         || count > MAX_CLAIMS
-        || !(8..=64).contains(&run.len())
-        || !run
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(b))
-        || !run
-            .first()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        || [approval, backup, recovery]
-            .iter()
-            .any(|value| !(8..=512).contains(&value.len()))
     {
         return Err(Error::Unknown);
     }

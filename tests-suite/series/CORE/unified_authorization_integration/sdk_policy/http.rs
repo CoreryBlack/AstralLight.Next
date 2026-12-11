@@ -44,6 +44,41 @@ fn router(harness: &Harness, decision_key: &SigningKey) -> Router {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated MySQL with SDK replay and mapping migrations"]
+async fn sdk_allow_and_deny_responses_retain_the_local_request_fence() {
+    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+    let pool = isolated_pool().await;
+    for (effect, expected) in [("ALLOW", StatusCode::OK), ("DENY", StatusCode::FORBIDDEN)] {
+        let mut fixture = harness(&pool, effect).await;
+        let fence = Arc::new(LocalRequestFence::new(32, 32).unwrap());
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        let config = fixture.fault_config.take().unwrap();
+        fixture.authority = Arc::new(
+            UnifiedBootstrapSelfAuthority::new(pool.clone(), config)
+                .unwrap()
+                .with_local_request_fence(Arc::clone(&fence)),
+        );
+        let app = router(&fixture, &key());
+        let (headers, _, body) = fixture.signed_request();
+        let response = call(&app, headers, body).await;
+        assert_eq!(response.status(), expected);
+        let operation = id();
+        let scope = LocalFenceScope::Card {
+            tenant: fixture.context.identity.tenant_id,
+            card: fixture.context.identity.user_card_id,
+        };
+        fence.begin(operation, [82; 32], &[scope]).unwrap();
+        assert_eq!(fence.operation_drained(operation, [82; 32]), Ok(false));
+        let _ = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        assert_eq!(fence.operation_drained(operation, [82; 32]), Ok(true));
+        fence
+            .finish_after_external_reconciliation(operation, [82; 32])
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
 async fn read_http_uses_live_policy_replay_owner_and_durable_deny() {
     let _ = tracing_subscriber::fmt()
@@ -198,7 +233,17 @@ async fn serve(router: Router) -> (String, LoopbackServer) {
 async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
     use astral_sdk::SdkWriteExecutionError;
     let pool = isolated_pool().await;
-    let harness = harness(&pool, "ALLOW").await;
+    let mut harness = harness(&pool, "ALLOW").await;
+    let fence =
+        Arc::new(policy_engine::unified_request_fence::LocalRequestFence::new(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let config = harness.fault_config.take().unwrap();
+    harness.authority = Arc::new(
+        UnifiedBootstrapSelfAuthority::new(pool.clone(), config)
+            .unwrap()
+            .with_local_request_fence(Arc::clone(&fence)),
+    );
     sqlx::query("CREATE TABLE unified_rehearsal_sdk_target (target_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, external_tenant VARBINARY(256) NOT NULL, generation BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO unified_rehearsal_sdk_target VALUES (7,?,7)")
         .bind(b"tenant-a".as_slice())
@@ -308,6 +353,13 @@ async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
     ));
     let (revision, audit_count): (u64, i64) = sqlx::query_as("SELECT generation, (SELECT CAST(COUNT(*) AS SIGNED) FROM unified_rehearsal_sdk_business_audit) FROM unified_rehearsal_sdk_target WHERE target_id=7").fetch_one(&pool).await.unwrap();
     assert_eq!((revision, audit_count), (8, 1));
+    let operation = id();
+    let scope = policy_engine::unified_request_fence::LocalFenceScope::Card {
+        tenant: harness.context.identity.tenant_id,
+        card: harness.context.identity.user_card_id,
+    };
+    fence.begin(operation, [87; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [87; 32]), Ok(true));
     sqlx::query("DROP TABLE unified_rehearsal_sdk_business_audit")
         .execute(&pool)
         .await
@@ -319,7 +371,7 @@ async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping and sensitive-read audit migrations"]
+#[ignore = "requires isolated MySQL with SDK replay, retention, mapping, sensitive-audit and business-ledger migrations"]
 async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
     use astral_sdk::SdkBusinessReadError;
     use astral_sdk_axum::{ApplicationBinding, AuthenticatedActor, UnifiedReadSigningInput};
@@ -330,7 +382,28 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
         UnifiedSdkDecisionSigningKey,
     };
     let pool = isolated_pool().await;
-    let harness = harness(&pool, "ALLOW").await;
+    let mut harness = harness(&pool, "ALLOW").await;
+    let fence =
+        Arc::new(policy_engine::unified_request_fence::LocalRequestFence::new(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let config = harness.fault_config.as_ref().unwrap();
+    let fenced_config = UnifiedBootstrapAuthorityConfig {
+        database: config.database.clone(),
+        gateway_secret: config.gateway_secret.clone(),
+        signing_seed: config.signing_seed,
+        route: config.route.clone(),
+        registry_generation: config.registry_generation,
+        registry_hash: config.registry_hash,
+        anchors: config.anchors.clone(),
+        limits: config.limits,
+        max_gateway_skew_ms: config.max_gateway_skew_ms,
+    };
+    harness.authority = Arc::new(
+        UnifiedBootstrapSelfAuthority::new(pool.clone(), fenced_config)
+            .unwrap()
+            .with_local_request_fence(Arc::clone(&fence)),
+    );
     sqlx::query("CREATE TABLE unified_rehearsal_sdk_target (target_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, external_tenant VARBINARY(256) NOT NULL, generation BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO unified_rehearsal_sdk_target VALUES (7,?,7)")
         .bind(b"tenant-a".as_slice())
@@ -751,6 +824,13 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
     assert_eq!(second_result.body, b"source:7");
     assert_eq!(second_calls.load(Ordering::SeqCst), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let operation = id();
+    let scope = policy_engine::unified_request_fence::LocalFenceScope::Card {
+        tenant: harness.context.identity.tenant_id,
+        card: harness.context.identity.user_card_id,
+    };
+    fence.begin(operation, [86; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [86; 32]), Ok(true));
     sqlx::query("DROP TABLE unified_rehearsal_sdk_target")
         .execute(&pool)
         .await

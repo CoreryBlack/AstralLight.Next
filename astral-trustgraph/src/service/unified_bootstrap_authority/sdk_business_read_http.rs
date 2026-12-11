@@ -288,11 +288,12 @@ pub(super) async fn handle(
             response
                 .headers_mut()
                 .insert("x-authorization-audit-id", header);
-            if observation.is_current() {
-                response
-            } else {
-                audit_unknown(&audit_id)
+            if !observation.is_current() {
+                return audit_unknown(&audit_id);
             }
+            let (validity, deadline) = observation.into_response_guard();
+            super::guarded_response::hold_buffered_response(response, validity, deadline)
+                .unwrap_or_else(|_| audit_unknown(&audit_id))
         }
         Err(UnifiedSdkBusinessReadError::Decision(decision)) => {
             let response = super::sdk_denial_http::response(

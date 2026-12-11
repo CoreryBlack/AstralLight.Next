@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use astral_common::unified_gateway::{
-    unified_policy_denial_response, ObservedGatewayRequest, UNIFIED_USER_CARD_ISSUANCE_PATH,
+    ObservedGatewayRequest, UNIFIED_USER_CARD_ISSUANCE_PATH,
     UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
 };
 use astral_types::unified_authorization::AuthorizationId;
@@ -106,32 +106,36 @@ async fn process_card(
         authority.issue_card_http(&parts.headers, &observed).await
     };
     match result {
-        Ok(receipt) => {
-            let status = if reconcile_only {
+        Ok((receipt, candidate, deadline)) => {
+            let code = if reconcile_only {
                 StatusCode::OK
             } else {
                 StatusCode::CREATED
             };
-            let mut response = (status, Json(receipt)).into_response();
+            let mut response = (code, Json(receipt)).into_response();
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            response
+            super::guarded_response::hold_mutation_response(response, *candidate, deadline)
+                .unwrap_or_else(|_| unknown(operation_id))
         }
         Err(CardIssuanceError::BadRequest) => status(StatusCode::BAD_REQUEST),
         Err(CardIssuanceError::Unauthenticated) => status(StatusCode::UNAUTHORIZED),
         Err(CardIssuanceError::Conflict) => status(StatusCode::CONFLICT),
-        Err(CardIssuanceError::Unknown) => {
-            let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
-            if let Some(operation_id) = operation_id {
-                if let Ok(value) = operation_id.to_string().parse() {
-                    response.headers_mut().insert("x-operation-id", value);
-                }
-            }
-            response
+        Err(CardIssuanceError::Unknown) => unknown(operation_id),
+        Err(CardIssuanceError::Denied(decision, deadline)) => {
+            super::guarded_response::hold_denial_response(*decision, deadline)
+                .unwrap_or_else(|_| status(StatusCode::SERVICE_UNAVAILABLE))
         }
-        Err(CardIssuanceError::Denied(decision)) => unified_policy_denial_response(&decision),
     }
+}
+
+fn unknown(operation_id: Option<AuthorizationId>) -> Response {
+    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+    if let Some(value) = operation_id.and_then(|id| id.to_string().parse().ok()) {
+        response.headers_mut().insert("x-operation-id", value);
+    }
+    response
 }
 
 fn status(code: StatusCode) -> Response {

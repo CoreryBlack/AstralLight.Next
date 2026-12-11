@@ -222,7 +222,18 @@ impl CandidateUnifiedSdkReadApi {
             );
         }
         let UnifiedPolicyDecision::Allow { validity, .. } = &decision else {
-            return unified_policy_denial_response(&decision);
+            let response = unified_policy_denial_response(&decision);
+            if let (UnifiedPolicyDecision::Deny { validity, .. }, Some(deadline)) =
+                (&decision, admitted.gateway_deadline())
+            {
+                return super::guarded_response::hold_buffered_response(
+                    response,
+                    validity.clone(),
+                    deadline,
+                )
+                .unwrap_or_else(|_| status(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            return response;
         };
         // Keep the original durable claim live across the decision. This does
         // not replace the later business-owner guard or revoke fencing.
@@ -268,10 +279,16 @@ impl CandidateUnifiedSdkReadApi {
         {
             return status(StatusCode::SERVICE_UNAVAILABLE);
         }
-        no_store(
+        let response = no_store(
             Json(ApiResponse::success(signed).with_trace_id(request.request_id.clone()))
                 .into_response(),
+        );
+        super::guarded_response::hold_buffered_response(
+            response,
+            validity.clone(),
+            gateway_deadline,
         )
+        .unwrap_or_else(|_| status(StatusCode::SERVICE_UNAVAILABLE))
     }
 }
 

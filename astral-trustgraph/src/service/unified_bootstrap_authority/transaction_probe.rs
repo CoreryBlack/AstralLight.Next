@@ -18,9 +18,7 @@ use astral_db::{
         LockedUserCardReadScope,
     },
     unified_deny_audit::UnifiedPolicyDenyAuditStore,
-    unified_policy_snapshot::{
-        capture_pinned_policy_evidence_in_transaction, UnifiedPolicySnapshotPins,
-    },
+    unified_policy_snapshot::UnifiedPolicySnapshotPins,
     unified_sdk_business_operation::{
         UnifiedSdkBusinessOperation, UnifiedSdkOriginalBusinessOperation,
     },
@@ -386,22 +384,35 @@ impl UnifiedPolicyRepository for UnifiedTransactionPolicyRepository<'_, '_> {
             limits: self.authority.limits,
             max_gateway_skew_ms: self.authority.max_gateway_skew_ms,
         };
-        let evidence = capture_pinned_policy_evidence_in_transaction(
-            &mut transaction,
-            &pins,
-            self.bound,
-            request,
-            self.card_scope,
-            &self.rule_set_scopes,
-            self.authority_digest,
-        )
-        .await?;
+        let (evidence, mirror_observation) = self
+            .authority
+            .capture_locked_candidate(
+                &mut transaction,
+                &pins,
+                super::mirror_policy::LockedCandidateInput {
+                    bound: self.bound,
+                    request,
+                    scopes: astral_db::unified_policy_snapshot::UnifiedPolicyScopes {
+                        card: self.card_scope,
+                        rule_sets: &self.rule_set_scopes,
+                    },
+                    authority_digest: self.authority_digest,
+                    nonce,
+                },
+            )
+            .await?;
+        self.authority
+            .recheck_locked_candidate(&mirror_observation)?;
         let message = unified_authority_attestation_message(request, &evidence, nonce)?;
-        Ok(
-            evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
-                self.authority.signer.sign(&message).to_bytes(),
-            )),
-        )
+        let evidence = evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
+            self.authority.signer.sign(&message).to_bytes(),
+        ));
+        let evidence = self
+            .authority
+            .attach_locked_candidate(evidence, &mirror_observation)?;
+        self.authority
+            .recheck_locked_candidate(&mirror_observation)?;
+        Ok(evidence)
     }
 
     async fn persist_deny(

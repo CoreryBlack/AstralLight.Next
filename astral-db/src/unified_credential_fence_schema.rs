@@ -1,29 +1,19 @@
 //! Strict startup checks for the additive credential-fence schema.
 //! Metadata visibility, DDL control and writer fencing must be established
-//! independently; the marker is not an authorization or delivery receipt.
+//! independently; schema shape is not an authorization or delivery receipt.
 
 use crate::{
     unified_schema_check::normalize_check,
     unified_session_operation_schema::SessionOperationSchemaError as Error,
     UnifiedDatabaseAuthority,
 };
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
 
-const BASE: &[u8] =
-    include_bytes!("../unified-migrations/20261207000001_unified_authorization.sql");
-const CREDENTIAL: &[u8] =
-    include_bytes!("../unified-migrations/20261209000009_unified_credential_revocation.sql");
-const OPERATION: &[u8] = include_bytes!(
-    "../unified-migrations/20261209000010_unified_credential_operation_identity.sql"
-);
-const FENCE: &[u8] =
-    include_bytes!("../unified-migrations/20261209000011_unified_credential_fence.sql");
-const TABLES: &str = "'unified_auth_credential_fence_schema_run','unified_auth_credential_fence_intent','unified_auth_credential_fence_outbox','unified_auth_credential_fence_inbox'";
+const TABLES: &str = "'unified_auth_credential_fence_intent','unified_auth_credential_fence_outbox','unified_auth_credential_fence_inbox'";
 
 pub async fn verify_credential_fence_schema(
     pool: &MySqlPool,
@@ -52,9 +42,6 @@ async fn verify_fence(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    markers(&mut tx, authority)
-        .await
-        .map_err(|error| phase("markers", error))?;
     columns(&mut tx)
         .await
         .map_err(|error| phase("columns", error))?;
@@ -87,55 +74,6 @@ fn phase(phase: &'static str, error: Error) -> Error {
     error
 }
 
-async fn markers(
-    tx: &mut Transaction<'_, MySql>,
-    authority: &UnifiedDatabaseAuthority,
-) -> Result<(), Error> {
-    let rows = sqlx::query("SELECT run_id,server_uuid,database_name,artifact_sha256,base_artifact_sha256,credential_artifact_sha256,credential_op_artifact_sha256,approval_ref,backup_ref,recovery_ref,run_state,started_at,finished_at FROM unified_auth_credential_fence_schema_run LIMIT 2").fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    if rows.len() != 1 {
-        return Err(Error::Mismatch);
-    }
-    let row = &rows[0];
-    let run: Vec<u8> = row.try_get("run_id").map_err(|_| Error::Unknown)?;
-    let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
-    let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-    let state: Vec<u8> = row.try_get("run_state").map_err(|_| Error::Unknown)?;
-    let started: i64 = row.try_get("started_at").map_err(|_| Error::Unknown)?;
-    let finished: Option<i64> = row.try_get("finished_at").map_err(|_| Error::Unknown)?;
-    if !(8..=64).contains(&run.len())
-        || !(run[0].is_ascii_lowercase() || run[0].is_ascii_digit())
-        || !run
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(b))
-        || server != authority.server_id().to_string().as_bytes()
-        || database != authority.database_name().as_bytes()
-        || state != b"APPLIED"
-        || started <= 0
-        || finished.is_none_or(|end| end < started)
-    {
-        return Err(Error::Mismatch);
-    }
-    for (name, bytes) in [
-        ("artifact_sha256", FENCE),
-        ("base_artifact_sha256", BASE),
-        ("credential_artifact_sha256", CREDENTIAL),
-        ("credential_op_artifact_sha256", OPERATION),
-    ] {
-        let value: Vec<u8> = row.try_get(name).map_err(|_| Error::Unknown)?;
-        let expected: [u8; 32] = Sha256::digest(bytes).into();
-        if value != expected {
-            return Err(Error::Mismatch);
-        }
-    }
-    for name in ["approval_ref", "backup_ref", "recovery_ref"] {
-        let value: Vec<u8> = row.try_get(name).map_err(|_| Error::Unknown)?;
-        if !(8..=512).contains(&value.len()) {
-            return Err(Error::Mismatch);
-        }
-    }
-    Ok(())
-}
-
 async fn columns(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
     let query = format!("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ({TABLES})");
     let mut found = BTreeSet::new();
@@ -152,7 +90,6 @@ async fn columns(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
     }
     if found
         != [
-            "unified_auth_credential_fence_schema_run",
             "unified_auth_credential_fence_intent",
             "unified_auth_credential_fence_outbox",
             "unified_auth_credential_fence_inbox",
@@ -194,24 +131,6 @@ async fn columns(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
     }
     let mut expected = BTreeSet::new();
     for (table, specs) in [
-        (
-            "unified_auth_credential_fence_schema_run",
-            &[
-                ("run_id", "varbinary(64)", "NO", ""),
-                ("server_uuid", "varbinary(64)", "NO", ""),
-                ("database_name", "varbinary(64)", "NO", ""),
-                ("artifact_sha256", "binary(32)", "NO", ""),
-                ("base_artifact_sha256", "binary(32)", "NO", ""),
-                ("credential_artifact_sha256", "binary(32)", "NO", ""),
-                ("credential_op_artifact_sha256", "binary(32)", "NO", ""),
-                ("approval_ref", "varbinary(512)", "NO", ""),
-                ("backup_ref", "varbinary(512)", "NO", ""),
-                ("recovery_ref", "varbinary(512)", "NO", ""),
-                ("run_state", "varchar(16)", "NO", "ascii_bin"),
-                ("started_at", "bigint", "NO", ""),
-                ("finished_at", "bigint", "YES", ""),
-            ][..],
-        ),
         (
             "unified_auth_credential_fence_intent",
             &[
@@ -287,7 +206,6 @@ async fn indexes(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
         }
     }
     let expected = [
-        "unified_auth_credential_fence_schema_run|PRIMARY|0|1|run_id",
         "unified_auth_credential_fence_intent|PRIMARY|0|1|operation_id",
         "unified_auth_credential_fence_outbox|PRIMARY|0|1|message_id",
         "unified_auth_credential_fence_outbox|ix_unified_cred_fence_outbox_work|1|1|delivery_state",
@@ -369,7 +287,6 @@ async fn checks(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
     let outbox_generation = "(((lease_generation = 0) and (attempt_count = 0) and (lease_token is null) and (delivery_state = 'PENDING')) or ((lease_generation > 0) and (lease_generation = attempt_count) and (attempt_count <= 8) and (lease_token is not null) and (lease_token <> 0x00000000000000000000000000000000)))";
     let inbox_generation = "(((lease_generation = 0) and (attempt_count = 0) and (lease_token is null) and (receipt_state = 'PENDING')) or ((lease_generation > 0) and (lease_generation = attempt_count) and (attempt_count <= 8) and (lease_token is not null) and (lease_token <> 0x00000000000000000000000000000000)))";
     let expressions = [
-        ("ck_unified_cred_fence_schema_state", "(((run_state = 'STARTED') and (finished_at is null)) or ((run_state = 'APPLIED') and (finished_at is not null)))"),
         ("ck_unified_cred_fence_intent_ids", "((operation_id <> 0x00000000000000000000000000000000) and (wire_sha256 <> 0x0000000000000000000000000000000000000000000000000000000000000000))"),
         ("ck_unified_cred_fence_outbox_ids", "((message_id <> 0x00000000000000000000000000000000) and (wire_sha256 <> 0x0000000000000000000000000000000000000000000000000000000000000000))"),
         ("ck_unified_cred_fence_outbox_wire", "(length(wire_envelope) between 1 and 65536)"),

@@ -5,7 +5,7 @@
 //! Evaluation is fail-closed and consumes only strict published evidence after
 //! AUTHN, CARD_CONTEXT, target ownership, ORG_SCOPE, and GlobalAdmin gates.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::circuit_breaker::{AutoCircuitBreaker, CircuitBreakerState};
@@ -31,6 +31,12 @@ pub struct PolicyEngine {
     /// Trusted verification key for unified authority observations. Absence is
     /// fail-closed and preserves the existing V6 engine configuration.
     unified_authority_key: Option<ed25519_dalek::VerifyingKey>,
+    /// Optional local deny-only gate. It never replaces authority observations.
+    unified_local_fence: Option<Arc<crate::unified_request_fence::LocalRequestFence>>,
+    /// Exact local governance attempt allowed to re-evaluate through its own fence.
+    unified_owned_fence: Option<Arc<crate::unified_request_fence::LocalFenceLease>>,
+    unified_owned_request_digests: Option<Arc<BTreeSet<[u8; 32]>>>,
+    unified_snapshot_guard_domain: Option<unified::UnifiedSnapshotGuardDomain>,
     #[cfg(feature = "performance-attribution")]
     breaker_attribution: AtomicBreakerAttribution,
     /// per-resource 断路器（对齐 Java Resilience4j per-endpoint 隔离），
@@ -49,6 +55,10 @@ impl PolicyEngine {
         Self {
             stats: AtomicHitStats::default(),
             unified_authority_key: None,
+            unified_local_fence: None,
+            unified_owned_fence: None,
+            unified_owned_request_digests: None,
+            unified_snapshot_guard_domain: None,
             #[cfg(feature = "performance-attribution")]
             breaker_attribution: AtomicBreakerAttribution::default(),
             circuit_breakers: std::sync::RwLock::new(breakers),
@@ -68,6 +78,61 @@ impl PolicyEngine {
         let mut engine = Self::new();
         engine.unified_authority_key = Some(key);
         Ok(engine)
+    }
+
+    /// Add a process-local deny-only fence to unified evaluation. The caller
+    /// must share the same registry with the owning writer and recovery logic.
+    /// This does not prove remote node coverage or replace authoritative reads.
+    pub fn with_unified_local_fence(
+        mut self,
+        fence: Arc<crate::unified_request_fence::LocalRequestFence>,
+    ) -> Self {
+        self.unified_local_fence = Some(fence);
+        self.unified_owned_fence = None;
+        self.unified_owned_request_digests = None;
+        self
+    }
+
+    /// Require a deny-only request guard from this process-local owner domain.
+    /// This does not replace signed authority facts or transaction checks.
+    pub fn with_unified_snapshot_guard_domain(
+        mut self,
+        domain: unified::UnifiedSnapshotGuardDomain,
+    ) -> Self {
+        self.unified_snapshot_guard_domain = Some(domain);
+        self
+    }
+
+    /// Re-evaluate a locked governance attempt through its own fence only.
+    /// The owner must bind the unforgeable local attempt to the exact verified
+    /// request; all other fences and authoritative reads remain mandatory.
+    pub fn with_owned_unified_local_fence(
+        mut self,
+        fence: Arc<crate::unified_request_fence::LocalRequestFence>,
+        lease: Arc<crate::unified_request_fence::LocalFenceLease>,
+    ) -> Self {
+        self.unified_local_fence = Some(fence);
+        self.unified_owned_fence = Some(lease);
+        self.unified_owned_request_digests = None;
+        self
+    }
+
+    /// Evaluate through a matching local fence without granting a capability
+    /// to close it. The permit remains subject to all normal scope rechecks.
+    pub fn with_unified_local_fence_permit(
+        mut self,
+        fence: Arc<crate::unified_request_fence::LocalRequestFence>,
+        permit: &crate::unified_request_fence::LocalFenceEvaluationPermit,
+        request_digests: &[[u8; 32]],
+    ) -> Result<Self, UnifiedPolicyRequestError> {
+        let digests: BTreeSet<_> = request_digests.iter().copied().collect();
+        if digests.is_empty() || digests.len() > 256 || digests.contains(&[0; 32]) {
+            return Err(UnifiedPolicyRequestError);
+        }
+        self.unified_local_fence = Some(fence);
+        self.unified_owned_fence = Some(permit.lease());
+        self.unified_owned_request_digests = Some(Arc::new(digests));
+        Ok(self)
     }
 
     #[cfg(not(feature = "performance-attribution"))]

@@ -42,7 +42,8 @@ use axum::{
 use sqlx::mysql::MySqlPoolOptions;
 
 use crate::auth::unified::{
-    IssuedUnifiedSession, RevokedSessionSet, UnifiedLoginError, UnifiedLoginService,
+    IssuedUnifiedSession, RevokedSessionSet, SessionBarrierAuthorityPins, UnifiedLoginError,
+    UnifiedLoginService,
 };
 
 pub struct UnifiedLoginHttp {
@@ -497,10 +498,12 @@ fn no_store(response: &mut Response) {
 /// Configured writer identity is deployment-owned and independently verified.
 /// The router and relay share the same startup-pinned database authority.
 pub(crate) struct UnifiedLoginRuntime {
+    pub(crate) service: Arc<UnifiedLoginService>,
     pub(crate) router: Router,
     pub(crate) pool: sqlx::MySqlPool,
     pub(crate) authority: UnifiedDatabaseAuthority,
     pub(crate) revoked: Arc<RevokedSessionSet>,
+    pub(crate) session_barrier: SessionBarrierAuthorityPins,
 }
 
 pub(crate) async fn from_env(
@@ -559,6 +562,8 @@ pub(crate) async fn from_env(
     )
     .await
     .map_err(|_| anyhow::anyhow!("unified Identity security schema unavailable"))?;
+    let session_barrier = crate::auth::unified::session_barrier_authority::from_env(&authority)
+        .map_err(|error| anyhow::anyhow!("session barrier authority unavailable: {error}"))?;
     let service = Arc::new(UnifiedLoginService::new(
         pool.clone(),
         authority.clone(),
@@ -568,15 +573,17 @@ pub(crate) async fn from_env(
     )?);
     let revoked = service.revoked_sessions();
     let owner = Arc::new(UnifiedLoginHttp::new(
-        service,
+        service.clone(),
         secret.into_bytes(),
         config.region_id.clone(),
     )?);
     let router = owner.runtime_router(credential_revocation);
     Ok(Some(UnifiedLoginRuntime {
+        service,
         router,
         pool,
         authority,
         revoked,
+        session_barrier,
     }))
 }

@@ -46,6 +46,8 @@ pub use fence_relay::{
     SessionFenceRelayError, SessionFenceRelayRunner, SessionFenceRelayTick,
 };
 pub(crate) use fence_relay::{relay_enabled_from_env, SessionFenceRelayWorker};
+#[path = "unified/session_barrier_authority.rs"]
+pub(crate) mod session_barrier_authority;
 pub use login::{
     CommittedFencedRefreshSource, IssuedUnifiedSession, RefreshFenceCoordinatorAuthorities,
     RefreshFencePrepareError, RefreshFencePrepareReceipt, RefreshFencePrepareRequest,
@@ -67,6 +69,7 @@ pub use rotation_store::{
     commit_session_rotation, reconcile_session_rotation, SessionRotationCommitError,
     SessionRotationReceipt,
 };
+pub use session_barrier_authority::SessionBarrierAuthorityPins;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum UnifiedIssueError {

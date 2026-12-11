@@ -69,6 +69,12 @@ pub struct SwitchFenceCommitRequest<'a> {
     pub node_receipts: &'a [SessionFencedAckReceipt],
 }
 
+pub struct LifecyclePublishedNotice {
+    pub message_id: AuthorizationId,
+    pub wire_digest: [u8; 32],
+    pub recorded_at: i64,
+}
+
 pub struct LogoutFenceCommitRequest<'a> {
     pub prepare: &'a RefreshFencePrepareReceipt,
     pub refresh_token: &'a str,
@@ -937,6 +943,15 @@ impl UnifiedLoginService {
             if changed.rows_affected() != 1 {
                 return Err(Error::Unknown);
             }
+            self.publish_committed_lifecycle(
+                &mut all,
+                authorities.recovery.membership,
+                prepare,
+                context,
+                session_revision,
+                active_count,
+            )
+            .await?;
             let commit_time = database_time(all.transaction())
                 .await
                 .map_err(|_| Error::Unknown)?;
@@ -1095,6 +1110,15 @@ impl UnifiedLoginService {
             if changed.rows_affected() != 1 {
                 return Err(Error::Unknown);
             }
+            self.publish_committed_lifecycle(
+                &mut all,
+                authorities.recovery.membership,
+                prepare,
+                context,
+                session_revision,
+                active_count,
+            )
+            .await?;
             let commit_time = database_time(all.transaction())
                 .await
                 .map_err(|_| Error::Unknown)?;
@@ -1250,6 +1274,15 @@ impl UnifiedLoginService {
             if changed.rows_affected() != 1 {
                 return Err(Error::Unknown);
             }
+            self.publish_committed_lifecycle(
+                &mut all,
+                authorities.recovery.membership,
+                prepare,
+                context,
+                session_revision,
+                active_count,
+            )
+            .await?;
             let commit_time = database_time(all.transaction())
                 .await
                 .map_err(|_| Error::Unknown)?;
@@ -1279,6 +1312,100 @@ impl UnifiedLoginService {
         }
         .await;
         result
+    }
+
+    async fn publish_committed_lifecycle(
+        &self,
+        all: &mut astral_db::unified_session_barrier::LockedAllSessionFenced<'_, '_>,
+        membership: &FenceMembership,
+        prepare: &RefreshFencePrepareReceipt,
+        context: &SessionFenceContext,
+        session_revision: NonZeroU64,
+        active_count: u32,
+    ) -> Result<LifecyclePublishedNotice, RefreshFencedSourceError> {
+        use RefreshFencedSourceError as Error;
+        let plan = prepare.signed_plan();
+        let operation = plan.material.operation_id();
+        let plan_digest = plan.material.digest().map_err(|_| Error::Unknown)?;
+        if session_revision.get() >= u64::MAX - 2 || active_count == 0 {
+            return Err(Error::Unknown);
+        }
+        let now = database_time(all.transaction())
+            .await
+            .map_err(|_| Error::Unknown)?;
+        let notice = UnifiedSessionBarrierNotice::new(
+            &plan.material,
+            membership,
+            prepare.notice().payload().cluster_revision,
+            SessionBarrierNoticePhase::Published,
+            3,
+            context,
+            now,
+        )
+        .map_err(|_| Error::Unknown)?;
+        let wire = notice.encode().map_err(|_| Error::Unknown)?;
+        let wire_digest: [u8; 32] = Sha256::digest(&wire).into();
+        let changed = sqlx::query(
+            "UPDATE unified_auth_sf_barrier SET barrier_state='PUBLISHED',transition_generation=3,updated_at=? \
+             WHERE operation_id=? AND cluster_id=? AND plan_digest=? AND request_digest=? \
+             AND barrier_state='COMMITTED' AND transition_generation=2",
+        )
+        .bind(now)
+        .bind(operation.as_bytes().as_slice())
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .bind(plan_digest.as_slice())
+        .bind(prepare.signed_admission().material.request_digest.as_slice())
+        .execute({
+            let tx = all.transaction();
+            &mut **tx
+        })
+        .await
+        .map_err(|_| Error::Unknown)?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Unknown);
+        }
+        let changed = sqlx::query(
+            "UPDATE unified_auth_sf_cluster_state SET revision=revision+1 WHERE cluster_id=? AND revision=? AND barrier_count=?",
+        )
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .bind(session_revision.get().checked_add(1).ok_or(Error::Unknown)?)
+        .bind(active_count)
+        .execute({
+            let tx = all.transaction();
+            &mut **tx
+        })
+        .await
+        .map_err(|_| Error::Unknown)?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Unknown);
+        }
+        sqlx::query(
+            "INSERT INTO unified_auth_sf_outbox (message_id,operation_id,transition_generation,notice_kind,wire_bytes,wire_sha256, \
+             delivery_state,lease_owner,lease_token,lease_generation,lease_until,attempt_count,created_at,delivered_at) \
+             VALUES (?,?,3,'PUBLISHED',?,?,'PENDING',NULL,NULL,0,NULL,0,?,NULL)",
+        )
+        .bind(notice.message_id().as_bytes().as_slice())
+        .bind(operation.as_bytes().as_slice())
+        .bind(&wire)
+        .bind(wire_digest.as_slice())
+        .bind(now)
+        .execute({
+            let tx = all.transaction();
+            &mut **tx
+        })
+        .await
+        .map_err(|_| Error::Unknown)?;
+        let final_time = database_time(all.transaction())
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if final_time < now {
+            return Err(Error::Unknown);
+        }
+        Ok(LifecyclePublishedNotice {
+            message_id: notice.message_id(),
+            wire_digest,
+            recorded_at: now,
+        })
     }
 
     async fn finish_lifecycle_prepare(

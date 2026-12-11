@@ -6,6 +6,7 @@ use super::{
     GovernanceFenceNode, GovernanceFenceNodeError, GovernanceFenceNodeOwnership,
     GovernanceFenceNodeWorker, NodeSubscriptionObservation,
 };
+use astral_db::unified_governance_fence::SessionFenceVerifier;
 use policy_engine::unified_request_fence::{
     LocalRequestFence, LocalServiceLeaseEpoch, MAX_LOCAL_SERVICE_LEASE,
 };
@@ -36,6 +37,7 @@ struct NodeRenewal {
 struct OwnedNodeRenewal {
     node: Arc<GovernanceFenceNode>,
     ownership: Arc<GovernanceFenceNodeOwnership>,
+    session: SessionFenceVerifier,
     epoch: LocalServiceLeaseEpoch,
     valid_for: Duration,
     timeout: Duration,
@@ -54,8 +56,9 @@ impl Renewal for NodeRenewal {
 impl Renewal for OwnedNodeRenewal {
     async fn renew(&mut self) -> Result<(), ()> {
         self.node
-            .renew_owned_candidate_service_lease(
+            .renew_owned_mixed_candidate_service_lease(
                 &self.ownership,
+                &self.session,
                 &self.epoch,
                 self.valid_for,
                 self.timeout,
@@ -192,12 +195,14 @@ impl GovernanceFenceLeaseWorker {
     pub async fn start_owned(
         node: Arc<GovernanceFenceNode>,
         ownership: Arc<GovernanceFenceNodeOwnership>,
+        session: &SessionFenceVerifier,
         subscription: &GovernanceFenceNodeWorker,
         valid_for: Duration,
         timeout: Duration,
         interval: Duration,
     ) -> Result<Self, GovernanceFenceNodeError> {
-        if !subscription.belongs_to(&node)
+        if !session.matches_membership(node.membership())
+            || !subscription.belongs_to(&node)
             || valid_for > MAX_LOCAL_SERVICE_LEASE
             || valid_for < Duration::from_secs(1)
             || interval < Duration::from_millis(100)
@@ -233,6 +238,7 @@ impl GovernanceFenceLeaseWorker {
             OwnedNodeRenewal {
                 node,
                 ownership,
+                session: session.clone(),
                 epoch,
                 valid_for,
                 timeout,

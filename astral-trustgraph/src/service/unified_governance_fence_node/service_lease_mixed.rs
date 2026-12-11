@@ -80,7 +80,7 @@ impl GovernanceFenceNode {
                 .ok_or(Error::Unknown)?;
             if member.state() != FenceNodeState::Ready
                 || member.incarnation_id() != Some(self.incarnation)
-                || member.generation() != self.generation.get()
+                || member.generation() != self.runtime_generation().get()
                 || !self.fence.service_lease_epoch_is_current(epoch)
             {
                 return Err(Error::Unknown);

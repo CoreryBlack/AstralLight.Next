@@ -1,6 +1,10 @@
 //! Own the broker subscription and isolate the local node on loss of ownership.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    num::NonZeroU64,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use astral_types::unified_authorization::AuthorizationId;
 
@@ -292,6 +296,40 @@ async fn run_loop<D: Driver, H: Health>(
 impl GovernanceFenceNode {
     pub fn node_id(&self) -> AuthorizationId {
         self.node
+    }
+    pub(crate) fn membership(&self) -> &astral_types::unified_authorization::FenceMembership {
+        &self.membership
+    }
+    pub(crate) fn incarnation(&self) -> AuthorizationId {
+        self.incarnation
+    }
+    pub(crate) fn fence_isolate(&self) -> Result<(), GovernanceFenceNodeError> {
+        self.fence
+            .isolate()
+            .map_err(|_| GovernanceFenceNodeError::Unknown)
+    }
+    pub(crate) fn fence_requires_service_lease(&self) -> bool {
+        self.fence.requires_service_lease()
+    }
+    pub(crate) fn runtime_generation(&self) -> NonZeroU64 {
+        let generation = self.runtime_generation.load(Ordering::Acquire);
+        NonZeroU64::new(generation).expect("fence node generation is never zero")
+    }
+    pub(crate) fn advance_runtime_generation(
+        &self,
+        next: u64,
+    ) -> Result<(), GovernanceFenceNodeError> {
+        if next == 0
+            || self
+                .runtime_generation
+                .load(Ordering::Acquire)
+                .checked_add(1)
+                != Some(next)
+        {
+            return Err(GovernanceFenceNodeError::Unknown);
+        }
+        self.runtime_generation.store(next, Ordering::Release);
+        Ok(())
     }
 }
 

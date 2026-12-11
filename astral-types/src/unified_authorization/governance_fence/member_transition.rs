@@ -12,6 +12,7 @@ pub enum FenceMemberTransitionKind {
     IsolateReady,
     IsolateRecovering,
     BeginRecovery,
+    FinishRecovery,
 }
 impl FenceMemberTransitionKind {
     pub fn from_state(self) -> &'static str {
@@ -19,12 +20,14 @@ impl FenceMemberTransitionKind {
             Self::IsolateReady => "READY",
             Self::IsolateRecovering => "RECOVERING",
             Self::BeginRecovery => "ISOLATED",
+            Self::FinishRecovery => "RECOVERING",
         }
     }
     pub fn to_state(self) -> &'static str {
         match self {
             Self::IsolateReady | Self::IsolateRecovering => "ISOLATED",
             Self::BeginRecovery => "RECOVERING",
+            Self::FinishRecovery => "READY",
         }
     }
     fn tag(self) -> u8 {
@@ -32,6 +35,7 @@ impl FenceMemberTransitionKind {
             Self::IsolateReady => 1,
             Self::IsolateRecovering => 2,
             Self::BeginRecovery => 3,
+            Self::FinishRecovery => 4,
         }
     }
 }
@@ -85,6 +89,9 @@ impl FenceMemberTransitionMaterial {
                     || (self.expected_node_generation > 0
                         && self.expected_incarnation.is_some()))
                     && self.expected_incarnation != Some(self.next_incarnation) => {}
+            FenceMemberTransitionKind::FinishRecovery
+                if self.expected_node_generation > 0
+                    && self.expected_incarnation == Some(self.next_incarnation) => {}
             _ => return Err(FenceProtocolError::Invalid),
         }
         membership

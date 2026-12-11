@@ -7,7 +7,7 @@
 use std::{
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -45,6 +45,7 @@ mod member_transition;
 mod ownership;
 mod published;
 mod published_delivery;
+mod recovery_completion;
 mod recovery_fences;
 mod service_lease;
 mod service_lease_mixed;
@@ -86,6 +87,7 @@ pub struct GovernanceFenceNode {
     node: AuthorizationId,
     incarnation: AuthorizationId,
     generation: NonZeroU64,
+    runtime_generation: AtomicU64,
     signer: SigningKey,
     fence: Arc<LocalRequestFence>,
     owner: Arc<()>,
@@ -200,6 +202,7 @@ impl GovernanceFenceNode {
             node,
             incarnation,
             generation,
+            runtime_generation: AtomicU64::new(generation.get()),
             signer,
             fence,
             owner: Arc::new(()),

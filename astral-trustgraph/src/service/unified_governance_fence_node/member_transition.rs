@@ -18,11 +18,44 @@ pub struct PreparedNodeMemberTransition {
     owner: Arc<()>,
     checkpoint: LocalRecoveryCheckpoint,
     signed: SignedFenceMemberTransition,
+    reconciled_digest: Option<[u8; 32]>,
     started: AtomicBool,
 }
 impl PreparedNodeMemberTransition {
     pub fn signed(&self) -> &SignedFenceMemberTransition {
         &self.signed
+    }
+    pub fn reconciled_digest(&self) -> Option<&[u8; 32]> {
+        self.reconciled_digest.as_ref()
+    }
+    pub(crate) fn recovery_completion(
+        owner: Arc<()>,
+        checkpoint: LocalRecoveryCheckpoint,
+        material: FenceMemberTransitionMaterial,
+        signed: SignedFenceMemberTransition,
+        completion_digest: [u8; 32],
+    ) -> Result<Self, GovernanceFenceNodeError> {
+        use GovernanceFenceNodeError as Error;
+        if signed.material != material
+            || material.kind != FenceMemberTransitionKind::FinishRecovery
+            || completion_digest == [0; 32]
+        {
+            return Err(Error::Unknown);
+        }
+        Ok(Self {
+            owner,
+            checkpoint,
+            signed,
+            reconciled_digest: Some(completion_digest),
+            started: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn owner_for_check(&self) -> Arc<()> {
+        Arc::clone(&self.owner)
+    }
+    pub(crate) fn checkpoint_for_check(&self) -> LocalRecoveryCheckpoint {
+        self.checkpoint.clone()
     }
 }
 
@@ -42,11 +75,16 @@ impl GovernanceFenceNode {
             FenceMemberTransitionKind::IsolateReady
             | FenceMemberTransitionKind::IsolateRecovering => {
                 material.expected_incarnation == Some(self.incarnation)
-                    && material.expected_node_generation == self.generation.get()
+                    && material.expected_node_generation == self.runtime_generation().get()
             }
             FenceMemberTransitionKind::BeginRecovery => {
                 material.next_incarnation == self.incarnation
-                    && material.next_generation().ok() == Some(self.generation.get())
+                    && material.next_generation().ok() == Some(self.runtime_generation().get())
+            }
+            FenceMemberTransitionKind::FinishRecovery => {
+                material.expected_incarnation == Some(self.incarnation)
+                    && material.next_incarnation == self.incarnation
+                    && material.expected_node_generation == self.runtime_generation().get()
             }
         };
         if !matches_owner {
@@ -74,6 +112,7 @@ impl GovernanceFenceNode {
             owner: Arc::clone(&self.owner),
             checkpoint,
             signed,
+            reconciled_digest: None,
             started: AtomicBool::new(false),
         })
     }
@@ -125,6 +164,7 @@ impl GovernanceFenceNode {
                 &self.membership,
                 &prepared.signed,
                 &self.verifier,
+                prepared.reconciled_digest.as_ref(),
                 timeout,
             )
             .await;
@@ -187,6 +227,7 @@ impl GovernanceFenceNode {
             &self.membership,
             &prepared.signed,
             &self.verifier,
+            prepared.reconciled_digest.as_ref(),
             timeout,
         )
         .await

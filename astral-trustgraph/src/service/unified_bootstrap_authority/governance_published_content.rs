@@ -111,10 +111,6 @@ impl Drop for IncompleteMirrorApply {
 }
 
 impl UnifiedBootstrapSelfAuthority {
-    pub(crate) fn published_content_timeout(&self) -> Duration {
-        self.limits.timeout
-    }
-
     pub(crate) fn matches_publication_node(
         &self,
         fence: &Arc<LocalRequestFence>,

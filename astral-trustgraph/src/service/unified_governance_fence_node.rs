@@ -44,7 +44,6 @@ mod lifecycle;
 mod member_transition;
 mod ownership;
 mod published;
-mod published_delivery;
 mod recovery_completion;
 mod recovery_fences;
 mod service_lease;
@@ -62,7 +61,6 @@ pub use lifecycle::{
 pub use member_transition::PreparedNodeMemberTransition;
 pub use ownership::{GovernanceFenceNodeOwnership, GovernanceFenceOwnershipObservation};
 pub use published::{PublishedNodeContent, PublishedNodeObservation};
-pub use published_delivery::PendingPublishedDelivery;
 pub use recovery_fences::RecoveredNodeFenceSet;
 pub use session_content::SessionPublishedNodeContent;
 pub use session_prepare::PreparedNodeSessionFence;

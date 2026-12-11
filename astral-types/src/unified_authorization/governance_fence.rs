@@ -15,10 +15,8 @@ use super::{
     SignedGovernanceAdmission,
 };
 
-mod candidate;
 mod member_transition;
 mod recovery;
-pub use candidate::{CandidateContentMaterial, SignedCandidateContent};
 pub use member_transition::{
     FenceMemberTransitionKind, FenceMemberTransitionMaterial, SignedFenceMemberTransition,
 };

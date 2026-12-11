@@ -113,7 +113,7 @@ impl UnifiedLoginService {
         self.verify_logout(operation, refresh, context).await
     }
 
-    async fn stage_logout(
+    pub(super) async fn stage_logout(
         &self,
         tx: &mut Transaction<'_, MySql>,
         operation: AuthorizationId,
@@ -264,7 +264,7 @@ impl UnifiedLoginService {
         Ok(())
     }
 
-    async fn verify_logout(
+    pub(super) async fn verify_logout(
         &self,
         operation: AuthorizationId,
         refresh: &VerifiedUnifiedRefresh,

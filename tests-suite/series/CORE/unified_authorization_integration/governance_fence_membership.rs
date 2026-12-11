@@ -1902,6 +1902,7 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
         &membership,
         prepared.signed(),
         &verifier,
+        None,
         CAPTURE_DEADLINE,
     )
     .await
@@ -1915,6 +1916,7 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
             &membership,
             prepared.signed(),
             &verifier,
+            None,
             CAPTURE_DEADLINE
         )
         .await,

@@ -350,6 +350,7 @@ impl Drop for RequestRegistration {
 }
 
 /// Local checkpoint only; independent database and membership proof is still required.
+#[derive(Clone)]
 pub struct LocalRecoveryCheckpoint {
     owner: Arc<()>,
     node_generation: u64,
@@ -1152,6 +1153,52 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Changed);
         }
         Ok(())
+    }
+
+    /// Clear isolation after the caller supplies a durable completion bound to
+    /// this checkpoint. The caller must prove database membership, content
+    /// equality, request drain and exclusive ownership outside this method;
+    /// this transition is rejected for any stale checkpoint or generation.
+    pub fn record_recovery_completed(
+        &self,
+        checkpoint: &LocalRecoveryCheckpoint,
+        next_node_generation: u64,
+        reconciled_digest: &[u8; 32],
+    ) -> Result<LocalServiceLeaseEpoch, LocalFenceError> {
+        if !Arc::ptr_eq(&self.owner, &checkpoint.owner)
+            || *reconciled_digest == [0; 32]
+            || next_node_generation
+                != checkpoint
+                    .node_generation
+                    .checked_add(1)
+                    .ok_or(LocalFenceError::Capacity)?
+        {
+            return Err(LocalFenceError::Changed);
+        }
+        let _guard = self.lock_writer()?;
+        let mut next = (**self.snapshot.load()).clone();
+        if !next.isolated
+            || next.node_generation != checkpoint.node_generation
+            || !next.active_requests.is_empty()
+            || !self.service_lease_is_current(&next)
+        {
+            return Err(LocalFenceError::Blocked);
+        }
+        next.node_generation = next_node_generation;
+        next.isolated = false;
+        next.service_owner_generation = next
+            .service_owner_generation
+            .checked_add(1)
+            .ok_or(LocalFenceError::Capacity)?;
+        let epoch = LocalServiceLeaseEpoch {
+            owner: Arc::clone(&self.owner),
+            node_generation: next.node_generation,
+            owner_generation: next.service_owner_generation,
+            captured_at: Instant::now(),
+        };
+        self.publish_writer_state(next)?;
+        metrics::counter!("astral_local_verified_recovery_release_total").increment(1);
+        Ok(epoch)
     }
 
     /// Test fixture only: simulate an externally verified recovery without

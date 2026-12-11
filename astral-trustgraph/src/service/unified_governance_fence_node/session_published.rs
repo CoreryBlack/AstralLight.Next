@@ -112,7 +112,7 @@ impl GovernanceFenceNode {
                 let member = combined.sessions().state().membership().nodes().iter()
                     .find(|node| node.node_id() == self.node).ok_or(Error::Unknown)?;
                 if member.state() != FenceNodeState::Ready || member.incarnation_id() != Some(self.incarnation)
-                    || member.generation() != self.generation.get() { return Err(Error::Unknown); }
+                    || member.generation() != self.runtime_generation().get() { return Err(Error::Unknown); }
                 let revision = combined.sessions().state().membership().cluster_revision();
                 let item = combined.sessions().plans().iter()
                     .find(|item| item.signed_plan().material.operation_id() == payload.operation_id)
@@ -167,18 +167,18 @@ impl GovernanceFenceNode {
                     .filter(|value| *value <= revision).ok_or(Error::Unknown)?;
                 if !matches!(state.as_str(), "FENCED" | "APPLIED")
                     || incarnation.as_deref() != Some(self.incarnation.as_bytes().as_slice())
-                    || generation != Some(self.generation.get()) || evidence != *drain.digest()
+                    || generation != Some(self.runtime_generation().get()) || evidence != *drain.digest()
                 { return Err(Error::Unknown); }
                 let signed = SignedSessionFenceAck { material: SessionFenceAckMaterial {
                     cluster_id: self.membership.cluster_id(), membership_generation: self.membership.generation(),
                     membership_digest: *self.membership.digest(), cluster_revision: signed_revision,
-                    node_id: self.node, incarnation_id: self.incarnation, node_generation: self.generation,
+                    node_id: self.node, incarnation_id: self.incarnation, node_generation: self.runtime_generation(),
                     operation_id: payload.operation_id, plan_digest: payload.plan_digest,
                     phase: SessionFenceAckPhase::Fenced, evidence_digest: evidence,
                 }, signature };
                 verifier.verify_ack(&plan, &signed, &ExpectedSessionFenceAck {
                     cluster_revision: signed_revision, node_id: self.node, incarnation_id: self.incarnation,
-                    node_generation: self.generation, phase: SessionFenceAckPhase::Fenced,
+                    node_generation: self.runtime_generation(), phase: SessionFenceAckPhase::Fenced,
                 }).map_err(|_| Error::Unknown)?;
                 self.fence.recheck_session_drain_evidence(&drain, &local).map_err(|_| Error::Unknown)?;
                 self.database.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;

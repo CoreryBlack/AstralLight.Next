@@ -1233,7 +1233,10 @@ CREATE TABLE unified_auth_gf_member_transition (
                 AND from_generation>0 AND from_incarnation IS NOT NULL AND to_incarnation=from_incarnation)
             OR (from_state='ISOLATED' AND to_state='RECOVERING'
                 AND ((from_generation=0 AND from_incarnation IS NULL)
-                    OR (from_generation>0 AND from_incarnation IS NOT NULL AND to_incarnation<>from_incarnation)))),
+                    OR (from_generation>0 AND from_incarnation IS NOT NULL AND to_incarnation<>from_incarnation)))
+            OR (from_state='RECOVERING' AND to_state='READY'
+                AND from_generation>0 AND from_incarnation IS NOT NULL
+                AND to_incarnation=from_incarnation)),
         CONSTRAINT fk_gf_member_transition_member FOREIGN KEY(cluster_id,node_id)
             REFERENCES unified_auth_gf_member(cluster_id,node_id) ON UPDATE RESTRICT ON DELETE RESTRICT
     ) ENGINE=InnoDB;

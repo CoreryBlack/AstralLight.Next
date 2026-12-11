@@ -3,7 +3,10 @@
 //! This remains an observation: it never changes durable membership or clears
 //! isolation, and it cannot prove complete writer or deployment coverage.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use astral_db::{
     unified_content_mirror::{
@@ -12,7 +15,7 @@ use astral_db::{
         ContentMirrorLimits, ContentObservation, ContentPublicationBudget,
     },
     unified_governance_fence::{
-        recover_committed_fence_ledger_in_transaction,
+        lock_active_fence_snapshot, recover_committed_fence_ledger_in_transaction,
         recover_published_fence_ledger_in_transaction, relock_unchanged_active_fence_snapshot,
         relock_unchanged_preparing_fence_snapshot, ActiveFencePhase, ActiveFenceSnapshotStamp,
         FenceNodeState, LockedActiveFenceSnapshot, LockedPreparingFenceSnapshot,
@@ -28,10 +31,13 @@ use super::governance_published::{
 };
 use super::{UnifiedBootstrapSelfAuthority, UnifiedGovernanceReconcileError as Error};
 use crate::service::unified_governance_fence_node::{
-    GovernanceFenceNode, GovernanceFenceOwnershipObservation, RecoveredNodeFenceSet,
+    GovernanceFenceNode, GovernanceFenceNodeError, GovernanceFenceNodeOwnership,
+    GovernanceFenceNodeWorker, GovernanceFenceOwnershipObservation, NodeSubscriptionObservation,
+    RecoveredNodeFenceSet,
 };
 use astral_db::unified_governance_fence::{RecoveredPreparingAcksReceipt, RecoveryFenceSetReceipt};
 use astral_mq::unified_governance_fence::GovernanceFenceNoticePhase;
+use uuid::Uuid;
 
 /// Captured while the first verified barrier transaction remains locked.
 pub struct FencedRecoveryBoundary {
@@ -169,6 +175,41 @@ impl LockedCandidateNodeRecovery<'_, '_, '_> {
             return Err(Error::Unknown);
         }
         Ok(())
+    }
+
+    /// Prepare the durable completion transition while the same exact recovery
+    /// locks and content commitment remain current. It is not service.
+    pub fn prepare_recovery_completion(
+        &mut self,
+        observed: &RecoveredNodeFenceSet,
+    ) -> Result<crate::service::unified_governance_fence_node::PreparedNodeMemberTransition, Error>
+    {
+        if !self.is_current()
+            || !self.node.recovered_fences_are_current(
+                observed,
+                self.comparison.active_snapshot().ok_or(Error::Conflict)?,
+            )
+        {
+            return Err(Error::Unknown);
+        }
+        let checkpoint = self
+            .comparison
+            .fence
+            .recovery_checkpoint()
+            .map_err(|_| Error::Unknown)?;
+        let content_commitment = *self.content_commitment();
+        match &self.comparison.snapshot {
+            RecoverySnapshot::Active(snapshot) => self.node.prepare_recovery_completion(
+                snapshot,
+                observed,
+                &checkpoint,
+                &content_commitment,
+            ),
+            RecoverySnapshot::Preparing(_) => Err(
+                crate::service::unified_governance_fence_node::GovernanceFenceNodeError::Unknown,
+            ),
+        }
+        .map_err(|_| Error::Unknown)
     }
 }
 
@@ -730,5 +771,138 @@ impl UnifiedBootstrapSelfAuthority {
             return Err(Error::Unknown);
         }
         Ok(result)
+    }
+}
+
+fn recovery_content_limits() -> ContentMirrorLimits {
+    ContentMirrorLimits::new(100_000, 256 * 1024 * 1024, Duration::from_secs(5))
+        .expect("recovery content limits are valid")
+}
+
+fn recovery_publication_budget() -> ContentPublicationBudget {
+    ContentPublicationBudget::new(4096, 100_000, 100_000, 65_536, 1_000_000, 64 * 1024 * 1024)
+        .expect("recovery publication budget is valid")
+}
+
+fn recovery_error(value: GovernanceFenceNodeError) -> Error {
+    let _ = value;
+    Error::Unknown
+}
+
+impl UnifiedBootstrapSelfAuthority {
+    /// Own this node, prove its full active-set/content recovery, transition
+    /// the pinned member to READY, and release only this verified local fence.
+    /// A failure or cancellation leaves the fence isolated; an uncertain commit
+    /// is never replayed by the next startup.
+    pub async fn recover_owned_session_fence_node(
+        &self,
+        node: &Arc<GovernanceFenceNode>,
+        worker: &GovernanceFenceNodeWorker,
+    ) -> Result<Arc<GovernanceFenceNodeOwnership>, Error> {
+        let started = Instant::now();
+        let deadline = started
+            .checked_add(Duration::from_secs(90))
+            .ok_or(Error::Unknown)?;
+        if *worker.observation().borrow() != NodeSubscriptionObservation::WaitingRecovery {
+            return Err(Error::Conflict);
+        }
+        let ownership = Arc::new(
+            GovernanceFenceNodeOwnership::acquire(node, Duration::from_secs(10))
+                .await
+                .map_err(recovery_error)?,
+        );
+        let ownership_observation = ownership
+            .observe(node, Duration::from_secs(1))
+            .await
+            .map_err(recovery_error)?;
+        let operation_id = AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes());
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+        let active = lock_active_fence_snapshot(
+            &mut tx,
+            &self.database,
+            node.membership(),
+            self.governance_fence_verifier
+                .as_ref()
+                .ok_or(Error::Conflict)?,
+            &self
+                .governance_admission_verifier()
+                .map_err(|_| Error::Unknown)?,
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|_| Error::Unknown)?;
+        let boundary = self
+            .begin_active_fenced_content_recovery(
+                &active,
+                node.node_id(),
+                node.incarnation(),
+                Duration::from_secs(30),
+            )
+            .map_err(|_| Error::Unknown)?;
+        let observed = node
+            .observe_recovered_fences(&active, operation_id, Duration::from_secs(30))
+            .map_err(recovery_error)?;
+        drop(active);
+        tx.rollback().await.map_err(|_| Error::Unknown)?;
+        node.persist_recovered_fences(&observed, Duration::from_secs(30))
+            .await
+            .map_err(recovery_error)?;
+        if observed.preparing_acknowledgements().next().is_some() {
+            node.persist_recovered_preparing_acks(&observed, Duration::from_secs(30))
+                .await
+                .map_err(recovery_error)?;
+        }
+        self.load_active_recovery_content(
+            &boundary,
+            self.candidate_content_mirror
+                .as_ref()
+                .ok_or(Error::Conflict)?,
+            recovery_content_limits(),
+            recovery_publication_budget(),
+        )
+        .await?;
+        let comparison = self
+            .compare_fenced_recovery_content(
+                boundary,
+                self.candidate_content_mirror
+                    .as_ref()
+                    .ok_or(Error::Conflict)?,
+                recovery_content_limits(),
+                recovery_publication_budget(),
+            )
+            .await?;
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+        let mut locked = self
+            .lock_unchanged_fenced_recovery(
+                &mut tx,
+                self.candidate_content_mirror
+                    .as_ref()
+                    .ok_or(Error::Conflict)?,
+                &comparison,
+            )
+            .await?;
+        let mut verified = locked
+            .verify_candidate_node_recovery(node, &observed, Duration::from_secs(30))
+            .await?;
+        verified.install_owned_candidate_service_lease(
+            &ownership_observation,
+            Duration::from_secs(2),
+        )?;
+        let completion = verified.prepare_recovery_completion(&observed)?;
+        drop(locked);
+        tx.rollback().await.map_err(|_| Error::Unknown)?;
+        node.persist_member_transition(&completion, Duration::from_secs(30))
+            .await
+            .map_err(recovery_error)?;
+        node.release_recovered_fences(&observed, &completion)
+            .map_err(recovery_error)?;
+        if Instant::now() >= deadline || !node.fence_requires_service_lease() {
+            let _ = node.fence_isolate();
+            return Err(Error::Unknown);
+        }
+        metrics::histogram!("astral_unified_session_fence_recovery_seconds")
+            .record(started.elapsed().as_secs_f64());
+        metrics::counter!("astral_unified_session_fence_recovery_total").increment(1);
+        Ok(ownership)
     }
 }

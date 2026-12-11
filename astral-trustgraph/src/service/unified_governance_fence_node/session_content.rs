@@ -143,7 +143,7 @@ impl GovernanceFenceNode {
             cluster_revision: observed.cluster_revision(),
             node_id: self.node,
             incarnation_id: self.incarnation,
-            node_generation: self.generation,
+            node_generation: self.runtime_generation(),
             operation_id: observed.plan().material.operation_id(),
             plan_digest,
             phase: SessionFenceAckPhase::Applied,
@@ -171,7 +171,7 @@ impl GovernanceFenceNode {
                     cluster_revision: observed.cluster_revision(),
                     node_id: self.node,
                     incarnation_id: self.incarnation,
-                    node_generation: self.generation,
+                    node_generation: self.runtime_generation(),
                     phase: SessionFenceAckPhase::Applied,
                 },
             )

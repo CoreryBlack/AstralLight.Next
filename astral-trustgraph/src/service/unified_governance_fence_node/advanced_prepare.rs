@@ -71,7 +71,7 @@ impl GovernanceFenceNode {
                     .ok_or(Error::Unknown)?;
                 if member.state() != FenceNodeState::Ready
                     || member.incarnation_id() != Some(self.incarnation)
-                    || member.generation() != self.generation.get()
+                    || member.generation() != self.runtime_generation().get()
                 {
                     return Err(Error::Unknown);
                 }

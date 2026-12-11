@@ -19,8 +19,9 @@ use crate::service::unified_bootstrap_authority::{
     UnifiedSdkBusinessRegistration, UnifiedSdkBusinessRegistrationConfig,
 };
 use crate::service::unified_governance_fence_node::{
-    FullSessionWorkerConfig, GovernanceFenceNode, GovernanceFenceNodeConfig,
-    GovernanceFenceNodeWorker, NodeSubscriptionObservation,
+    FullSessionWorkerConfig, GovernanceFenceLeaseWorker, GovernanceFenceNode,
+    GovernanceFenceNodeConfig, GovernanceFenceNodeWorker, LeaseWorkerObservation,
+    NodeSubscriptionObservation,
 };
 
 async fn unavailable() -> StatusCode {
@@ -243,6 +244,30 @@ where
     let fence_observation = fence_worker
         .as_ref()
         .map(|worker: &GovernanceFenceNodeWorker| worker.observation());
+    let mut lease_worker = match (&fence_node, &fence_worker) {
+        (Some(node), Some(worker)) => {
+            let ownership = authority
+                .recover_owned_session_fence_node(node, worker)
+                .await
+                .map_err(|error| anyhow::anyhow!("session fence recovery failed: {error}"))?;
+            Some(
+                GovernanceFenceLeaseWorker::start_owned(
+                    Arc::clone(node),
+                    ownership,
+                    worker,
+                    Duration::from_secs(4),
+                    Duration::from_secs(1),
+                    Duration::from_millis(500),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("session fence lease worker failed: {error}"))?,
+            )
+        }
+        _ => None,
+    };
+    let lease_observation = lease_worker
+        .as_ref()
+        .map(|worker: &GovernanceFenceLeaseWorker| worker.observation());
     let app: Router = routes
         .fallback(unavailable)
         .layer(axum::middleware::from_fn(
@@ -273,6 +298,11 @@ where
             Ok(result) => result.map_err(anyhow::Error::from),
             Err(_) => Err(anyhow::anyhow!("unified TrustGraph HTTP drain timed out; outcome unknown")),
         },
+        reason = wait_session_fence_lease_death(lease_observation.as_ref()) => {
+            let _ = stop.send(());
+            let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
+            Err(anyhow::anyhow!("session fence lease worker stopped: {reason}; HTTP drain outcome: {drain:?}"))
+        }
         reason = wait_session_fence_node_death(fence_observation.as_ref()) => {
             let _ = stop.send(());
             let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
@@ -288,10 +318,15 @@ where
         Some(worker) => worker.shutdown(Duration::from_secs(60)).await,
         None => Err("unified publication worker missing"),
     };
+    let lease_stopped = match lease_worker.take() {
+        Some(worker) => worker.shutdown().await,
+        None => Ok(()),
+    };
     let fence_stopped = match fence_worker.take() {
         Some(worker) => worker.shutdown().await,
         None => Ok(()),
     };
+    lease_stopped.map_err(anyhow::Error::msg)?;
     fence_stopped.map_err(anyhow::Error::msg)?;
     if tokio::time::timeout(Duration::from_secs(4_200), producers_drained)
         .await
@@ -303,6 +338,24 @@ where
     }
     served?;
     stopped.map_err(anyhow::Error::msg)
+}
+
+async fn wait_session_fence_lease_death(
+    observation: Option<&watch::Receiver<LeaseWorkerObservation>>,
+) -> &'static str {
+    let Some(mut observation) = observation.cloned() else {
+        return "session fence lease worker missing";
+    };
+    loop {
+        match *observation.borrow_and_update() {
+            LeaseWorkerObservation::Renewing | LeaseWorkerObservation::Maintaining => {}
+            LeaseWorkerObservation::Failed => return "lease renewal failed",
+            LeaseWorkerObservation::Stopped => return "lease worker stopped",
+        }
+        if observation.changed().await.is_err() {
+            return "lease worker observation stopped";
+        }
+    }
 }
 
 async fn wait_session_fence_node_death(

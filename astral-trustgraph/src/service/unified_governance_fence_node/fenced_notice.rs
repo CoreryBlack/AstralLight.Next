@@ -53,7 +53,7 @@ impl GovernanceFenceNode {
             || kind != expected_kind
             || !matches!(state.as_str(), "FENCED" | "APPLIED")
             || incarnation.as_slice() != self.incarnation.as_bytes()
-            || generation != self.generation.get()
+            || generation != self.runtime_generation().get()
             || history_incarnation != incarnation
             || history_evidence != evidence
             || history_signature != signature
@@ -75,7 +75,7 @@ impl GovernanceFenceNode {
                 membership_digest: *self.membership.digest(),
                 node_id: self.node,
                 incarnation_id: self.incarnation,
-                node_generation: self.generation,
+                node_generation: self.runtime_generation(),
                 batch_id: plan.batch_id(),
                 batch_digest: *plan.batch_digest(),
                 plan_digest: *plan.digest(),

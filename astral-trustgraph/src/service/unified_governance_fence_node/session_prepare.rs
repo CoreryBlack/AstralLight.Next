@@ -92,7 +92,7 @@ impl GovernanceFenceNode {
                 let node = combined.sessions().state().membership().nodes().iter()
                     .find(|node| node.node_id() == self.node).ok_or(Error::Unknown)?;
                 if node.state() != FenceNodeState::Ready || node.incarnation_id() != Some(self.incarnation)
-                    || node.generation() != self.generation.get() { return Err(Error::Unknown); }
+                    || node.generation() != self.runtime_generation().get() { return Err(Error::Unknown); }
                 let current_revision = combined.sessions().state().membership().cluster_revision();
                 let item = combined.sessions().plans().iter()
                     .find(|item| item.signed_plan().material.operation_id() == payload.operation_id)
@@ -122,11 +122,11 @@ impl GovernanceFenceNode {
                     let evidence: [u8; 32] = row.try_get::<Vec<u8>, _>("fenced_evidence").map_err(|_| Error::Unknown)?.try_into().map_err(|_| Error::Unknown)?;
                     let signature: [u8; 64] = row.try_get::<Vec<u8>, _>("fenced_signature").map_err(|_| Error::Unknown)?.try_into().map_err(|_| Error::Unknown)?;
                     let revision = std::num::NonZeroU64::new(revision).filter(|value| *value <= current_revision).ok_or(Error::Unknown)?;
-                    if incarnation.as_slice() != self.incarnation.as_bytes() || generation != self.generation.get() { return Err(Error::Unknown); }
+                    if incarnation.as_slice() != self.incarnation.as_bytes() || generation != self.runtime_generation().get() { return Err(Error::Unknown); }
                     Some(SignedSessionFenceAck { material: SessionFenceAckMaterial {
                         cluster_id: self.membership.cluster_id(), membership_generation: self.membership.generation(),
                         membership_digest: *self.membership.digest(), cluster_revision: revision,
-                        node_id: self.node, incarnation_id: self.incarnation, node_generation: self.generation,
+                        node_id: self.node, incarnation_id: self.incarnation, node_generation: self.runtime_generation(),
                         operation_id: payload.operation_id, plan_digest: payload.plan_digest,
                         phase: SessionFenceAckPhase::Fenced, evidence_digest: evidence,
                     }, signature })
@@ -158,7 +158,7 @@ impl GovernanceFenceNode {
                     let material = SessionFenceAckMaterial { cluster_id: self.membership.cluster_id(),
                         membership_generation: self.membership.generation(), membership_digest: *self.membership.digest(),
                         cluster_revision: current_revision, node_id: self.node, incarnation_id: self.incarnation,
-                        node_generation: self.generation, operation_id: plan.material.operation_id(),
+                        node_generation: self.runtime_generation(), operation_id: plan.material.operation_id(),
                         plan_digest: plan.material.digest().map_err(|_| Error::Unknown)?,
                         phase: SessionFenceAckPhase::Fenced, evidence_digest: *evidence.digest() };
                     let message = material.signature_message(&plan.material, self.membership.cluster_id(),
@@ -169,7 +169,7 @@ impl GovernanceFenceNode {
             };
             verifier.verify_ack(&plan, &signed, &ExpectedSessionFenceAck {
                 cluster_revision: signed.material.cluster_revision, node_id: self.node,
-                incarnation_id: self.incarnation, node_generation: self.generation, phase: SessionFenceAckPhase::Fenced,
+                incarnation_id: self.incarnation, node_generation: self.runtime_generation(), phase: SessionFenceAckPhase::Fenced,
             }).map_err(|_| Error::Unknown)?;
             self.fence.recheck_session_drain_evidence(&evidence, &local).map_err(|_| Error::Unknown)?;
             Ok(PreparedNodeSessionFence { owner: Arc::clone(&self.owner), plan, local, signed, evidence,
@@ -284,7 +284,7 @@ impl GovernanceFenceNode {
                     cluster_revision: prepared.signed.material.cluster_revision,
                     node_id: self.node,
                     incarnation_id: self.incarnation,
-                    node_generation: self.generation,
+                    node_generation: self.runtime_generation(),
                     phase: SessionFenceAckPhase::Fenced,
                 },
             )

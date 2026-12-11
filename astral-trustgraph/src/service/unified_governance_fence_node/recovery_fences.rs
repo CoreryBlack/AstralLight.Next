@@ -168,7 +168,7 @@ impl GovernanceFenceNode {
             .ok_or(Error::Invalid)?;
         if member.state() != FenceNodeState::Recovering
             || member.incarnation_id() != Some(self.incarnation)
-            || member.generation() != self.generation.get()
+            || member.generation() != self.runtime_generation().get()
         {
             return Err(Error::Invalid);
         }
@@ -214,7 +214,7 @@ impl GovernanceFenceNode {
                     membership_digest: *self.membership.digest(),
                     node_id: self.node,
                     incarnation_id: self.incarnation,
-                    node_generation: self.generation,
+                    node_generation: self.runtime_generation(),
                     batch_id: plan.batch_id(),
                     batch_digest: *plan.batch_digest(),
                     plan_digest: *plan.digest(),
@@ -277,7 +277,7 @@ impl GovernanceFenceNode {
             membership_digest: *self.membership.digest(),
             node_id: self.node,
             incarnation_id: self.incarnation,
-            node_generation: self.generation,
+            node_generation: self.runtime_generation(),
             cluster_revision: snapshot.revision(),
             claim_count: u32::try_from(fences.len()).map_err(|_| Error::Invalid)?,
             claims_digest: fence_recovery_claims_digest(&claims).map_err(|_| Error::Invalid)?,
@@ -651,5 +651,72 @@ impl GovernanceFenceNode {
         .await;
         tx.rollback().await.map_err(|_| Error::Unknown)?;
         result
+    }
+}
+
+impl GovernanceFenceNode {
+    /// Clear local isolation only after the exact RECOVERING -> READY member
+    /// transition has been durably committed and independently reconciled.
+    /// The method rechecks every restored drain observation against the same
+    /// checkpoint before advancing the local fence generation exactly once.
+    pub fn release_recovered_fences(
+        &self,
+        observed: &RecoveredNodeFenceSet,
+        completed: &super::member_transition::PreparedNodeMemberTransition,
+    ) -> Result<
+        policy_engine::unified_request_fence::LocalServiceLeaseEpoch,
+        GovernanceFenceNodeError,
+    > {
+        use GovernanceFenceNodeError as Error;
+        let Some(digest) = completed.reconciled_digest() else {
+            return Err(Error::Unknown);
+        };
+        let material = &completed.signed().material;
+        let next_generation = material.next_generation().map_err(|_| Error::Unknown)?;
+        if !Arc::ptr_eq(&self.owner, &observed.owner)
+            || !Arc::ptr_eq(&self.owner, &completed.owner_for_check())
+            || material.kind
+                != astral_types::unified_authorization::FenceMemberTransitionKind::FinishRecovery
+            || material.cluster_id != self.membership.cluster_id()
+            || material.database_fingerprint != self.database.fingerprint()
+            || material.membership_generation != self.membership.generation()
+            || material.membership_digest != *self.membership.digest()
+            || material.node_id != self.node
+            || material.expected_node_generation != self.runtime_generation().get()
+            || material.expected_incarnation != Some(self.incarnation)
+            || material.next_incarnation != self.incarnation
+            || material.operation_id != observed.signed_set().material.operation_id
+            || self
+                .verifier
+                .verify_member_transition(completed.signed())
+                .is_err()
+            || !self
+                .fence
+                .recovery_checkpoint_is_current(&completed.checkpoint_for_check())
+            || !self
+                .fence
+                .recovery_requests_drained(&completed.checkpoint_for_check())
+                .unwrap_or(false)
+        {
+            return Err(Error::Unknown);
+        }
+        for item in &observed.fences {
+            if self
+                .fence
+                .recheck_recovery_drain_evidence(
+                    &completed.checkpoint_for_check(),
+                    &item.plan,
+                    &item.evidence,
+                )
+                .is_err()
+            {
+                return Err(Error::Unknown);
+            }
+        }
+        self.fence
+            .record_recovery_completed(&completed.checkpoint_for_check(), next_generation, digest)
+            .map_err(|_| Error::Unknown)?;
+        self.advance_runtime_generation(next_generation)?;
+        self.fence.service_lease_epoch().map_err(|_| Error::Unknown)
     }
 }

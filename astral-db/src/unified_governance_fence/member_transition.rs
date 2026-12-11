@@ -87,6 +87,7 @@ fn from_state(kind: FenceMemberTransitionKind) -> FenceNodeState {
         FenceMemberTransitionKind::IsolateReady => FenceNodeState::Ready,
         FenceMemberTransitionKind::IsolateRecovering => FenceNodeState::Recovering,
         FenceMemberTransitionKind::BeginRecovery => FenceNodeState::Isolated,
+        FenceMemberTransitionKind::FinishRecovery => FenceNodeState::Recovering,
     }
 }
 fn to_state(kind: FenceMemberTransitionKind) -> FenceNodeState {
@@ -95,7 +96,24 @@ fn to_state(kind: FenceMemberTransitionKind) -> FenceNodeState {
             FenceNodeState::Isolated
         }
         FenceMemberTransitionKind::BeginRecovery => FenceNodeState::Recovering,
+        FenceMemberTransitionKind::FinishRecovery => FenceNodeState::Ready,
     }
+}
+
+fn validate_reconciled_digest(
+    signed: &SignedFenceMemberTransition,
+    expected: Option<&[u8; 32]>,
+) -> Result<(), FenceMemberTransitionError> {
+    use FenceMemberTransitionError as Error;
+    let required = matches!(
+        signed.material.kind,
+        FenceMemberTransitionKind::FinishRecovery
+    );
+    let digest = expected.filter(|value| *value != &[0; 32]);
+    if required != digest.is_some() {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 /// Stage once under the caller's transaction. The caller must independently
@@ -107,11 +125,13 @@ pub async fn stage_member_transition_in_transaction(
     membership: &FenceMembership,
     signed: &SignedFenceMemberTransition,
     verifier: &GovernanceFenceVerifier,
+    reconciled_digest: Option<&[u8; 32]>,
     timeout: Duration,
 ) -> Result<UncommittedMemberTransition, FenceMemberTransitionError> {
     use FenceMemberTransitionError as Error;
     let payload = validate(authority, membership, signed, verifier, timeout)?;
     let digest: [u8; 32] = Sha256::digest(&payload).into();
+    validate_reconciled_digest(signed, reconciled_digest)?;
     let material = &signed.material;
     let next = material.next_generation().map_err(|_| Error::Conflict)?;
     let started = Instant::now();
@@ -124,8 +144,9 @@ pub async fn stage_member_transition_in_transaction(
         }
         let tx = locked.transaction();
         let now = crate::unified_authority::database_time(tx).await.map_err(|_| Error::Unknown)?;
-        let changed = sqlx::query("UPDATE unified_auth_gf_member SET node_state=?,node_generation=?,incarnation_id=?,reconciled_digest=NULL WHERE cluster_id=? AND node_id=? AND node_state=? AND node_generation=? AND incarnation_id <=> ?")
+        let changed = sqlx::query("UPDATE unified_auth_gf_member SET node_state=?,node_generation=?,incarnation_id=?,reconciled_digest=? WHERE cluster_id=? AND node_id=? AND node_state=? AND node_generation=? AND incarnation_id <=> ?")
             .bind(material.kind.to_state()).bind(next).bind(material.next_incarnation.as_bytes().as_slice())
+            .bind(reconciled_digest.map(|value| value.as_slice()))
             .bind(material.cluster_id.as_bytes().as_slice()).bind(material.node_id.as_bytes().as_slice())
             .bind(material.kind.from_state()).bind(material.expected_node_generation)
             .bind(material.expected_incarnation.map(|id| id.as_bytes().to_vec()))
@@ -159,11 +180,13 @@ pub async fn reconcile_member_transition(
     membership: &FenceMembership,
     signed: &SignedFenceMemberTransition,
     verifier: &GovernanceFenceVerifier,
+    reconciled_digest: Option<&[u8; 32]>,
     timeout: Duration,
 ) -> Result<MemberTransitionReceipt, FenceMemberTransitionError> {
     use FenceMemberTransitionError as Error;
     let payload = validate(authority, membership, signed, verifier, timeout)?;
     let digest: [u8; 32] = Sha256::digest(&payload).into();
+    validate_reconciled_digest(signed, reconciled_digest)?;
     let material = &signed.material;
     let next = material.next_generation().map_err(|_| Error::Conflict)?;
     let started = Instant::now();
@@ -176,7 +199,8 @@ pub async fn reconcile_member_transition(
             let node = locked.nodes().iter().find(|node| node.node_id() == material.node_id).ok_or(Error::Unknown)?;
             if locked.cluster_revision().get() <= material.expected_revision.get()
                 || node.state() != to_state(material.kind) || node.generation() != next
-                || node.incarnation_id() != Some(material.next_incarnation) || node.reconciled_digest().is_some() {
+                || node.incarnation_id() != Some(material.next_incarnation)
+                || node.reconciled_digest().map(Some) != Some(reconciled_digest) {
                 return Err(Error::Unknown);
             }
             let tx = locked.transaction();

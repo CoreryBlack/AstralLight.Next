@@ -377,9 +377,17 @@ impl GovernanceFenceNode {
             }
             let committed = tx.commit().await;
             drop(connection);
-            let receipt = self
+            // A COMMIT-time CAS loser is safe to rebuild from a fresh state.
+            // Once COMMIT may have happened, a conflicting reconciliation is
+            // not retryable evidence; startup must fail closed for ownership.
+            let receipt = match self
                 .reconcile_member_transition_inner(prepared, timeout)
-                .await?;
+                .await
+            {
+                Ok(receipt) => receipt,
+                Err(Error::Conflict) => return Err(Error::Unknown),
+                Err(error) => return Err(error),
+            };
             if committed.is_err() {
                 metrics::counter!("astral_unified_node_member_commit_ambiguous_total").increment(1);
             }

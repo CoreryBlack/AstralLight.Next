@@ -43,6 +43,8 @@ mod revocation;
 mod session_fence_coordinator;
 #[path = "login/session_fence_delivery.rs"]
 mod session_fence_delivery;
+#[path = "login/session_fence_lifecycle.rs"]
+mod session_fence_lifecycle;
 #[path = "login/session_fence_prepare.rs"]
 mod session_fence_prepare;
 #[path = "login/session_fence_publish.rs"]

@@ -52,10 +52,12 @@ pub use login::{
     RefreshFencePublicationError, RefreshFencePublicationReceipt, RefreshFencePublicationRequest,
     RefreshFenceReconcileAuthorities, RefreshFenceReconcileRequest, RefreshFencedSourceError,
     RefreshFencedSourceReconcileError, RefreshFencedSourceReconcileRequest,
-    RefreshFencedSourceRequest, SessionNoticeDeliveryAttempt, SessionNoticeDeliveryError,
-    SessionNoticeDeliveryObservation, SessionNoticeDeliveryProof, SessionNoticeDeliveryState,
-    UncommittedFencedRefreshSource, UncommittedRefreshFencePublication, UnifiedCardOption,
-    UnifiedCardOptions, UnifiedLoginError, UnifiedLoginService, UnifiedSessionFenceSigner,
+    RefreshFencedSourceRequest, SessionBarrierRelayAuthorities, SessionBarrierRelayError,
+    SessionBarrierRelayState, SessionBarrierRelayTick, SessionBarrierRelayWorker,
+    SessionNoticeDeliveryAttempt, SessionNoticeDeliveryError, SessionNoticeDeliveryObservation,
+    SessionNoticeDeliveryProof, SessionNoticeDeliveryState, UncommittedFencedRefreshSource,
+    UncommittedRefreshFencePublication, UnifiedCardOption, UnifiedCardOptions, UnifiedLoginError,
+    UnifiedLoginService, UnifiedSessionFenceSigner,
 };
 pub use rotation::{
     prepare_session_rotation, PreparedSessionRotation, SessionRotationCheckError,

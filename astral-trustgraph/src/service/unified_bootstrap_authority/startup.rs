@@ -68,6 +68,22 @@ pub(crate) async fn sdk_mapping_from_env(
     Ok(Some(Arc::new(governance)))
 }
 
+impl TrustGraphStartupComponents {
+    /// Register the pinned fence membership and prepare this node's fresh
+    /// incarnation before the broker worker or HTTP listener can start.
+    pub(crate) async fn bootstrap_session_fence(&self) -> anyhow::Result<()> {
+        let Some(pins) = self.session_fence.as_ref() else {
+            anyhow::bail!("unified TrustGraph requires session fence node pins");
+        };
+        super::session_fence_node::bootstrap_membership(
+            self.authority.pool(),
+            self.authority.database(),
+            pins,
+        )
+        .await
+    }
+}
+
 impl UnifiedBootstrapSelfAuthority {
     /// A startup observation only. Every request must still recheck its pins.
     pub(crate) async fn startup_registry(

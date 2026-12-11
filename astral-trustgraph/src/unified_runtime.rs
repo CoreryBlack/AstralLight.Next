@@ -129,7 +129,16 @@ where
     let startup_components = startup::from_env_with_components(&config, true)
         .await?
         .ok_or_else(|| anyhow::anyhow!("unified authorization manifest is required"))?;
+    startup_components
+        .bootstrap_session_fence()
+        .await
+        .map_err(|error| anyhow::anyhow!("session fence bootstrap failed: {error}"))?;
     let authority = startup_components.authority;
+    if startup_components.session_fence.is_none() {
+        return Err(anyhow::anyhow!(
+            "unified TrustGraph requires session fence node pins"
+        ));
+    }
     authority.verify_runtime_schema().await?;
     let registry = authority.startup_registry().await?;
     let mut routes = unified_routes(authority.clone(), &registry)?;
@@ -168,97 +177,84 @@ where
         })
     });
     let fence_node = match fence_node {
-        Some(Ok(node)) => Some(Arc::new(node)),
+        Some(Ok(node)) => Arc::new(node),
         Some(Err(error)) => {
             return Err(anyhow::anyhow!(
                 "session fence node assembly failed: {error}"
             ))
         }
-        None => None,
-    };
-    let node_identity = fence_node.as_ref().map(|node| {
-        NodeIdentity::try_from_parts(config.region_id.clone(), node.node_id().to_string())
-    });
-    let node_identity = match node_identity {
-        Some(Ok(identity)) => Some(identity),
-        Some(Err(error)) => {
+        None => {
             return Err(anyhow::anyhow!(
-                "invalid session fence node identity: {error}"
+                "unified TrustGraph requires a session fence node"
             ))
         }
-        None => None,
     };
-    let fence_connection = if fence_node.is_some() {
-        Some(Arc::new(
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                Connection::connect(
-                    &config.rabbitmq_url,
-                    lapin::ConnectionProperties::default().enable_auto_recover(),
-                ),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("session fence broker connection timed out"))?
-            .map_err(|_| anyhow::anyhow!("session fence broker unavailable"))?,
-        ))
-    } else {
-        None
-    };
-    let mut fence_worker = match (&fence_node, &node_identity, &fence_connection) {
-        (Some(node), Some(identity), Some(connection)) => Some(
-            GovernanceFenceNodeWorker::start_with_full_session_fence(FullSessionWorkerConfig {
-                node: Arc::clone(node),
-                session: startup_components
-                    .session_fence
-                    .as_ref()
-                    .map(|pins| pins.session.clone())
-                    .unwrap_or_else(|| unreachable!("node pins imply session pins")),
-                authority: Arc::clone(&authority),
-                connection,
-                identity,
-                prefetch: 8,
-                timeout: Duration::from_secs(30),
-                limits: ContentMirrorLimits::new(
-                    100_000,
-                    256 * 1024 * 1024,
-                    Duration::from_secs(900),
-                )
+    fence_node
+        .ensure_initial_begin_recovery(Duration::from_secs(30))
+        .await
+        .map_err(|error| anyhow::anyhow!("initial session fence transition failed: {error}"))?;
+    let node_identity =
+        NodeIdentity::try_from_parts(config.region_id.clone(), fence_node.node_id().to_string())
+            .map_err(|error| anyhow::anyhow!("invalid session fence node identity: {error}"))?;
+    let fence_connection = Arc::new(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            Connection::connect(
+                &config.rabbitmq_url,
+                lapin::ConnectionProperties::default().enable_auto_recover(),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("session fence broker connection timed out"))?
+        .map_err(|_| anyhow::anyhow!("session fence broker unavailable"))?,
+    );
+    let session = startup_components
+        .session_fence
+        .as_ref()
+        .map(|pins| pins.session.clone())
+        .unwrap_or_else(|| unreachable!("session fence pins were required"));
+    let mut fence_worker = Some(
+        GovernanceFenceNodeWorker::start_with_full_session_fence(FullSessionWorkerConfig {
+            node: Arc::clone(&fence_node),
+            session: session.clone(),
+            authority: Arc::clone(&authority),
+            connection: &fence_connection,
+            identity: &node_identity,
+            prefetch: 8,
+            timeout: Duration::from_secs(30),
+            limits: ContentMirrorLimits::new(100_000, 256 * 1024 * 1024, Duration::from_secs(900))
                 .map_err(|error| anyhow::anyhow!("session fence mirror limits invalid: {error}"))?,
-                budget: ContentPublicationBudget::new(
-                    4096,
-                    100_000,
-                    100_000,
-                    65_536,
-                    1_000_000,
-                    64 * 1024 * 1024,
-                )
-                .map_err(|error| {
-                    anyhow::anyhow!("session fence publication budget invalid: {error}")
-                })?,
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("session fence worker startup failed: {error}"))?,
-        ),
-        _ => None,
-    };
+            budget: ContentPublicationBudget::new(
+                4096,
+                100_000,
+                100_000,
+                65_536,
+                1_000_000,
+                64 * 1024 * 1024,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!("session fence publication budget invalid: {error}")
+            })?,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("session fence worker startup failed: {error}"))?,
+    );
     let fence_observation = fence_worker
         .as_ref()
         .map(|worker: &GovernanceFenceNodeWorker| worker.observation());
-    let mut lease_worker = match (&fence_node, &fence_worker) {
-        (Some(node), Some(worker)) => {
-            let ownership = authority
-                .recover_owned_session_fence_node(node, worker)
-                .await
-                .map_err(|error| anyhow::anyhow!("session fence recovery failed: {error}"))?;
-            let session = startup_components
-                .session_fence
-                .as_ref()
-                .map(|pins| pins.session.clone())
-                .unwrap_or_else(|| unreachable!("node pins imply session pins"));
-            node.renew_owned_mixed_candidate_service_lease(
+    let mut lease_worker = {
+        let worker = fence_worker
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("session fence worker is missing"))?;
+        let ownership = authority
+            .recover_owned_session_fence_node(&fence_node, worker)
+            .await
+            .map_err(|error| anyhow::anyhow!("session fence recovery failed: {error}"))?;
+        fence_node
+            .renew_owned_mixed_candidate_service_lease(
                 &ownership,
                 &session,
-                &node.fence_service_lease_epoch()?,
+                &fence_node.fence_service_lease_epoch()?,
                 Duration::from_secs(4),
                 Duration::from_secs(1),
             )
@@ -266,21 +262,19 @@ where
             .map_err(|error| {
                 anyhow::anyhow!("initial mixed session fence lease failed: {error}")
             })?;
-            Some(
-                GovernanceFenceLeaseWorker::start_owned(
-                    Arc::clone(node),
-                    ownership,
-                    &session,
-                    worker,
-                    Duration::from_secs(4),
-                    Duration::from_secs(1),
-                    Duration::from_millis(500),
-                )
-                .await
-                .map_err(|error| anyhow::anyhow!("session fence lease worker failed: {error}"))?,
+        Some(
+            GovernanceFenceLeaseWorker::start_owned(
+                Arc::clone(&fence_node),
+                ownership,
+                &session,
+                worker,
+                Duration::from_secs(4),
+                Duration::from_secs(1),
+                Duration::from_millis(500),
             )
-        }
-        _ => None,
+            .await
+            .map_err(|error| anyhow::anyhow!("session fence lease worker failed: {error}"))?,
+        )
     };
     let lease_observation = lease_worker
         .as_ref()

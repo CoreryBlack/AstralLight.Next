@@ -204,6 +204,20 @@ fn spawn(
     }
 }
 
+fn random_signing_seed(label: u8) -> (String, String) {
+    let mut seed = [0u8; 32];
+    let first = *Uuid::new_v4().as_bytes();
+    let second = *Uuid::new_v4().as_bytes();
+    seed[..16].copy_from_slice(&first);
+    seed[16..].copy_from_slice(&second);
+    seed[0] = seed[0].saturating_add(label).max(1);
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    (
+        hex::encode(seed),
+        hex::encode(signing_key.verifying_key().to_bytes()),
+    )
+}
+
 async fn free_addresses() -> [std::net::SocketAddr; 7] {
     let mut listeners = Vec::with_capacity(7);
     for _ in 0..7 {
@@ -333,6 +347,51 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
             .verifying_key()
             .to_bytes(),
     );
+    let fence_cluster = Uuid::new_v4();
+    let fence_node_one = Uuid::new_v4();
+    let fence_node_two = Uuid::new_v4();
+    let fence_incarnation_one = Uuid::new_v4();
+    let fence_incarnation_two = Uuid::new_v4();
+    let (session_identity_seed, session_identity_public) = random_signing_seed(1);
+    let (fence_node_one_seed, fence_node_one_public) = random_signing_seed(2);
+    let (fence_node_two_seed, fence_node_two_public) = random_signing_seed(3);
+    let fence_member_manifest = serde_json::json!([
+        {"nodeId": fence_node_one.to_string(), "verificationKey": fence_node_one_public},
+        {"nodeId": fence_node_two.to_string(), "verificationKey": fence_node_two_public},
+    ]);
+    let fence_membership = serde_json::json!({
+        "clusterId": fence_cluster.to_string(),
+        "membershipGeneration": 1u64,
+        "members": fence_member_manifest,
+    });
+    let fence_manifest_one = temporary.write(
+        "session-fence-node-one.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "clusterId": fence_membership["clusterId"],
+            "membershipGeneration": 1u64,
+            "members": fence_member_manifest,
+            "nodeId": fence_node_one.to_string(),
+            "incarnationId": fence_incarnation_one.to_string(),
+            "nodeGeneration": 1u64,
+        }))
+        .unwrap(),
+    );
+    let fence_manifest_two = temporary.write(
+        "session-fence-node-two.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "clusterId": fence_membership["clusterId"],
+            "membershipGeneration": 1u64,
+            "members": fence_member_manifest,
+            "nodeId": fence_node_two.to_string(),
+            "incarnationId": fence_incarnation_two.to_string(),
+            "nodeGeneration": 1u64,
+        }))
+        .unwrap(),
+    );
+    let barrier_manifest = temporary.write(
+        "session-barrier-identity.json",
+        &serde_json::to_vec(&fence_membership).unwrap(),
+    );
     let redactions = Arc::new(vec![
         db_url.clone(),
         rabbit_url.clone(),
@@ -358,6 +417,18 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         ),
         ("ASTRAL_UNIFIED_IDENTITY_CREATION_ENABLED", "true".into()),
         ("ASTRAL_UNIFIED_SESSION_FENCE_RELAY_ENABLED", "true".into()),
+        (
+            "ASTRAL_UNIFIED_SESSION_BARRIER_MANIFEST",
+            barrier_manifest.to_string_lossy().into_owned(),
+        ),
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_SIGNING_SEED",
+            session_identity_seed.clone(),
+        ),
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_IDENTITY_PUBLIC_KEY",
+            session_identity_public.clone(),
+        ),
         ("ASTRAL_MESSAGE_TRANSPORT", "rabbit".into()),
         ("ASTRAL_REGION_ID", "process-test".into()),
         (
@@ -568,12 +639,27 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         .await
         .unwrap();
 
+    let mut trustgraph_variables = variables.clone();
+    trustgraph_variables.extend([
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED".to_string(),
+            "true".to_string(),
+        ),
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".to_string(),
+            fence_manifest_one.to_string_lossy().into_owned(),
+        ),
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_SIGNING_SEED".to_string(),
+            fence_node_one_seed.clone(),
+        ),
+    ]);
     let mut trustgraph = spawn(
         &temporary,
         "trustgraph",
         "astral-trustgraph",
         trustgraph_addr,
-        &variables,
+        &trustgraph_variables,
         redactions.clone(),
     );
     trustgraph.ready(trustgraph_addr).await;
@@ -590,6 +676,20 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         "IDENTITY_SERVICE_URI".into(),
         format!("http://{identity_two_addr}"),
     ));
+    second_variables.extend([
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED".to_string(),
+            "true".to_string(),
+        ),
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".to_string(),
+            fence_manifest_two.to_string_lossy().into_owned(),
+        ),
+        (
+            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_SIGNING_SEED".to_string(),
+            fence_node_two_seed.clone(),
+        ),
+    ]);
     let mut trustgraph_two = spawn(
         &temporary,
         "trustgraph-two",

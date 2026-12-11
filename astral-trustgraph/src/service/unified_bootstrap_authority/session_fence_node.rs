@@ -8,9 +8,11 @@ use std::{num::NonZeroU64, str::FromStr, sync::Arc};
 use astral_db::{
     unified_content_mirror::ContentMirror,
     unified_governance_fence::{GovernanceFenceVerifier, SessionFenceVerifier},
+    UnifiedDatabaseAuthority,
 };
 use astral_types::unified_authorization::{AuthorizationId, FenceMember, FenceMembership};
 use policy_engine::unified_request_fence::LocalRequestFence;
+use sqlx::{MySqlPool, Row};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -81,6 +83,110 @@ pub struct SessionFenceNodeComponents {
 
 fn enabled() -> anyhow::Result<bool> {
     strict_bool("ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED")
+}
+
+/// Materialize the owner-approved pinned fence membership on a fresh unified
+/// database. Existing rows must match every pinned byte; this is baseline
+/// registration, not compatibility repair and never rewrites another cluster.
+pub(super) async fn bootstrap_membership(
+    pool: &MySqlPool,
+    database: &UnifiedDatabaseAuthority,
+    pins: &SessionFenceNodePins,
+) -> anyhow::Result<()> {
+    let membership = &pins.membership;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    sqlx::query("INSERT INTO unified_auth_gf_cluster (cluster_id,database_fingerprint,membership_generation,membership_digest,member_count,barrier_count,revision) VALUES (?,?,?,?,0,1) ON DUPLICATE KEY UPDATE cluster_id=cluster_id")
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .bind(database.fingerprint().as_slice())
+        .bind(membership.generation().get())
+        .bind(membership.digest().as_slice())
+        .bind(membership.members().len() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    let cluster = sqlx::query("SELECT database_fingerprint,membership_generation,membership_digest,member_count,barrier_count,revision FROM unified_auth_gf_cluster WHERE cluster_id=? FOR UPDATE")
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    let fingerprint: [u8; 32] = cluster
+        .try_get::<Vec<u8>, _>("database_fingerprint")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap mismatch"))?;
+    if fingerprint != database.fingerprint()
+        || cluster.try_get::<u64, _>("membership_generation")? != membership.generation().get()
+        || cluster
+            .try_get::<Vec<u8>, _>("membership_digest")?
+            .as_slice()
+            != membership.digest().as_slice()
+        || cluster.try_get::<u64, _>("member_count")? != membership.members().len() as u64
+        || cluster.try_get::<u64, _>("barrier_count")? != 0
+        || cluster.try_get::<u64, _>("revision")? != 1
+    {
+        return Err(anyhow::anyhow!("fence membership bootstrap mismatch"));
+    }
+    for member in membership.members() {
+        sqlx::query("INSERT INTO unified_auth_gf_member (cluster_id,node_id,verification_key,incarnation_id,node_generation,membership_generation,node_state,reconciled_digest) VALUES (?,?,?,NULL,0,?,'ISOLATED',NULL) ON DUPLICATE KEY UPDATE node_id=node_id")
+            .bind(membership.cluster_id().as_bytes().as_slice())
+            .bind(member.node_id().as_bytes().as_slice())
+            .bind(member.verification_key().as_slice())
+            .bind(membership.generation().get())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    }
+    let rows = sqlx::query("SELECT node_id,verification_key,incarnation_id,node_generation,membership_generation,CAST(node_state AS CHAR) AS node_state,reconciled_digest FROM unified_auth_gf_member WHERE cluster_id=? ORDER BY node_id")
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    if rows.len() != membership.members().len() {
+        return Err(anyhow::anyhow!("fence membership bootstrap mismatch"));
+    }
+    for (row, member) in rows.iter().zip(membership.members()) {
+        let node: [u8; 16] = row
+            .try_get::<Vec<u8>, _>("node_id")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("fence membership bootstrap mismatch"))?;
+        let key: [u8; 32] = row
+            .try_get::<Vec<u8>, _>("verification_key")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("fence membership bootstrap mismatch"))?;
+        let incarnation: Option<Vec<u8>> = row.try_get("incarnation_id")?;
+        let reconciled: Option<Vec<u8>> = row.try_get("reconciled_digest")?;
+        if node != *member.node_id().as_bytes()
+            || key != *member.verification_key()
+            || incarnation.is_some()
+            || row.try_get::<u64, _>("node_generation")? != 0
+            || row.try_get::<u64, _>("membership_generation")? != membership.generation().get()
+            || row.try_get::<String, _>("node_state")? != "ISOLATED"
+            || reconciled.is_some()
+        {
+            return Err(anyhow::anyhow!("fence membership bootstrap mismatch"));
+        }
+    }
+    sqlx::query("INSERT INTO unified_auth_sf_cluster_state (cluster_id,barrier_count,revision) VALUES (?,0,1) ON DUPLICATE KEY UPDATE cluster_id=cluster_id")
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    let session = sqlx::query("SELECT barrier_count,revision FROM unified_auth_sf_cluster_state WHERE cluster_id=? FOR UPDATE")
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    if session.try_get::<u64, _>("barrier_count")? != 0
+        || session.try_get::<u64, _>("revision")? != 1
+    {
+        return Err(anyhow::anyhow!("fence membership bootstrap mismatch"));
+    }
+    tx.commit()
+        .await
+        .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
+    Ok(())
 }
 
 /// Load and prebuild fail-closed local components. The fence starts isolated

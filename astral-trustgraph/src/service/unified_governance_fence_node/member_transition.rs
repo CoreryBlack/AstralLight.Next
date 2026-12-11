@@ -117,6 +117,81 @@ impl GovernanceFenceNode {
         })
     }
 
+    /// Register a newly pinned initial incarnation for recovery. This is only
+    /// for the fresh ISOLATED generation-zero row created by the bootstrap
+    /// owner; an existing serving incarnation must use its explicit transition.
+    pub async fn ensure_initial_begin_recovery(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), GovernanceFenceNodeError> {
+        use astral_db::unified_governance_fence::FenceNodeState;
+        use GovernanceFenceNodeError as Error;
+        validate_timeout(timeout)?;
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+        let member = {
+            let locked = lock_fence_membership_in_transaction(
+                &mut tx,
+                &self.database,
+                &self.membership,
+                timeout,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            locked
+                .nodes()
+                .iter()
+                .find(|node| node.node_id() == self.node)
+                .cloned()
+        };
+        let Some(member) = member else {
+            return Err(Error::Unknown);
+        };
+        if member.state() == FenceNodeState::Recovering
+            && member.incarnation_id() == Some(self.incarnation)
+            && member.generation() == self.generation.get()
+        {
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            return Ok(());
+        }
+        if member.state() != FenceNodeState::Isolated
+            || member.incarnation_id().is_some()
+            || member.generation() != 0
+        {
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            return Err(Error::Unknown);
+        }
+        tx.rollback().await.map_err(|_| Error::Unknown)?;
+        // Re-read the exact CAS base after releasing membership locks; the
+        // signed transition rechecks it atomically before changing any row.
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+        let locked = lock_fence_membership_in_transaction(
+            &mut tx,
+            &self.database,
+            &self.membership,
+            timeout,
+        )
+        .await
+        .map_err(|_| Error::Unknown)?;
+        let expected_revision = locked.cluster_revision();
+        tx.rollback().await.map_err(|_| Error::Unknown)?;
+        let material = FenceMemberTransitionMaterial {
+            operation_id: AuthorizationId::from_bytes(*uuid::Uuid::new_v4().as_bytes()),
+            cluster_id: self.membership.cluster_id(),
+            database_fingerprint: self.database.fingerprint(),
+            membership_generation: self.membership.generation(),
+            membership_digest: *self.membership.digest(),
+            node_id: self.node,
+            expected_revision,
+            expected_node_generation: 0,
+            expected_incarnation: None,
+            next_incarnation: self.incarnation,
+            kind: FenceMemberTransitionKind::BeginRecovery,
+        };
+        let prepared = self.prepare_member_transition(material)?;
+        self.persist_member_transition(&prepared, timeout).await?;
+        Ok(())
+    }
+
     fn check_member_transition(
         &self,
         prepared: &PreparedNodeMemberTransition,

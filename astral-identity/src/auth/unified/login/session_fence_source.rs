@@ -15,6 +15,10 @@ use astral_db::{
     },
 };
 use astral_types::unified_authorization::{AuthorizationId, FenceScope, SessionFenceKind};
+use policy_engine::unified_request_fence::{
+    LocalFenceError, LocalFenceObservation, LocalRequestFence, LocalSessionDrainEvidence,
+    LocalSessionFencePlan,
+};
 use sqlx::{MySql, Transaction};
 
 use super::{
@@ -40,6 +44,12 @@ pub struct RefreshFencedSourceRequest<'a> {
     pub prepare: &'a RefreshFencePrepareReceipt,
     pub refresh_token: &'a str,
     pub node_receipts: &'a [SessionFencedAckReceipt],
+    /// Same-owner session observation retained by this initiating request. The
+    /// strict FENCED wait may exclude exactly these preflight observations;
+    /// all other overlapping requests must still drain before commit.
+    pub local_fence: Option<&'a LocalRequestFence>,
+    pub local_drain: Option<&'a LocalSessionDrainEvidence>,
+    pub owned_preflight: &'a [&'a LocalFenceObservation],
 }
 
 /// Only staged source and barrier writes. Tokens remain withheld until the
@@ -110,6 +120,26 @@ impl UnifiedLoginService {
         {
             return Err(Error::Conflict);
         }
+        let local_commit_check = || -> Result<Option<(&LocalRequestFence, &LocalSessionDrainEvidence)>, RefreshFencedSourceError> {
+            let fence = request.local_fence;
+            let evidence = request.local_drain;
+            match (fence, evidence) {
+                (Some(fence), Some(evidence)) => {
+                    if request.owned_preflight.is_empty()
+                        || !request
+                            .node_receipts
+                            .iter()
+                            .any(|receipt| receipt.evidence_digest() == evidence.digest())
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    Ok(Some((fence, evidence)))
+                }
+                (None, None) if request.owned_preflight.is_empty() => Ok(None),
+                _ => Err(Error::Conflict),
+            }
+        };
+        let owned = local_commit_check()?;
         tokio::time::timeout(timeout, async {
             let claim = claim_session_writer_in_tx(tx, &self.authority, operation,
                 refresh.claims().user_id, SessionOperationWriter::Refresh).await.map_err(|_| Error::Unknown)?;
@@ -134,6 +164,23 @@ impl UnifiedLoginService {
             let session_revision = combined.sessions().state().session_revision();
             let active_count = combined.sessions().state().active_barriers();
             if session_revision.get() >= u64::MAX - 1 { return Err(Error::Unknown); }
+            if let Some((fence, evidence)) = owned {
+                let local_plan = LocalSessionFencePlan::from_material(&plan.material)
+                    .map_err(|_| Error::Conflict)?;
+                fence
+                    .recheck_session_drain_for_owned_commit(
+                        evidence,
+                        &local_plan,
+                        request.owned_preflight,
+                    )
+                    .map_err(|error| match error {
+                        LocalFenceError::Blocked => Error::Pending,
+                        LocalFenceError::Invalid
+                        | LocalFenceError::Changed
+                        | LocalFenceError::Conflict => Error::Conflict,
+                        LocalFenceError::Capacity | LocalFenceError::Unavailable => Error::Unknown,
+                    })?;
+            }
             let mut all = lock_all_session_fenced(combined.into_session_snapshot(), &self.authority,
                 authorities.session_fence, operation, &request_digest, request.node_receipts, timeout)
                 .await.map_err(|error| match error {
@@ -152,6 +199,26 @@ impl UnifiedLoginService {
                 || rotation.credential != source.credential || rotation.credential_generation != source.credential_generation
                 || rotation.version != plan.material.session_version() || rotation.epoch != plan.material.session_epoch()
             { return Err(Error::Conflict); }
+            if let Some((fence, evidence)) = owned {
+                let local_plan = LocalSessionFencePlan::from_material(&plan.material)
+                    .map_err(|_| Error::Conflict)?;
+                fence
+                    .recheck_session_drain_for_owned_commit(
+                        evidence,
+                        &local_plan,
+                        request.owned_preflight,
+                    )
+                    .map_err(|error| match error {
+                        LocalFenceError::Blocked => Error::Pending,
+                        LocalFenceError::Invalid
+                        | LocalFenceError::Changed
+                        | LocalFenceError::Conflict => Error::Conflict,
+                        LocalFenceError::Capacity | LocalFenceError::Unavailable => Error::Unknown,
+                    })?;
+                self.refresh_verifier
+                    .verify(request.refresh_token)
+                    .map_err(|_| Error::Conflict)?;
+            }
             let final_time = database_time(all.transaction()).await.map_err(|_| Error::Unknown)?;
             if final_time < now || final_time >= all.admission_valid_until() || final_time >= source.valid_until
                 || self.revoked.contains(source.session)

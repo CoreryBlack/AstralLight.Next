@@ -380,6 +380,21 @@ impl UnifiedBootstrapSelfAuthority {
         Ok(self)
     }
 
+    pub(crate) fn candidate_content_mirror(
+        &self,
+    ) -> Option<&Arc<astral_db::unified_content_mirror::ContentMirror>> {
+        self.candidate_content_mirror.as_ref()
+    }
+
+    pub(crate) fn candidate_mirror_matches(
+        &self,
+        content: &astral_db::unified_content_mirror::ContentMatchObservation,
+    ) -> bool {
+        self.candidate_content_mirror
+            .as_ref()
+            .is_some_and(|mirror| content.is_current(mirror))
+    }
+
     /// Construct the only engine that trusts this configured signer.
     pub fn policy_engine(&self) -> Result<PolicyEngine, UnifiedBootstrapAuthorityError> {
         let engine =

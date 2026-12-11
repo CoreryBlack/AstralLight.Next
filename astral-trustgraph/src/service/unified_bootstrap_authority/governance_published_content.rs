@@ -10,13 +10,16 @@ use std::{
 
 use astral_db::unified_content_mirror::{
     capture_content_snapshot_with_signed_dynamic_publications, compare_publication_checked_content,
-    ContentMatchObservation, ContentMirror, ContentMirrorLimits, ContentPublicationBudget,
+    compare_session_plan_content, ContentMatchObservation, ContentMirror, ContentMirrorLimits,
+    ContentPublicationBudget,
 };
 use astral_mq::unified_session_fence::SessionFenceContext;
 use astral_types::unified_authorization::{
-    AuthorizationId, FenceMembership, FencePlan, GovernanceBatch,
+    AuthorizationId, FenceMembership, FencePlan, GovernanceBatch, SessionFenceMaterial,
 };
-use policy_engine::unified_request_fence::{LocalDrainEvidence, LocalRequestFence};
+use policy_engine::unified_request_fence::{
+    LocalDrainEvidence, LocalRequestFence, LocalSessionDrainEvidence, LocalSessionFencePlan,
+};
 
 use super::UnifiedBootstrapSelfAuthority;
 
@@ -174,6 +177,118 @@ impl UnifiedBootstrapSelfAuthority {
             timeout,
         )
         .await
+    }
+
+    /// Compare and CAS-install the full candidate image for one exact session
+    /// publication, then bind its durable session target rows. The caller must
+    /// keep the node fence installed and independently reconcile APPLIED.
+    pub(crate) async fn apply_session_published_content(
+        &self,
+        material: &SessionFenceMaterial,
+        local: &LocalSessionDrainEvidence,
+        notice_id: AuthorizationId,
+        notice_digest: &[u8; 32],
+        bounds: FenceContentBounds,
+        timeout: Duration,
+    ) -> Result<ContentMatchObservation, FenceContentApplyError> {
+        use FenceContentApplyError as Error;
+        let FenceContentBounds {
+            limits,
+            publication: publication_budget,
+        } = bounds;
+        let started = Instant::now();
+        if timeout.is_zero() || timeout > Duration::from_secs(30) || timeout > self.limits.timeout {
+            return Err(Error::Conflict);
+        }
+        let fence = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
+        let mirror: &Arc<ContentMirror> = self
+            .candidate_content_mirror
+            .as_ref()
+            .ok_or(Error::Conflict)?;
+        let verifier = self
+            .governance_admission_verifier()
+            .map_err(|_| Error::Conflict)?;
+        let local_plan =
+            LocalSessionFencePlan::from_material(material).map_err(|_| Error::Conflict)?;
+        let deadline = Instant::now().checked_add(timeout).ok_or(Error::Conflict)?;
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|value| !value.is_zero())
+                .ok_or(Error::Unknown)
+        };
+        let result = tokio::time::timeout(timeout, async {
+            fence
+                .recheck_session_drain_evidence(local, &local_plan)
+                .map_err(|_| Error::Unknown)?;
+            let expected = mirror.observe();
+            let anchors: Vec<_> = self.anchors.values().cloned().collect();
+            let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
+                &self.pool,
+                &self.database,
+                limits,
+                remaining()?,
+                &anchors,
+                &verifier,
+                publication_budget,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            fence
+                .recheck_session_drain_evidence(local, &local_plan)
+                .map_err(|_| Error::Unknown)?;
+            if !mirror.is_current(&expected) {
+                return Err(Error::Unknown);
+            }
+            let image = snapshot
+                .into_snapshot()
+                .into_image()
+                .map_err(|_| Error::Unknown)?;
+            let applied = mirror
+                .publish(&expected, image)
+                .map_err(|_| Error::Unknown)?;
+            let mut guard = IncompleteMirrorApply {
+                fence: Arc::clone(fence),
+                completed: false,
+            };
+            fence
+                .recheck_session_drain_evidence(local, &local_plan)
+                .map_err(|_| Error::Unknown)?;
+            if !mirror.is_current(&applied) {
+                return Err(Error::Unknown);
+            }
+            let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
+                &self.pool,
+                &self.database,
+                limits,
+                remaining()?,
+                &anchors,
+                &verifier,
+                publication_budget,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            let content = compare_session_plan_content(mirror, &snapshot, material, remaining()?)
+                .map_err(|_| Error::Unknown)?;
+            fence
+                .recheck_session_drain_evidence(local, &local_plan)
+                .map_err(|_| Error::Unknown)?;
+            let _ = (notice_id, notice_digest);
+            if !mirror.is_current(&applied)
+                || !content.is_current(mirror)
+                || Instant::now() >= deadline
+            {
+                return Err(Error::Unknown);
+            }
+            guard.completed = true;
+            Ok(content)
+        })
+        .await
+        .unwrap_or(Err(Error::Unknown));
+        metrics::histogram!("astral_unified_session_published_content_apply_seconds")
+            .record(started.elapsed().as_secs_f64());
+        metrics::counter!("astral_unified_session_published_content_apply_total", "outcome" => if result.is_ok() { "compared" } else { "unavailable" }).increment(1);
+        result
     }
 
     async fn publication_identity(

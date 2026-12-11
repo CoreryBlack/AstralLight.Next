@@ -36,6 +36,7 @@ pub struct SessionPublishedNodeObservation {
     notice_id: AuthorizationId,
     notice_digest: [u8; 32],
     request_digest: [u8; 32],
+    cluster_revision: NonZeroU64,
     context: SessionFenceContext,
 }
 
@@ -57,6 +58,18 @@ impl SessionPublishedNodeObservation {
     }
     pub fn context(&self) -> &SessionFenceContext {
         &self.context
+    }
+    pub fn cluster_revision(&self) -> NonZeroU64 {
+        self.cluster_revision
+    }
+    pub(crate) fn fenced(&self) -> &SignedSessionFenceAck {
+        &self.fenced
+    }
+    pub(crate) fn local(&self) -> &LocalSessionFencePlan {
+        &self.local
+    }
+    pub(crate) fn drain(&self) -> &LocalSessionDrainEvidence {
+        &self.drain
     }
 }
 
@@ -169,11 +182,27 @@ impl GovernanceFenceNode {
                 }).map_err(|_| Error::Unknown)?;
                 self.fence.recheck_session_drain_evidence(&drain, &local).map_err(|_| Error::Unknown)?;
                 self.database.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
-                Ok::<_, Error>((plan, local, drain, signed, request_digest, actual_digest))
+                Ok::<_, Error>((
+                    plan,
+                    local,
+                    drain,
+                    signed,
+                    request_digest,
+                    actual_digest,
+                    revision,
+                ))
             }.await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
             drop(connection);
-            let (plan, local, drain, fenced, request_digest, notice_digest) = observed?;
+            let (
+                plan,
+                local,
+                drain,
+                fenced,
+                request_digest,
+                notice_digest,
+                cluster_revision,
+            ) = observed?;
             let ack = reconcile_session_fenced_ack(&self.pool, &self.database, &self.membership, verifier, &fenced, timeout)
                 .await.map_err(|_| Error::Unknown)?;
             if ack.operation_id() != payload.operation_id || ack.node_id() != self.node
@@ -181,8 +210,18 @@ impl GovernanceFenceNode {
                 || ack.plan_digest() != &payload.plan_digest || ack.evidence_digest() != drain.digest()
             { return Err(Error::Unknown); }
             self.fence.recheck_session_drain_evidence(&drain, &local).map_err(|_| Error::Unknown)?;
-            Ok(SessionPublishedNodeObservation { owner: Arc::clone(&self.owner), plan, fenced, local, drain,
-                notice_id: notice.message_id(), notice_digest, request_digest, context })
+            Ok(SessionPublishedNodeObservation {
+                owner: Arc::clone(&self.owner),
+                plan,
+                fenced,
+                local,
+                drain,
+                notice_id: notice.message_id(),
+                notice_digest,
+                request_digest,
+                cluster_revision,
+                context,
+            })
         }).await.unwrap_or(Err(Error::Unknown))
     }
 

@@ -335,7 +335,10 @@ async fn verified_refresh_stages_prepare_without_mutating_session_source() {
                 RefreshFencedSourceRequest {
                     prepare: &receipt,
                     refresh_token: issued.refresh_token(),
-                    node_receipts: &[]
+                    node_receipts: &[],
+                    local_fence: None,
+                    local_drain: None,
+                    owned_preflight: &[],
                 },
                 CAPTURE_DEADLINE
             )
@@ -353,6 +356,9 @@ async fn verified_refresh_stages_prepare_without_mutating_session_source() {
                 prepare: &receipt,
                 refresh_token: issued.refresh_token(),
                 node_receipts: std::slice::from_ref(&ack),
+                local_fence: None,
+                local_drain: None,
+                owned_preflight: &[],
             },
             CAPTURE_DEADLINE,
         )
@@ -530,6 +536,9 @@ async fn verified_refresh_stages_prepare_without_mutating_session_source() {
                 prepare: &receipt,
                 refresh_token: issued.refresh_token(),
                 node_receipts: std::slice::from_ref(&ack),
+                local_fence: None,
+                local_drain: None,
+                owned_preflight: &[],
             },
             CAPTURE_DEADLINE,
         )

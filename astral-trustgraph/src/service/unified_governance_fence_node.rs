@@ -48,6 +48,7 @@ mod published_delivery;
 mod recovery_fences;
 mod service_lease;
 mod service_lease_mixed;
+mod session_content;
 mod session_prepare;
 mod session_published;
 pub use advanced_prepare::AdvancedPrepareObservation;
@@ -59,6 +60,7 @@ pub use ownership::{GovernanceFenceNodeOwnership, GovernanceFenceOwnershipObserv
 pub use published::{PublishedNodeContent, PublishedNodeObservation};
 pub use published_delivery::PendingPublishedDelivery;
 pub use recovery_fences::RecoveredNodeFenceSet;
+pub use session_content::SessionPublishedNodeContent;
 pub use session_prepare::PreparedNodeSessionFence;
 pub use session_published::SessionPublishedNodeObservation;
 

@@ -14,6 +14,7 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 
 mod active_snapshot;
 mod all_fenced;
+mod applied_ack;
 mod combined_snapshot;
 mod fenced_ack;
 mod fenced_ack_reconcile;
@@ -23,6 +24,10 @@ pub use active_snapshot::{
     ActiveSessionSnapshotError, LockedActiveSessionBarriers,
 };
 pub use all_fenced::{lock_all_session_fenced, AllSessionFencedError, LockedAllSessionFenced};
+pub use applied_ack::{
+    reconcile_session_applied_ack, stage_session_applied_ack, SessionAppliedAckError,
+    SessionAppliedAckProof, SessionAppliedAckReceipt, UncommittedSessionAppliedAck,
+};
 pub use combined_snapshot::{
     lock_combined_recovery_fences, CombinedRecoveryFenceError, LockedCombinedRecoveryFences,
 };

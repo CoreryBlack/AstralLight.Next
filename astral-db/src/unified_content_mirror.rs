@@ -38,6 +38,7 @@ mod rule_capture;
 mod scoped;
 mod sdk_mapping_capture;
 mod session_capture;
+mod session_content;
 pub use binding_capture::{
     capture_binding_content_in_transaction, BindingContentCapture, BindingContentCaptureError,
 };
@@ -79,6 +80,7 @@ pub use sdk_mapping_capture::{
 pub use session_capture::{
     capture_session_content_in_transaction, SessionContentCapture, SessionContentCaptureError,
 };
+pub use session_content::compare_session_plan_content;
 
 /// Stable wire-family tags, not a claim that every owner or input is covered.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

@@ -1944,6 +1944,50 @@ impl LocalRequestFence {
         Ok(())
     }
 
+    /// Validate an earlier strict session drain observation for its own source
+    /// transaction while retaining only that transaction's preflight
+    /// observations. This cannot issue or reissue a FENCED acknowledgement;
+    /// `recheck_session_drain_evidence` remains strict for that purpose.
+    pub fn recheck_session_drain_for_owned_commit(
+        &self,
+        evidence: &LocalSessionDrainEvidence,
+        plan: &LocalSessionFencePlan,
+        preflight: &[&LocalFenceObservation],
+    ) -> Result<(), LocalFenceError> {
+        let lease = LocalFenceLease {
+            owner: Arc::clone(&evidence.owner),
+            operation: evidence.operation,
+            digest: evidence.plan_digest,
+            attempt: evidence.attempt,
+        };
+        if !Arc::ptr_eq(&self.owner, &evidence.owner)
+            || evidence.operation != plan.operation
+            || &evidence.plan_digest != plan.digest()
+            || lease.digest != *plan.digest()
+            || preflight
+                .iter()
+                .any(|observation| observation.node_generation != evidence.node_generation)
+        {
+            return Err(LocalFenceError::Changed);
+        }
+        if evidence
+            .service_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(LocalFenceError::Unavailable);
+        }
+        if !self.operation_drained_except_owned(&lease, preflight)? {
+            return Err(LocalFenceError::Blocked);
+        }
+        if evidence
+            .service_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(LocalFenceError::Unavailable);
+        }
+        Ok(())
+    }
+
     /// Close only the exact locally installed operation after its external
     /// outcome has been verified. Failure or an unknown outcome must leave it
     /// open. This method itself does not verify durable state.

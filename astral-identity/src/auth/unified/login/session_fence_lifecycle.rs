@@ -1,0 +1,1054 @@
+//! Shared transactional PREPARE storage for all session lifecycle writers.
+//!
+//! The caller has already locked and authenticated its exact source facts and
+//! acquired the unaffected-writer guard. This function stages the signed
+//! plan, all scopes, every pinned member and canonical PREPARE bytes in that
+//! transaction; it never commits or authorizes the source mutation.
+use std::num::NonZeroU64;
+
+use astral_db::{
+    unified_session_barrier::{
+        lock_combined_recovery_fences, lock_unaffected_session_writer,
+        LockedUnaffectedSessionWriter, SessionWriterGuardError, SessionWriterScopeSet,
+    },
+    unified_session_candidate::lock_session_switch_candidate,
+};
+use astral_mq::{
+    unified_session_barrier::{SessionBarrierNoticePhase, UnifiedSessionBarrierNotice},
+    unified_session_fence::SessionFenceContext,
+};
+use astral_types::unified_authorization::{
+    session_fence_plan_signature_message, AuthorizationId, CandidateIdentity, FenceMembership,
+    FenceScope, SessionFenceAdmissionMaterial, SessionFenceKind, SessionFenceMaterial,
+    SessionFenceScopeKind, SignedSessionFenceAdmission, SignedSessionFencePlan,
+};
+use ed25519_dalek::Signer;
+use sha2::{Digest, Sha256};
+use sqlx::{Acquire, Row};
+
+use super::{
+    database_time, decode_generation, decode_id, id,
+    refresh::next,
+    session_fence_coordinator::RefreshFenceCoordinatorAuthorities,
+    session_fence_prepare::{
+        refresh_fence_request_digest, RefreshFencePrepareAuthorities, RefreshFencePrepareError,
+        UncommittedRefreshFencePrepare,
+    },
+    session_fence_reconcile::{
+        RefreshFencePrepareReceipt, RefreshFenceReconcileAuthorities, RefreshFenceReconcileRequest,
+    },
+    unknown, UnifiedLoginError, UnifiedLoginService,
+};
+
+pub(super) struct LockedLifecycleFenceState {
+    pub membership: FenceMembership,
+    pub cluster_revision: NonZeroU64,
+    pub session_revision: NonZeroU64,
+    pub active_count: u32,
+}
+
+pub(super) struct LifecycleFencePrepareRequest<'a> {
+    pub operation_id: AuthorizationId,
+    pub material: SessionFenceMaterial,
+    pub source_digest: [u8; 32],
+    pub request_digest: [u8; 32],
+    pub context: &'a SessionFenceContext,
+    pub checked_at: i64,
+    pub observed_at: i64,
+    pub valid_until: i64,
+}
+
+impl UnifiedLoginService {
+    pub(super) async fn stage_lifecycle_fence_prepare(
+        &self,
+        mut guard: LockedUnaffectedSessionWriter<'_, '_>,
+        state: LockedLifecycleFenceState,
+        authorities: RefreshFencePrepareAuthorities<'_>,
+        request: LifecycleFencePrepareRequest<'_>,
+    ) -> Result<UncommittedRefreshFencePrepare, RefreshFencePrepareError> {
+        if request.operation_id.as_bytes() == &[0; 16]
+            || request.material.operation_id() != request.operation_id
+            || request.material.database_fingerprint() != &self.authority.fingerprint()
+            || !authorities.verifier.matches_membership(&state.membership)
+            || !authorities
+                .verifier
+                .matches_identity_key(&authorities.signer.verification_key())
+            || request.checked_at <= 0
+            || request.observed_at < request.checked_at
+            || request.valid_until <= request.observed_at
+        {
+            return Err(UnifiedLoginError::InvalidInput.into());
+        }
+        let session_id = request.material.session_id();
+        let family_id = request.material.family_id();
+        let plan_digest = request
+            .material
+            .digest()
+            .map_err(|_| UnifiedLoginError::InvalidInput)?;
+        let mut scopes = request
+            .material
+            .scopes()
+            .map_err(|_| UnifiedLoginError::InvalidInput)?;
+        scopes.sort_by_key(|scope| (scope.kind(), scope.id()));
+        scopes.dedup();
+        let credential_scope = request
+            .material
+            .credential_id()
+            .map(|credential| (credential, "CREDENTIAL"));
+        let scope_count = scopes.len() + usize::from(credential_scope.is_some());
+        if scope_count == 0 || scope_count > 1025 {
+            return Err(UnifiedLoginError::InvalidInput.into());
+        }
+        let scope_count =
+            u16::try_from(scope_count).map_err(|_| UnifiedLoginError::InvalidInput)?;
+        tokio::time::timeout(self.timeout, async {
+            let tx = guard.transaction();
+            let now = database_time(tx).await?;
+            if now < request.checked_at
+                || now >= request.valid_until
+                || self
+                    .revoked
+                    .contains(request.material.session_id())
+            {
+                return Err(UnifiedLoginError::InvalidCredentials.into());
+            }
+            let plan_signature = authorities
+                .signer
+                .key
+                .sign(&session_fence_plan_signature_message(&request.material).map_err(|_| UnifiedLoginError::Unknown)?)
+                .to_bytes();
+            let signed_plan = SignedSessionFencePlan {
+                material: request.material,
+                signature: plan_signature,
+            };
+            let admission_material = SessionFenceAdmissionMaterial {
+                operation_id: request.operation_id,
+                plan_digest,
+                request_digest: request.request_digest,
+                source_facts_digest: request.source_digest,
+                observed_at: request.observed_at,
+                issued_at: now,
+                valid_until: request.valid_until,
+            };
+            let admission_signature = authorities
+                .signer
+                .key
+                .sign(
+                    &admission_material
+                        .signature_message(&signed_plan.material)
+                        .map_err(|_| UnifiedLoginError::Unknown)?,
+                )
+                .to_bytes();
+            let signed_admission = SignedSessionFenceAdmission {
+                material: admission_material,
+                signature: admission_signature,
+            };
+            authorities
+                .verifier
+                .verify_admission(&signed_plan, &signed_admission)
+                .map_err(|_| UnifiedLoginError::Unknown)?;
+            let notice = UnifiedSessionBarrierNotice::new(
+                &signed_plan.material,
+                &state.membership,
+                state.cluster_revision.get(),
+                SessionBarrierNoticePhase::Prepare,
+                1,
+                request.context,
+                now,
+            )
+            .map_err(|_| UnifiedLoginError::Unknown)?;
+            let wire = notice.encode().map_err(|_| UnifiedLoginError::Unknown)?;
+            let wire_digest: [u8; 32] = Sha256::digest(&wire).into();
+            let plan_wire = signed_plan.encode().map_err(|_| UnifiedLoginError::Unknown)?;
+            let admission_wire = signed_admission
+                .encode(&signed_plan.material)
+                .map_err(|_| UnifiedLoginError::Unknown)?;
+            let updated = sqlx::query(
+                "UPDATE unified_auth_sf_cluster_state SET barrier_count=barrier_count+1,revision=revision+1 \
+                 WHERE cluster_id=? AND barrier_count=? AND revision=? AND barrier_count<4096",
+            )
+            .bind(state.membership.cluster_id().as_bytes().as_slice())
+            .bind(state.active_count)
+            .bind(state.session_revision.get())
+            .execute(&mut **tx)
+            .await
+            .map_err(unknown)?;
+            if updated.rows_affected() != 1 {
+                return Err(UnifiedLoginError::Unknown.into());
+            }
+            sqlx::query(
+                "INSERT INTO unified_auth_sf_barrier (operation_id,cluster_id,plan_digest,signed_plan,signed_admission,request_digest, \
+                 membership_generation,membership_digest,cluster_revision,expected_nodes,scope_count,barrier_state, \
+                 transition_generation,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'PREPARING',1,?,?)",
+            )
+            .bind(request.operation_id.as_bytes().as_slice())
+            .bind(state.membership.cluster_id().as_bytes().as_slice())
+            .bind(plan_digest.as_slice())
+            .bind(&plan_wire)
+            .bind(&admission_wire)
+            .bind(request.request_digest.as_slice())
+            .bind(state.membership.generation().get())
+            .bind(state.membership.digest().as_slice())
+            .bind(state.cluster_revision.get())
+            .bind(state.membership.members().len() as u16)
+            .bind(scope_count)
+            .bind(now)
+            .bind(now)
+            .execute(&mut **tx)
+            .await
+            .map_err(unknown)?;
+            let mut ordinal = 0_u16;
+            for scope in scopes {
+                let (kind, family) = match scope.kind() {
+                    SessionFenceScopeKind::Session => ("SESSION", Some(family_id)),
+                    SessionFenceScopeKind::SessionFamily => ("FAMILY", None),
+                    SessionFenceScopeKind::PrincipalSessions => {
+                        return Err(UnifiedLoginError::InvalidInput.into())
+                    }
+                };
+                sqlx::query(
+                    "INSERT INTO unified_auth_sf_scope (operation_id,scope_ordinal,scope_kind,aggregate_id,session_family_id) \
+                     VALUES (?,?,?,?,?)",
+                )
+                .bind(request.operation_id.as_bytes().as_slice())
+                .bind(ordinal)
+                .bind(kind)
+                .bind(scope.id().as_bytes().as_slice())
+                .bind(family.map(|value| value.as_bytes().to_vec()))
+                .execute(&mut **tx)
+                .await
+                .map_err(unknown)?;
+                ordinal += 1;
+            }
+            if let Some((credential, kind)) = credential_scope {
+                sqlx::query(
+                    "INSERT INTO unified_auth_sf_scope (operation_id,scope_ordinal,scope_kind,aggregate_id,session_family_id) \
+                     VALUES (?,?,?,?,NULL)",
+                )
+                .bind(request.operation_id.as_bytes().as_slice())
+                .bind(ordinal)
+                .bind(kind)
+                .bind(credential.as_bytes().as_slice())
+                .execute(&mut **tx)
+                .await
+                .map_err(unknown)?;
+            }
+            for member in state.membership.members() {
+                sqlx::query(
+                    "INSERT INTO unified_auth_sf_participant (cluster_id,operation_id,node_id,participant_state,row_generation,updated_at) \
+                     VALUES (?,?,?,'WAITING',1,?)",
+                )
+                .bind(state.membership.cluster_id().as_bytes().as_slice())
+                .bind(request.operation_id.as_bytes().as_slice())
+                .bind(member.node_id().as_bytes().as_slice())
+                .bind(now)
+                .execute(&mut **tx)
+                .await
+                .map_err(unknown)?;
+            }
+            sqlx::query(
+                "INSERT INTO unified_auth_sf_outbox (message_id,operation_id,transition_generation,notice_kind,wire_bytes,wire_sha256, \
+                 delivery_state,lease_owner,lease_token,lease_generation,lease_until,attempt_count,created_at,delivered_at) \
+                 VALUES (?,?,1,'PREPARE',?,?,'PENDING',NULL,NULL,0,NULL,0,?,NULL)",
+            )
+            .bind(notice.message_id().as_bytes().as_slice())
+            .bind(request.operation_id.as_bytes().as_slice())
+            .bind(&wire)
+            .bind(wire_digest.as_slice())
+            .bind(now)
+            .execute(&mut **tx)
+            .await
+            .map_err(unknown)?;
+            let final_time = database_time(tx).await?;
+            if final_time < now
+                || final_time >= request.valid_until
+                || self.revoked.contains(session_id)
+            {
+                return Err(UnifiedLoginError::InvalidCredentials.into());
+            }
+            self.authority
+                .verify_in_tx(tx)
+                .await
+                .map_err(unknown)?;
+            Ok(UncommittedRefreshFencePrepare::new(
+                signed_plan,
+                signed_admission,
+                notice.message_id(),
+                wire_digest,
+            ))
+        })
+        .await
+        .unwrap_or(Err(UnifiedLoginError::Unknown.into()))
+    }
+
+    /// Prepare one authenticated card switch without mutating source tokens.
+    /// The caller must wait for every node's FENCED receipt before committing
+    /// the actual switch; this receipt alone is never authorization to commit.
+    pub async fn prepare_switch_fence(
+        &self,
+        authorities: RefreshFenceCoordinatorAuthorities<'_>,
+        operation: AuthorizationId,
+        refresh_token: &str,
+        target_card: AuthorizationId,
+        target_tenant: AuthorizationId,
+        context: &SessionFenceContext,
+    ) -> Result<RefreshFencePrepareReceipt, RefreshFencePrepareError> {
+        use RefreshFencePrepareError as Error;
+        if operation.as_bytes() == &[0; 16]
+            || [target_card, target_tenant]
+                .into_iter()
+                .any(|value| value.as_bytes() == &[0; 16])
+        {
+            return Err(UnifiedLoginError::InvalidInput.into());
+        }
+        let refresh = self
+            .refresh_verifier
+            .verify(refresh_token)
+            .map_err(|_| UnifiedLoginError::InvalidCredentials)?;
+        if self.revoked.contains(refresh.claims().session_id) {
+            return Err(UnifiedLoginError::InvalidCredentials.into());
+        }
+        let request_digest = refresh_fence_request_digest(
+            self.authority.fingerprint(),
+            operation,
+            &refresh,
+            context,
+        );
+        let mut connection = self.pool.acquire().await.map_err(unknown)?;
+        connection.close_on_drop();
+        let mut tx = connection.begin().await.map_err(unknown)?;
+        let staged = async {
+            self.authority
+                .verify_in_tx(&mut tx)
+                .await
+                .map_err(unknown)?;
+            let claims = refresh.claims();
+            let now = database_time(&mut tx).await?;
+            let operation_key = sqlx::query(
+                "SELECT operation_id FROM unified_auth_session_operation_key WHERE operation_id=? FOR UPDATE",
+            )
+            .bind(operation.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?;
+            if operation_key.is_some() {
+                return Err(Error::Login(UnifiedLoginError::Conflict));
+            }
+            let family = sqlx::query(
+                "SELECT LEFT(user_id,17) AS user_id,LEFT(family_state,17) AS family_state,expires_at FROM unified_auth_session_family WHERE family_id=? FOR UPDATE",
+            )
+            .bind(claims.family_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials).map_err(Error::Login)?;
+            let session = sqlx::query(
+                "SELECT LEFT(user_id,17) AS user_id,LEFT(family_id,17) AS family_id,LEFT(session_state,17) AS session_state,session_version,session_epoch,expires_at,identity_card_id,credential_id FROM unified_auth_session WHERE session_id=? FOR UPDATE",
+            )
+            .bind(claims.session_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials).map_err(Error::Login)?;
+            if decode_id(family.try_get("user_id").map_err(unknown)?)? != claims.user_id
+                || decode_id(session.try_get("user_id").map_err(unknown)?)? != claims.user_id
+                || decode_id(session.try_get("family_id").map_err(unknown)?)?
+                    != claims.family_id
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let family_state: Vec<u8> = family.try_get("family_state").map_err(unknown)?;
+            let session_state: Vec<u8> = session.try_get("session_state").map_err(unknown)?;
+            let family_expires: i64 = family.try_get("expires_at").map_err(unknown)?;
+            let session_expires: i64 = session.try_get("expires_at").map_err(unknown)?;
+            if family_state != b"ACTIVE"
+                || session_state != b"ACTIVE"
+                || family_expires <= now
+                || session_expires <= now
+                || session.try_get::<u64, _>("session_version").map_err(unknown)?
+                    != claims.session_version.get()
+                || session.try_get::<u64, _>("session_epoch").map_err(unknown)?
+                    != claims.session_epoch.get()
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let identity_card = decode_id(session.try_get("identity_card_id").map_err(unknown)?)?;
+            let credential = decode_id(session.try_get("credential_id").map_err(unknown)?)?;
+            let target = CandidateIdentity {
+                user_id: claims.user_id,
+                identity_card_id: identity_card,
+                user_card_id: target_card,
+                tenant_id: target_tenant,
+            };
+            let locked = lock_session_switch_candidate(
+                &mut tx,
+                &refresh,
+                target,
+                now,
+                self.timeout,
+            )
+            .await
+            .map_err(|_| UnifiedLoginError::Unknown)?;
+            let candidate = locked
+                .source()
+                .prepare_locked_switch_candidate(locked.target(), operation, id(), id(), now)
+                .map_err(|_| UnifiedLoginError::InvalidCredentials)?;
+            let material = SessionFenceMaterial::prepare(
+                operation,
+                self.authority.fingerprint(),
+                SessionFenceKind::CardSwitch,
+                candidate.source_identity.user_id,
+                candidate.source_identity.identity_card_id,
+                candidate.next_session.session_id,
+                candidate.next_session.family_id,
+                candidate.source_identity.user_card_id,
+                candidate.source_identity.tenant_id,
+                candidate.target_identity.user_card_id,
+                candidate.target_identity.tenant_id,
+                candidate.previous_session_version,
+                candidate.next_session.generation,
+                candidate.previous_session_epoch,
+                candidate.next_session.epoch,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .map_err(|_| UnifiedLoginError::InvalidInput)?;
+            let scopes = SessionWriterScopeSet::for_session(
+                candidate.next_session.session_id,
+                candidate.next_session.family_id,
+                credential,
+            )
+            .map_err(|_| UnifiedLoginError::Unknown)?;
+            let source_digest = candidate.source_session_facts_hash;
+            let valid_until = candidate.source_valid_until;
+            let combined = lock_combined_recovery_fences(
+                &mut tx,
+                &self.authority,
+                authorities.recovery.membership,
+                authorities.recovery.governance_fence,
+                authorities.recovery.governance_admission,
+                authorities.recovery.session_fence,
+                self.timeout,
+            )
+            .await
+            .map_err(|_| UnifiedLoginError::Unknown)?;
+            if combined
+                .governance()
+                .iter()
+                .any(|item| {
+                    item.plan().scopes().items().iter().any(|scope| {
+                        matches!(scope, FenceScope::Card { tenant, card } if *tenant == target_tenant && *card == target_card)
+                    })
+                })
+            {
+                return Err(Error::Pending);
+            }
+            let lifecycle_state = LockedLifecycleFenceState {
+                membership: authorities.recovery.membership.clone(),
+                cluster_revision: combined.sessions().state().membership().cluster_revision(),
+                session_revision: combined.sessions().state().session_revision(),
+                active_count: combined.sessions().state().active_barriers(),
+            };
+            let guard = lock_unaffected_session_writer(
+                combined.into_session_snapshot(),
+                &self.authority,
+                &scopes,
+                self.timeout,
+            )
+            .await
+            .map_err(|error| match error {
+                SessionWriterGuardError::Blocked => Error::Pending,
+                _ => Error::Login(UnifiedLoginError::Unknown),
+            })?;
+            self.stage_lifecycle_fence_prepare(
+                guard,
+                lifecycle_state,
+                RefreshFencePrepareAuthorities {
+                    verifier: authorities.recovery.session_fence,
+                    signer: authorities.signer,
+                },
+                LifecycleFencePrepareRequest {
+                    operation_id: operation,
+                    material,
+                    source_digest,
+                    request_digest,
+                    context,
+                    checked_at: now,
+                    observed_at: now,
+                    valid_until,
+                },
+            )
+            .await
+        }
+        .await;
+        let staged = match staged {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(unknown)?;
+                return Err(error);
+            }
+        };
+        let expected_plan = staged.signed_plan().clone();
+        let expected_admission = staged.signed_admission().clone();
+        let expected_message = staged.message_id();
+        let expected_wire = *staged.wire_digest();
+        let commit_result = tx.commit().await;
+        let receipt = self
+            .reconcile_lifecycle_fence_prepare(
+                authorities.recovery,
+                RefreshFenceReconcileRequest {
+                    operation_id: operation,
+                    refresh_token,
+                },
+                context,
+            )
+            .await
+            .map_err(|_| Error::Login(UnifiedLoginError::Unknown))?;
+        if receipt.signed_plan() != &expected_plan
+            || receipt.signed_admission() != &expected_admission
+            || receipt.notice().message_id() != expected_message
+            || receipt.wire_digest() != &expected_wire
+        {
+            return Err(Error::Login(UnifiedLoginError::Unknown));
+        }
+        let _ = commit_result;
+        Ok(receipt)
+    }
+    /// Prepare one authenticated logout of the exact session and family. No
+    /// token state changes here; source commit waits for all FENCED receipts.
+    pub async fn prepare_logout_fence(
+        &self,
+        authorities: RefreshFenceCoordinatorAuthorities<'_>,
+        operation: AuthorizationId,
+        refresh_token: &str,
+        context: &SessionFenceContext,
+    ) -> Result<RefreshFencePrepareReceipt, RefreshFencePrepareError> {
+        use RefreshFencePrepareError as Error;
+        if operation.as_bytes() == &[0; 16] {
+            return Err(UnifiedLoginError::InvalidInput.into());
+        }
+        let refresh = self
+            .refresh_verifier
+            .verify(refresh_token)
+            .map_err(|_| UnifiedLoginError::InvalidCredentials)?;
+        let claims = refresh.claims();
+        if self.revoked.contains(claims.session_id) {
+            return Err(UnifiedLoginError::InvalidCredentials.into());
+        }
+        let request_digest = refresh_fence_request_digest(
+            self.authority.fingerprint(),
+            operation,
+            &refresh,
+            context,
+        );
+        let mut connection = self.pool.acquire().await.map_err(unknown)?;
+        connection.close_on_drop();
+        let mut tx = connection.begin().await.map_err(unknown)?;
+        let staged = async {
+            self.authority
+                .verify_in_tx(&mut tx)
+                .await
+                .map_err(unknown)?;
+            let now = database_time(&mut tx).await?;
+            let operation_key = sqlx::query(
+                "SELECT operation_id FROM unified_auth_session_operation_key WHERE operation_id=? FOR UPDATE",
+            )
+            .bind(operation.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?;
+            if operation_key.is_some() {
+                return Err(Error::Login(UnifiedLoginError::Conflict));
+            }
+            let family = sqlx::query(
+                "SELECT LEFT(user_id,17) AS user_id,LEFT(family_state,17) AS family_state,expires_at FROM unified_auth_session_family WHERE family_id=? FOR UPDATE",
+            )
+            .bind(claims.family_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)
+            .map_err(Error::Login)?;
+            let session = sqlx::query(
+                "SELECT LEFT(user_id,17) AS user_id,LEFT(family_id,17) AS family_id,LEFT(session_state,17) AS session_state,session_version,session_epoch,expires_at,identity_card_id,user_card_id,tenant_id,credential_id,credential_generation FROM unified_auth_session WHERE session_id=? FOR UPDATE",
+            )
+            .bind(claims.session_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)
+            .map_err(Error::Login)?;
+            if decode_id(family.try_get("user_id").map_err(unknown)?)? != claims.user_id
+                || decode_id(session.try_get("user_id").map_err(unknown)?)? != claims.user_id
+                || decode_id(session.try_get("family_id").map_err(unknown)?)?
+                    != claims.family_id
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let identity_card =
+                decode_id(session.try_get("identity_card_id").map_err(unknown)?)?;
+            let user_card = decode_id(session.try_get("user_card_id").map_err(unknown)?)?;
+            let tenant = decode_id(session.try_get("tenant_id").map_err(unknown)?)?;
+            let credential =
+                decode_id(session.try_get("credential_id").map_err(unknown)?)?;
+            let credential_generation =
+                decode_generation(session.try_get("credential_generation").map_err(unknown)?)?;
+            let family_state: Vec<u8> = family.try_get("family_state").map_err(unknown)?;
+            let session_state: Vec<u8> = session.try_get("session_state").map_err(unknown)?;
+            let family_expires: i64 = family.try_get("expires_at").map_err(unknown)?;
+            let session_expires: i64 = session.try_get("expires_at").map_err(unknown)?;
+            let version: u64 = session.try_get("session_version").map_err(unknown)?;
+            let epoch: u64 = session.try_get("session_epoch").map_err(unknown)?;
+            if family_state != b"ACTIVE"
+                || session_state != b"ACTIVE"
+                || family_expires <= now
+                || session_expires <= now
+                || version != claims.session_version.get()
+                || epoch != claims.session_epoch.get()
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let token = sqlx::query(
+                "SELECT LEFT(token_digest,33) AS token_digest,LEFT(token_state,17) AS token_state,expires_at FROM unified_auth_refresh_token WHERE token_id=? AND session_id=? AND family_id=? FOR UPDATE",
+            )
+            .bind(claims.token_id.as_bytes().as_slice())
+            .bind(claims.session_id.as_bytes().as_slice())
+            .bind(claims.family_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)
+            .map_err(Error::Login)?;
+            let token_state: Vec<u8> = token.try_get("token_state").map_err(unknown)?;
+            let token_digest: Vec<u8> = token.try_get("token_digest").map_err(unknown)?;
+            let token_expires: i64 = token.try_get("expires_at").map_err(unknown)?;
+            if token_state != b"ACTIVE"
+                || token_expires <= now
+                || !astral_common::middleware::constant_time_eq(
+                    &token_digest,
+                    refresh.token_digest(),
+                )
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let mut source = Sha256::new();
+            source.update(b"astrallight/unified-identity/logout-fence-source/1\0");
+            for value in [
+                claims.user_id.as_bytes(),
+                identity_card.as_bytes(),
+                claims.session_id.as_bytes(),
+                claims.family_id.as_bytes(),
+                user_card.as_bytes(),
+                tenant.as_bytes(),
+                credential.as_bytes(),
+                claims.token_id.as_bytes(),
+                token_digest.as_slice(),
+            ] {
+                source.update(value);
+            }
+            source.update(credential_generation.get().to_be_bytes());
+            source.update(version.to_be_bytes());
+            source.update(epoch.to_be_bytes());
+            let source_digest: [u8; 32] = source.finalize().into();
+            let valid_until = session_expires.min(family_expires).min(token_expires);
+            let material = SessionFenceMaterial::prepare(
+                operation,
+                self.authority.fingerprint(),
+                SessionFenceKind::Logout,
+                claims.user_id,
+                identity_card,
+                claims.session_id,
+                claims.family_id,
+                user_card,
+                tenant,
+                user_card,
+                tenant,
+                claims.session_version,
+                next(claims.session_version.get())?,
+                claims.session_epoch,
+                next(claims.session_epoch.get())?,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .map_err(|_| Error::Login(UnifiedLoginError::InvalidInput))?;
+            let scopes = SessionWriterScopeSet::for_logout(
+                claims.session_id,
+                claims.family_id,
+                credential,
+            )
+            .map_err(|_| Error::Login(UnifiedLoginError::Unknown))?;
+            let combined = lock_combined_recovery_fences(
+                &mut tx,
+                &self.authority,
+                authorities.recovery.membership,
+                authorities.recovery.governance_fence,
+                authorities.recovery.governance_admission,
+                authorities.recovery.session_fence,
+                self.timeout,
+            )
+            .await
+            .map_err(|_| Error::Login(UnifiedLoginError::Unknown))?;
+            let lifecycle_state = LockedLifecycleFenceState {
+                membership: authorities.recovery.membership.clone(),
+                cluster_revision: combined.sessions().state().membership().cluster_revision(),
+                session_revision: combined.sessions().state().session_revision(),
+                active_count: combined.sessions().state().active_barriers(),
+            };
+            let guard = lock_unaffected_session_writer(
+                combined.into_session_snapshot(),
+                &self.authority,
+                &scopes,
+                self.timeout,
+            )
+            .await
+            .map_err(|error| match error {
+                SessionWriterGuardError::Blocked => Error::Pending,
+                _ => Error::Login(UnifiedLoginError::Unknown),
+            })?;
+            self.stage_lifecycle_fence_prepare(
+                guard,
+                lifecycle_state,
+                RefreshFencePrepareAuthorities {
+                    verifier: authorities.recovery.session_fence,
+                    signer: authorities.signer,
+                },
+                LifecycleFencePrepareRequest {
+                    operation_id: operation,
+                    material,
+                    source_digest,
+                    request_digest,
+                    context,
+                    checked_at: now,
+                    observed_at: now,
+                    valid_until,
+                },
+            )
+            .await
+        }
+        .await;
+        self.finish_lifecycle_prepare(
+            tx,
+            authorities.recovery,
+            operation,
+            refresh_token,
+            context,
+            staged,
+        )
+        .await
+    }
+
+    async fn finish_lifecycle_prepare(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::MySql>,
+        authorities: RefreshFenceReconcileAuthorities<'_>,
+        operation: AuthorizationId,
+        refresh_token: &str,
+        context: &SessionFenceContext,
+        staged: Result<UncommittedRefreshFencePrepare, RefreshFencePrepareError>,
+    ) -> Result<RefreshFencePrepareReceipt, RefreshFencePrepareError> {
+        use RefreshFencePrepareError as Error;
+        let staged = match staged {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(unknown)?;
+                return Err(error);
+            }
+        };
+        let expected_plan = staged.signed_plan().clone();
+        let expected_admission = staged.signed_admission().clone();
+        let expected_message = staged.message_id();
+        let expected_wire = *staged.wire_digest();
+        let commit_result = tx.commit().await;
+        let receipt = self
+            .reconcile_lifecycle_fence_prepare(
+                authorities,
+                RefreshFenceReconcileRequest {
+                    operation_id: operation,
+                    refresh_token,
+                },
+                context,
+            )
+            .await
+            .map_err(|_| Error::Login(UnifiedLoginError::Unknown))?;
+        if receipt.signed_plan() != &expected_plan
+            || receipt.signed_admission() != &expected_admission
+            || receipt.notice().message_id() != expected_message
+            || receipt.wire_digest() != &expected_wire
+        {
+            return Err(Error::Login(UnifiedLoginError::Unknown));
+        }
+        let _ = commit_result;
+        Ok(receipt)
+    }
+    /// Prepare credential revocation with the complete locked family inventory.
+    /// The inventory is signed into the plan; source mutation still waits for
+    /// every node's FENCED receipt and is committed only with CAS revalidation.
+    pub async fn prepare_credential_revoke_fence(
+        &self,
+        authorities: RefreshFenceCoordinatorAuthorities<'_>,
+        operation: AuthorizationId,
+        refresh_token: &str,
+        context: &SessionFenceContext,
+    ) -> Result<RefreshFencePrepareReceipt, RefreshFencePrepareError> {
+        use RefreshFencePrepareError as Error;
+        if operation.as_bytes() == &[0; 16] {
+            return Err(UnifiedLoginError::InvalidInput.into());
+        }
+        let refresh = self
+            .refresh_verifier
+            .verify(refresh_token)
+            .map_err(|_| UnifiedLoginError::InvalidCredentials)?;
+        let claims = refresh.claims();
+        if self.revoked.contains(claims.session_id) {
+            return Err(UnifiedLoginError::InvalidCredentials.into());
+        }
+        let request_digest = refresh_fence_request_digest(
+            self.authority.fingerprint(),
+            operation,
+            &refresh,
+            context,
+        );
+        let mut connection = self.pool.acquire().await.map_err(unknown)?;
+        connection.close_on_drop();
+        let mut tx = connection.begin().await.map_err(unknown)?;
+        let staged = async {
+            self.authority
+                .verify_in_tx(&mut tx)
+                .await
+                .map_err(unknown)?;
+            let now = database_time(&mut tx).await?;
+            let operation_key = sqlx::query(
+                "SELECT operation_id FROM unified_auth_session_operation_key WHERE operation_id=? FOR UPDATE",
+            )
+            .bind(operation.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?;
+            if operation_key.is_some() {
+                return Err(Error::Login(UnifiedLoginError::Conflict));
+            }
+            let family = sqlx::query(
+                "SELECT LEFT(user_id,17) AS user_id,LEFT(family_state,17) AS family_state,expires_at FROM unified_auth_session_family WHERE family_id=? FOR UPDATE",
+            )
+            .bind(claims.family_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)
+            .map_err(Error::Login)?;
+            let session = sqlx::query(
+                "SELECT LEFT(user_id,17) AS user_id,LEFT(family_id,17) AS family_id,LEFT(session_state,17) AS session_state,session_version,session_epoch,expires_at,identity_card_id,user_card_id,tenant_id,credential_id,credential_generation FROM unified_auth_session WHERE session_id=? FOR UPDATE",
+            )
+            .bind(claims.session_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)
+            .map_err(Error::Login)?;
+            if decode_id(family.try_get("user_id").map_err(unknown)?)? != claims.user_id
+                || decode_id(session.try_get("user_id").map_err(unknown)?)? != claims.user_id
+                || decode_id(session.try_get("family_id").map_err(unknown)?)?
+                    != claims.family_id
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let identity_card =
+                decode_id(session.try_get("identity_card_id").map_err(unknown)?)?;
+            let user_card = decode_id(session.try_get("user_card_id").map_err(unknown)?)?;
+            let tenant = decode_id(session.try_get("tenant_id").map_err(unknown)?)?;
+            let credential =
+                decode_id(session.try_get("credential_id").map_err(unknown)?)?;
+            let previous_generation =
+                decode_generation(session.try_get("credential_generation").map_err(unknown)?)?;
+            let family_state: Vec<u8> = family.try_get("family_state").map_err(unknown)?;
+            let session_state: Vec<u8> = session.try_get("session_state").map_err(unknown)?;
+            let family_expires: i64 = family.try_get("expires_at").map_err(unknown)?;
+            let session_expires: i64 = session.try_get("expires_at").map_err(unknown)?;
+            let version: u64 = session.try_get("session_version").map_err(unknown)?;
+            let epoch: u64 = session.try_get("session_epoch").map_err(unknown)?;
+            if family_state != b"ACTIVE"
+                || session_state != b"ACTIVE"
+                || family_expires <= now
+                || session_expires <= now
+                || version != claims.session_version.get()
+                || epoch != claims.session_epoch.get()
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let token = sqlx::query(
+                "SELECT LEFT(token_digest,33) AS token_digest,LEFT(token_state,17) AS token_state,expires_at FROM unified_auth_refresh_token WHERE token_id=? AND session_id=? AND family_id=? FOR UPDATE",
+            )
+            .bind(claims.token_id.as_bytes().as_slice())
+            .bind(claims.session_id.as_bytes().as_slice())
+            .bind(claims.family_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)
+            .map_err(Error::Login)?;
+            let token_state: Vec<u8> = token.try_get("token_state").map_err(unknown)?;
+            let token_digest: Vec<u8> = token.try_get("token_digest").map_err(unknown)?;
+            let token_expires: i64 = token.try_get("expires_at").map_err(unknown)?;
+            if token_state != b"ACTIVE"
+                || token_expires <= now
+                || !astral_common::middleware::constant_time_eq(
+                    &token_digest,
+                    refresh.token_digest(),
+                )
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let credential_row = sqlx::query(
+                "SELECT LEFT(user_id,17) AS user_id,LEFT(credential_state,17) AS credential_state,generation FROM unified_auth_credential WHERE credential_id=? FOR UPDATE",
+            )
+            .bind(credential.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)
+            .map_err(Error::Login)?;
+            if decode_id(credential_row.try_get("user_id").map_err(unknown)?)? != claims.user_id
+                || credential_row.try_get::<Vec<u8>, _>("credential_state").map_err(unknown)?
+                    != b"ACTIVE"
+                || credential_row.try_get::<u64, _>("generation").map_err(unknown)?
+                    != previous_generation.get()
+            {
+                return Err(Error::Login(UnifiedLoginError::InvalidCredentials));
+            }
+            let family_rows = sqlx::query(
+                "SELECT LEFT(family_id,17) AS family_id FROM unified_auth_session WHERE credential_id=? AND user_id=? ORDER BY family_id LIMIT ? FOR UPDATE",
+            )
+            .bind(credential.as_bytes().as_slice())
+            .bind(claims.user_id.as_bytes().as_slice())
+            .bind(1025_u64)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(unknown)?;
+            if family_rows.is_empty() || family_rows.len() > 1024 {
+                return Err(Error::Login(UnifiedLoginError::Unknown));
+            }
+            let affected: Vec<_> = family_rows
+                .iter()
+                .map(|row| decode_id(row.try_get("family_id").map_err(unknown)?))
+                .collect::<Result<_, _>>()
+                .map_err(Error::Login)?;
+            if affected.windows(2).any(|pair| pair[0] >= pair[1])
+                || !affected.contains(&claims.family_id)
+            {
+                return Err(Error::Login(UnifiedLoginError::Unknown));
+            }
+            let next_generation = previous_generation
+                .get()
+                .checked_add(1)
+                .and_then(NonZeroU64::new)
+                .filter(|value| value.get() < u64::MAX)
+                .ok_or(Error::Login(UnifiedLoginError::Unknown))?;
+            let mut source = Sha256::new();
+            source.update(b"astrallight/unified-identity/credential-revoke-fence-source/1\0");
+            source.update(claims.user_id.as_bytes());
+            source.update(identity_card.as_bytes());
+            source.update(claims.session_id.as_bytes());
+            source.update(claims.family_id.as_bytes());
+            source.update(user_card.as_bytes());
+            source.update(tenant.as_bytes());
+            source.update(credential.as_bytes());
+            source.update(claims.token_id.as_bytes());
+            source.update(token_digest.as_slice());
+            source.update(previous_generation.get().to_be_bytes());
+            source.update(next_generation.get().to_be_bytes());
+            source.update(version.to_be_bytes());
+            source.update(epoch.to_be_bytes());
+            source.update((affected.len() as u16).to_be_bytes());
+            for family_id in &affected {
+                source.update(family_id.as_bytes());
+            }
+            let source_digest: [u8; 32] = source.finalize().into();
+            let material = SessionFenceMaterial::prepare(
+                operation,
+                self.authority.fingerprint(),
+                SessionFenceKind::CredentialRevoke,
+                claims.user_id,
+                identity_card,
+                claims.session_id,
+                claims.family_id,
+                user_card,
+                tenant,
+                user_card,
+                tenant,
+                claims.session_version,
+                claims.session_version,
+                claims.session_epoch,
+                claims.session_epoch,
+                Some(credential),
+                Some(previous_generation),
+                Some(next_generation),
+                affected.clone(),
+            )
+            .map_err(|_| Error::Login(UnifiedLoginError::InvalidInput))?;
+            let scopes = SessionWriterScopeSet::for_credential(credential, &affected)
+                .map_err(|_| Error::Login(UnifiedLoginError::Unknown))?;
+            let valid_until = session_expires.min(family_expires).min(token_expires);
+            let combined = lock_combined_recovery_fences(
+                &mut tx,
+                &self.authority,
+                authorities.recovery.membership,
+                authorities.recovery.governance_fence,
+                authorities.recovery.governance_admission,
+                authorities.recovery.session_fence,
+                self.timeout,
+            )
+            .await
+            .map_err(|_| Error::Login(UnifiedLoginError::Unknown))?;
+            let lifecycle_state = LockedLifecycleFenceState {
+                membership: authorities.recovery.membership.clone(),
+                cluster_revision: combined.sessions().state().membership().cluster_revision(),
+                session_revision: combined.sessions().state().session_revision(),
+                active_count: combined.sessions().state().active_barriers(),
+            };
+            let guard = lock_unaffected_session_writer(
+                combined.into_session_snapshot(),
+                &self.authority,
+                &scopes,
+                self.timeout,
+            )
+            .await
+            .map_err(|error| match error {
+                SessionWriterGuardError::Blocked => Error::Pending,
+                _ => Error::Login(UnifiedLoginError::Unknown),
+            })?;
+            self.stage_lifecycle_fence_prepare(
+                guard,
+                lifecycle_state,
+                RefreshFencePrepareAuthorities {
+                    verifier: authorities.recovery.session_fence,
+                    signer: authorities.signer,
+                },
+                LifecycleFencePrepareRequest {
+                    operation_id: operation,
+                    material,
+                    source_digest,
+                    request_digest,
+                    context,
+                    checked_at: now,
+                    observed_at: now,
+                    valid_until,
+                },
+            )
+            .await
+        }
+        .await;
+        self.finish_lifecycle_prepare(
+            tx,
+            authorities.recovery,
+            operation,
+            refresh_token,
+            context,
+            staged,
+        )
+        .await
+    }
+}

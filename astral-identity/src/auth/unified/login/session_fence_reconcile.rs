@@ -66,12 +66,164 @@ impl RefreshFencePrepareReceipt {
     pub fn created_at(&self) -> i64 {
         self.created_at
     }
+    pub(super) fn new(
+        signed_plan: SignedSessionFencePlan,
+        signed_admission: SignedSessionFenceAdmission,
+        notice: UnifiedSessionBarrierNotice,
+        wire_digest: [u8; 32],
+        created_at: i64,
+    ) -> Self {
+        Self {
+            signed_plan,
+            signed_admission,
+            notice,
+            wire_digest,
+            created_at,
+        }
+    }
 }
 
 impl UnifiedLoginService {
     /// Rebuild the original PREPARE only after source commit.
     /// This is private to source reconciliation: the returned value must not
     /// be exposed as authority to start or repeat a source mutation.
+    /// Reread a PREPARE written for any lifecycle kind. This verifies only
+    /// the canonical durable barrier/outbox and exact authenticated request;
+    /// source mutation, node drain and publication remain separate proofs.
+    pub async fn reconcile_lifecycle_fence_prepare(
+        &self,
+        authorities: RefreshFenceReconcileAuthorities<'_>,
+        request: RefreshFenceReconcileRequest<'_>,
+        expected_context: &astral_mq::unified_session_fence::SessionFenceContext,
+    ) -> Result<RefreshFencePrepareReceipt, UnifiedLoginError> {
+        if request.operation_id.as_bytes() == &[0; 16]
+            || authorities.membership.database_fingerprint() != &self.authority.fingerprint()
+            || !authorities
+                .governance_fence
+                .matches_membership(authorities.membership)
+            || !authorities
+                .session_fence
+                .matches_membership(authorities.membership)
+        {
+            return Err(UnifiedLoginError::InvalidInput);
+        }
+        let refresh = self
+            .refresh_verifier
+            .verify(request.refresh_token)
+            .map_err(|_| UnifiedLoginError::InvalidCredentials)?;
+        let request_digest = refresh_fence_request_digest(
+            self.authority.fingerprint(),
+            request.operation_id,
+            &refresh,
+            expected_context,
+        );
+        tokio::time::timeout(self.timeout, async {
+            let mut connection = self.pool.acquire().await.map_err(unknown)?;
+            connection.close_on_drop();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *connection)
+                .await
+                .map_err(unknown)?;
+            let mut tx = connection.begin().await.map_err(unknown)?;
+            let observed = async {
+                let mut combined = lock_combined_recovery_fences(
+                    &mut tx,
+                    &self.authority,
+                    authorities.membership,
+                    authorities.governance_fence,
+                    authorities.governance_admission,
+                    authorities.session_fence,
+                    self.timeout,
+                )
+                .await
+                .map_err(|_| UnifiedLoginError::Unknown)?;
+                let item = combined
+                    .sessions()
+                    .plans()
+                    .iter()
+                    .find(|item| {
+                        item.signed_plan().material.operation_id() == request.operation_id
+                    })
+                    .ok_or(UnifiedLoginError::Unknown)?;
+                if !matches!(
+                    item.phase(),
+                    ActiveSessionBarrierPhase::Preparing
+                        | ActiveSessionBarrierPhase::Fenced
+                        | ActiveSessionBarrierPhase::Committed
+                        | ActiveSessionBarrierPhase::Published
+                ) {
+                    return Err(UnifiedLoginError::Unknown);
+                }
+                let plan = item.signed_plan().clone();
+                let admission = item.signed_admission().clone();
+                let revision = item.cluster_revision();
+                if item.request_digest() != &request_digest
+                    || admission.material.request_digest != request_digest
+                    || self.revoked.contains(plan.material.session_id())
+                {
+                    return Err(UnifiedLoginError::Conflict);
+                }
+                let tx = combined.transaction();
+                let row = sqlx::query("SELECT o.message_id,LEFT(o.wire_bytes,8193) AS wire_bytes,o.wire_sha256,o.created_at,b.created_at AS barrier_created FROM unified_auth_sf_outbox o JOIN unified_auth_sf_barrier b ON b.operation_id=o.operation_id WHERE o.operation_id=? AND o.transition_generation=1 AND o.notice_kind='PREPARE' FOR UPDATE")
+                    .bind(request.operation_id.as_bytes().as_slice())
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(unknown)?
+                    .ok_or(UnifiedLoginError::Unknown)?;
+                let message = decode_id(row.try_get("message_id").map_err(unknown)?)?;
+                let wire: Vec<u8> = row.try_get("wire_bytes").map_err(unknown)?;
+                let stored_digest: Vec<u8> = row.try_get("wire_sha256").map_err(unknown)?;
+                let created_at: i64 = row.try_get("created_at").map_err(unknown)?;
+                let barrier_created: i64 = row.try_get("barrier_created").map_err(unknown)?;
+                let wire_digest: [u8; 32] = Sha256::digest(&wire).into();
+                let notice = UnifiedSessionBarrierNotice::decode(&wire)
+                    .map_err(|_| UnifiedLoginError::Unknown)?;
+                let context = notice
+                    .context()
+                    .map_err(|_| UnifiedLoginError::Unknown)?;
+                let expected = UnifiedSessionBarrierNotice::new(
+                    &plan.material,
+                    authorities.membership,
+                    revision.get(),
+                    SessionBarrierNoticePhase::Prepare,
+                    1,
+                    &context,
+                    created_at,
+                )
+                .map_err(|_| UnifiedLoginError::Unknown)?;
+                if context != *expected_context
+                    || created_at != barrier_created
+                    || created_at <= 0
+                    || created_at > database_time(tx).await?
+                    || stored_digest.as_slice() != wire_digest
+                    || notice.message_id() != message
+                    || expected.encode().map_err(|_| UnifiedLoginError::Unknown)? != wire
+                {
+                    return Err(UnifiedLoginError::Unknown);
+                }
+                self.refresh_verifier
+                    .verify(request.refresh_token)
+                    .map_err(|_| UnifiedLoginError::InvalidCredentials)?;
+                self.authority
+                    .verify_in_tx(tx)
+                    .await
+                    .map_err(unknown)?;
+                Ok(RefreshFencePrepareReceipt::new(
+                    plan,
+                    admission,
+                    notice,
+                    wire_digest,
+                    created_at,
+                ))
+            }
+            .await;
+            tx.rollback().await.map_err(unknown)?;
+            observed
+        })
+        .await
+        .unwrap_or(Err(UnifiedLoginError::Unknown))
+    }
+
     pub(super) async fn recover_committed_refresh_prepare(
         &self,
         authorities: RefreshFenceReconcileAuthorities<'_>,

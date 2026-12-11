@@ -3,12 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use astral_db::unified_content_mirror::{ContentMirrorLimits, ContentPublicationBudget};
+use astral_db::unified_governance_fence::SessionFenceVerifier;
 use astral_mq::{
     config::NodeIdentity,
     unified_governance_fence::{
         GovernanceFenceBrokerDelivery, GovernanceFenceNoticePhase,
         LapinGovernanceFenceSubscription, UnifiedGovernanceFenceNotice,
     },
+    unified_session_barrier::{SessionBarrierNoticePhase, UnifiedSessionBarrierNotice},
 };
 use policy_engine::unified_request_fence::LocalRequestFence;
 use tokio::{
@@ -58,6 +60,8 @@ trait Driver: Send + 'static {
 struct RabbitDriver {
     subscription: Option<LapinGovernanceFenceSubscription>,
     node: Arc<GovernanceFenceNode>,
+    session: Option<SessionFenceVerifier>,
+    session_publication: Option<SessionPublicationHandoff>,
     publication: Option<PublicationHandoff>,
 }
 struct PublicationHandoff {
@@ -65,6 +69,11 @@ struct PublicationHandoff {
     limits: ContentMirrorLimits,
     budget: ContentPublicationBudget,
     sender: mpsc::Sender<PendingPublishedDelivery>,
+}
+struct SessionPublicationHandoff {
+    authority: Arc<UnifiedBootstrapSelfAuthority>,
+    limits: ContentMirrorLimits,
+    budget: ContentPublicationBudget,
 }
 #[async_trait::async_trait]
 impl Driver for RabbitDriver {
@@ -77,6 +86,44 @@ impl Driver for RabbitDriver {
         }
     }
     async fn handle(&mut self, delivery: Self::Delivery, timeout: Duration) -> Result<(), ()> {
+        if let Ok(notice) = UnifiedSessionBarrierNotice::decode(delivery.bytes()) {
+            if notice.payload().phase != SessionBarrierNoticePhase::Prepare {
+                return Err(());
+            }
+            let Some(session) = self.session.as_ref() else {
+                return Err(());
+            };
+            let started = std::time::Instant::now();
+            let result = match notice.payload().phase {
+                SessionBarrierNoticePhase::Prepare => {
+                    self.node
+                        .consume_session_prepare_delivery(session, delivery, timeout)
+                        .await
+                }
+                SessionBarrierNoticePhase::Published => {
+                    let handoff = self.session_publication.as_ref().ok_or(())?;
+                    let bounds =
+                        crate::service::unified_bootstrap_authority::FenceContentBounds::new(
+                            handoff.limits,
+                            handoff.budget,
+                        );
+                    self.node
+                        .consume_session_published_delivery(
+                            Arc::clone(&handoff.authority),
+                            session,
+                            delivery,
+                            bounds,
+                            timeout,
+                        )
+                        .await
+                }
+                SessionBarrierNoticePhase::Abort => Err(GovernanceFenceNodeError::Unknown),
+            };
+            metrics::histogram!("astral_unified_session_prepare_delivery_seconds")
+                .record(started.elapsed().as_secs_f64());
+            metrics::counter!("astral_unified_session_prepare_delivery_total", "outcome" => if result.is_ok() { "fenced" } else { "unavailable" }).increment(1);
+            return result.map_err(|_| ());
+        }
         if UnifiedGovernanceFenceNotice::decode(delivery.bytes())
             .is_ok_and(|notice| notice.payload().phase == GovernanceFenceNoticePhase::Published)
         {
@@ -248,6 +295,29 @@ pub struct GovernanceFenceNodeWorker {
     join: Option<JoinHandle<Result<(), ()>>>,
 }
 
+pub struct FullSessionWorkerConfig<'a> {
+    pub node: Arc<GovernanceFenceNode>,
+    pub session: SessionFenceVerifier,
+    pub authority: Arc<UnifiedBootstrapSelfAuthority>,
+    pub connection: &'a lapin::Connection,
+    pub identity: &'a NodeIdentity,
+    pub prefetch: u16,
+    pub timeout: Duration,
+    pub limits: ContentMirrorLimits,
+    pub budget: ContentPublicationBudget,
+}
+
+struct GovernanceWorkerStart<'a> {
+    node: Arc<GovernanceFenceNode>,
+    session: Option<SessionFenceVerifier>,
+    session_publication: Option<SessionPublicationHandoff>,
+    connection: &'a lapin::Connection,
+    identity: &'a NodeIdentity,
+    prefetch: u16,
+    timeout: Duration,
+    publication: Option<PublicationHandoff>,
+}
+
 impl GovernanceFenceNodeWorker {
     pub async fn start(
         node: Arc<GovernanceFenceNode>,
@@ -256,12 +326,82 @@ impl GovernanceFenceNodeWorker {
         prefetch: u16,
         timeout: Duration,
     ) -> Result<Self, GovernanceFenceNodeError> {
-        Self::start_inner(node, connection, identity, prefetch, timeout, None).await
+        Self::start_inner(GovernanceWorkerStart {
+            node,
+            session: None,
+            session_publication: None,
+            connection,
+            identity,
+            prefetch,
+            timeout,
+            publication: None,
+        })
+        .await
     }
 
     /// Start a bounded candidate-publication handoff. PUBLISHED deliveries
     /// remain unacknowledged until a future durable application owner handles
     /// them. Dropping a handed-off delivery isolates the node.
+    /// Start the same subscription with the pinned Identity session verifier.
+    /// Published session notices remain unsettled until the content owner is
+    /// wired into this worker; they therefore fail closed for recovery.
+    pub async fn start_with_session_fence(
+        node: Arc<GovernanceFenceNode>,
+        session: SessionFenceVerifier,
+        connection: &lapin::Connection,
+        identity: &NodeIdentity,
+        prefetch: u16,
+        timeout: Duration,
+    ) -> Result<Self, GovernanceFenceNodeError> {
+        Self::start_inner(GovernanceWorkerStart {
+            node,
+            session: Some(session),
+            session_publication: None,
+            connection,
+            identity,
+            prefetch,
+            timeout,
+            publication: None,
+        })
+        .await
+    }
+
+    /// Start the complete session lifecycle consumer. Both PREPARE and
+    /// PUBLISHED deliveries settle only after durable database reconciliation.
+    pub async fn start_with_full_session_fence(
+        config: FullSessionWorkerConfig<'_>,
+    ) -> Result<Self, GovernanceFenceNodeError> {
+        let FullSessionWorkerConfig {
+            node,
+            session,
+            authority,
+            connection,
+            identity,
+            prefetch,
+            timeout,
+            limits,
+            budget,
+        } = config;
+        if !node.matches_content_owner(&authority) {
+            return Err(GovernanceFenceNodeError::Invalid);
+        }
+        Self::start_inner(GovernanceWorkerStart {
+            node,
+            session: Some(session),
+            session_publication: Some(SessionPublicationHandoff {
+                authority,
+                limits,
+                budget,
+            }),
+            connection,
+            identity,
+            prefetch,
+            timeout,
+            publication: None,
+        })
+        .await
+    }
+
     pub async fn start_with_candidate_publication(
         node: Arc<GovernanceFenceNode>,
         authority: Arc<UnifiedBootstrapSelfAuthority>,
@@ -294,26 +434,33 @@ impl GovernanceFenceNodeWorker {
             budget,
             sender,
         };
-        let worker = Self::start_inner(
+        let worker = Self::start_inner(GovernanceWorkerStart {
             node,
+            session: None,
+            session_publication: None,
             connection,
             identity,
             prefetch,
             timeout,
-            Some(publication),
-        )
+            publication: Some(publication),
+        })
         .await?;
         Ok((worker, receiver))
     }
 
     async fn start_inner(
-        node: Arc<GovernanceFenceNode>,
-        connection: &lapin::Connection,
-        identity: &NodeIdentity,
-        prefetch: u16,
-        timeout: Duration,
-        publication: Option<PublicationHandoff>,
+        config: GovernanceWorkerStart<'_>,
     ) -> Result<Self, GovernanceFenceNodeError> {
+        let GovernanceWorkerStart {
+            node,
+            session,
+            session_publication,
+            connection,
+            identity,
+            prefetch,
+            timeout,
+            publication,
+        } = config;
         super::validate_timeout(timeout)?;
         node.fence
             .isolate()
@@ -343,6 +490,8 @@ impl GovernanceFenceNodeWorker {
         let driver = RabbitDriver {
             subscription: Some(subscription),
             node,
+            session,
+            session_publication,
             publication,
         };
         Ok(Self::spawn(

@@ -49,6 +49,7 @@ mod recovery_fences;
 mod service_lease;
 mod service_lease_mixed;
 mod session_content;
+mod session_delivery;
 mod session_prepare;
 mod session_published;
 pub use advanced_prepare::AdvancedPrepareObservation;

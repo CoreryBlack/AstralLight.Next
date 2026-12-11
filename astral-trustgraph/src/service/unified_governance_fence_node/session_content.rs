@@ -4,7 +4,7 @@
 //! completion and cannot release any other node; local release follows only
 //! this node's independently reconciled receipt.
 use ed25519_dalek::Signer;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use astral_db::{
     unified_content_mirror::ContentMatchObservation,
@@ -14,6 +14,7 @@ use astral_db::{
         SessionAppliedAckProof, SessionAppliedAckReceipt,
     },
 };
+use astral_mq::unified_governance_fence::GovernanceFenceBrokerDelivery;
 use astral_types::unified_authorization::{
     SessionFenceAckMaterial, SessionFenceAckPhase, SignedSessionFenceAck,
 };
@@ -228,6 +229,65 @@ impl GovernanceFenceNode {
                 *observed.local().digest(),
             )
             .map_err(|_| Error::Unknown)
+    }
+}
+
+struct UnsettledSessionPublicationGuard<'a> {
+    fence: &'a policy_engine::unified_request_fence::LocalRequestFence,
+    acknowledged: bool,
+}
+
+impl Drop for UnsettledSessionPublicationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.acknowledged {
+            let _ = self.fence.isolate();
+        }
+    }
+}
+
+impl GovernanceFenceNode {
+    /// Consume one exact PUBLISHED session delivery: compare source content,
+    /// persist and reconcile APPLIED, release this node's scope, then ACK.
+    pub async fn consume_session_published_delivery(
+        self: &Arc<Self>,
+        authority: Arc<UnifiedBootstrapSelfAuthority>,
+        verifier: &SessionFenceVerifier,
+        delivery: GovernanceFenceBrokerDelivery,
+        bounds: FenceContentBounds,
+        timeout: Duration,
+    ) -> Result<(), GovernanceFenceNodeError> {
+        use GovernanceFenceNodeError as Error;
+        let mut guard = UnsettledSessionPublicationGuard {
+            fence: &self.fence,
+            acknowledged: false,
+        };
+        validate_timeout(timeout)?;
+        let result = tokio::time::timeout(timeout, async {
+            let observed = self
+                .observe_session_published_message(
+                    verifier,
+                    delivery.bytes(),
+                    delivery.message_id(),
+                    timeout,
+                )
+                .await?;
+            let content = self
+                .apply_session_published_content(&authority, observed, bounds, timeout)
+                .await?;
+            let receipt = self
+                .persist_session_published_content(&authority, verifier, &content, timeout)
+                .await?;
+            self.release_session_published_content(&authority, content, &receipt)
+        })
+        .await
+        .unwrap_or(Err(Error::Unknown));
+        result?;
+        tokio::time::timeout(timeout, delivery.ack())
+            .await
+            .map_err(|_| Error::Unknown)?
+            .map_err(|_| Error::Unknown)?;
+        guard.acknowledged = true;
+        Ok(())
     }
 }
 

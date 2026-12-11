@@ -391,8 +391,8 @@ impl GovernanceFenceNode {
         timeout: Duration,
     ) -> Result<(), GovernanceFenceNodeError> {
         use astral_db::unified_governance_fence::{
-            reconcile_applied_ack, stage_applied_ack_in_transaction, GovernanceFenceVerifiers,
-            SignedFenceAckPair,
+            reconcile_applied_ack, stage_applied_ack_in_transaction, AppliedAckError,
+            GovernanceFenceVerifiers, SignedFenceAckPair,
         };
         use astral_types::unified_authorization::{FenceAckPhase, SignedFenceAck};
         use sqlx::Connection;
@@ -441,41 +441,7 @@ impl GovernanceFenceNode {
                     }
                     _ => GovernanceFenceNodeError::Unknown,
                 };
-            let mut connection = self
-                .pool
-                .acquire()
-                .await
-                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-            connection.close_on_drop();
-            let mut tx = connection
-                .begin()
-                .await
-                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-            let staged = stage_applied_ack_in_transaction(
-                &mut tx,
-                &self.database,
-                content.observed.plan(),
-                content.observed.request_digest(),
-                pair,
-                checks,
-                timeout,
-            )
-            .await;
-            if let Err(error) = staged {
-                tx.rollback()
-                    .await
-                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                return Err(map_store_error(error));
-            }
-            if !self.published_content_is_locally_current(&authority, &content) {
-                tx.rollback()
-                    .await
-                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                return Err(GovernanceFenceNodeError::Unknown);
-            }
-            let committed = tx.commit().await;
-            drop(connection);
-            let receipt = reconcile_applied_ack(
+            let receipt = match reconcile_applied_ack(
                 &self.pool,
                 &self.database,
                 content.observed.plan(),
@@ -485,20 +451,69 @@ impl GovernanceFenceNode {
                 timeout,
             )
             .await
-            .map_err(map_store_error)?;
-            if committed.is_err() {
-                metrics::counter!("astral_unified_governance_applied_commit_ambiguous_total")
-                    .increment(1);
-            }
+            {
+                Ok(receipt) => receipt,
+                Err(AppliedAckError::Unknown) => {
+                    let mut connection = self
+                        .pool
+                        .acquire()
+                        .await
+                        .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                    connection.close_on_drop();
+                    let mut tx = connection
+                        .begin()
+                        .await
+                        .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                    let staged = stage_applied_ack_in_transaction(
+                        &mut tx,
+                        &self.database,
+                        content.observed.plan(),
+                        content.observed.request_digest(),
+                        pair,
+                        checks,
+                        timeout,
+                    )
+                    .await;
+                    if let Err(error) = staged {
+                        tx.rollback()
+                            .await
+                            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                        return Err(map_store_error(error));
+                    }
+                    if !self.published_content_is_locally_current(&authority, &content) {
+                        tx.rollback()
+                            .await
+                            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                        return Err(GovernanceFenceNodeError::Unknown);
+                    }
+                    let committed = tx.commit().await;
+                    drop(connection);
+                    if committed.is_err() {
+                        metrics::counter!(
+                            "astral_unified_governance_applied_commit_ambiguous_total"
+                        )
+                        .increment(1);
+                    }
+                    reconcile_applied_ack(
+                        &self.pool,
+                        &self.database,
+                        content.observed.plan(),
+                        content.observed.request_digest(),
+                        pair,
+                        checks,
+                        timeout,
+                    )
+                    .await
+                    .map_err(map_store_error)?
+                }
+                Err(error) => return Err(map_store_error(error)),
+            };
             if receipt.batch_id() != content.observed.plan().batch_id()
                 || receipt.node_id() != self.node
                 || receipt.incarnation_id() != self.incarnation
                 || receipt.node_generation() != self.runtime_generation()
                 || receipt.evidence_digest() != &evidence
-            {
-                return Err(GovernanceFenceNodeError::Unknown);
-            }
-            if !self.published_content_is_locally_current(&authority, &content)
+                || !self.published_content_is_locally_current(&authority, &content)
                 || !self.published_observation_is_current(&content.observed)
             {
                 return Err(GovernanceFenceNodeError::Unknown);

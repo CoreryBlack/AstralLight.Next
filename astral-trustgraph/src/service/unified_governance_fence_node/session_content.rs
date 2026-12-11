@@ -185,17 +185,30 @@ impl GovernanceFenceNode {
             fenced: observed.fenced(),
             applied: &applied,
         };
-        stage_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
-            .await
-            .map_err(session_ack_error)?;
-        let receipt =
-            reconcile_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
-                .await
-                .map_err(session_ack_error)?;
+        let receipt = match reconcile_session_applied_ack(
+            &self.pool,
+            &self.database,
+            verifier,
+            proof,
+            timeout,
+        )
+        .await
+        {
+            Ok(receipt) => receipt,
+            Err(SessionAppliedAckError::Unknown) => {
+                stage_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
+                    .await
+                    .map_err(session_ack_error)?;
+                reconcile_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
+                    .await
+                    .map_err(session_ack_error)?
+            }
+            Err(error) => return Err(session_ack_error(error)),
+        };
         if receipt.operation_id() != observed.plan().material.operation_id()
             || receipt.node_id() != self.node
             || receipt.incarnation_id() != self.incarnation
-            || receipt.node_generation() != self.generation
+            || receipt.node_generation() != self.runtime_generation()
             || receipt.applied_revision() != observed.cluster_revision()
             || receipt.evidence_digest() != &evidence
             || !self.session_published_observation_is_current(observed)

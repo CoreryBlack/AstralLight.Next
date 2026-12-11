@@ -3,8 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use astral_common::unified_gateway::{
-    unified_policy_denial_response, ObservedGatewayRequest, UNIFIED_SDK_MAPPING_CHANGE_PATH,
-    UNIFIED_SDK_MAPPING_RECONCILE_PATH,
+    ObservedGatewayRequest, UNIFIED_SDK_MAPPING_CHANGE_PATH, UNIFIED_SDK_MAPPING_RECONCILE_PATH,
 };
 use astral_types::unified_authorization::AuthorizationId;
 use axum::{
@@ -22,6 +21,14 @@ use axum::{
 use super::sdk_mapping_governance::{
     SdkMappingGovernanceError, UnifiedSdkMappingGovernance, MAX_SDK_MAPPING_BODY,
 };
+
+enum ResponseGuard {
+    Mutation(
+        Vec<policy_engine::UnifiedMutationCandidate>,
+        std::time::Instant,
+    ),
+    Observation(super::guarded_response::LocalResponseFence),
+}
 
 impl UnifiedSdkMappingGovernance {
     /// This adapter alone does not install the route in the running service.
@@ -97,12 +104,20 @@ async fn handle(
         operation_id,
     };
     let result = if reconcile {
-        owner.reconcile_http(&parts.headers, &observed).await
+        owner
+            .reconcile_http(&parts.headers, &observed)
+            .await
+            .map(|(receipt, observation)| (receipt, observation.map(ResponseGuard::Observation)))
     } else {
-        owner.change_http(&parts.headers, &observed).await
+        owner
+            .change_http(&parts.headers, &observed)
+            .await
+            .map(|(receipt, candidates, deadline)| {
+                (receipt, Some(ResponseGuard::Mutation(candidates, deadline)))
+            })
     };
     match result {
-        Ok(receipt) => {
+        Ok((receipt, guards)) => {
             let code = if reconcile {
                 StatusCode::OK
             } else {
@@ -112,22 +127,34 @@ async fn handle(
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            response
+            match guards {
+                Some(ResponseGuard::Mutation(candidates, deadline)) => {
+                    super::guarded_response::hold_mutation_responses(response, candidates, deadline)
+                        .unwrap_or_else(|_| unknown(operation_id))
+                }
+                Some(ResponseGuard::Observation(fence)) => fence
+                    .hold(response)
+                    .unwrap_or_else(|_| unknown(operation_id)),
+                None => response,
+            }
         }
         Err(SdkMappingGovernanceError::BadRequest) => status(StatusCode::BAD_REQUEST),
         Err(SdkMappingGovernanceError::Unauthenticated) => status(StatusCode::UNAUTHORIZED),
         Err(SdkMappingGovernanceError::Conflict) => status(StatusCode::CONFLICT),
-        Err(SdkMappingGovernanceError::Unknown) => {
-            let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
-            if let Some(value) = operation_id.and_then(|id| id.to_string().parse().ok()) {
-                response.headers_mut().insert("x-operation-id", value);
-            }
-            response
-        }
-        Err(SdkMappingGovernanceError::Denied(decision)) => {
-            unified_policy_denial_response(&decision)
+        Err(SdkMappingGovernanceError::Unknown) => unknown(operation_id),
+        Err(SdkMappingGovernanceError::Denied(decision, deadline)) => {
+            super::guarded_response::hold_denial_response(*decision, deadline)
+                .unwrap_or_else(|_| status(StatusCode::SERVICE_UNAVAILABLE))
         }
     }
+}
+
+fn unknown(operation_id: Option<AuthorizationId>) -> Response {
+    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+    if let Some(value) = operation_id.and_then(|id| id.to_string().parse().ok()) {
+        response.headers_mut().insert("x-operation-id", value);
+    }
+    response
 }
 
 fn status(code: StatusCode) -> Response {

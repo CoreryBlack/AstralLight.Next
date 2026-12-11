@@ -11,7 +11,8 @@ use policy_engine::UnifiedPolicyDecision;
 use sqlx::Connection;
 
 use super::{
-    TrustedUnifiedGovernanceRequest, UnifiedBootstrapSelfAuthority, UnifiedGovernancePreflightError,
+    governance_fence::OpenedLocalGovernanceFence, TrustedUnifiedGovernanceRequest,
+    UnifiedBootstrapSelfAuthority, UnifiedGovernancePreflight, UnifiedGovernancePreflightError,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -24,7 +25,7 @@ pub enum UnifiedGovernanceCommitError {
     Unknown,
 }
 
-fn session_error(error: SessionCandidateError) -> UnifiedGovernanceCommitError {
+pub(super) fn session_error(error: SessionCandidateError) -> UnifiedGovernanceCommitError {
     match error {
         SessionCandidateError::InvalidBudget
         | SessionCandidateError::Missing
@@ -36,7 +37,9 @@ fn session_error(error: SessionCandidateError) -> UnifiedGovernanceCommitError {
     }
 }
 
-fn preflight_error(error: UnifiedGovernancePreflightError) -> UnifiedGovernanceCommitError {
+pub(super) fn preflight_error(
+    error: UnifiedGovernancePreflightError,
+) -> UnifiedGovernanceCommitError {
     match error {
         UnifiedGovernancePreflightError::Policy(decision)
             if matches!(*decision, UnifiedPolicyDecision::Deny { .. }) =>
@@ -58,17 +61,56 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         trusted: &TrustedUnifiedGovernanceRequest,
     ) -> Result<SignedGovernanceLedgerReceipt, UnifiedGovernanceCommitError> {
+        self.commit_governance_guarded(trusted)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    pub(super) async fn commit_governance_guarded(
+        &self,
+        trusted: &TrustedUnifiedGovernanceRequest,
+    ) -> Result<
+        (SignedGovernanceLedgerReceipt, UnifiedGovernancePreflight),
+        UnifiedGovernanceCommitError,
+    > {
+        // Distributed runtime assembly and a membership pin both forbid the
+        // local-only path. The distributed barrier owner is not yet wired
+        // through commit, reconciliation and restart recovery.
+        if self.distributed_governance_required || self.governance_fence_verifier.is_some() {
+            return Err(UnifiedGovernanceCommitError::Unknown);
+        }
         if trusted.authority_digest != self.authority_digest
             || trusted.instance_id != self.instance_id
         {
             return Err(UnifiedGovernanceCommitError::Conflict);
         }
         let started = Instant::now();
-        let result =
-            tokio::time::timeout(self.limits.timeout, self.commit_governance_inner(trusted))
-                .await
-                .unwrap_or(Err(UnifiedGovernanceCommitError::Unknown));
-        let result = if Instant::now() >= trusted.gateway_deadline {
+        let operation = async {
+            let opened = if self.local_request_fence.is_some() {
+                let opened = self.prepare_local_governance_fence(trusted).await?;
+                // The first transaction has rolled back before this wait. Leave
+                // time for the separate, fully reauthorized commit attempt.
+                if let Err(error) = self
+                    .wait_for_local_governance_drain(&opened, self.limits.timeout / 2)
+                    .await
+                {
+                    self.close_local_fence_after_rollback(Some(opened))?;
+                    return Err(error);
+                }
+                Some(opened)
+            } else {
+                None
+            };
+            self.commit_governance_inner(trusted, opened).await
+        };
+        let result = tokio::time::timeout(self.limits.timeout, operation)
+            .await
+            .unwrap_or(Err(UnifiedGovernanceCommitError::Unknown));
+        let result = if Instant::now() >= trusted.gateway_deadline
+            || result
+                .as_ref()
+                .is_ok_and(|(_, preflight)| !preflight.is_locally_current())
+        {
             Err(UnifiedGovernanceCommitError::Unknown)
         } else {
             result
@@ -89,21 +131,46 @@ impl UnifiedBootstrapSelfAuthority {
     async fn commit_governance_inner(
         &self,
         trusted: &TrustedUnifiedGovernanceRequest,
-    ) -> Result<SignedGovernanceLedgerReceipt, UnifiedGovernanceCommitError> {
-        let mut connection = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
+        mut local_fence: Option<OpenedLocalGovernanceFence>,
+    ) -> Result<
+        (SignedGovernanceLedgerReceipt, UnifiedGovernancePreflight),
+        UnifiedGovernanceCommitError,
+    > {
+        let engine = match match local_fence.as_ref() {
+            Some(opened) => self.policy_engine_for_local_attempt(trusted.request().batch(), opened),
+            None => self
+                .policy_engine()
+                .map_err(|_| UnifiedGovernanceCommitError::Unknown),
+        } {
+            Ok(engine) => engine,
+            Err(error) => {
+                self.close_local_fence_after_rollback(local_fence.take())?;
+                return Err(error);
+            }
+        };
+        let mut connection = match self.pool.acquire().await {
+            Ok(connection) => connection,
+            Err(_) => {
+                self.close_local_fence_after_rollback(local_fence.take())?;
+                return Err(UnifiedGovernanceCommitError::Unknown);
+            }
+        };
         connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        if sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *connection)
             .await
-            .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
-        let mut tx = connection
-            .begin()
-            .await
-            .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
+            .is_err()
+        {
+            self.close_local_fence_after_rollback(local_fence.take())?;
+            return Err(UnifiedGovernanceCommitError::Unknown);
+        }
+        let mut tx = match connection.begin().await {
+            Ok(tx) => tx,
+            Err(_) => {
+                self.close_local_fence_after_rollback(local_fence.take())?;
+                return Err(UnifiedGovernanceCommitError::Unknown);
+            }
+        };
         let staged = async {
             let observed_at = trusted.request().gateway().context().issued_at_ms / 1_000;
             let mut session = lock_access_session_candidate(
@@ -124,13 +191,30 @@ impl UnifiedBootstrapSelfAuthority {
                 .await
                 .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
             let preflight = self
-                .preflight_governance(&mut scope, trusted)
+                .preflight_governance_with_engine(&mut scope, trusted, &engine)
                 .await
                 .map_err(preflight_error)?;
             let signed = self
-                .sign_governance_admission(&mut scope, trusted, &preflight)
+                .sign_governance_admission_with_engine(&mut scope, trusted, &preflight, &engine)
                 .await
                 .map_err(preflight_error)?;
+            if let (Some(fence), Some(opened)) =
+                (self.local_request_fence.as_ref(), local_fence.as_ref())
+            {
+                // Do not wait while holding DB locks: a still-running reader
+                // may itself need those locks. Only this exact attempt's
+                // retained preflights are exempt from its local commit check;
+                // strict drain evidence and other operations still count them.
+                let observations = preflight
+                    .local_observations()
+                    .ok_or(UnifiedGovernanceCommitError::Unknown)?;
+                if !fence
+                    .operation_drained_except_owned(opened.lease(), &observations)
+                    .map_err(|_| UnifiedGovernanceCommitError::Unknown)?
+                {
+                    return Err(UnifiedGovernanceCommitError::Conflict);
+                }
+            }
             let verifier = self
                 .governance_admission_verifier()
                 .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
@@ -151,24 +235,38 @@ impl UnifiedBootstrapSelfAuthority {
                 .database_time(&self.database, self.limits.timeout)
                 .await
                 .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
-            if now < signed.material.issued_at || now >= signed.material.valid_until {
+            if now < signed.material.issued_at
+                || now >= signed.material.valid_until
+                || !preflight.is_current_at(now)
+            {
                 return Err(UnifiedGovernanceCommitError::Conflict);
             }
-            Ok::<_, UnifiedGovernanceCommitError>(())
+            Ok::<_, UnifiedGovernanceCommitError>(preflight)
         }
         .await;
-        if let Err(error) = staged {
-            return match tx.rollback().await {
-                Ok(()) => Err(error),
-                Err(_) => Err(UnifiedGovernanceCommitError::Unknown),
-            };
-        }
+        let preflight = match staged {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                return match tx.rollback().await {
+                    Ok(()) => {
+                        self.close_local_fence_after_rollback(local_fence.take())?;
+                        Err(error)
+                    }
+                    Err(_) => Err(UnifiedGovernanceCommitError::Unknown),
+                }
+            }
+        };
         if Instant::now() >= trusted.gateway_deadline {
             tx.rollback()
                 .await
                 .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
+            self.close_local_fence_after_rollback(local_fence.take())?;
             return Err(UnifiedGovernanceCommitError::Unknown);
         }
+        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
+            self.local_request_fence.as_ref(),
+        );
+        pending_commit.arm();
         tx.commit()
             .await
             .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
@@ -176,7 +274,7 @@ impl UnifiedBootstrapSelfAuthority {
         let verifier = self
             .governance_admission_verifier()
             .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
-        reconcile_signed_governance(
+        let receipt = reconcile_signed_governance(
             &self.pool,
             &self.database,
             &verifier,
@@ -184,6 +282,11 @@ impl UnifiedBootstrapSelfAuthority {
             self.limits.timeout,
         )
         .await
-        .map_err(|_| UnifiedGovernanceCommitError::Unknown)
+        .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
+        pending_commit.resolved();
+        if !preflight.is_locally_current() {
+            return Err(UnifiedGovernanceCommitError::Unknown);
+        }
+        Ok((receipt, preflight))
     }
 }

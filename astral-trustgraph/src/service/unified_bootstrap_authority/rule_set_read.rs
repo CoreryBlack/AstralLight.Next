@@ -7,8 +7,8 @@ use std::{
 
 use astral_common::unified_gateway::{
     parse_unified_rule_set_detail_path, prepare_unified_authorization_request,
-    unified_policy_denial_response, verify_unified_gateway_headers, ObservedGatewayRequest,
-    VerifiedUnifiedGatewayContext, UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_DETAIL_ROUTE,
+    verify_unified_gateway_headers, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
+    UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_DETAIL_ROUTE,
 };
 use astral_db::{
     unified_candidate::RuleSetDetailCandidate,
@@ -67,8 +67,18 @@ pub(super) enum ReadError {
     BadRequest,
     Unauthenticated,
     Decision(Box<UnifiedPolicyDecision>),
+    GuardedDecision(Box<UnifiedPolicyDecision>, Instant),
     AuditUnknown(AuthorizationId),
     Unknown,
+}
+
+impl ReadError {
+    pub(super) fn bind_decision_deadline(self, deadline: Instant) -> Self {
+        match self {
+            Self::Decision(decision) => Self::GuardedDecision(decision, deadline),
+            other => other,
+        }
+    }
 }
 
 impl UnifiedBootstrapSelfAuthority {
@@ -135,18 +145,18 @@ impl UnifiedBootstrapSelfAuthority {
             _ if Instant::now() >= deadline => Err(ReadError::Unknown),
             Ok((_, ref validity)) if validity.remaining().is_none() => Err(ReadError::Unknown),
             Ok((detail, validity)) => Ok((detail, validity, deadline)),
-            Err(error) => Err(error),
+            Err(error) => Err(error.bind_decision_deadline(deadline)),
         };
         let outcome = match &result {
             Ok(_) => "allow",
             Err(ReadError::BadRequest) => "invalid",
             Err(ReadError::Unauthenticated) => "unauthenticated",
-            Err(ReadError::Decision(decision))
+            Err(ReadError::Decision(decision) | ReadError::GuardedDecision(decision, _))
                 if matches!(**decision, UnifiedPolicyDecision::Deny { .. }) =>
             {
                 "deny"
             }
-            Err(ReadError::Decision(_))
+            Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
             | Err(ReadError::Unknown) => "pending",
         };
@@ -283,11 +293,8 @@ async fn read_rule_set(
             result
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            if Instant::now() < deadline && validity.remaining().is_some() {
-                result
-            } else {
-                response(StatusCode::SERVICE_UNAVAILABLE)
-            }
+            super::guarded_response::hold_buffered_response(result, validity, deadline)
+                .unwrap_or_else(|_| response(StatusCode::SERVICE_UNAVAILABLE))
         }
         Err(error) => read_error_response(error),
     }
@@ -297,7 +304,11 @@ pub(super) fn read_error_response(error: ReadError) -> Response {
     match error {
         ReadError::BadRequest => response(StatusCode::BAD_REQUEST),
         ReadError::Unauthenticated => response(StatusCode::UNAUTHORIZED),
-        ReadError::Decision(decision) => unified_policy_denial_response(&decision),
+        ReadError::Decision(_) => response(StatusCode::SERVICE_UNAVAILABLE),
+        ReadError::GuardedDecision(decision, deadline) => {
+            super::guarded_response::hold_denial_response(*decision, deadline)
+                .unwrap_or_else(|_| response(StatusCode::SERVICE_UNAVAILABLE))
+        }
         ReadError::AuditUnknown(audit_id) => {
             let mut result = response(StatusCode::SERVICE_UNAVAILABLE);
             if let Ok(value) = audit_id.to_string().parse() {

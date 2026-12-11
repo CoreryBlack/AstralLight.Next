@@ -186,7 +186,38 @@ async fn lose_creation_commit_response(
 }
 
 #[tokio::test]
-#[ignore = "requires an explicitly guarded, empty, run-owned MySQL 8 schema"]
+#[ignore = "requires an explicitly guarded, empty, disposable MySQL 8 schema"]
+async fn initial_plan_accepts_additional_empty_unified_tables() {
+    let pool = isolated_pool().await;
+    let authority = UnifiedDatabaseAuthority::new(
+        env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
+    )
+    .unwrap();
+    let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan =
+        UnifiedInitialPlan::prepare(authority, initial_spec(now, &Uuid::new_v4().to_string()))
+            .unwrap();
+    sqlx::query("CREATE TABLE unified_auth_rehearsal_extra (id INT PRIMARY KEY) ENGINE=InnoDB")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let receipt =
+        apply_unified_initialization(&pool, &plan, &plan.digest(), Duration::from_secs(100))
+            .await
+            .expect("an additional empty unified schema table is compatible");
+    assert_eq!(receipt.plan_digest(), plan.digest());
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly guarded, empty, disposable MySQL 8 schema"]
 async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
     let pool = isolated_pool().await;
     let authority = UnifiedDatabaseAuthority::new(
@@ -223,20 +254,8 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
         Err(UnifiedInitialError::Conflict)
     ));
 
-    // The check must reject both an unexpected table and an otherwise valid
-    // table containing data. These mutations exist only in the guarded schema.
-    sqlx::query("CREATE TABLE unified_auth_rehearsal_extra (id INT PRIMARY KEY) ENGINE=InnoDB")
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(matches!(
-        apply_unified_initialization(&pool, &plan, &digest, timeout).await,
-        Err(UnifiedInitialError::Conflict)
-    ));
-    sqlx::query("DROP TABLE unified_auth_rehearsal_extra")
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Existing unified tables with source rows must still block first-time
+    // initialization, regardless of whether the schema contains new tables.
     let stray_user = id();
     sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(stray_user.as_bytes().as_slice())
@@ -270,8 +289,8 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (0, 0, 0, 0, 0));
 
-    // Competing first-time calls must serialize on the schema marker and
-    // reconcile the same single initialization, not replay source inserts.
+    // Competing first-time calls serialize on the database-scoped advisory
+    // lock and reconcile the same initialization, not replay source inserts.
     let (left, right) = tokio::join!(
         apply_unified_initialization(&pool, &plan, &digest, timeout),
         apply_unified_initialization(&pool, &plan, &digest, timeout),

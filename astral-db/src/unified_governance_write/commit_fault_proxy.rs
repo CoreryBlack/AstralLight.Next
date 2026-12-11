@@ -15,6 +15,79 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// Hold the first successful COMMIT reply until the test releases it, then
+/// transparently serve the independent reconciliation connection.
+pub(super) async fn start_holding_commit_response(
+    upstream: SocketAddr,
+) -> io::Result<(
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    JoinHandle<io::Result<()>>,
+)> {
+    if !upstream.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-loopback upstream",
+        ));
+    }
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let (seen_sender, seen) = tokio::sync::oneshot::channel();
+    let (release, release_receiver) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut seen_sender = Some(seen_sender);
+        let mut release_receiver = Some(release_receiver);
+        loop {
+            let (client, _) = listener.accept().await?;
+            let server = TcpStream::connect(upstream).await?;
+            client.set_nodelay(true)?;
+            server.set_nodelay(true)?;
+            let (client_read, mut client_write) = client.into_split();
+            let (mut server_read, server_write) = server.into_split();
+            let commit_sent = Arc::new(AtomicBool::new(false));
+            let forward = forward_client(client_read, server_write, Arc::clone(&commit_sent));
+            let response = async {
+                loop {
+                    let bytes = packet(&mut server_read).await?;
+                    if commit_sent.load(Ordering::SeqCst) && seen_sender.is_some() {
+                        if bytes.get(4) != Some(&0) {
+                            return Err::<(), io::Error>(io::Error::other(
+                                "COMMIT was not acknowledged",
+                            ));
+                        }
+                        let _ = seen_sender.take().unwrap().send(());
+                        release_receiver
+                            .take()
+                            .unwrap()
+                            .await
+                            .map_err(|_| io::Error::other("test release dropped"))?;
+                    }
+                    client_write.write_all(&bytes).await?;
+                }
+            };
+            tokio::select! { _ = forward => {}, _ = response => {} }
+            if commit_sent.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        loop {
+            let (mut client, _) = listener.accept().await?;
+            let mut server = TcpStream::connect(upstream).await?;
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    Ok((address, seen, release, task))
+}
+
+#[tokio::test]
+async fn holding_proxy_rejects_non_loopback_upstream() {
+    let remote = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 1));
+    assert!(start_holding_commit_response(remote).await.is_err());
+}
+
 async fn packet<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header).await?;
@@ -83,6 +156,8 @@ pub(super) async fn start_skipping_closed_connections(
         let committed = loop {
             let (client, _) = listener.accept().await?;
             let server = TcpStream::connect(upstream).await?;
+            client.set_nodelay(true)?;
+            server.set_nodelay(true)?;
             let (client_read, mut client_write) = client.into_split();
             let (mut server_read, server_write) = server.into_split();
             let commit_sent = Arc::new(AtomicBool::new(false));

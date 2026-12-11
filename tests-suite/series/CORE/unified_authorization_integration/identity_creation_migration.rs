@@ -267,14 +267,25 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
     use astral_common::unified_gateway::UNIFIED_USER_CREATION_PATH;
     use astral_db::unified_bootstrap_manifest::UnifiedBootstrapManifest;
     use astral_db::unified_candidate::{GovernanceBindingLockError, IdentityCreationTarget};
+    use astral_db::{
+        unified_content_mirror::{
+            capture_content_snapshot_with_signed_dynamic_publications, ContentMirror,
+            ContentMirrorLimits, ContentPublicationBudget,
+        },
+        unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
+        unified_governance_fence::GovernanceFenceVerifier,
+    };
     use astral_identity::unified_identity_authority::{
         UnifiedIdentityAuthority, UnifiedIdentityAuthorityConfig,
     };
+    use astral_types::unified_authorization::{FenceMember, FenceMembership};
     use ed25519_dalek::SigningKey;
+    use policy_engine::unified_request_fence::LocalRequestFence;
     use policy_engine::{
         UnifiedMutationProbe, UnifiedMutationProbeDecision, UnifiedMutationRecheck,
         UnifiedMutationRecheckDecision,
     };
+    use std::sync::Arc;
 
     let pool = isolated_pool().await;
     let f = fixture_with_rules(
@@ -316,6 +327,44 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
     .await
     .unwrap();
     let registry = capture.registry.as_ref().unwrap();
+    let local_fence = Arc::new(LocalRequestFence::new(32, 32).unwrap());
+    let checkpoint = local_fence.recovery_checkpoint().unwrap();
+    // Isolated fixture only; no production recovery proof is implied.
+    local_fence
+        .record_externally_reconciled(&checkpoint)
+        .unwrap();
+    let mirror = Arc::new(ContentMirror::new());
+    let key = SigningKey::from_bytes(&[61; 32]);
+    let membership = FenceMembership::prepare(
+        id(),
+        owner.fingerprint(),
+        NonZeroU64::MIN,
+        [FenceMember::new(id(), key.verifying_key().to_bytes()).unwrap()],
+    )
+    .unwrap();
+    let fence_verifier = GovernanceFenceVerifier::new(owner.fingerprint(), membership).unwrap();
+    let governance = UnifiedGovernanceAdmissionVerifier::new(
+        owner.clone(),
+        SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let limits_for_mirror =
+        ContentMirrorLimits::new(100_000, 64 * 1024 * 1024, Duration::from_secs(60)).unwrap();
+    let budget = ContentPublicationBudget::new(8, 32, 32, 16, 64, 1024 * 1024).unwrap();
+    let seed = capture_content_snapshot_with_signed_dynamic_publications(
+        &pool,
+        &owner,
+        limits_for_mirror,
+        CAPTURE_DEADLINE,
+        &f.anchors,
+        &governance,
+        budget,
+    )
+    .await
+    .unwrap()
+    .into_snapshot()
+    .into_image()
+    .unwrap();
     let identity_authority = UnifiedIdentityAuthority::new(
         pool.clone(),
         UnifiedIdentityAuthorityConfig {
@@ -331,6 +380,8 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
             max_gateway_skew_ms: 60_000,
         },
     )
+    .unwrap()
+    .with_distributed_candidate_fence(local_fence, Arc::clone(&mirror), &fence_verifier)
     .unwrap();
     let headers =
         astral_common::unified_gateway::encode_unified_gateway_headers(&[42; 32], &context)
@@ -414,6 +465,11 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
             .creation_repository(&mut scope, &gateway, &bound)
             .unwrap();
         let probe = UnifiedMutationProbe::new(&request).unwrap();
+        assert!(matches!(
+            engine.evaluate(&probe, &repository).await,
+            UnifiedMutationProbeDecision::Rejected(UnifiedPolicyDecision::Pending { .. })
+        ));
+        mirror.publish(&mirror.observe(), seed).unwrap();
         let UnifiedMutationProbeDecision::Candidate(candidate) =
             engine.evaluate(&probe, &repository).await
         else {

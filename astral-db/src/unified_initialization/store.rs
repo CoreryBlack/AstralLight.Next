@@ -9,11 +9,8 @@ use astral_common::middleware::constant_time_eq;
 use astral_types::unified_authorization::AuthorizationId;
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
-use crate::{
-    unified_publication::{
-        stage_unified_bootstrap_in_tx, PublicationReadBudget, PublicationWriteBudget,
-    },
-    UnifiedDatabaseAuthority,
+use crate::unified_publication::{
+    stage_unified_bootstrap_in_tx, PublicationReadBudget, PublicationWriteBudget,
 };
 
 use super::{UnifiedInitialError as Error, UnifiedInitialPlan, MAX_TIMEOUT};
@@ -22,7 +19,6 @@ mod source;
 mod verify;
 
 const TABLES: &[&str] = &[
-    "unified_auth_schema_run",
     "unified_auth_user",
     "unified_auth_identity_card",
     "unified_auth_credential",
@@ -134,6 +130,21 @@ async fn apply_inner(
 ) -> Result<UnifiedInitialReceipt, Error> {
     let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
     connection.close_on_drop();
+    // Serialize first-time initialization without relying on a schema or
+    // migration marker row. The name is scoped to the configured writer and
+    // database, and closing this dedicated connection releases the lock.
+    let fingerprint = plan.authority.fingerprint();
+    let lock_name = format!("astral-unified-init-{}", hex::encode(&fingerprint[..20]));
+    let lock_wait_seconds = timeout.as_secs().min(30) as i64;
+    let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, ?)")
+        .bind(&lock_name)
+        .bind(lock_wait_seconds)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    if acquired != Some(1) {
+        return Err(Error::Unknown);
+    }
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *connection)
         .await
@@ -141,7 +152,7 @@ async fn apply_inner(
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     let staged = async {
         plan.authority.verify_in_tx(&mut tx).await.map_err(|_| Error::Unknown)?;
-        check_schema(&mut tx, &plan.authority, &plan.schema_hash, true).await.map_err(|error| phase_error("schema", error))?;
+        check_schema(&mut tx).await.map_err(|error| phase_error("schema", error))?;
         let current: Option<Vec<u8>> = sqlx::query_scalar("SELECT approval_digest FROM unified_auth_publication_bootstrap WHERE bootstrap_id=? FOR UPDATE")
             .bind(plan.card_anchor.bootstrap_id().as_bytes().as_slice())
             .fetch_optional(&mut *tx).await.map_err(|_| Error::Unknown)?;
@@ -214,71 +225,51 @@ async fn checked_time(tx: &mut Transaction<'_, MySql>) -> Result<i64, Error> {
     Ok(now)
 }
 
-async fn check_schema(
-    tx: &mut Transaction<'_, MySql>,
-    authority: &UnifiedDatabaseAuthority,
-    hash: &[u8; 32],
-    locking: bool,
-) -> Result<(), Error> {
-    let sql = if locking {
-        "SELECT run_state,server_uuid,database_name,artifact_sha256 FROM unified_auth_schema_run LIMIT 2 FOR UPDATE"
-    } else {
-        "SELECT run_state,server_uuid,database_name,artifact_sha256 FROM unified_auth_schema_run LIMIT 2"
-    };
-    let rows = sqlx::query(sql)
+async fn check_schema(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS BINARY) AS TABLE_NAME,CAST(ENGINE AS BINARY) AS ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LEFT(LOWER(TABLE_NAME),13)='unified_auth_' AND TABLE_TYPE='BASE TABLE'")
         .fetch_all(&mut **tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    if rows.len() != 1 {
-        return Err(Error::Conflict);
+    let mut actual = BTreeSet::new();
+    for row in rows {
+        let table: Vec<u8> = row.try_get("TABLE_NAME").map_err(|_| Error::Unknown)?;
+        let engine: Option<Vec<u8>> = row.try_get("ENGINE").map_err(|_| Error::Unknown)?;
+        if engine.as_deref() != Some(b"InnoDB".as_slice()) || !actual.insert(table) {
+            return Err(Error::Conflict);
+        }
     }
-    let row = &rows[0];
-    let state: Vec<u8> = row.try_get("run_state").map_err(|_| Error::Unknown)?;
-    let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
-    let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-    let artifact: Vec<u8> = row.try_get("artifact_sha256").map_err(|_| Error::Unknown)?;
-    if state != b"APPLIED"
-        || server != authority.server_id().to_string().as_bytes()
-        || database != authority.database_name().as_bytes()
-        || !constant_time_eq(&artifact, hash)
-    {
+    let expected: BTreeSet<Vec<u8>> = TABLES.iter().map(|name| name.as_bytes().to_vec()).collect();
+    if !expected.is_subset(&actual) {
         return Err(Error::Conflict);
     }
     Ok(())
 }
 
 async fn check_empty_namespace(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS BINARY) AS TABLE_NAME,CAST(ENGINE AS BINARY) AS ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LEFT(LOWER(TABLE_NAME),13)='unified_auth_' AND TABLE_TYPE='BASE TABLE'")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS BINARY) AS TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LEFT(LOWER(TABLE_NAME),13)='unified_auth_' AND TABLE_TYPE='BASE TABLE'")
         .fetch_all(&mut **tx).await.map_err(|error| {
             tracing::warn!(reason = %error, "cannot inspect initialization tables");
             Error::Unknown
         })?;
-    let mut actual = BTreeSet::new();
+    let mut checks = Vec::new();
     for row in rows {
         let table: Vec<u8> = row.try_get("TABLE_NAME").map_err(|error| {
             tracing::warn!(reason = %error, "cannot decode initialization table name");
             Error::Unknown
         })?;
-        let engine: Option<Vec<u8>> = row.try_get("ENGINE").map_err(|error| {
-            tracing::warn!(reason = %error, "cannot decode initialization table engine");
+        let table = std::str::from_utf8(&table).map_err(|error| {
+            tracing::warn!(reason = %error, "cannot decode initialization table name as UTF-8");
             Error::Unknown
         })?;
-        if engine.as_deref() != Some(b"InnoDB".as_slice()) || !actual.insert(table) {
-            return Err(Error::Conflict);
-        }
+        // Names are read from information_schema, then quoted as identifiers.
+        // Doubling backticks keeps metadata-derived names from changing SQL.
+        let quoted = table.replace('`', "``");
+        checks.push(format!("EXISTS(SELECT 1 FROM `{quoted}` LIMIT 1)"));
     }
-    let expected: BTreeSet<Vec<u8>> = TABLES.iter().map(|name| name.as_bytes().to_vec()).collect();
-    if actual != expected {
+    if checks.is_empty() {
         return Err(Error::Conflict);
     }
-    // Table names are compile-time constants, never supplied by the request.
-    let checks = TABLES
-        .iter()
-        .filter(|name| **name != "unified_auth_schema_run")
-        .map(|name| format!("EXISTS(SELECT 1 FROM `{name}` LIMIT 1)"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let sql = format!("SELECT CAST(({checks}) AS SIGNED)");
+    let sql = format!("SELECT CAST(({}) AS SIGNED)", checks.join(" OR "));
     let occupied: i64 = sqlx::query_scalar(&sql)
         .fetch_one(&mut **tx)
         .await

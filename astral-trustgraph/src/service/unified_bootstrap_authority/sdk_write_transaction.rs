@@ -231,6 +231,12 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             .filter(|remaining| !remaining.is_zero())
     }
 
+    pub(super) fn take_response_guard(
+        &mut self,
+    ) -> Option<policy_engine::UnifiedMutationCandidate> {
+        Some(self.response_deadline.take()?.into_response_guard())
+    }
+
     /// Execute at most once. Dropping or cancelling this future never permits
     /// the same attempt to be dispatched again. Before-COMMIT errors explicitly
     /// roll back; after dispatch all inconclusive outcomes remain UNKNOWN.
@@ -366,6 +372,10 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
         // Set both before sending COMMIT so cancellation cannot authorize a
         // retry with an unknown result. The identity is process-local here.
         self.commit_dispatched = true;
+        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
+            authority.local_request_fence.as_ref(),
+        );
+        pending_commit.arm();
         tx.commit().await.map_err(|_| Error::Unknown)?;
         drop(connection);
         if !deadline.is_current()
@@ -389,6 +399,7 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
         {
             return Err(Error::Unknown);
         }
+        pending_commit.resolved();
         self.response_deadline = Some(deadline);
         Ok(observed)
     }

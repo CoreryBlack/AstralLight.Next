@@ -120,9 +120,9 @@ pub use rule_set_route::{
     parse_unified_rule_set_collection_path, parse_unified_rule_set_detail_path,
 };
 pub use token::{
-    UnifiedAccessClaims, UnifiedAccessVerifier, UnifiedRefreshClaims, UnifiedRefreshVerifier,
-    UnifiedTokenError, VerifiedUnifiedAccess, VerifiedUnifiedRefresh, UNIFIED_ACCESS_TYP,
-    UNIFIED_REFRESH_TYP,
+    HistoricalUnifiedRefresh, UnifiedAccessClaims, UnifiedAccessVerifier, UnifiedRefreshClaims,
+    UnifiedRefreshVerifier, UnifiedTokenError, VerifiedUnifiedAccess, VerifiedUnifiedRefresh,
+    UNIFIED_ACCESS_TYP, UNIFIED_REFRESH_TYP,
 };
 pub use user_card_route::parse_unified_user_card_detail_path;
 pub use wire::{encode_unified_gateway_headers, verify_unified_gateway_headers};

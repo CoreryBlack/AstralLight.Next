@@ -86,16 +86,26 @@ async fn self_context(
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            if bound.transport_is_current() && validity.remaining().is_some() {
-                response
-            } else {
-                self::response(StatusCode::SERVICE_UNAVAILABLE)
+            let Some(deadline) = bound.bound.gateway().local_transport_deadline() else {
+                return self::response(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            if !bound.transport_is_current() {
+                return self::response(StatusCode::SERVICE_UNAVAILABLE);
             }
+            super::guarded_response::hold_buffered_response(response, validity, deadline)
+                .unwrap_or_else(|_| self::response(StatusCode::SERVICE_UNAVAILABLE))
         }
         decision @ UnifiedPolicyDecision::Deny { .. } => {
             let result = unified_policy_denial_response(&decision);
             if bound.transport_is_current() {
-                result
+                let UnifiedPolicyDecision::Deny { validity, .. } = decision else {
+                    unreachable!("matched denial")
+                };
+                let Some(deadline) = bound.bound.gateway().local_transport_deadline() else {
+                    return response(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                super::guarded_response::hold_buffered_response(result, validity, deadline)
+                    .unwrap_or_else(|_| response(StatusCode::SERVICE_UNAVAILABLE))
             } else {
                 let mut result = response(StatusCode::SERVICE_UNAVAILABLE);
                 if let Ok(value) = audit_id.to_string().parse() {

@@ -273,10 +273,13 @@ pub(super) async fn handle(
             if !observation.is_current() {
                 return status(StatusCode::SERVICE_UNAVAILABLE);
             }
-            no_store(
+            let response = no_store(
                 Json(ApiResponse::success(signed).with_trace_id(lookup.operation_id))
                     .into_response(),
-            )
+            );
+            let (validity, deadline) = observation.into_response_guard();
+            super::guarded_response::hold_buffered_response(response, validity, deadline)
+                .unwrap_or_else(|_| status(StatusCode::SERVICE_UNAVAILABLE))
         }
         Err(UnifiedSdkRecoveryError::AuditUnknown(id)) => {
             let mut response = status(StatusCode::SERVICE_UNAVAILABLE);

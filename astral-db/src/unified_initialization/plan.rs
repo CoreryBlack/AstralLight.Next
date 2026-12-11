@@ -27,7 +27,7 @@ use crate::{
 
 use super::{
     UnifiedInitialError as Error, UnifiedInitialResource, UnifiedInitialSpec, MAX_ACTIONS,
-    MAX_INPUT_BYTES, MAX_RESOURCES, SCHEMA_SQL,
+    MAX_INPUT_BYTES, MAX_RESOURCES,
 };
 
 /// The private spec includes a password verifier; the preview never does.
@@ -35,7 +35,6 @@ pub struct UnifiedInitialPlan {
     pub(super) authority: UnifiedDatabaseAuthority,
     pub(super) spec: UnifiedInitialSpec,
     pub(super) digest: [u8; 32],
-    pub(super) schema_hash: [u8; 32],
     pub(super) registry_hash: [u8; 32],
     pub(super) card_anchor: PublicationBootstrapAnchor,
     pub(super) rule_anchor: PublicationBootstrapAnchor,
@@ -85,7 +84,6 @@ pub struct UnifiedInitialPreview {
     confirmed_at: i64,
     evidence_reference: String,
     resources: Vec<UnifiedInitialResource>,
-    schema_sha256: String,
     plan_sha256: String,
     manifest: UnifiedInitialManifest,
 }
@@ -329,11 +327,9 @@ impl UnifiedInitialPlan {
         {
             return Err(Error::Invalid);
         }
-        let schema_hash: [u8; 32] = Sha256::digest(SCHEMA_SQL.as_bytes()).into();
         let mut digest = Sha256::new();
-        digest.update(b"astrallight/unified-initialization/plan/1\0");
+        digest.update(b"astrallight/unified-initialization/plan/2\0");
         digest.update(authority.fingerprint());
-        digest.update(schema_hash);
         for id in ids {
             digest.update(id.as_bytes());
         }
@@ -399,7 +395,6 @@ impl UnifiedInitialPlan {
             authority,
             spec,
             digest,
-            schema_hash,
             registry_hash: *registry.content_hash(),
             card_anchor,
             rule_anchor,
@@ -456,7 +451,6 @@ impl UnifiedInitialPlan {
             confirmed_at: spec.confirmed_at,
             evidence_reference: spec.evidence_reference.clone(),
             resources: spec.resources.clone(),
-            schema_sha256: hex::encode(self.schema_hash),
             plan_sha256: hex::encode(self.digest),
             manifest: self.manifest(),
         }

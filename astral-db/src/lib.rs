@@ -81,8 +81,10 @@ pub mod sdk_host_claim;
 /// Bounded read-only observations for the new model; not authorization proof.
 pub mod unified_bootstrap_manifest;
 pub mod unified_candidate;
+pub mod unified_content_mirror;
 pub mod unified_deny_audit;
 pub mod unified_governance_admission;
+pub mod unified_governance_fence;
 pub mod unified_governance_ledger;
 pub mod unified_governance_reconcile;
 pub mod unified_governance_write;
@@ -98,6 +100,7 @@ pub mod unified_sdk_business_operation;
 pub mod unified_sdk_mapping;
 pub mod unified_sdk_replay;
 pub mod unified_sensitive_read_audit;
+pub mod unified_session_barrier;
 pub mod unified_session_candidate;
 pub mod unified_session_operation;
 pub mod unified_session_operation_schema;

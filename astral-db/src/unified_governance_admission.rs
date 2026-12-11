@@ -50,6 +50,10 @@ impl VerifiedLockedGovernanceAdmission {
 }
 
 impl UnifiedGovernanceAdmissionVerifier {
+    pub fn database_fingerprint(&self) -> [u8; 32] {
+        self.authority.fingerprint()
+    }
+
     pub fn pinned_key(&self) -> [u8; 32] {
         self.key.to_bytes()
     }

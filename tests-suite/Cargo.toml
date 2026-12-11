@@ -39,6 +39,7 @@ reqwest = { workspace = true }
 metrics = { workspace = true }
 
 [dev-dependencies]
+policy-engine = { path = "../policy-engine", features = ["test-support"] }
 astral-sdk = { path = "../astral-sdk" }
 astral-gateway = { path = "../astral-gateway" }
 astral-identity = { path = "../astral-identity" }

@@ -84,8 +84,8 @@ impl UnifiedBootstrapSelfAuthority {
         .map_err(|_| anyhow::anyhow!("unified registry startup check failed"))
     }
 
-    /// Necessary startup checks only; per-request publication and session
-    /// verification still establish the actual authorization evidence.
+    /// Fresh deployments need the audit owner to be available; authorization
+    /// and audit writes are still checked in their owning transactions.
     pub(crate) async fn verify_runtime_schema(&self) -> anyhow::Result<()> {
         astral_db::unified_credential_fence_schema::verify_credential_fence_schema(
             &self.pool,
@@ -133,6 +133,7 @@ fn digest(value: &str) -> anyhow::Result<[u8; 32]> {
 /// incomplete input or a mismatched writer aborts startup before workers run.
 pub(crate) async fn from_env(
     config: &astral_common::config::AppConfig,
+    require_distributed_governance: bool,
 ) -> anyhow::Result<Option<Arc<UnifiedBootstrapSelfAuthority>>> {
     let Some(path) = std::env::var_os("ASTRAL_UNIFIED_BOOTSTRAP_MANIFEST") else {
         return Ok(None);
@@ -212,6 +213,11 @@ pub(crate) async fn from_env(
             max_gateway_skew_ms: 30_000,
         },
     )?;
+    let authority = if require_distributed_governance {
+        authority.require_distributed_governance()
+    } else {
+        authority
+    };
     Ok(Some(Arc::new(authority)))
 }
 

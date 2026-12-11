@@ -51,6 +51,13 @@ pub(super) struct FreshSdkRecoveryObservation {
 }
 
 impl FreshSdkRecoveryObservation {
+    pub(super) fn into_response_guard(self) -> (policy_engine::UnifiedDecisionValidity, Instant) {
+        (
+            self.validity,
+            self.gateway_deadline.min(self.session_deadline),
+        )
+    }
+
     pub(super) fn is_current(&self) -> bool {
         self.remaining().is_some()
     }

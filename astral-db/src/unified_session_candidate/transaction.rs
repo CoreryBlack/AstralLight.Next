@@ -3,13 +3,82 @@
 use std::time::Duration;
 
 use astral_common::unified_gateway::VerifiedUnifiedRefresh;
-use astral_types::unified_authorization::CandidateIdentity;
-use sqlx::{MySql, Transaction};
+use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
+use sqlx::{MySql, Row, Transaction};
+use std::num::NonZeroU64;
 
 use super::{
     refresh::lock_refresh_candidate, target::lock_target_card_candidate, LockedTargetCardCandidate,
     RefreshSessionCandidate, SessionCandidateError, MAX_TIMEOUT,
 };
+use crate::UnifiedDatabaseAuthority;
+
+/// Current refresh/session facts held by the same database transaction. This
+/// is not a policy decision, complete identity eligibility, or a writer fence.
+pub struct LockedRefreshSessionCandidate<'a, 'db> {
+    transaction: &'a mut Transaction<'db, MySql>,
+    source: RefreshSessionCandidate,
+    credential_id: AuthorizationId,
+    credential_generation: NonZeroU64,
+    observed_at: i64,
+    checked_at: i64,
+}
+
+impl<'db> LockedRefreshSessionCandidate<'_, 'db> {
+    pub fn source(&self) -> &RefreshSessionCandidate {
+        &self.source
+    }
+    pub fn credential_id(&self) -> AuthorizationId {
+        self.credential_id
+    }
+    pub fn credential_generation(&self) -> NonZeroU64 {
+        self.credential_generation
+    }
+    pub fn observed_at(&self) -> i64 {
+        self.observed_at
+    }
+    pub fn checked_at(&self) -> i64 {
+        self.checked_at
+    }
+    pub fn transaction(&mut self) -> &mut Transaction<'db, MySql> {
+        self.transaction
+    }
+}
+
+/// Verifies the selected writer and locks the exact verified token, session,
+/// credential and family; source identity/policy and all-writer coverage are
+/// separate prerequisites. The owner must roll back on error or cancellation.
+pub async fn lock_refresh_session_candidate<'a, 'db>(
+    tx: &'a mut Transaction<'db, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    refresh: &VerifiedUnifiedRefresh,
+    timeout: Duration,
+) -> Result<LockedRefreshSessionCandidate<'a, 'db>, SessionCandidateError> {
+    if timeout.is_zero() || timeout > MAX_TIMEOUT {
+        return Err(SessionCandidateError::InvalidBudget);
+    }
+    let (source, credential_id, credential_generation, observed_at, checked_at) = tokio::time::timeout(timeout, async {
+        authority.verify_in_tx(tx).await.map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
+        let observed_at = crate::unified_authority::database_time(tx).await.map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
+        let source = lock_refresh_candidate(tx, refresh, observed_at).await?;
+        let row = sqlx::query("SELECT LEFT(credential_id,17) AS credential_id,credential_generation FROM unified_auth_session WHERE session_id=? FOR UPDATE")
+            .bind(source.session_id.as_bytes().as_slice()).fetch_one(&mut **tx).await?;
+        let credential_id = super::id(row.try_get("credential_id")?)?;
+        let credential_generation = super::generation(row.try_get("credential_generation")?)?;
+        let checked_at = crate::unified_authority::database_time(tx).await.map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
+        if checked_at < observed_at || checked_at >= source.valid_until { return Err(SessionCandidateError::Inactive); }
+        authority.verify_in_tx(tx).await.map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
+        Ok::<_, SessionCandidateError>((source, credential_id, credential_generation, observed_at, checked_at))
+    }).await.map_err(|_| SessionCandidateError::Timeout)??;
+    Ok(LockedRefreshSessionCandidate {
+        transaction: tx,
+        source,
+        credential_id,
+        credential_generation,
+        observed_at,
+        checked_at,
+    })
+}
 
 /// Borrows the transaction for the guard's full lifetime. No caller can end
 /// that transaction while using these locked facts. This is still only a

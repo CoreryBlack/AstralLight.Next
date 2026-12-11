@@ -12,7 +12,6 @@ use std::{
 use astral_types::unified_authorization::{
     valid_resource_action_identifiers, AuthorizationId, CandidateIdentity,
 };
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
 use crate::{
@@ -20,10 +19,6 @@ use crate::{
     UnifiedDatabaseAuthority,
 };
 
-const BASE_SQL: &[u8] =
-    include_bytes!("../unified-migrations/20261207000001_unified_authorization.sql");
-const AUDIT_SQL: &[u8] =
-    include_bytes!("../unified-migrations/20261209000008_unified_sensitive_read_audit.sql");
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -88,63 +83,9 @@ fn valid_timeout(timeout: Duration) -> Result<(), SensitiveReadAuditError> {
     }
 }
 
-async fn markers(
-    tx: &mut Transaction<'_, MySql>,
-    authority: &UnifiedDatabaseAuthority,
-) -> Result<(), SensitiveReadAuditError> {
-    use SensitiveReadAuditError as Error;
-    let base = sqlx::query("SELECT server_uuid,database_name,artifact_sha256,run_state FROM unified_auth_schema_run LIMIT 2")
-        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    let audit = sqlx::query("SELECT run_id,server_uuid,database_name,artifact_sha256,base_artifact_sha256,approval_ref,backup_ref,recovery_ref,run_state,started_at,finished_at FROM unified_auth_sensitive_read_run LIMIT 2")
-        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    if base.len() != 1 || audit.len() != 1 {
-        return Err(Error::Conflict);
-    }
-    let base_hash: [u8; 32] = Sha256::digest(BASE_SQL).into();
-    let audit_hash: [u8; 32] = Sha256::digest(AUDIT_SQL).into();
-    for (row, expected) in [(&base[0], base_hash), (&audit[0], audit_hash)] {
-        let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
-        let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-        let artifact: Vec<u8> = row.try_get("artifact_sha256").map_err(|_| Error::Unknown)?;
-        let state: Vec<u8> = row.try_get("run_state").map_err(|_| Error::Unknown)?;
-        if server != authority.server_id().to_string().as_bytes()
-            || database != authority.database_name().as_bytes()
-            || artifact != expected
-            || state != b"APPLIED"
-        {
-            return Err(Error::Conflict);
-        }
-    }
-    let row = &audit[0];
-    let run: Vec<u8> = row.try_get("run_id").map_err(|_| Error::Unknown)?;
-    let recorded_base: Vec<u8> = row
-        .try_get("base_artifact_sha256")
-        .map_err(|_| Error::Unknown)?;
-    let started: i64 = row.try_get("started_at").map_err(|_| Error::Unknown)?;
-    let finished: Option<i64> = row.try_get("finished_at").map_err(|_| Error::Unknown)?;
-    if !(8..=64).contains(&run.len())
-        || !(run[0].is_ascii_lowercase() || run[0].is_ascii_digit())
-        || !run
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(b))
-        || recorded_base != base_hash
-        || started <= 0
-        || finished.is_none_or(|at| at < started)
-    {
-        return Err(Error::Conflict);
-    }
-    for name in ["approval_ref", "backup_ref", "recovery_ref"] {
-        let value: Vec<u8> = row.try_get(name).map_err(|_| Error::Unknown)?;
-        if !(8..=512).contains(&value.len()) {
-            return Err(Error::Conflict);
-        }
-    }
-    Ok(())
-}
-
 async fn verify_checks(tx: &mut Transaction<'_, MySql>) -> Result<(), SensitiveReadAuditError> {
     use SensitiveReadAuditError as Error;
-    let constraints = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(t.ENFORCED AS CHAR) AS enforced,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_sensitive_read_run','unified_auth_sensitive_read_audit') AND t.CONSTRAINT_TYPE='CHECK'")
+    let constraints = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(t.ENFORCED AS CHAR) AS enforced,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_sensitive_read_audit') AND t.CONSTRAINT_TYPE='CHECK'")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut actual = BTreeMap::new();
     for row in constraints {
@@ -172,15 +113,26 @@ async fn verify_checks(tx: &mut Transaction<'_, MySql>) -> Result<(), SensitiveR
     .join("and");
     let ids = format!("({ids})");
     let expected = [
-        ("ck_unified_sensitive_read_run_state", "(((run_state='STARTED')and(finished_at is null))or((run_state='APPLIED')and(finished_at is not null)))".to_owned()),
         ("ck_unified_sensitive_read_ids", ids),
-        ("ck_unified_sensitive_read_resource", "(length(resource_type)between 1 and 64)".to_owned()),
-        ("ck_unified_sensitive_read_action", "(length(action_code)between 1 and 64)".to_owned()),
-        ("ck_unified_sensitive_read_time", "(created_at>0)".to_owned()),
+        (
+            "ck_unified_sensitive_read_resource",
+            "(length(resource_type)between 1 and 64)".to_owned(),
+        ),
+        (
+            "ck_unified_sensitive_read_action",
+            "(length(action_code)between 1 and 64)".to_owned(),
+        ),
+        (
+            "ck_unified_sensitive_read_time",
+            "(created_at>0)".to_owned(),
+        ),
     ]
     .into_iter()
     .map(|(name, clause)| {
-        (name.to_owned(), normalize_check(&clause).expect("static check"))
+        (
+            name.to_owned(),
+            normalize_check(&clause).expect("static check"),
+        )
     })
     .collect();
     if actual != expected {
@@ -203,8 +155,7 @@ pub async fn verify_sensitive_read_schema(
         connection.close_on_drop();
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
         authority.verify_in_tx(&mut tx).await.map_err(|_| Error::Unknown)?;
-        markers(&mut tx, authority).await?;
-        let tables = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ('unified_auth_sensitive_read_run','unified_auth_sensitive_read_audit')")
+        let tables = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ('unified_auth_sensitive_read_audit')")
             .fetch_all(&mut *tx).await.map_err(|_| Error::Unknown)?;
         let mut names = BTreeSet::new();
         for row in tables {
@@ -214,10 +165,10 @@ pub async fn verify_sensitive_read_schema(
                 return Err(Error::Conflict);
             }
         }
-        if names != BTreeSet::from(["unified_auth_sensitive_read_run".into(), "unified_auth_sensitive_read_audit".into()]) {
+        if names != BTreeSet::from(["unified_auth_sensitive_read_audit".into()]) {
             return Err(Error::Conflict);
         }
-        let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(COLUMN_TYPE AS CHAR) AS typ,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS collation_name,CAST(COLUMN_DEFAULT AS CHAR) AS default_value,CAST(EXTRA AS CHAR) AS extra,CAST(GENERATION_EXPRESSION AS CHAR) AS generation_expression FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sensitive_read_run','unified_auth_sensitive_read_audit')")
+        let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(COLUMN_TYPE AS CHAR) AS typ,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS collation_name,CAST(COLUMN_DEFAULT AS CHAR) AS default_value,CAST(EXTRA AS CHAR) AS extra,CAST(GENERATION_EXPRESSION AS CHAR) AS generation_expression FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sensitive_read_audit')")
             .fetch_all(&mut *tx).await.map_err(|_| Error::Unknown)?;
         let mut actual = BTreeSet::new();
         for row in rows {
@@ -229,8 +180,7 @@ pub async fn verify_sensitive_read_schema(
             let default: Option<String> = row.try_get("default_value").map_err(|_| Error::Unknown)?;
             let extra: String = row.try_get("extra").map_err(|_| Error::Unknown)?;
             let expression: Option<String> = row.try_get("generation_expression").map_err(|_| Error::Unknown)?;
-            let expected_collation = (table == "unified_auth_sensitive_read_run" && column == "run_state").then_some("ascii_bin");
-            if collation.as_deref() != expected_collation || default.is_some() || !extra.is_empty() || expression.as_deref().is_some_and(|value| !value.is_empty()) {
+            if collation.is_some() || default.is_some() || !extra.is_empty() || expression.as_deref().is_some_and(|value| !value.is_empty()) {
                 return Err(Error::Conflict);
             }
             if !actual.insert(format!("{table}|{column}|{typ}|{nullable}")) {
@@ -238,17 +188,6 @@ pub async fn verify_sensitive_read_schema(
             }
         }
         let expected = [
-            "unified_auth_sensitive_read_run|run_id|varbinary(64)|NO",
-            "unified_auth_sensitive_read_run|server_uuid|varbinary(64)|NO",
-            "unified_auth_sensitive_read_run|database_name|varbinary(64)|NO",
-            "unified_auth_sensitive_read_run|artifact_sha256|binary(32)|NO",
-            "unified_auth_sensitive_read_run|base_artifact_sha256|binary(32)|NO",
-            "unified_auth_sensitive_read_run|approval_ref|varbinary(512)|NO",
-            "unified_auth_sensitive_read_run|backup_ref|varbinary(512)|NO",
-            "unified_auth_sensitive_read_run|recovery_ref|varbinary(512)|NO",
-            "unified_auth_sensitive_read_run|run_state|varchar(16)|NO",
-            "unified_auth_sensitive_read_run|started_at|bigint|NO",
-            "unified_auth_sensitive_read_run|finished_at|bigint|YES",
             "unified_auth_sensitive_read_audit|audit_id|binary(16)|NO",
             "unified_auth_sensitive_read_audit|tenant_id|binary(16)|NO",
             "unified_auth_sensitive_read_audit|actor_user_id|binary(16)|NO",
@@ -263,7 +202,7 @@ pub async fn verify_sensitive_read_schema(
             "unified_auth_sensitive_read_audit|created_at|bigint|NO",
         ].into_iter().map(str::to_owned).collect();
         if actual != expected { return Err(Error::Conflict); }
-        let indexes = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,CAST(NON_UNIQUE AS SIGNED) AS non_unique,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col,SUB_PART,CAST(INDEX_TYPE AS CHAR) AS typ,CAST(IS_VISIBLE AS CHAR) AS visible FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sensitive_read_run','unified_auth_sensitive_read_audit')")
+        let indexes = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,CAST(NON_UNIQUE AS SIGNED) AS non_unique,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col,SUB_PART,CAST(INDEX_TYPE AS CHAR) AS typ,CAST(IS_VISIBLE AS CHAR) AS visible FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sensitive_read_audit')")
             .fetch_all(&mut *tx).await.map_err(|_| Error::Unknown)?;
         let mut observed = BTreeSet::new();
         for row in indexes {
@@ -279,7 +218,6 @@ pub async fn verify_sensitive_read_schema(
             observed.insert(format!("{table}|{index}|{unique}|{sequence}|{}", column.ok_or(Error::Conflict)?));
         }
         let expected_indexes = [
-            "unified_auth_sensitive_read_run|PRIMARY|0|1|run_id",
             "unified_auth_sensitive_read_audit|PRIMARY|0|1|audit_id",
             "unified_auth_sensitive_read_audit|ix_unified_sensitive_read_tenant_time|1|1|tenant_id",
             "unified_auth_sensitive_read_audit|ix_unified_sensitive_read_tenant_time|1|2|created_at",
@@ -287,9 +225,9 @@ pub async fn verify_sensitive_read_schema(
         ].into_iter().map(str::to_owned).collect();
         if observed != expected_indexes { return Err(Error::Conflict); }
         verify_checks(&mut tx).await?;
-        let triggers: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ('unified_auth_sensitive_read_run','unified_auth_sensitive_read_audit')")
+        let triggers: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ('unified_auth_sensitive_read_audit')")
             .fetch_one(&mut *tx).await.map_err(|_| Error::Unknown)?;
-        let foreign_keys: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sensitive_read_run','unified_auth_sensitive_read_audit') AND REFERENCED_TABLE_NAME IS NOT NULL")
+        let foreign_keys: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sensitive_read_audit') AND REFERENCED_TABLE_NAME IS NOT NULL")
             .fetch_one(&mut *tx).await.map_err(|_| Error::Unknown)?;
         if triggers != 0 || foreign_keys != 0 { return Err(Error::Conflict); }
         authority.verify_in_tx(&mut tx).await.map_err(|_| Error::Unknown)?;
@@ -352,7 +290,6 @@ pub async fn stage_sensitive_read_audit(
     input.validate()?;
     tokio::time::timeout(timeout, async {
         authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
-        markers(tx, authority).await?;
         let created_at = database_time(tx).await.map_err(|_| Error::Unknown)?;
         sqlx::query("INSERT INTO unified_auth_sensitive_read_audit (audit_id,tenant_id,actor_user_id,actor_identity_card_id,actor_user_card_id,session_id,target_id,resource_type,action_code,request_sha256,output_sha256,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(input.audit_id.as_bytes().as_slice())
@@ -399,7 +336,6 @@ pub async fn reconcile_sensitive_read_audit(
             .verify_in_tx(&mut tx)
             .await
             .map_err(|_| Error::Unknown)?;
-        markers(&mut tx, authority).await?;
         exact_row(&mut tx, intent).await?;
         let now = database_time(&mut tx).await.map_err(|_| Error::Unknown)?;
         if now < intent.created_at {

@@ -191,7 +191,14 @@ async fn write_fixture(
         valid_until: now + 60,
         recorded_at: now,
     };
-    let scope_bytes = fixture_scope(&material);
+    let mut scope_bytes = fixture_scope(&material);
+    if record.generation.get() > 1 {
+        let previous: Vec<u8> = sqlx::query_scalar("SELECT record_digest FROM unified_auth_sdk_mapping_history WHERE key_digest=? AND generation=?")
+            .bind(record.key_digest().unwrap().as_slice()).bind(record.generation.get() - 1)
+            .fetch_one(pool).await.unwrap();
+        let start = scope_bytes.len() - 32;
+        scope_bytes[start..].copy_from_slice(&previous);
+    }
     material.scope_digest = Sha256::digest(&scope_bytes).into();
     let signature = key.sign(&material.signature_message().unwrap()).to_bytes();
     let mut tx = pool.begin().await.unwrap();
@@ -425,6 +432,92 @@ async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_con
     );
     for value in [&application, &actor, &tenant, &owner] {
         write_fixture(&pool, &authority, &key, value).await;
+    }
+    {
+        // This disposable fixture has four current signed mappings and one
+        // history row per mapping. The proof never authorizes their use.
+        let mut tx = pool.begin().await.unwrap();
+        let observed = crate::unified_authority::database_time(&mut tx)
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let proof = recovery_proof::verify_sdk_mapping_recovery_snapshot;
+        assert_eq!(
+            proof(
+                &mut tx,
+                &authority,
+                key.verifying_key().to_bytes(),
+                observed,
+                recovery_proof::MappingRecoveryCounts {
+                    source: 4,
+                    history: 4,
+                    changes: 4
+                },
+                deadline
+            )
+            .await,
+            Ok(4)
+        );
+        assert!(proof(
+            &mut tx,
+            &authority,
+            SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes(),
+            observed,
+            recovery_proof::MappingRecoveryCounts {
+                source: 4,
+                history: 4,
+                changes: 4
+            },
+            deadline
+        )
+        .await
+        .is_err());
+        sqlx::query("UPDATE unified_auth_sdk_mapping_change SET signature=? WHERE operation_id=?")
+            .bind([77u8; 64].as_slice())
+            .bind(actor.operation_id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(proof(
+            &mut tx,
+            &authority,
+            key.verifying_key().to_bytes(),
+            observed,
+            recovery_proof::MappingRecoveryCounts {
+                source: 4,
+                history: 4,
+                changes: 4
+            },
+            deadline
+        )
+        .await
+        .is_err());
+        tx.rollback().await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        let observed = crate::unified_authority::database_time(&mut tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM unified_auth_sdk_mapping_history WHERE operation_id=?")
+            .bind(actor.operation_id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(proof(
+            &mut tx,
+            &authority,
+            key.verifying_key().to_bytes(),
+            observed,
+            recovery_proof::MappingRecoveryCounts {
+                source: 4,
+                history: 4,
+                changes: 4
+            },
+            std::time::Instant::now() + Duration::from_secs(25)
+        )
+        .await
+        .is_err());
+        tx.rollback().await.unwrap();
     }
     let first = capture(&pool, &verifier, &app, registration)
         .await
@@ -801,6 +894,121 @@ async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_con
     let old_actor = actor.clone();
     next(&mut actor, SdkMappingState::Disabled);
     write_fixture(&pool, &authority, &key, &actor).await;
+    {
+        // The latest signed mapping remains intact while an older generation
+        // is altered. Recovery must still reject the damaged historical chain.
+        let mut tx = pool.begin().await.unwrap();
+        let observed = crate::unified_authority::database_time(&mut tx)
+            .await
+            .unwrap();
+        let counts: (u64, u64, u64) = sqlx::query_as("SELECT CAST((SELECT COUNT(*) FROM unified_auth_sdk_mapping_application)+(SELECT COUNT(*) FROM unified_auth_sdk_mapping_subject)+(SELECT COUNT(*) FROM unified_auth_sdk_mapping_tenant) AS UNSIGNED),CAST((SELECT COUNT(*) FROM unified_auth_sdk_mapping_history) AS UNSIGNED),CAST((SELECT COUNT(*) FROM unified_auth_sdk_mapping_change) AS UNSIGNED)")
+            .fetch_one(&mut *tx).await.unwrap();
+        let proof = recovery_proof::verify_sdk_mapping_recovery_snapshot;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        assert!(proof(
+            &mut tx,
+            &authority,
+            key.verifying_key().to_bytes(),
+            observed,
+            recovery_proof::MappingRecoveryCounts {
+                source: counts.0 as usize,
+                history: counts.1 as usize,
+                changes: counts.2 as usize,
+            },
+            deadline
+        )
+        .await
+        .is_ok());
+        sqlx::query("UPDATE unified_auth_sdk_mapping_change SET signature=? WHERE operation_id=?")
+            .bind([88u8; 64].as_slice())
+            .bind(old_actor.operation_id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(proof(
+            &mut tx,
+            &authority,
+            key.verifying_key().to_bytes(),
+            observed,
+            recovery_proof::MappingRecoveryCounts {
+                source: counts.0 as usize,
+                history: counts.1 as usize,
+                changes: counts.2 as usize,
+            },
+            deadline
+        )
+        .await
+        .is_err());
+        tx.rollback().await.unwrap();
+    }
+    {
+        // Even a correctly signed latest record must not name a different
+        // previous digest from the actual preceding history entry.
+        let mut tx = pool.begin().await.unwrap();
+        let observed = crate::unified_authority::database_time(&mut tx)
+            .await
+            .unwrap();
+        let counts: (u64, u64, u64) = sqlx::query_as("SELECT CAST((SELECT COUNT(*) FROM unified_auth_sdk_mapping_application)+(SELECT COUNT(*) FROM unified_auth_sdk_mapping_subject)+(SELECT COUNT(*) FROM unified_auth_sdk_mapping_tenant) AS UNSIGNED),CAST((SELECT COUNT(*) FROM unified_auth_sdk_mapping_history) AS UNSIGNED),CAST((SELECT COUNT(*) FROM unified_auth_sdk_mapping_change) AS UNSIGNED)")
+            .fetch_one(&mut *tx).await.unwrap();
+        let times: (i64, i64, i64) = sqlx::query_as("SELECT issued_at,valid_until,recorded_at FROM unified_auth_sdk_mapping_change WHERE operation_id=?")
+            .bind(actor.operation_id.as_bytes().as_slice()).fetch_one(&mut *tx).await.unwrap();
+        let mut material = SdkMappingAdmission {
+            record: actor.clone(),
+            actor: CandidateIdentity {
+                user_id: id(1),
+                identity_card_id: id(2),
+                user_card_id: id(3),
+                tenant_id: id(4),
+            },
+            target_tenant_id: id(4),
+            scope_id: id(20),
+            database_fingerprint: authority.fingerprint(),
+            scope_digest: [21; 32],
+            request_digest: [22; 32],
+            decisions_digest: [23; 32],
+            issued_at: times.0,
+            valid_until: times.1,
+            recorded_at: times.2,
+        };
+        let false_scope = fixture_scope(&material);
+        assert_ne!(
+            &false_scope[false_scope.len() - 32..],
+            old_actor.digest().unwrap().as_slice()
+        );
+        material.scope_digest = Sha256::digest(&false_scope).into();
+        let signature = key.sign(&material.signature_message().unwrap()).to_bytes();
+        sqlx::query(
+            "UPDATE unified_auth_sdk_mapping_history SET scope_bytes=? WHERE operation_id=?",
+        )
+        .bind(false_scope)
+        .bind(actor.operation_id.as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE unified_auth_sdk_mapping_change SET scope_digest=?,signature=? WHERE operation_id=?")
+            .bind(material.scope_digest.as_slice()).bind(signature.as_slice())
+            .bind(actor.operation_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+        assert!(
+            rows::committed_in_snapshot(&mut tx, &verifier, actor.clone(), observed)
+                .await
+                .is_ok()
+        );
+        assert!(recovery_proof::verify_sdk_mapping_recovery_snapshot(
+            &mut tx,
+            &authority,
+            key.verifying_key().to_bytes(),
+            observed,
+            recovery_proof::MappingRecoveryCounts {
+                source: counts.0 as usize,
+                history: counts.1 as usize,
+                changes: counts.2 as usize,
+            },
+            std::time::Instant::now() + Duration::from_secs(25)
+        )
+        .await
+        .is_err());
+        tx.rollback().await.unwrap();
+    }
     assert!(matches!(
         capture(&pool, &verifier, &app, registration).await,
         Err(SdkMappingCaptureError::Incomplete)

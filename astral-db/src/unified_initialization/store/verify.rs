@@ -10,7 +10,7 @@ use crate::{
     unified_publication::{read_committed_publication_chain_in_tx, PublicationReadBudget},
 };
 
-use super::{check_schema, checked_time, Error, UnifiedInitialPlan, UnifiedInitialReceipt};
+use super::{checked_time, Error, UnifiedInitialPlan, UnifiedInitialReceipt};
 
 pub(super) async fn reconcile(
     pool: &MySqlPool,
@@ -31,7 +31,6 @@ pub(super) async fn reconcile(
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    check_schema(&mut tx, &plan.authority, &plan.schema_hash, false).await?;
     let now = checked_time(&mut tx).await?;
     if now < plan.spec.confirmed_at {
         return Err(Error::Unknown);

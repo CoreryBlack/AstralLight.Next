@@ -100,6 +100,7 @@ pub mod sync_publish;
 pub mod template_service;
 pub mod tenant_service;
 pub mod unified_bootstrap_authority;
+pub mod unified_governance_fence_node;
 pub mod unified_target_owner;
 pub mod user_card_service;
 

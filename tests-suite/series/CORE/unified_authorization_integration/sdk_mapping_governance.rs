@@ -267,6 +267,739 @@ fn subject_command(
 
 #[tokio::test]
 #[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+async fn governance_creation_denials_hold_fence_until_body_is_consumed() {
+    use astral_common::unified_gateway::{
+        UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_USER_CARD_ISSUANCE_PATH,
+    };
+    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+
+    let pool = isolated_pool().await;
+    for (resource, path) in [
+        ("sdk_subject_mapping", UNIFIED_SDK_MAPPING_CHANGE_PATH),
+        ("user_card", UNIFIED_USER_CARD_ISSUANCE_PATH),
+        ("rule_set", UNIFIED_RULE_SET_CREATION_PATH),
+    ] {
+        let fixture =
+            fixture_with_rules(&pool, false, "DENY", resource.into(), &["create"], true).await;
+        let (mut context, expiry) = database_clock::live_context(&pool, &fixture, 600).await;
+        let fence = Arc::new(LocalRequestFence::new(64, 64).unwrap());
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        let authority = owner_authority(&pool, &pool, &fixture, context.issued_at_ms / 1_000).await;
+        let authority = Arc::new(
+            Arc::try_unwrap(authority)
+                .ok()
+                .unwrap()
+                .with_local_request_fence(Arc::clone(&fence)),
+        );
+        let router = match resource {
+            "sdk_subject_mapping" => Arc::new(
+                UnifiedSdkMappingGovernance::new_candidate_for_test(
+                    authority.clone(),
+                    fixture.identity.tenant_id,
+                )
+                .await
+                .unwrap(),
+            )
+            .router(),
+            "user_card" => authority.clone().card_issuance_router(),
+            _ => authority.clone().rule_set_creation_router(),
+        };
+        let operation = id();
+        let target = id();
+        let payload = match resource {
+            "sdk_subject_mapping" => subject_command(operation, expiry - 5, fixture.identity),
+            "user_card" => {
+                json!({"schemaVersion":1,"operationId":operation,"beneficiaryUserId":fixture.identity.user_id,"userCardId":target})
+            }
+            _ => json!({"schemaVersion":1,"operationId":operation,"ruleSetId":target}),
+        };
+        let body = serde_json::to_vec(&payload).unwrap();
+        context.method = "POST".into();
+        context.path_and_query = path.into();
+        context.operation_id = Some(operation);
+        context.body_digest = unified_gateway_body_digest(&body);
+        let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request.headers_mut().extend(headers);
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{resource}");
+        let audit = response
+            .headers()
+            .get("x-authorization-audit-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<AuthorizationId>()
+            .unwrap();
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_deny_audit WHERE audit_id=?")
+                .bind(audit.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audits, 1);
+        let fence_operation = id();
+        let scope = LocalFenceScope::Card {
+            tenant: fixture.identity.tenant_id,
+            card: fixture.identity.user_card_id,
+        };
+        fence.begin(fence_operation, [90; 32], &[scope]).unwrap();
+        assert_eq!(
+            fence.operation_drained(fence_operation, [90; 32]),
+            Ok(false)
+        );
+        let _ = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(fence.operation_drained(fence_operation, [90; 32]), Ok(true));
+        let changed: i64 = match resource {
+            "sdk_subject_mapping" => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM unified_auth_sdk_mapping_change WHERE operation_id=?",
+            )
+            .bind(operation.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            "user_card" => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?",
+            )
+            .bind(target.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            _ => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+                    .bind(target.as_bytes().as_slice())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(changed, 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+async fn creation_success_and_reconcile_hold_fence_until_body_is_consumed() {
+    use astral_common::unified_gateway::{
+        UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_CREATION_RECONCILE_PATH,
+        UNIFIED_USER_CARD_ISSUANCE_PATH, UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
+    };
+    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+    let pool = isolated_pool().await;
+    for (resource, create_path, reconcile_path) in [
+        (
+            "user_card",
+            UNIFIED_USER_CARD_ISSUANCE_PATH,
+            UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
+        ),
+        (
+            "rule_set",
+            UNIFIED_RULE_SET_CREATION_PATH,
+            UNIFIED_RULE_SET_CREATION_RECONCILE_PATH,
+        ),
+    ] {
+        let fixture =
+            fixture_with_rules(&pool, false, "ALLOW", resource.into(), &["create"], true).await;
+        let (mut context, _) = database_clock::live_context(&pool, &fixture, 600).await;
+        let fence = Arc::new(LocalRequestFence::new(64, 64).unwrap());
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        let authority = owner_authority(&pool, &pool, &fixture, context.issued_at_ms / 1_000).await;
+        let authority = Arc::new(
+            Arc::try_unwrap(authority)
+                .ok()
+                .unwrap()
+                .with_local_request_fence(Arc::clone(&fence)),
+        );
+        let router = if resource == "user_card" {
+            authority.card_issuance_router()
+        } else {
+            authority.rule_set_creation_router()
+        };
+        let operation = id();
+        let target = id();
+        let payload = if resource == "user_card" {
+            json!({"schemaVersion":1,"operationId":operation,"beneficiaryUserId":fixture.identity.user_id,"userCardId":target})
+        } else {
+            json!({"schemaVersion":1,"operationId":operation,"ruleSetId":target})
+        };
+        let body = serde_json::to_vec(&payload).unwrap();
+        for (path, expected) in [
+            (create_path, StatusCode::CREATED),
+            (reconcile_path, StatusCode::OK),
+        ] {
+            context.method = "POST".into();
+            context.path_and_query = path.into();
+            context.operation_id = Some(operation);
+            context.body_digest = unified_gateway_body_digest(&body);
+            let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            request.headers_mut().extend(headers);
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{resource} {path}");
+            let fence_operation = id();
+            let scope = LocalFenceScope::Card {
+                tenant: fixture.identity.tenant_id,
+                card: fixture.identity.user_card_id,
+            };
+            fence.begin(fence_operation, [91; 32], &[scope]).unwrap();
+            assert_eq!(
+                fence.operation_drained(fence_operation, [91; 32]),
+                Ok(false)
+            );
+            let _ = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(fence.operation_drained(fence_operation, [91; 32]), Ok(true));
+            fence
+                .finish_after_external_reconciliation(fence_operation, [91; 32])
+                .unwrap();
+        }
+        let count: i64 = if resource == "user_card" {
+            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?")
+                .bind(target.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        } else {
+            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+                .bind(target.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(count, 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+async fn creation_holds_fence_during_delayed_commit_reply() {
+    use astral_common::unified_gateway::{
+        UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_USER_CARD_ISSUANCE_PATH,
+    };
+    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+    use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
+    let pool = isolated_pool().await;
+    for (resource, path) in [
+        ("user_card", UNIFIED_USER_CARD_ISSUANCE_PATH),
+        ("rule_set", UNIFIED_RULE_SET_CREATION_PATH),
+    ] {
+        let fixture =
+            fixture_with_rules(&pool, false, "ALLOW", resource.into(), &["create"], true).await;
+        let (mut context, _) = database_clock::live_context(&pool, &fixture, 600).await;
+        let options = (*pool.connect_options()).clone();
+        let upstream = (std::net::Ipv4Addr::LOCALHOST, options.get_port()).into();
+        let (proxy_address, observed_commit, release, proxy) =
+            super::super::commit_fault_proxy::start_holding_commit_response(upstream)
+                .await
+                .unwrap();
+        let proxy_pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(CAPTURE_DEADLINE)
+            .connect_with(
+                options
+                    .host(&std::net::Ipv4Addr::LOCALHOST.to_string())
+                    .port(proxy_address.port())
+                    .ssl_mode(MySqlSslMode::Disabled),
+            )
+            .await
+            .unwrap();
+        let fence = Arc::new(LocalRequestFence::new(64, 64).unwrap());
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        let authority =
+            owner_authority(&pool, &proxy_pool, &fixture, context.issued_at_ms / 1_000).await;
+        let authority = Arc::new(
+            Arc::try_unwrap(authority)
+                .ok()
+                .unwrap()
+                .with_local_request_fence(Arc::clone(&fence)),
+        );
+        let router = if resource == "user_card" {
+            authority.card_issuance_router()
+        } else {
+            authority.rule_set_creation_router()
+        };
+        let operation = id();
+        let target = id();
+        let payload = if resource == "user_card" {
+            json!({"schemaVersion":1,"operationId":operation,"beneficiaryUserId":fixture.identity.user_id,"userCardId":target})
+        } else {
+            json!({"schemaVersion":1,"operationId":operation,"ruleSetId":target})
+        };
+        let body = serde_json::to_vec(&payload).unwrap();
+        context.method = "POST".into();
+        context.path_and_query = path.into();
+        context.operation_id = Some(operation);
+        context.body_digest = unified_gateway_body_digest(&body);
+        let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request.headers_mut().extend(headers);
+        let request_task = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+        tokio::time::timeout(CAPTURE_DEADLINE, observed_commit)
+            .await
+            .unwrap()
+            .unwrap();
+        let fence_operation = id();
+        let scope = LocalFenceScope::Card {
+            tenant: fixture.identity.tenant_id,
+            card: fixture.identity.user_card_id,
+        };
+        fence.begin(fence_operation, [92; 32], &[scope]).unwrap();
+        assert_eq!(
+            fence.operation_drained(fence_operation, [92; 32]),
+            Ok(false)
+        );
+        release.send(()).unwrap();
+        let response = tokio::time::timeout(CAPTURE_DEADLINE, request_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get("x-operation-id").unwrap(),
+            operation.to_string().as_str()
+        );
+        assert_eq!(fence.operation_drained(fence_operation, [92; 32]), Ok(true));
+        let count: i64 = if resource == "user_card" {
+            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?")
+                .bind(target.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        } else {
+            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+                .bind(target.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(count, 1);
+        proxy_pool.close().await;
+        proxy.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+async fn sdk_mapping_change_holds_fence_until_response_is_consumed() {
+    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+    let pool = isolated_pool().await;
+    let fixture = fixture_with_rules(
+        &pool,
+        false,
+        "ALLOW",
+        "sdk_tenant_mapping".into(),
+        &["create"],
+        true,
+    )
+    .await;
+    let (mut context, expiry) = database_clock::live_context(&pool, &fixture, 600).await;
+    let fence = Arc::new(LocalRequestFence::new(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let authority = owner_authority(&pool, &pool, &fixture, context.issued_at_ms / 1_000).await;
+    let authority = Arc::new(
+        Arc::try_unwrap(authority)
+            .ok()
+            .unwrap()
+            .with_local_request_fence(Arc::clone(&fence)),
+    );
+    let router = Arc::new(
+        UnifiedSdkMappingGovernance::new_candidate_for_test(authority, fixture.identity.tenant_id)
+            .await
+            .unwrap(),
+    )
+    .router();
+    let operation = id();
+    let body = serde_json::to_vec(&tenant_command(
+        operation,
+        0,
+        expiry - 5,
+        "ACTIVE",
+        fixture.identity.tenant_id,
+    ))
+    .unwrap();
+    context.method = "POST".into();
+    context.path_and_query = UNIFIED_SDK_MAPPING_CHANGE_PATH.into();
+    context.operation_id = Some(operation);
+    context.body_digest = unified_gateway_body_digest(&body);
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(UNIFIED_SDK_MAPPING_CHANGE_PATH)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    request.headers_mut().extend(headers);
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let fence_operation = id();
+    let scope = LocalFenceScope::Card {
+        tenant: fixture.identity.tenant_id,
+        card: fixture.identity.user_card_id,
+    };
+    fence.begin(fence_operation, [93; 32], &[scope]).unwrap();
+    assert_eq!(
+        fence.operation_drained(fence_operation, [93; 32]),
+        Ok(false)
+    );
+    let _ = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(fence.operation_drained(fence_operation, [93; 32]), Ok(true));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM unified_auth_sdk_mapping_change WHERE operation_id=?",
+    )
+    .bind(operation.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+async fn sdk_mapping_change_holds_fence_during_delayed_commit_reply() {
+    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+    use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
+    let pool = isolated_pool().await;
+    let fixture = fixture_with_rules(
+        &pool,
+        false,
+        "ALLOW",
+        "sdk_tenant_mapping".into(),
+        &["create"],
+        true,
+    )
+    .await;
+    let (mut context, expiry) = database_clock::live_context(&pool, &fixture, 600).await;
+    let options = (*pool.connect_options()).clone();
+    let upstream = (std::net::Ipv4Addr::LOCALHOST, options.get_port()).into();
+    let (proxy_address, observed_commit, release, proxy) =
+        super::super::commit_fault_proxy::start_holding_commit_response(upstream)
+            .await
+            .unwrap();
+    let proxy_pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(CAPTURE_DEADLINE)
+        .connect_with(
+            options
+                .host(&std::net::Ipv4Addr::LOCALHOST.to_string())
+                .port(proxy_address.port())
+                .ssl_mode(MySqlSslMode::Disabled),
+        )
+        .await
+        .unwrap();
+    let fence = Arc::new(LocalRequestFence::new(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let authority =
+        owner_authority(&pool, &proxy_pool, &fixture, context.issued_at_ms / 1_000).await;
+    let authority = Arc::new(
+        Arc::try_unwrap(authority)
+            .ok()
+            .unwrap()
+            .with_local_request_fence(Arc::clone(&fence)),
+    );
+    let router = Arc::new(
+        UnifiedSdkMappingGovernance::new_candidate_for_test(authority, fixture.identity.tenant_id)
+            .await
+            .unwrap(),
+    )
+    .router();
+    let operation = id();
+    let body = serde_json::to_vec(&tenant_command(
+        operation,
+        0,
+        expiry - 5,
+        "ACTIVE",
+        fixture.identity.tenant_id,
+    ))
+    .unwrap();
+    context.method = "POST".into();
+    context.path_and_query = UNIFIED_SDK_MAPPING_CHANGE_PATH.into();
+    context.operation_id = Some(operation);
+    context.body_digest = unified_gateway_body_digest(&body);
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(UNIFIED_SDK_MAPPING_CHANGE_PATH)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    request.headers_mut().extend(headers);
+    let request_task = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+    tokio::time::timeout(CAPTURE_DEADLINE, observed_commit)
+        .await
+        .unwrap()
+        .unwrap();
+    let fence_operation = id();
+    let scope = LocalFenceScope::Card {
+        tenant: fixture.identity.tenant_id,
+        card: fixture.identity.user_card_id,
+    };
+    fence.begin(fence_operation, [94; 32], &[scope]).unwrap();
+    assert_eq!(
+        fence.operation_drained(fence_operation, [94; 32]),
+        Ok(false)
+    );
+    release.send(()).unwrap();
+    let response = tokio::time::timeout(CAPTURE_DEADLINE, request_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers().get("x-operation-id").unwrap(),
+        operation.to_string().as_str()
+    );
+    assert_eq!(fence.operation_drained(fence_operation, [94; 32]), Ok(true));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM unified_auth_sdk_mapping_change WHERE operation_id=?",
+    )
+    .bind(operation.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    proxy_pool.close().await;
+    proxy.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+async fn lost_commit_reply_isolates_creation_and_mapping_nodes() {
+    use astral_common::unified_gateway::{
+        UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_USER_CARD_ISSUANCE_PATH,
+    };
+    use policy_engine::unified_request_fence::LocalRequestFence;
+    use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
+    let pool = isolated_pool().await;
+    for (resource, path) in [
+        ("user_card", UNIFIED_USER_CARD_ISSUANCE_PATH),
+        ("rule_set", UNIFIED_RULE_SET_CREATION_PATH),
+        ("sdk_tenant_mapping", UNIFIED_SDK_MAPPING_CHANGE_PATH),
+    ] {
+        let fixture =
+            fixture_with_rules(&pool, false, "ALLOW", resource.into(), &["create"], true).await;
+        let (mut context, expiry) = database_clock::live_context(&pool, &fixture, 600).await;
+        let options = (*pool.connect_options()).clone();
+        let upstream = (std::net::Ipv4Addr::LOCALHOST, options.get_port()).into();
+        let (proxy_address, proxy) =
+            super::super::commit_fault_proxy::start_skipping_closed_connections(
+                upstream,
+                false,
+                usize::from(resource == "sdk_tenant_mapping"),
+            )
+            .await
+            .unwrap();
+        let proxy_pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(CAPTURE_DEADLINE)
+            .connect_with(
+                options
+                    .host(&std::net::Ipv4Addr::LOCALHOST.to_string())
+                    .port(proxy_address.port())
+                    .ssl_mode(MySqlSslMode::Disabled),
+            )
+            .await
+            .unwrap();
+        let fence = Arc::new(LocalRequestFence::new(64, 64).unwrap());
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        let authority =
+            owner_authority(&pool, &proxy_pool, &fixture, context.issued_at_ms / 1_000).await;
+        let authority = Arc::new(
+            Arc::try_unwrap(authority)
+                .ok()
+                .unwrap()
+                .with_local_request_fence(Arc::clone(&fence)),
+        );
+        let router = match resource {
+            "user_card" => authority.card_issuance_router(),
+            "rule_set" => authority.rule_set_creation_router(),
+            _ => Arc::new(
+                UnifiedSdkMappingGovernance::new_candidate_for_test(
+                    authority,
+                    fixture.identity.tenant_id,
+                )
+                .await
+                .unwrap(),
+            )
+            .router(),
+        };
+        let operation = id();
+        let target = id();
+        let payload = match resource {
+            "user_card" => {
+                json!({"schemaVersion":1,"operationId":operation,"beneficiaryUserId":fixture.identity.user_id,"userCardId":target})
+            }
+            "rule_set" => json!({"schemaVersion":1,"operationId":operation,"ruleSetId":target}),
+            _ => tenant_command(
+                operation,
+                0,
+                expiry - 5,
+                "ACTIVE",
+                fixture.identity.tenant_id,
+            ),
+        };
+        let body = serde_json::to_vec(&payload).unwrap();
+        context.method = "POST".into();
+        context.path_and_query = path.into();
+        context.operation_id = Some(operation);
+        context.body_digest = unified_gateway_body_digest(&body);
+        let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request.headers_mut().extend(headers);
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{resource}"
+        );
+        assert_eq!(
+            response.headers().get("x-operation-id").unwrap(),
+            operation.to_string().as_str()
+        );
+        assert!(tokio::time::timeout(CAPTURE_DEADLINE, proxy)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap());
+        assert_eq!(fence.is_isolated(), Ok(true));
+        let count: i64 = match resource {
+            "user_card" => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?",
+            )
+            .bind(target.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            "rule_set" => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+                    .bind(target.as_bytes().as_slice())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+            _ => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM unified_auth_sdk_mapping_change WHERE operation_id=?",
+            )
+            .bind(operation.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        };
+        assert_eq!(count, 1);
+        proxy_pool.close().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+async fn cancelling_dispatched_creation_isolates_before_fence_release() {
+    use astral_common::unified_gateway::UNIFIED_USER_CARD_ISSUANCE_PATH;
+    use policy_engine::unified_request_fence::LocalRequestFence;
+    use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
+    let pool = isolated_pool().await;
+    let fixture =
+        fixture_with_rules(&pool, false, "ALLOW", "user_card".into(), &["create"], true).await;
+    let (mut context, _) = database_clock::live_context(&pool, &fixture, 600).await;
+    let options = (*pool.connect_options()).clone();
+    let upstream = (std::net::Ipv4Addr::LOCALHOST, options.get_port()).into();
+    let (proxy_address, observed_commit, _release, proxy) =
+        super::super::commit_fault_proxy::start_holding_commit_response(upstream)
+            .await
+            .unwrap();
+    let proxy_pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(CAPTURE_DEADLINE)
+        .connect_with(
+            options
+                .host(&std::net::Ipv4Addr::LOCALHOST.to_string())
+                .port(proxy_address.port())
+                .ssl_mode(MySqlSslMode::Disabled),
+        )
+        .await
+        .unwrap();
+    let fence = Arc::new(LocalRequestFence::new(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let authority =
+        owner_authority(&pool, &proxy_pool, &fixture, context.issued_at_ms / 1_000).await;
+    let authority = Arc::new(
+        Arc::try_unwrap(authority)
+            .ok()
+            .unwrap()
+            .with_local_request_fence(Arc::clone(&fence)),
+    );
+    let operation = id();
+    let target = id();
+    let body = serde_json::to_vec(&json!({"schemaVersion":1,"operationId":operation,"beneficiaryUserId":fixture.identity.user_id,"userCardId":target})).unwrap();
+    context.method = "POST".into();
+    context.path_and_query = UNIFIED_USER_CARD_ISSUANCE_PATH.into();
+    context.operation_id = Some(operation);
+    context.body_digest = unified_gateway_body_digest(&body);
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(UNIFIED_USER_CARD_ISSUANCE_PATH)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    request.headers_mut().extend(headers);
+    let request_task = tokio::spawn(async move {
+        authority
+            .card_issuance_router()
+            .oneshot(request)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(CAPTURE_DEADLINE, observed_commit)
+        .await
+        .unwrap()
+        .unwrap();
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    assert_eq!(fence.is_isolated(), Ok(true));
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?")
+            .bind(target.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    proxy.abort();
+    proxy_pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
 async fn sdk_mapping_governance_commits_rechecks_and_rejects_replay() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(

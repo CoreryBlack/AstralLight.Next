@@ -27,6 +27,8 @@ pub mod org_admission;
 mod org_compiler;
 /// Required governance actions and impact checks; planning never authorizes.
 pub mod unified_governance;
+/// Candidate local, deny-only request fencing for distributed authorization.
+pub mod unified_request_fence;
 /// Rule-match planning for the unified model; not an authorization entry point.
 pub mod unified_rules;
 

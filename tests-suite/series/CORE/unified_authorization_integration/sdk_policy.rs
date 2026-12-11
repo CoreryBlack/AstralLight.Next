@@ -1332,7 +1332,17 @@ async fn sdk_owned_transaction_commits_once_and_observes_source_and_audit() {
 async fn sdk_execution_transport_rejects_tamper_and_commits_once() {
     use tower::ServiceExt;
     let pool = isolated_pool().await;
-    let fixture = harness(&pool, "ALLOW").await;
+    let mut fixture = harness(&pool, "ALLOW").await;
+    let fence =
+        Arc::new(policy_engine::unified_request_fence::LocalRequestFence::new(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let config = fixture.fault_config.take().unwrap();
+    fixture.authority = Arc::new(
+        UnifiedBootstrapSelfAuthority::new(pool.clone(), config)
+            .unwrap()
+            .with_local_request_fence(Arc::clone(&fence)),
+    );
     sqlx::query("CREATE TABLE unified_rehearsal_sdk_target (target_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, external_tenant VARBINARY(256) NOT NULL, generation BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO unified_rehearsal_sdk_target VALUES (7,?,7)")
         .bind(b"tenant-a".as_slice())
@@ -1406,8 +1416,22 @@ async fn sdk_execution_transport_rejects_tamper_and_commits_once() {
         .await
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let fence_operation = id();
+    let scope = policy_engine::unified_request_fence::LocalFenceScope::Card {
+        tenant: fixture.context.identity.tenant_id,
+        card: fixture.context.identity.user_card_id,
+    };
+    fence.begin(fence_operation, [88; 32], &[scope]).unwrap();
+    assert_eq!(
+        fence.operation_drained(fence_operation, [88; 32]),
+        Ok(false)
+    );
     let result = axum::body::to_bytes(response.into_body(), 4096)
         .await
+        .unwrap();
+    assert_eq!(fence.operation_drained(fence_operation, [88; 32]), Ok(true));
+    fence
+        .finish_after_external_reconciliation(fence_operation, [88; 32])
         .unwrap();
     let envelope: astral_sdk_contracts::ApiResponseEnvelope<
         astral_sdk_contracts::SignedUnifiedSdkBusinessObservation,
@@ -1490,6 +1514,15 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
     let reader = LocalSqlPostcondition {
         app: signed.app_id.clone(),
     };
+    let commit_fence = if lose_commit_reply {
+        let fence =
+            Arc::new(policy_engine::unified_request_fence::LocalRequestFence::new(64, 64).unwrap());
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        Some(fence)
+    } else {
+        None
+    };
     let (transaction_authority, mut fault) = if lose_commit_reply {
         let options = (*pool.connect_options()).clone();
         let upstream =
@@ -1510,7 +1543,8 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
             .unwrap();
         let owner =
             UnifiedBootstrapSelfAuthority::new(proxy_pool, fixture.fault_config.take().unwrap())
-                .unwrap();
+                .unwrap()
+                .with_local_request_fence(Arc::clone(commit_fence.as_ref().unwrap()));
         (Arc::new(owner), Some(proxy))
     } else {
         (fixture.authority.clone(), None)
@@ -1595,6 +1629,7 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
         };
         assert!(committed);
         assert!(matches!(&result, Err(UnifiedSdkWriteAttemptError::Unknown)));
+        assert_eq!(commit_fence.as_ref().unwrap().is_isolated(), Ok(true));
     }
     assert!(attempt.commit_dispatched());
     assert!(attempt.operation().is_some());

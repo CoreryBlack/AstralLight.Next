@@ -171,6 +171,19 @@ pub fn verify_governance_change_material(
     expected_event: &GovernanceEvent,
     recorded_at: i64,
 ) -> Result<()> {
+    verify_governance_change_confirmation(bytes, expected_actor, expected_event, recorded_at)
+        .map(|_| ())
+}
+
+/// Verify the canonical material and return its required confirmation identity.
+/// Unbinding has no confirmation identity in this signed material. The result
+/// is correlation only and does not establish admission or publication.
+pub fn verify_governance_change_confirmation(
+    bytes: &[u8],
+    expected_actor: CandidateIdentity,
+    expected_event: &GovernanceEvent,
+    recorded_at: i64,
+) -> Result<Option<AuthorizationId>> {
     if recorded_at <= 0
         || bytes.len() > MAX_GOVERNANCE_CHANGE_PREIMAGE_BYTES
         || !bytes.starts_with(CHANGE_DOMAIN)
@@ -253,7 +266,7 @@ pub fn verify_governance_change_material(
         {
             return Err(GovernanceChangeMaterialError);
         }
-        return Ok(());
+        return Ok(Some(confirmation.confirmation_id));
     }
     let action = if action == b"bind-rule-set" {
         let beneficiary_user_id = reader.id()?;
@@ -300,6 +313,13 @@ pub fn verify_governance_change_material(
         return Err(GovernanceChangeMaterialError);
     };
     reader.done()?;
+    let confirmation_id = match &action {
+        GovernanceAction::BindRuleSet { confirmation, .. } => Some(confirmation.confirmation_id),
+        GovernanceAction::UnbindRuleSet { .. } => None,
+        GovernanceAction::ReplaceRuleSetVersion { .. } => {
+            return Err(GovernanceChangeMaterialError)
+        }
+    };
     let prepared = PreparedGovernanceChange::prepare(GovernanceDraft {
         operation_id,
         message_id,
@@ -313,5 +333,5 @@ pub fn verify_governance_change_material(
     if prepared.event() != expected_event || prepared.canonical_change_bytes() != bytes {
         return Err(GovernanceChangeMaterialError);
     }
-    Ok(())
+    Ok(confirmation_id)
 }

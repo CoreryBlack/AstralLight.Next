@@ -23,12 +23,7 @@ use super::{
 pub const MAX_SDK_MAPPING_DEPLOYMENT_BYTES: usize = 16 * 1024;
 const MAX_VALIDITY_SECONDS: i64 = 86_400;
 const MAX_CLOCK_SKEW_SECONDS: u64 = 30;
-const BASE_SQL: &[u8] =
-    include_bytes!("../../unified-migrations/20261207000001_unified_authorization.sql");
-const MAPPING_SQL: &[u8] =
-    include_bytes!("../../unified-migrations/20261209000006_unified_sdk_mapping.sql");
-const HISTORY_SQL: &[u8] =
-    include_bytes!("../../unified-migrations/20261209000007_unified_sdk_mapping_history.sql");
+const FRESH_SCHEMA: &[u8] = include_bytes!("../../fresh-schema/unified_authorization.sql");
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SdkMappingDeploymentError {
@@ -378,10 +373,8 @@ fn parse_signature(value: &str) -> Result<[u8; 64], SdkMappingDeploymentError> {
 
 fn artifact_digest() -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"astrallight/unified-sdk/mapping-schema-artifacts/1\0");
-    for artifact in [BASE_SQL, MAPPING_SQL, HISTORY_SQL] {
-        hash.update(Sha256::digest(artifact));
-    }
+    hash.update(b"astrallight/unified-sdk/mapping-fresh-schema/1\0");
+    hash.update(Sha256::digest(FRESH_SCHEMA));
     hash.finalize().into()
 }
 

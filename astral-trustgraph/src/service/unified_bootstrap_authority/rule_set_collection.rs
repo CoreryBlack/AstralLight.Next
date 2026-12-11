@@ -247,18 +247,18 @@ impl UnifiedBootstrapSelfAuthority {
             _ if Instant::now() >= deadline => Err(ReadError::Unknown),
             Ok((_, ref validity)) if validity.remaining().is_none() => Err(ReadError::Unknown),
             Ok((collection, validity)) => Ok((collection, validity, deadline)),
-            Err(error) => Err(error),
+            Err(error) => Err(error.bind_decision_deadline(deadline)),
         };
         let outcome = match &result {
             Ok(_) => "allow",
             Err(ReadError::BadRequest) => "invalid",
             Err(ReadError::Unauthenticated) => "unauthenticated",
-            Err(ReadError::Decision(decision))
+            Err(ReadError::Decision(decision) | ReadError::GuardedDecision(decision, _))
                 if matches!(**decision, UnifiedPolicyDecision::Deny { .. }) =>
             {
                 "deny"
             }
-            Err(ReadError::Decision(_))
+            Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
             | Err(ReadError::Unknown) => "pending",
         };
@@ -299,11 +299,8 @@ pub(super) async fn read_rule_set_collection(
             result
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            if Instant::now() < deadline && validity.remaining().is_some() {
-                result
-            } else {
-                response(StatusCode::SERVICE_UNAVAILABLE)
-            }
+            super::guarded_response::hold_buffered_response(result, validity, deadline)
+                .unwrap_or_else(|_| response(StatusCode::SERVICE_UNAVAILABLE))
         }
         Err(error) => read_error_response(error),
     }

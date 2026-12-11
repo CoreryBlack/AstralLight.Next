@@ -126,6 +126,10 @@ fn synthetic_governance_change(
 
 #[path = "../../../astral-db/src/unified_governance_write/commit_fault_proxy.rs"]
 mod commit_fault_proxy;
+#[path = "unified_authorization_integration/governance_fence_membership.rs"]
+mod governance_fence_membership;
+#[path = "unified_authorization_integration/governance_fence_rabbit.rs"]
+mod governance_fence_rabbit;
 #[path = "unified_authorization_integration/governance_reconcile.rs"]
 mod governance_reconcile;
 #[path = "unified_authorization_integration/policy_deny_audit.rs"]
@@ -134,6 +138,8 @@ mod policy_deny_audit;
 mod publication_chain;
 #[path = "unified_authorization_integration/publication_lease.rs"]
 mod publication_lease;
+#[path = "unified_authorization_integration/session_barrier.rs"]
+mod session_barrier;
 #[path = "unified_authorization_integration/session_rotation.rs"]
 mod session_rotation;
 #[path = "unified_authorization_integration/snapshot.rs"]
@@ -165,13 +171,8 @@ async fn isolated_pool() -> MySqlPool {
     assert_eq!(env::var("RUST_INTEGRATION_REQUIRED").as_deref(), Ok("1"));
     let database =
         env::var("ASTRAL_UNIFIED_TEST_DATABASE").expect("isolated database name required");
-    let run_id = env::var("ASTRAL_UNIFIED_TEST_RUN_ID").expect("run ID required");
     let server_uuid = env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").expect("server UUID required");
-    let schema_sha =
-        env::var("ASTRAL_UNIFIED_TEST_SCHEMA_SHA256").expect("schema checksum required");
     assert!(database.starts_with("astral_rehearsal_") && database.len() <= 64);
-    assert!(!run_id.is_empty() && run_id.len() <= 64);
-    assert_eq!(schema_sha.len(), 64);
     let url = env::var("ASTRAL_UNIFIED_TEST_DATABASE_URL").expect("isolated database URL required");
     assert!(!url.contains('?') && !url.contains('#'));
     let options = MySqlConnectOptions::from_str(&url).expect("database URL must parse");
@@ -186,21 +187,15 @@ async fn isolated_pool() -> MySqlPool {
         .await
         .expect("isolated MySQL must be available");
     let row = sqlx::query(
-        "SELECT CAST(@@server_uuid AS CHAR) AS server_uuid, run_id, artifact_sha256, \
-         run_state FROM unified_auth_schema_run WHERE run_id = ?",
+        "SELECT CAST(@@server_uuid AS CHAR) AS server_uuid, DATABASE() AS database_name",
     )
-    .bind(run_id.as_bytes())
     .fetch_one(&pool)
     .await
-    .expect("matching schema run marker required");
+    .expect("isolated database identity must be readable");
     let observed_uuid: String = row.try_get("server_uuid").unwrap();
-    let observed_run: Vec<u8> = row.try_get("run_id").unwrap();
-    let observed_sha: Vec<u8> = row.try_get("artifact_sha256").unwrap();
-    let state: Vec<u8> = row.try_get("run_state").unwrap();
+    let observed_database: String = row.try_get("database_name").unwrap();
     assert_eq!(observed_uuid, server_uuid);
-    assert_eq!(observed_run, run_id.as_bytes());
-    assert_eq!(hex::encode(observed_sha), schema_sha);
-    assert_eq!(state, b"APPLIED");
+    assert_eq!(observed_database, database);
     pool
 }
 

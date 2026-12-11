@@ -170,7 +170,7 @@ pub(super) struct SdkMappingReceipt {
 pub(super) enum SdkMappingGovernanceError {
     BadRequest,
     Unauthenticated,
-    Denied(Box<UnifiedPolicyDecision>),
+    Denied(Box<UnifiedPolicyDecision>, Instant),
     Conflict,
     Unknown,
 }
@@ -418,7 +418,14 @@ impl UnifiedSdkMappingGovernance {
         &self,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<SdkMappingReceipt, SdkMappingGovernanceError> {
+    ) -> Result<
+        (
+            SdkMappingReceipt,
+            Vec<policy_engine::UnifiedMutationCandidate>,
+            Instant,
+        ),
+        SdkMappingGovernanceError,
+    > {
         use SdkMappingGovernanceError as Error;
         let trusted = self.bind(headers, actual, UNIFIED_SDK_MAPPING_CHANGE_PATH)?;
         let started = Instant::now();
@@ -435,10 +442,10 @@ impl UnifiedSdkMappingGovernance {
             .record(started.elapsed().as_secs_f64());
         metrics::counter!("astral_unified_sdk_mapping_governance_total", "outcome" => match &result {
             Ok(_) => "verified", Err(Error::BadRequest) => "invalid",
-            Err(Error::Unauthenticated) => "unauthenticated", Err(Error::Denied(_)) => "denied",
+            Err(Error::Unauthenticated) => "unauthenticated", Err(Error::Denied(..)) => "denied",
             Err(Error::Conflict) => "conflict", Err(Error::Unknown) => "unknown",
         }).increment(1);
-        result
+        result.map(|(receipt, candidates)| (receipt, candidates, trusted.gateway_deadline))
     }
 
     /// Reconcile the original exact command without re-executing it. The
@@ -448,7 +455,13 @@ impl UnifiedSdkMappingGovernance {
         &self,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<SdkMappingReceipt, SdkMappingGovernanceError> {
+    ) -> Result<
+        (
+            SdkMappingReceipt,
+            Option<super::guarded_response::LocalResponseFence>,
+        ),
+        SdkMappingGovernanceError,
+    > {
         use SdkMappingGovernanceError as Error;
         let trusted = self.bind(headers, actual, UNIFIED_SDK_MAPPING_RECONCILE_PATH)?;
         let started = Instant::now();
@@ -467,7 +480,7 @@ impl UnifiedSdkMappingGovernance {
             .record(started.elapsed().as_secs_f64());
         metrics::counter!("astral_unified_sdk_mapping_http_reconcile_total", "outcome" => match &result {
             Ok(_) => "verified", Err(Error::BadRequest) => "invalid",
-            Err(Error::Unauthenticated) => "unauthenticated", Err(Error::Denied(_)) => "denied",
+            Err(Error::Unauthenticated) => "unauthenticated", Err(Error::Denied(..)) => "denied",
             Err(Error::Conflict) => "conflict", Err(Error::Unknown) => "unknown",
         }).increment(1);
         result
@@ -476,7 +489,13 @@ impl UnifiedSdkMappingGovernance {
     async fn reconcile_inner(
         &self,
         trusted: &TrustedMappingChange,
-    ) -> Result<SdkMappingReceipt, SdkMappingGovernanceError> {
+    ) -> Result<
+        (
+            SdkMappingReceipt,
+            Option<super::guarded_response::LocalResponseFence>,
+        ),
+        SdkMappingGovernanceError,
+    > {
         use SdkMappingGovernanceError as Error;
         let authority = &self.authority;
         if trusted.authority_digest != authority.authority_digest
@@ -485,7 +504,16 @@ impl UnifiedSdkMappingGovernance {
         {
             return Err(Error::Conflict);
         }
-        self.check_reconcile_actor(trusted).await?;
+        let local = match &authority.local_request_fence {
+            Some(fence) => {
+                let scopes =
+                    super::guarded_response::gateway_actor_scopes(trusted.gateway.context());
+                let observation = fence.observe(&scopes).map_err(|_| Error::Unknown)?;
+                Some((Arc::clone(fence), observation))
+            }
+            None => None,
+        };
+        let first_deadline = self.check_reconcile_actor(trusted).await?;
         let expected = SdkMappingReconcileExpectation {
             record: trusted.transition.record().clone(),
             actor: trusted.gateway.context().identity,
@@ -503,21 +531,34 @@ impl UnifiedSdkMappingGovernance {
 
         // A signed Gateway context alone does not establish that the actor
         // remained valid while the exact original receipt was read.
-        self.check_reconcile_actor(trusted).await?;
-        if Instant::now() >= trusted.gateway_deadline {
+        let second_deadline = self.check_reconcile_actor(trusted).await?;
+        let deadline = trusted
+            .gateway_deadline
+            .min(first_deadline)
+            .min(second_deadline);
+        if Instant::now() >= deadline
+            || local
+                .as_ref()
+                .is_some_and(|(fence, observation)| fence.recheck(observation).is_err())
+        {
             return Err(Error::Unknown);
         }
-        Ok(SdkMappingReceipt {
-            operation_id: receipt.operation_id(),
-            generation: receipt.generation(),
-            record_digest: hex::encode(receipt.record_digest()),
-        })
+        Ok((
+            SdkMappingReceipt {
+                operation_id: receipt.operation_id(),
+                generation: receipt.generation(),
+                record_digest: hex::encode(receipt.record_digest()),
+            },
+            local.map(|(fence, observation)| {
+                super::guarded_response::LocalResponseFence::new(fence, observation, deadline)
+            }),
+        ))
     }
 
     async fn check_reconcile_actor(
         &self,
         trusted: &TrustedMappingChange,
-    ) -> Result<(), SdkMappingGovernanceError> {
+    ) -> Result<Instant, SdkMappingGovernanceError> {
         use SdkMappingGovernanceError as Error;
         let authority = &self.authority;
         let observed_at = trusted.gateway.context().issued_at_ms / 1_000;
@@ -581,13 +622,19 @@ impl UnifiedSdkMappingGovernance {
             return Err(Error::Unknown);
         }
         self.deployment.check_time(final_now)?;
-        Ok(())
+        Ok(identity_deadline)
     }
 
     async fn change_inner(
         &self,
         trusted: &TrustedMappingChange,
-    ) -> Result<SdkMappingReceipt, SdkMappingGovernanceError> {
+    ) -> Result<
+        (
+            SdkMappingReceipt,
+            Vec<policy_engine::UnifiedMutationCandidate>,
+        ),
+        SdkMappingGovernanceError,
+    > {
         use SdkMappingGovernanceError as Error;
         let authority = &self.authority;
         if trusted.authority_digest != authority.authority_digest
@@ -603,7 +650,7 @@ impl UnifiedSdkMappingGovernance {
             .await
             .map_err(|_| Error::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
-        let staged: Result<(), Error> = async {
+        let staged: Result<Vec<policy_engine::UnifiedMutationCandidate>, Error> = async {
             self.deployment
                 .check_in_tx(&mut tx, &authority.database)
                 .await?;
@@ -665,7 +712,7 @@ impl UnifiedSdkMappingGovernance {
                     UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
                     UnifiedMutationProbeDecision::Rejected(
                         decision @ UnifiedPolicyDecision::Deny { .. },
-                    ) => return Err(Error::Denied(Box::new(decision))),
+                    ) => return Err(Error::Denied(Box::new(decision), trusted.gateway_deadline)),
                     UnifiedMutationProbeDecision::Rejected(_) => return Err(Error::Unknown),
                 };
                 drop(repository);
@@ -761,14 +808,22 @@ impl UnifiedSdkMappingGovernance {
                 return Err(Error::Conflict);
             }
             self.deployment.check_time(later)?;
-            Ok(())
+            Ok(decisions
+                .into_iter()
+                .map(|(_, _, candidate)| *candidate)
+                .collect())
         }
         .await;
-        match staged {
-            Ok(()) if Instant::now() < trusted.gateway_deadline => {
-                tx.commit().await.map_err(|_| Error::Unknown)?
+        let candidates = match staged {
+            Ok(candidates)
+                if Instant::now() < trusted.gateway_deadline
+                    && candidates
+                        .iter()
+                        .all(|candidate| candidate.remaining().is_some()) =>
+            {
+                candidates
             }
-            Ok(()) => {
+            Ok(_) => {
                 tx.rollback().await.map_err(|_| Error::Unknown)?;
                 return Err(Error::Unknown);
             }
@@ -778,7 +833,14 @@ impl UnifiedSdkMappingGovernance {
                     Err(_) => Err(Error::Unknown),
                 }
             }
-        }
+        };
+        // Declared after the candidates so cancellation isolates the node
+        // before their request registrations can be released.
+        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
+            authority.local_request_fence.as_ref(),
+        );
+        pending_commit.arm();
+        tx.commit().await.map_err(|_| Error::Unknown)?;
         drop(connection);
         let expected = SdkMappingReconcileExpectation {
             record: trusted.transition.record().clone(),
@@ -794,6 +856,7 @@ impl UnifiedSdkMappingGovernance {
         )
         .await
         .map_err(|_| Error::Unknown)?;
+        pending_commit.resolved();
         if let Some(deployment_run_id) = self.deployment.run_id() {
             tracing::info!(
                 %deployment_run_id,
@@ -802,10 +865,13 @@ impl UnifiedSdkMappingGovernance {
                 "SDK mapping commit independently reconciled"
             );
         }
-        Ok(SdkMappingReceipt {
-            operation_id: receipt.operation_id(),
-            generation: receipt.generation(),
-            record_digest: hex::encode(receipt.record_digest()),
-        })
+        Ok((
+            SdkMappingReceipt {
+                operation_id: receipt.operation_id(),
+                generation: receipt.generation(),
+                record_digest: hex::encode(receipt.record_digest()),
+            },
+            candidates,
+        ))
     }
 }

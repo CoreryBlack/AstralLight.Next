@@ -47,8 +47,15 @@ pub use fence_relay::{
 };
 pub(crate) use fence_relay::{relay_enabled_from_env, SessionFenceRelayWorker};
 pub use login::{
-    IssuedUnifiedSession, UnifiedCardOption, UnifiedCardOptions, UnifiedLoginError,
-    UnifiedLoginService,
+    CommittedFencedRefreshSource, IssuedUnifiedSession, RefreshFenceCoordinatorAuthorities,
+    RefreshFencePrepareError, RefreshFencePrepareReceipt, RefreshFencePrepareRequest,
+    RefreshFencePublicationError, RefreshFencePublicationReceipt, RefreshFencePublicationRequest,
+    RefreshFenceReconcileAuthorities, RefreshFenceReconcileRequest, RefreshFencedSourceError,
+    RefreshFencedSourceReconcileError, RefreshFencedSourceReconcileRequest,
+    RefreshFencedSourceRequest, SessionNoticeDeliveryAttempt, SessionNoticeDeliveryError,
+    SessionNoticeDeliveryObservation, SessionNoticeDeliveryProof, SessionNoticeDeliveryState,
+    UncommittedFencedRefreshSource, UncommittedRefreshFencePublication, UnifiedCardOption,
+    UnifiedCardOptions, UnifiedLoginError, UnifiedLoginService, UnifiedSessionFenceSigner,
 };
 pub use rotation::{
     prepare_session_rotation, PreparedSessionRotation, SessionRotationCheckError,

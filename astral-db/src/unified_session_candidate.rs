@@ -16,6 +16,7 @@ use crate::unified_candidate::CaptureCoverage;
 
 mod access_lock;
 mod actor_lock;
+mod credential_families;
 pub(crate) mod identity_lock;
 mod refresh;
 mod switch;
@@ -24,10 +25,16 @@ mod transaction;
 pub use access_lock::{
     lock_access_session_candidate, LockedAccessSessionCandidate, LockedCurrentActorIdentity,
 };
+pub use credential_families::{
+    lock_credential_family_inventory, CredentialFamilyInventory, CredentialFamilyInventoryError,
+};
 pub use refresh::{capture_refresh_candidate, RefreshSessionCandidate, RefreshSessionCapture};
 pub use switch::{SessionSwitchCandidate, SessionSwitchError};
 pub use target::LockedTargetCardCandidate;
-pub use transaction::{lock_session_switch_candidate, LockedSessionSwitchCandidate};
+pub use transaction::{
+    lock_refresh_session_candidate, lock_session_switch_candidate, LockedRefreshSessionCandidate,
+    LockedSessionSwitchCandidate,
+};
 
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 

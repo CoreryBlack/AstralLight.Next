@@ -269,6 +269,23 @@ impl UnifiedLoginService {
         )
         .await
         .map_err(operation_error)?;
+        self.stage_refresh_after_claim(tx, operation, previous, context, claim)
+            .await
+    }
+
+    /// The caller has already claimed this exact operation in this same
+    /// transaction, before taking any session, identity or fence locks. This
+    /// split lets the fenced source owner retain the existing lock order.
+    pub(super) async fn stage_refresh_after_claim(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        operation: AuthorizationId,
+        previous: &VerifiedUnifiedRefresh,
+        context: &SessionFenceContext,
+        claim: SessionOperationClaim,
+    ) -> Result<(Rotation, PreparedUnifiedAccess, PreparedUnifiedRefresh), UnifiedLoginError> {
+        self.authority.verify_in_tx(tx).await.map_err(unknown)?;
+        let claims = previous.claims();
         let now = database_time(tx).await?;
         // Match the other session writers: operation key -> family -> session -> credential -> refresh.
         let family = sqlx::query("SELECT user_id,family_state,expires_at FROM unified_auth_session_family WHERE family_id=? FOR UPDATE")
@@ -466,7 +483,7 @@ impl UnifiedLoginService {
         Ok((rotation, access, refresh))
     }
 
-    async fn lock_refresh_identity(
+    pub(super) async fn lock_refresh_identity(
         &self,
         tx: &mut Transaction<'_, MySql>,
         identity: CandidateIdentity,

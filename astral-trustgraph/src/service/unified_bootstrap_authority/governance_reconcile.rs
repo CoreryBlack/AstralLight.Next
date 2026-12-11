@@ -4,7 +4,7 @@
 //! same actor recorded by the committed admission. The returned ledger receipt
 //! proves the reconciled durable batch; it is not publication or authorization.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use astral_db::{
     unified_governance_reconcile::{
@@ -42,10 +42,6 @@ impl PublishedGovernanceBatchReceipt {
     pub fn ledger(&self) -> &CommittedGovernanceLedgerReceipt {
         self.ledger.ledger()
     }
-
-    pub(super) fn into_ledger(self) -> SignedGovernanceLedgerReceipt {
-        self.ledger
-    }
 }
 
 fn session_error(error: SessionCandidateError) -> UnifiedGovernanceReconcileError {
@@ -67,6 +63,15 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         trusted: &TrustedUnifiedGovernanceRequest,
     ) -> Result<SignedGovernanceLedgerReceipt, UnifiedGovernanceReconcileError> {
+        self.reconcile_governance_timed(trusted)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    async fn reconcile_governance_timed(
+        &self,
+        trusted: &TrustedUnifiedGovernanceRequest,
+    ) -> Result<(SignedGovernanceLedgerReceipt, Instant), UnifiedGovernanceReconcileError> {
         if trusted.authority_digest != self.authority_digest
             || trusted.instance_id != self.instance_id
         {
@@ -97,6 +102,15 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         trusted: &TrustedUnifiedGovernanceRequest,
     ) -> Result<PublishedGovernanceBatchReceipt, UnifiedGovernanceReconcileError> {
+        self.reconcile_governance_publication_timed(trusted)
+            .await
+            .map(|(ledger, _)| PublishedGovernanceBatchReceipt { ledger })
+    }
+
+    async fn reconcile_governance_publication_timed(
+        &self,
+        trusted: &TrustedUnifiedGovernanceRequest,
+    ) -> Result<(SignedGovernanceLedgerReceipt, Instant), UnifiedGovernanceReconcileError> {
         if trusted.authority_digest != self.authority_digest
             || trusted.instance_id != self.instance_id
             || trusted.request().gateway().context().path_and_query
@@ -119,14 +133,74 @@ impl UnifiedBootstrapSelfAuthority {
         metrics::histogram!("astral_unified_governance_publication_reconcile_seconds")
             .record(started.elapsed().as_secs_f64());
         metrics::counter!("astral_unified_governance_publication_reconcile_total", "outcome" => outcome).increment(1);
-        result.map(|ledger| PublishedGovernanceBatchReceipt { ledger })
+        let (ledger, deadline) = result?;
+        self.close_local_fence_after_publication(trusted.request().batch())?;
+        if Instant::now() >= deadline {
+            return Err(UnifiedGovernanceReconcileError::Unknown);
+        }
+        Ok((ledger, deadline))
+    }
+
+    /// Keep the actor's original local observation through response emission.
+    /// The observation adds only a refusal condition, never authorization.
+    pub(super) async fn reconcile_governance_for_http(
+        &self,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        publication: bool,
+    ) -> Result<
+        (
+            SignedGovernanceLedgerReceipt,
+            Option<super::guarded_response::LocalResponseFence>,
+        ),
+        UnifiedGovernanceReconcileError,
+    > {
+        use UnifiedGovernanceReconcileError as Error;
+        let local = match &self.local_request_fence {
+            Some(fence) => {
+                let scopes = super::guarded_response::gateway_actor_scopes(
+                    trusted.request().gateway().context(),
+                );
+                let observation = match fence.observe(&scopes) {
+                    Ok(observation) => observation,
+                    Err(_) if publication => {
+                        // A published batch can fence its own actor. Reconcile
+                        // and close that exact local operation first, then
+                        // register and independently recheck all facts below.
+                        // No result from this first observation is returned.
+                        self.reconcile_governance_publication_timed(trusted).await?;
+                        fence.observe(&scopes).map_err(|_| Error::Unknown)?
+                    }
+                    Err(_) => return Err(Error::Unknown),
+                };
+                Some((Arc::clone(fence), observation))
+            }
+            None => None,
+        };
+        let (receipt, deadline) = if publication {
+            self.reconcile_governance_publication_timed(trusted).await?
+        } else {
+            self.reconcile_governance_timed(trusted).await?
+        };
+        if Instant::now() >= deadline
+            || local
+                .as_ref()
+                .is_some_and(|(fence, observation)| fence.recheck(observation).is_err())
+        {
+            return Err(Error::Unknown);
+        }
+        Ok((
+            receipt,
+            local.map(|(fence, observation)| {
+                super::guarded_response::LocalResponseFence::new(fence, observation, deadline)
+            }),
+        ))
     }
 
     async fn reconcile_governance_inner(
         &self,
         trusted: &TrustedUnifiedGovernanceRequest,
         require_publication: bool,
-    ) -> Result<SignedGovernanceLedgerReceipt, UnifiedGovernanceReconcileError> {
+    ) -> Result<(SignedGovernanceLedgerReceipt, Instant), UnifiedGovernanceReconcileError> {
         let observed_at = trusted.request().gateway().context().issued_at_ms / 1_000;
         let gateway_deadline = trusted.gateway_deadline;
         if Instant::now() >= gateway_deadline {
@@ -239,6 +313,6 @@ impl UnifiedBootstrapSelfAuthority {
         if Instant::now() >= gateway_deadline || Instant::now() >= actor_deadline {
             return Err(UnifiedGovernanceReconcileError::Unknown);
         }
-        Ok(receipt)
+        Ok((receipt, actor_deadline.min(gateway_deadline)))
     }
 }

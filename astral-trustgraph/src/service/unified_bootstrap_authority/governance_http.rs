@@ -3,9 +3,8 @@
 use std::{sync::Arc, time::Duration};
 
 use astral_common::unified_gateway::{
-    unified_policy_denial_response, ObservedGatewayRequest, MAX_UNIFIED_GOVERNANCE_BODY_BYTES,
-    UNIFIED_GOVERNANCE_BATCH_PATH, UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
-    UNIFIED_GOVERNANCE_RECONCILE_PATH,
+    ObservedGatewayRequest, MAX_UNIFIED_GOVERNANCE_BODY_BYTES, UNIFIED_GOVERNANCE_BATCH_PATH,
+    UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH, UNIFIED_GOVERNANCE_RECONCILE_PATH,
 };
 use astral_types::unified_authorization::AuthorizationId;
 use axum::{
@@ -103,8 +102,8 @@ async fn governance_batch(
         Ok(trusted) => trusted,
         Err(_) => return status(StatusCode::UNAUTHORIZED),
     };
-    match authority.commit_governance(&trusted).await {
-        Ok(receipt) => {
+    match authority.commit_governance_guarded(&trusted).await {
+        Ok((receipt, preflight)) => {
             let mut response = (
                 StatusCode::ACCEPTED,
                 Json(AcceptedBatch {
@@ -116,10 +115,22 @@ async fn governance_batch(
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            response
+            super::guarded_response::hold_mutation_responses(
+                response,
+                preflight.into_candidates(),
+                trusted.gateway_deadline,
+            )
+            .unwrap_or_else(|_| {
+                let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+                if let Some(value) = operation_id.and_then(|id| id.to_string().parse().ok()) {
+                    response.headers_mut().insert("x-operation-id", value);
+                }
+                response
+            })
         }
         Err(UnifiedGovernanceCommitError::Denied(decision)) => {
-            unified_policy_denial_response(&decision)
+            super::guarded_response::hold_denial_response(*decision, trusted.gateway_deadline)
+                .unwrap_or_else(|_| status(StatusCode::SERVICE_UNAVAILABLE))
         }
         Err(UnifiedGovernanceCommitError::Conflict) => status(StatusCode::CONFLICT),
         Err(UnifiedGovernanceCommitError::Unknown) => {
@@ -215,16 +226,11 @@ async fn reconcile(
         Err(_) => return status(StatusCode::UNAUTHORIZED),
     };
     let batch_id = trusted.request().batch().batch_id();
-    let result = if publication {
-        authority
-            .reconcile_governance_publication(&trusted)
-            .await
-            .map(|value| value.into_ledger())
-    } else {
-        authority.reconcile_governance(&trusted).await
-    };
+    let result = authority
+        .reconcile_governance_for_http(&trusted, publication)
+        .await;
     match result {
-        Ok(receipt) => {
+        Ok((receipt, local)) => {
             let ledger = receipt.ledger();
             let material = &receipt.admission().material;
             let mut response = (
@@ -246,7 +252,16 @@ async fn reconcile(
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            response
+            match local {
+                Some(guard) => guard.hold(response).unwrap_or_else(|_| {
+                    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+                    if let Ok(value) = batch_id.to_string().parse() {
+                        response.headers_mut().insert("x-operation-id", value);
+                    }
+                    response
+                }),
+                None => response,
+            }
         }
         Err(UnifiedGovernanceReconcileError::Conflict) => status(StatusCode::CONFLICT),
         Err(UnifiedGovernanceReconcileError::Unknown) => {

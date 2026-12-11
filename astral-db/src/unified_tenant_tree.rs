@@ -4,7 +4,7 @@
 //! complete writer coverage, target ownership or final request freshness.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
     time::{Duration, Instant},
 };
@@ -16,7 +16,7 @@ use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
 use crate::UnifiedDatabaseAuthority;
 
-const MAX_DEPTH: usize = 128;
+pub(crate) const MAX_DEPTH: usize = 128;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub enum UnifiedTenantRelationError {
     Unknown,
 }
 
-type Edge = (AuthorizationId, Option<AuthorizationId>);
+pub(crate) type Edge = (AuthorizationId, Option<AuthorizationId>);
 
 fn decode_id(bytes: Vec<u8>) -> Result<AuthorizationId, UnifiedTenantRelationError> {
     let value: [u8; 16] = bytes
@@ -186,6 +186,65 @@ pub(crate) async fn capture_in_tx(
         .filter(|g| g.get() != u64::MAX)
         .ok_or(UnifiedTenantRelationError::Conflict)?;
     let (actor_path, target_path) = paths(tx, actor_tenant, target_tenant).await?;
+    observation_from_paths(
+        actor_tenant,
+        target_tenant,
+        generation,
+        &actor_path,
+        &target_path,
+    )
+}
+
+/// Reconstruct a candidate observation from two complete, ordered paths.
+/// Callers must separately establish origin, writer continuity and freshness.
+pub(crate) fn observation_from_paths(
+    actor_tenant: AuthorizationId,
+    target_tenant: AuthorizationId,
+    generation: NonZeroU64,
+    actor_path: &[Edge],
+    target_path: &[Edge],
+) -> Result<UnifiedTenantRelationObservation, UnifiedTenantRelationError> {
+    if generation.get() == u64::MAX
+        || [actor_tenant, target_tenant]
+            .iter()
+            .any(|id| id.as_bytes() == &[0; 16])
+    {
+        return Err(UnifiedTenantRelationError::InvalidRequest);
+    }
+    let mut parents = BTreeMap::new();
+    for (start, path) in [(actor_tenant, actor_path), (target_tenant, target_path)] {
+        if path.is_empty() {
+            return Err(UnifiedTenantRelationError::Incomplete);
+        }
+        if path.len() > MAX_DEPTH {
+            return Err(UnifiedTenantRelationError::BudgetExceeded);
+        }
+        let mut expected = Some(start);
+        let mut seen = BTreeSet::new();
+        for (id, parent) in path {
+            if Some(*id) != expected
+                || id.as_bytes() == &[0; 16]
+                || parent.is_some_and(|id| id.as_bytes() == &[0; 16])
+                || !seen.insert(*id)
+            {
+                return Err(UnifiedTenantRelationError::Conflict);
+            }
+            if parents
+                .insert(*id, *parent)
+                .is_some_and(|previous| previous != *parent)
+            {
+                return Err(UnifiedTenantRelationError::Conflict);
+            }
+            expected = *parent;
+        }
+        if expected.is_some() {
+            return Err(if path.len() == MAX_DEPTH {
+                UnifiedTenantRelationError::BudgetExceeded
+            } else {
+                UnifiedTenantRelationError::Incomplete
+            });
+        }
+    }
     let relationship = if actor_tenant == target_tenant {
         UnifiedTenantRelationship::Same
     } else if target_path
@@ -202,7 +261,7 @@ pub(crate) async fn capture_in_tx(
     hash.update(actor_tenant.as_bytes());
     hash.update(target_tenant.as_bytes());
     hash.update(generation.get().to_be_bytes());
-    for edges in [&actor_path, &target_path] {
+    for edges in [actor_path, target_path] {
         hash.update((edges.len() as u64).to_be_bytes());
         for (id, parent) in edges {
             hash.update(id.as_bytes());
@@ -279,4 +338,34 @@ pub async fn capture_unified_tenant_relation(
         .record(started.elapsed().as_secs_f64());
     metrics::counter!("astral_unified_tenant_relation_total", "outcome" => outcome).increment(1);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(byte: u8) -> AuthorizationId {
+        AuthorizationId::from_bytes([byte; 16])
+    }
+
+    #[test]
+    fn reconstructed_paths_reject_cycles_and_conflicting_shared_ancestors() {
+        let (actor, parent, target, other) = (id(1), id(2), id(3), id(4));
+        let actor_path = [(actor, Some(parent)), (parent, None)];
+        let descendant = [(target, Some(actor)), (actor, Some(parent)), (parent, None)];
+        let valid =
+            observation_from_paths(actor, target, NonZeroU64::MIN, &actor_path, &descendant)
+                .unwrap();
+        assert_eq!(valid.relationship(), UnifiedTenantRelationship::Descendant);
+        let conflicting = [(target, Some(parent)), (parent, Some(other)), (other, None)];
+        assert_eq!(
+            observation_from_paths(actor, target, NonZeroU64::MIN, &actor_path, &conflicting),
+            Err(UnifiedTenantRelationError::Conflict),
+        );
+        let cyclic = [(actor, Some(parent)), (parent, Some(actor)), (actor, None)];
+        assert_eq!(
+            observation_from_paths(actor, target, NonZeroU64::MIN, &cyclic, &descendant),
+            Err(UnifiedTenantRelationError::Conflict),
+        );
+    }
 }

@@ -12,11 +12,13 @@ mod facts;
 mod governance;
 mod governance_admission;
 mod governance_batch;
+mod governance_fence;
 mod governance_material;
 mod id;
 mod publication;
 mod registry;
 mod rule;
+mod session_fence;
 
 pub use binding::{
     validate_card_binding_rows, BindingLayer, BindingRecord, BindingRowsError, Removal,
@@ -44,7 +46,18 @@ pub use governance_admission::{
     GovernanceAdmissionMaterial, GovernanceAdmissionMaterialError, SignedGovernanceAdmission,
 };
 pub use governance_batch::{governance_batch_digest, GovernanceBatch, GovernanceBatchError};
-pub use governance_material::{verify_governance_change_material, GovernanceChangeMaterialError};
+pub use governance_fence::{
+    fence_plan_admission_message, fence_recovery_claims_digest, CandidateContentMaterial,
+    FenceAckMaterial, FenceAckPhase, FenceMember, FenceMemberTransitionKind,
+    FenceMemberTransitionMaterial, FenceMembership, FencePlan, FenceProtocolError,
+    FenceRecoveryMaterial, FenceRecoveryPhase, FenceRecoverySetMaterial, FenceScope, FenceScopes,
+    SignedCandidateContent, SignedFenceAck, SignedFenceMemberTransition, SignedFencePlanAdmission,
+    SignedFenceRecovery, SignedFenceRecoverySet,
+};
+pub use governance_material::{
+    verify_governance_change_confirmation, verify_governance_change_material,
+    GovernanceChangeMaterialError,
+};
 pub use id::{AuthorizationId, CandidateIdentity, ParseAuthorizationIdError};
 pub use publication::{
     plan_publication, PublicationBootstrapAnchor, PublicationBootstrapError, PublicationBoundary,
@@ -57,4 +70,10 @@ pub use registry::{
 pub use rule::{
     canonical_rule_set_version_bytes, rule_set_version_digest, IntegrityCheckedRuleSetVersion,
     OwnerScope, Rule, RuleEffect, RuleSetContent, RuleSetContentError, TenantScope, ValidityWindow,
+};
+pub use session_fence::{
+    session_fence_plan_signature_message, SessionFenceAckMaterial, SessionFenceAckPhase,
+    SessionFenceAdmissionMaterial, SessionFenceError, SessionFenceKind, SessionFenceMaterial,
+    SessionFenceScope, SessionFenceScopeKind, SignedSessionFenceAck, SignedSessionFenceAdmission,
+    SignedSessionFencePlan, MAX_CREDENTIAL_FENCE_FAMILIES,
 };

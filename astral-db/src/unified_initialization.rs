@@ -67,5 +67,3 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RESOURCES: usize = 128;
 const MAX_ACTIONS: usize = 2048;
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
-const SCHEMA_SQL: &str =
-    include_str!("../unified-migrations/20261207000001_unified_authorization.sql");

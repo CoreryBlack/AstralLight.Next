@@ -1,28 +1,22 @@
 //! Strict startup verification of the additive session-operation identity key.
 //!
-//! Schema observations do not approve a migration, fence another writer, or
-//! prove that every caller uses the key. DDL privileges must remain controlled.
+//! Schema observations do not fence another writer or prove that every caller
+//! uses the key. DDL privileges must remain controlled.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
 
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
 use crate::UnifiedDatabaseAuthority;
-
-const BASE_SQL: &[u8] =
-    include_bytes!("../unified-migrations/20261207000001_unified_authorization.sql");
-const OPERATION_SQL: &[u8] =
-    include_bytes!("../unified-migrations/20261208000003_unified_session_operation_identity.sql");
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SessionOperationSchemaError {
     #[error("invalid session operation schema check budget")]
     Invalid,
-    #[error("session operation schema or migration marker differs")]
+    #[error("session operation business schema differs")]
     Mismatch,
     #[error("session operation schema state is unknown")]
     Unknown,
@@ -77,9 +71,6 @@ async fn verify_inner(
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    verify_markers(&mut tx, authority)
-        .await
-        .map_err(|error| phase("markers", error))?;
     verify_tables_and_columns(&mut tx)
         .await
         .map_err(|error| phase("tables_and_columns", error))?;
@@ -102,7 +93,7 @@ async fn verify_inner(
             .await
             .map_err(|error| phase("credential_operation", error))?;
     }
-    let triggers: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ('unified_auth_session_operation_schema_run','unified_auth_session_operation_key')")
+    let triggers: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE='unified_auth_session_operation_key'")
         .fetch_one(&mut *tx).await.map_err(|_| Error::Unknown)?;
     if triggers != 0 {
         return Err(Error::Mismatch);
@@ -119,65 +110,11 @@ fn phase(phase: &'static str, error: SessionOperationSchemaError) -> SessionOper
     error
 }
 
-async fn verify_markers(
-    tx: &mut Transaction<'_, MySql>,
-    authority: &UnifiedDatabaseAuthority,
-) -> Result<(), SessionOperationSchemaError> {
-    use SessionOperationSchemaError as Error;
-    let base = sqlx::query("SELECT server_uuid,database_name,artifact_sha256,run_state FROM unified_auth_schema_run LIMIT 2")
-        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    let operation = sqlx::query("SELECT run_id,server_uuid,database_name,artifact_sha256,base_artifact_sha256,approval_ref,backup_ref,recovery_ref,run_state,started_at,finished_at FROM unified_auth_session_operation_schema_run LIMIT 2")
-        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    if base.len() != 1 || operation.len() != 1 {
-        return Err(Error::Mismatch);
-    }
-    let base_hash: [u8; 32] = Sha256::digest(BASE_SQL).into();
-    let operation_hash: [u8; 32] = Sha256::digest(OPERATION_SQL).into();
-    for (row, expected) in [(&base[0], base_hash), (&operation[0], operation_hash)] {
-        let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
-        let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-        let artifact: Vec<u8> = row.try_get("artifact_sha256").map_err(|_| Error::Unknown)?;
-        let state: Vec<u8> = row.try_get("run_state").map_err(|_| Error::Unknown)?;
-        if server != authority.server_id().to_string().as_bytes()
-            || database != authority.database_name().as_bytes()
-            || artifact != expected
-            || state != b"APPLIED"
-        {
-            return Err(Error::Mismatch);
-        }
-    }
-    let row = &operation[0];
-    let run: Vec<u8> = row.try_get("run_id").map_err(|_| Error::Unknown)?;
-    let recorded_base: Vec<u8> = row
-        .try_get("base_artifact_sha256")
-        .map_err(|_| Error::Unknown)?;
-    let started: i64 = row.try_get("started_at").map_err(|_| Error::Unknown)?;
-    let finished: Option<i64> = row.try_get("finished_at").map_err(|_| Error::Unknown)?;
-    if !(8..=64).contains(&run.len())
-        || !run[0].is_ascii_lowercase() && !run[0].is_ascii_digit()
-        || !run
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(byte))
-        || recorded_base != base_hash
-        || started <= 0
-        || finished.is_none_or(|at| at < started)
-    {
-        return Err(Error::Mismatch);
-    }
-    for name in ["approval_ref", "backup_ref", "recovery_ref"] {
-        let value: Vec<u8> = row.try_get(name).map_err(|_| Error::Unknown)?;
-        if !(8..=512).contains(&value.len()) {
-            return Err(Error::Mismatch);
-        }
-    }
-    Ok(())
-}
-
 async fn verify_tables_and_columns(
     tx: &mut Transaction<'_, MySql>,
 ) -> Result<(), SessionOperationSchemaError> {
     use SessionOperationSchemaError as Error;
-    let tables = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ('unified_auth_session_operation_schema_run','unified_auth_session_operation_key')")
+    let tables = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME='unified_auth_session_operation_key'")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut found = BTreeSet::new();
     for row in tables {
@@ -187,15 +124,10 @@ async fn verify_tables_and_columns(
             return Err(Error::Mismatch);
         }
     }
-    if found
-        != BTreeSet::from([
-            "unified_auth_session_operation_schema_run".to_owned(),
-            "unified_auth_session_operation_key".to_owned(),
-        ])
-    {
+    if found != BTreeSet::from(["unified_auth_session_operation_key".to_owned()]) {
         return Err(Error::Mismatch);
     }
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(COLUMN_TYPE AS CHAR) AS typ,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS collation_name,CAST(EXTRA AS CHAR) AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_session_operation_schema_run','unified_auth_session_operation_key')")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(COLUMN_TYPE AS CHAR) AS typ,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS collation_name,CAST(EXTRA AS CHAR) AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='unified_auth_session_operation_key'")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut actual = BTreeSet::new();
     for row in rows {
@@ -215,17 +147,6 @@ async fn verify_tables_and_columns(
         ));
     }
     let expected: BTreeSet<_> = [
-        "unified_auth_session_operation_schema_run|run_id|varbinary(64)|NO|",
-        "unified_auth_session_operation_schema_run|server_uuid|varbinary(64)|NO|",
-        "unified_auth_session_operation_schema_run|database_name|varbinary(64)|NO|",
-        "unified_auth_session_operation_schema_run|artifact_sha256|binary(32)|NO|",
-        "unified_auth_session_operation_schema_run|base_artifact_sha256|binary(32)|NO|",
-        "unified_auth_session_operation_schema_run|approval_ref|varbinary(512)|NO|",
-        "unified_auth_session_operation_schema_run|backup_ref|varbinary(512)|NO|",
-        "unified_auth_session_operation_schema_run|recovery_ref|varbinary(512)|NO|",
-        "unified_auth_session_operation_schema_run|run_state|varchar(16)|NO|ascii_bin",
-        "unified_auth_session_operation_schema_run|started_at|bigint|NO|",
-        "unified_auth_session_operation_schema_run|finished_at|bigint|YES|",
         "unified_auth_session_operation_key|operation_id|binary(16)|NO|",
         "unified_auth_session_operation_key|operation_kind|varchar(8)|NO|ascii_bin",
         "unified_auth_session_operation_key|user_id|binary(16)|NO|",
@@ -244,7 +165,7 @@ async fn verify_indexes(
     tx: &mut Transaction<'_, MySql>,
 ) -> Result<(), SessionOperationSchemaError> {
     use SessionOperationSchemaError as Error;
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,CAST(NON_UNIQUE AS SIGNED) AS non_unique,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col,SUB_PART,CAST(INDEX_TYPE AS CHAR) AS idx_type,CAST(IS_VISIBLE AS CHAR) AS visible FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_session_operation_schema_run','unified_auth_session_operation_key')")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,CAST(NON_UNIQUE AS SIGNED) AS non_unique,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col,SUB_PART,CAST(INDEX_TYPE AS CHAR) AS idx_type,CAST(IS_VISIBLE AS CHAR) AS visible FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='unified_auth_session_operation_key'")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut actual = BTreeSet::new();
     for row in rows {
@@ -263,7 +184,6 @@ async fn verify_indexes(
         actual.insert(format!("{table}|{index}|{non_unique}|{sequence}|{column}"));
     }
     let expected: BTreeSet<_> = [
-        "unified_auth_session_operation_schema_run|PRIMARY|0|1|run_id",
         "unified_auth_session_operation_key|PRIMARY|0|1|operation_id",
         "unified_auth_session_operation_key|ix_unified_session_op_user|1|1|user_id",
         "unified_auth_session_operation_key|ix_unified_session_op_user|1|2|created_at",
@@ -303,7 +223,7 @@ async fn verify_no_foreign_keys(
 ) -> Result<(), SessionOperationSchemaError> {
     use SessionOperationSchemaError as Error;
     // An unexpected FK takes locks before the established session lock order.
-    let count: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_session_operation_schema_run','unified_auth_session_operation_key') AND REFERENCED_TABLE_NAME IS NOT NULL")
+    let count: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='unified_auth_session_operation_key' AND REFERENCED_TABLE_NAME IS NOT NULL")
         .fetch_one(&mut **tx).await.map_err(|_| Error::Unknown)?;
     if count != 0 {
         return Err(Error::Mismatch);
@@ -336,7 +256,7 @@ async fn verify_checks(
     credential_aware: bool,
 ) -> Result<(), SessionOperationSchemaError> {
     use SessionOperationSchemaError as Error;
-    let rows = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(t.ENFORCED AS CHAR) AS enforced,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_session_operation_schema_run','unified_auth_session_operation_key') AND t.CONSTRAINT_TYPE='CHECK'")
+    let rows = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(t.ENFORCED AS CHAR) AS enforced,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME='unified_auth_session_operation_key' AND t.CONSTRAINT_TYPE='CHECK'")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut actual = BTreeMap::new();
     for row in rows {
@@ -367,10 +287,6 @@ async fn verify_checks(
         );
     }
     let mut expected = BTreeMap::from([
-        (
-            "ck_unified_session_op_schema_state".to_owned(),
-            "(((`run_state` = _utf8mb4\\'STARTED\\') and (`finished_at` is null)) or ((`run_state` = _utf8mb4\\'APPLIED\\') and (`finished_at` is not null)))".to_owned(),
-        ),
         (
             "ck_unified_session_op_id".to_owned(),
             "(operation_id<>0x00000000000000000000000000000000)".to_owned(),

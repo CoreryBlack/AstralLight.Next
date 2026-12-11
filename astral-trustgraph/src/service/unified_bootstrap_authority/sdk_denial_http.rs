@@ -62,7 +62,8 @@ pub(super) fn response(
     if validity.remaining().is_none() || Instant::now() >= gateway_deadline {
         return unavailable();
     }
-    response
+    super::guarded_response::hold_buffered_response(response, validity.clone(), gateway_deadline)
+        .unwrap_or_else(|_| unavailable())
 }
 
 /// Convert a remaining local interval to a bounded exclusive wire timestamp.

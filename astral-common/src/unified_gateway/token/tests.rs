@@ -203,3 +203,55 @@ fn refresh_is_separate_from_access_and_carries_no_card_context() {
         Err(UnifiedTokenError::InvalidToken)
     ));
 }
+
+#[test]
+fn historical_refresh_verification_never_enables_current_access() {
+    let mut refresh_profile = profile();
+    refresh_profile.kid = "historical-refresh".into();
+    refresh_profile.audience = "astral-session".into();
+    let now = jsonwebtoken::get_current_timestamp();
+    let claims = UnifiedRefreshClaims {
+        claims_version: 1,
+        issuer: refresh_profile.issuer.clone(),
+        audience: refresh_profile.audience.clone(),
+        user_id: id(1),
+        token_id: id(2),
+        session_id: id(3),
+        family_id: id(4),
+        session_version: NonZeroU64::new(8).unwrap(),
+        session_epoch: NonZeroU64::new(9).unwrap(),
+        token_use: "REFRESH".into(),
+        principal_kind: "PLATFORM_USER".into(),
+        iat: now - 100,
+        nbf: now - 90,
+        exp: now - 10,
+    };
+    let mut header = Header::new(Algorithm::HS256);
+    header.typ = Some(UNIFIED_REFRESH_TYP.into());
+    header.kid = Some(refresh_profile.kid.clone());
+    let token = encode(
+        &header,
+        &claims,
+        &EncodingKey::from_secret(refresh_profile.secret.as_bytes()),
+    )
+    .unwrap();
+    let verifier = UnifiedRefreshVerifier::new(&refresh_profile).unwrap();
+    assert!(verifier.verify(&token).is_err());
+    let historical = verifier.verify_historical(&token, claims.nbf).unwrap();
+    assert_eq!(historical.claims().token_id, claims.token_id);
+    assert_eq!(
+        *historical.token_digest(),
+        <[u8; 32]>::from(sha2::Sha256::digest(token.as_bytes()))
+    );
+    assert!(verifier.verify_historical(&token, claims.nbf - 1).is_err());
+    assert!(verifier.verify_historical(&token, claims.exp).is_err());
+    assert!(verifier.verify_historical(&token, now + 60).is_err());
+    let forged = encode(
+        &header,
+        &claims,
+        &EncodingKey::from_secret(b"a-different-secret-with-32-bytes!!"),
+    )
+    .unwrap();
+    assert!(verifier.verify_historical(&forged, claims.nbf).is_err());
+    assert!(verifier.verify(&token).is_err());
+}

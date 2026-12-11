@@ -9,21 +9,15 @@ use std::{
     time::Duration,
 };
 
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
 use crate::UnifiedDatabaseAuthority;
-
-const BASE_SQL: &[u8] =
-    include_bytes!("../unified-migrations/20261207000001_unified_authorization.sql");
-const IDENTITY_SQL: &[u8] =
-    include_bytes!("../unified-migrations/20261208000002_unified_identity_creation.sql");
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum IdentityCreationSchemaError {
     #[error("invalid identity creation schema check budget")]
     Invalid,
-    #[error("identity creation schema or pinned migration marker differs")]
+    #[error("identity creation schema differs")]
     Mismatch,
     #[error("identity creation schema state is unknown")]
     Unknown,
@@ -38,94 +32,6 @@ type Column = (
     Option<&'static str>,
 );
 const COLUMNS: &[Column] = &[
-    (
-        "unified_auth_identity_schema_run",
-        "run_id",
-        "varbinary",
-        Some(64),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "server_uuid",
-        "varbinary",
-        Some(64),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "database_name",
-        "varbinary",
-        Some(64),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "artifact_sha256",
-        "binary",
-        Some(32),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "base_artifact_sha256",
-        "binary",
-        Some(32),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "approval_ref",
-        "varbinary",
-        Some(512),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "backup_ref",
-        "varbinary",
-        Some(512),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "recovery_ref",
-        "varbinary",
-        Some(512),
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "run_state",
-        "varchar",
-        Some(16),
-        false,
-        Some("ascii_bin"),
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "started_at",
-        "bigint",
-        None,
-        false,
-        None,
-    ),
-    (
-        "unified_auth_identity_schema_run",
-        "finished_at",
-        "bigint",
-        None,
-        true,
-        None,
-    ),
     (
         "unified_auth_identity_creation",
         "operation_id",
@@ -225,7 +131,6 @@ const COLUMNS: &[Column] = &[
 ];
 
 const UNIQUE_INDEXES: &[(&str, &str, &[&str])] = &[
-    ("unified_auth_identity_schema_run", "PRIMARY", &["run_id"]),
     (
         "unified_auth_identity_creation",
         "PRIMARY",
@@ -323,12 +228,6 @@ async fn verify_inner(
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    verify_marker(&mut tx, authority, false)
-        .await
-        .map_err(|error| phase("baseline", error))?;
-    verify_marker(&mut tx, authority, true)
-        .await
-        .map_err(|error| phase("identity_marker", error))?;
     verify_tables(&mut tx)
         .await
         .map_err(|error| phase("tables", error))?;
@@ -344,7 +243,7 @@ async fn verify_inner(
     verify_checks(&mut tx)
         .await
         .map_err(|error| phase("checks", error))?;
-    let triggers: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ('unified_auth_identity_schema_run','unified_auth_identity_creation')")
+    let triggers: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ('unified_auth_identity_creation')")
         .fetch_one(&mut *tx).await.map_err(|_| Error::Unknown)?;
     if triggers != 0 {
         return Err(Error::Mismatch);
@@ -361,53 +260,9 @@ fn phase(phase: &'static str, error: IdentityCreationSchemaError) -> IdentityCre
     error
 }
 
-async fn verify_marker(
-    tx: &mut Transaction<'_, MySql>,
-    authority: &UnifiedDatabaseAuthority,
-    identity: bool,
-) -> Result<(), IdentityCreationSchemaError> {
-    use IdentityCreationSchemaError as Error;
-    let sql = if identity {
-        "SELECT server_uuid,database_name,artifact_sha256,base_artifact_sha256,run_state FROM unified_auth_identity_schema_run LIMIT 2"
-    } else {
-        "SELECT server_uuid,database_name,artifact_sha256,run_state FROM unified_auth_schema_run LIMIT 2"
-    };
-    let rows = sqlx::query(sql)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    if rows.len() != 1 {
-        return Err(Error::Mismatch);
-    }
-    let row = &rows[0];
-    let server: Vec<u8> = row.try_get("server_uuid").map_err(|_| Error::Unknown)?;
-    let database: Vec<u8> = row.try_get("database_name").map_err(|_| Error::Unknown)?;
-    let artifact: Vec<u8> = row.try_get("artifact_sha256").map_err(|_| Error::Unknown)?;
-    let state: Vec<u8> = row.try_get("run_state").map_err(|_| Error::Unknown)?;
-    let expected_base: [u8; 32] = Sha256::digest(BASE_SQL).into();
-    let expected_artifact: [u8; 32] =
-        Sha256::digest(if identity { IDENTITY_SQL } else { BASE_SQL }).into();
-    if server != authority.server_id().to_string().as_bytes()
-        || database != authority.database_name().as_bytes()
-        || artifact != expected_artifact
-        || state != b"APPLIED"
-    {
-        return Err(Error::Mismatch);
-    }
-    if identity
-        && row
-            .try_get::<Vec<u8>, _>("base_artifact_sha256")
-            .map_err(|_| Error::Unknown)?
-            != expected_base
-    {
-        return Err(Error::Mismatch);
-    }
-    Ok(())
-}
-
 async fn verify_tables(tx: &mut Transaction<'_, MySql>) -> Result<(), IdentityCreationSchemaError> {
     use IdentityCreationSchemaError as Error;
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS name, CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ('unified_auth_identity_schema_run','unified_auth_identity_creation')")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS name, CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ('unified_auth_identity_creation')")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut found = BTreeSet::new();
     for row in rows {
@@ -417,12 +272,7 @@ async fn verify_tables(tx: &mut Transaction<'_, MySql>) -> Result<(), IdentityCr
             return Err(Error::Mismatch);
         }
     }
-    if found
-        != BTreeSet::from([
-            "unified_auth_identity_schema_run".to_owned(),
-            "unified_auth_identity_creation".to_owned(),
-        ])
-    {
+    if found != BTreeSet::from(["unified_auth_identity_creation".to_owned()]) {
         return Err(Error::Mismatch);
     }
     Ok(())
@@ -432,7 +282,7 @@ async fn verify_columns(
     tx: &mut Transaction<'_, MySql>,
 ) -> Result<(), IdentityCreationSchemaError> {
     use IdentityCreationSchemaError as Error;
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(DATA_TYPE AS CHAR) AS typ,CAST(CHARACTER_MAXIMUM_LENGTH AS UNSIGNED) AS width,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS collation_name,CAST(EXTRA AS CHAR) AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_identity_schema_run','unified_auth_identity_creation')")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(DATA_TYPE AS CHAR) AS typ,CAST(CHARACTER_MAXIMUM_LENGTH AS UNSIGNED) AS width,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS collation_name,CAST(EXTRA AS CHAR) AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_identity_creation')")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut actual = BTreeSet::new();
     for row in rows {
@@ -483,7 +333,7 @@ async fn verify_indexes(
     tx: &mut Transaction<'_, MySql>,
 ) -> Result<(), IdentityCreationSchemaError> {
     use IdentityCreationSchemaError as Error;
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,CAST(NON_UNIQUE AS SIGNED) AS NON_UNIQUE,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_identity_schema_run','unified_auth_identity_creation')")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,CAST(NON_UNIQUE AS SIGNED) AS NON_UNIQUE,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_identity_creation')")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut indexes: BTreeMap<(String, String), Vec<(u64, String)>> = BTreeMap::new();
     for row in rows {
@@ -603,7 +453,7 @@ fn normalized_check(value: &str) -> String {
 
 async fn verify_checks(tx: &mut Transaction<'_, MySql>) -> Result<(), IdentityCreationSchemaError> {
     use IdentityCreationSchemaError as Error;
-    let rows = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name, CAST(t.ENFORCED AS CHAR) AS enforced, CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_identity_schema_run','unified_auth_identity_creation') AND t.CONSTRAINT_TYPE='CHECK'")
+    let rows = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name, CAST(t.ENFORCED AS CHAR) AS enforced, CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_identity_creation') AND t.CONSTRAINT_TYPE='CHECK'")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let actual: BTreeMap<String, String> = rows
         .into_iter()
@@ -625,10 +475,6 @@ async fn verify_checks(tx: &mut Transaction<'_, MySql>) -> Result<(), IdentityCr
         })
         .collect::<Result<_, Error>>()?;
     let expected = BTreeMap::from([
-        (
-            "ck_unified_identity_schema_state".to_owned(),
-            "(((`run_state` = _utf8mb4\\'STARTED\\') and (`finished_at` is null)) or ((`run_state` = _utf8mb4\\'APPLIED\\') and (`finished_at` is not null)))".to_owned(),
-        ),
         (
             "ck_unified_identity_create_request".to_owned(),
             "(request_digest<>repeat(char(0),32))".to_owned(),

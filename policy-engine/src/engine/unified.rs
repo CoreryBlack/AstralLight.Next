@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -18,6 +19,9 @@ use astral_types::unified_authorization::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::unified_request_fence::{
+    LocalFenceLease, LocalFenceObservation, LocalFenceScope, LocalRequestFence,
+};
 use crate::unified_rules::{
     analyze_loaded_candidates, compare_candidate_dependencies, CandidateAnalysis,
     CandidateDependencySnapshot, CandidateFreshness, CandidateOutcome, CandidateRequest,
@@ -150,6 +154,10 @@ impl UnifiedPolicyRequest {
     pub fn audit_id(&self) -> AuthorizationId {
         self.audit_id
     }
+    /// Total request evaluation budget, not a freshness or authority proof.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
     pub fn target_dependency(&self) -> &TargetDependency {
         &self.target_dependency
     }
@@ -274,7 +282,44 @@ pub struct UnifiedPolicyEvidence {
     source_clock_offset_ms: Option<u64>,
     /// Monotonic time recorded before the owner starts this actual read.
     capture_started_at: Instant,
+    local_snapshot_guard: Option<DecisionSnapshotGuard>,
 }
+
+/// A local guard can only invalidate a decision; it never establishes ALLOW.
+pub trait UnifiedSnapshotGuard: Send + Sync {
+    fn is_current(&self) -> bool;
+}
+
+/// Process-local identity of the trusted owner that creates request guards.
+/// Keep this value within the authority and its policy engine/repositories.
+#[derive(Clone, Default)]
+pub struct UnifiedSnapshotGuardDomain {
+    identity: Arc<()>,
+}
+impl UnifiedSnapshotGuardDomain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Clone)]
+struct DecisionSnapshotGuard {
+    domain: Arc<()>,
+    guard: Arc<dyn UnifiedSnapshotGuard>,
+}
+impl std::fmt::Debug for DecisionSnapshotGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DecisionSnapshotGuard")
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for DecisionSnapshotGuard {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.domain, &other.domain) && Arc::ptr_eq(&self.guard, &other.guard)
+    }
+}
+impl Eq for DecisionSnapshotGuard {}
 
 #[derive(Clone, Copy)]
 struct FreshTargetObservation {
@@ -317,6 +362,7 @@ impl UnifiedPolicyEvidence {
             target_observation: None,
             source_clock_offset_ms: None,
             capture_started_at: input.capture_started_at,
+            local_snapshot_guard: None,
         }
     }
 
@@ -377,6 +423,20 @@ impl UnifiedPolicyEvidence {
         self.coverage = UnifiedEvidenceCoverage::Attested(proof);
         self
     }
+
+    /// Attach an additional deny-only guard owned by the configured authority.
+    /// The guard does not modify signed facts or create a permission.
+    pub fn with_local_snapshot_guard(
+        mut self,
+        domain: &UnifiedSnapshotGuardDomain,
+        guard: Arc<dyn UnifiedSnapshotGuard>,
+    ) -> Self {
+        self.local_snapshot_guard = Some(DecisionSnapshotGuard {
+            domain: Arc::clone(&domain.identity),
+            guard,
+        });
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,9 +480,56 @@ pub enum UnifiedPendingReason {
 pub struct UnifiedDecisionValidity {
     valid_until: i64,
     deadline: Instant,
+    local_fence: Option<Arc<DecisionLocalFence>>,
+    snapshot_guards: Vec<DecisionSnapshotGuard>,
+}
+
+#[derive(Clone)]
+struct DecisionLocalFence {
+    owner: Arc<LocalRequestFence>,
+    observation: LocalFenceObservation,
+    owned_lease: Option<Arc<LocalFenceLease>>,
+}
+
+impl std::fmt::Debug for DecisionLocalFence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DecisionLocalFence")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for DecisionLocalFence {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+            && self.observation == other.observation
+            && match (&self.owned_lease, &other.owned_lease) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+}
+impl Eq for DecisionLocalFence {}
+
+impl DecisionLocalFence {
+    fn unchanged(&self) -> bool {
+        self.owner.recheck(&self.observation).is_ok()
+    }
+
+    fn cap_deadline(&self, deadline: Instant) -> Instant {
+        self.observation
+            .service_deadline()
+            .map_or(deadline, |lease| deadline.min(lease))
+    }
 }
 
 impl UnifiedDecisionValidity {
+    /// Whether this decision owns a request-lifetime local fence registration.
+    pub fn has_local_request_fence(&self) -> bool {
+        self.local_fence.is_some()
+    }
+
     /// Exclusive trusted-time boundary in Unix seconds, before truncation guard.
     pub fn valid_until(&self) -> i64 {
         self.valid_until
@@ -431,7 +538,23 @@ impl UnifiedDecisionValidity {
     /// Conservative remaining time in this process. It does not prove a future
     /// revocation or serve as a business commit permit.
     pub fn remaining(&self) -> Option<Duration> {
-        self.deadline
+        if self
+            .snapshot_guards
+            .iter()
+            .any(|guard| !guard.guard.is_current())
+        {
+            return None;
+        }
+        if self
+            .local_fence
+            .as_ref()
+            .is_some_and(|fence| !fence.unchanged())
+        {
+            return None;
+        }
+        self.local_fence
+            .as_ref()
+            .map_or(self.deadline, |fence| fence.cap_deadline(self.deadline))
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
     }
@@ -492,12 +615,41 @@ pub struct UnifiedMutationCandidate {
     tenant_scope: TenantScope,
     evaluated_at: Instant,
     deadline: Instant,
+    local_fence: Option<Arc<DecisionLocalFence>>,
+    snapshot_guards: Vec<DecisionSnapshotGuard>,
 }
 
 impl UnifiedMutationCandidate {
+    /// Whether the candidate retains a local request-lifetime registration.
+    pub fn has_local_request_fence(&self) -> bool {
+        self.local_fence.is_some()
+    }
+
+    /// The retained process-local registration. It is not an authorization,
+    /// drain acknowledgement or proof that a mutation may commit.
+    pub fn local_fence_observation(&self) -> Option<&LocalFenceObservation> {
+        self.local_fence.as_ref().map(|fence| &fence.observation)
+    }
+
     /// Remaining local candidate lifetime, not a transaction or commit proof.
     pub fn remaining(&self) -> Option<Duration> {
-        self.deadline
+        if self
+            .snapshot_guards
+            .iter()
+            .any(|guard| !guard.guard.is_current())
+        {
+            return None;
+        }
+        if self
+            .local_fence
+            .as_ref()
+            .is_some_and(|fence| !fence.unchanged())
+        {
+            return None;
+        }
+        self.local_fence
+            .as_ref()
+            .map_or(self.deadline, |fence| fence.cap_deadline(self.deadline))
             .checked_duration_since(Instant::now())
             .filter(|value| !value.is_zero())
     }
@@ -535,7 +687,7 @@ impl UnifiedMutationCandidate {
             && request.audit_id == self.audit_id
             && observed_at >= self.observed_at
             && observed_at < self.valid_until
-            && Instant::now() < self.deadline
+            && self.remaining().is_some()
     }
 }
 
@@ -663,6 +815,8 @@ fn decision_validity(
     let validity = UnifiedDecisionValidity {
         valid_until,
         deadline,
+        local_fence: None,
+        snapshot_guards: evidence.local_snapshot_guard.iter().cloned().collect(),
     };
     validity.remaining()?;
     Some(validity)
@@ -675,6 +829,18 @@ fn check(
     nonce: UnifiedCaptureNonce,
     engine_capture_started_at: Instant,
 ) -> Result<Checked, UnifiedPendingReason> {
+    match (
+        &engine.unified_snapshot_guard_domain,
+        &evidence.local_snapshot_guard,
+    ) {
+        (Some(domain), Some(guard))
+            if Arc::ptr_eq(&domain.identity, &guard.domain) && guard.guard.is_current() => {}
+        (Some(_), _) => return Err(UnifiedPendingReason::Changed),
+        (None, Some(guard)) if !guard.guard.is_current() => {
+            return Err(UnifiedPendingReason::Changed)
+        }
+        _ => {}
+    }
     let input = evidence.dependencies.input();
     if matches!(evidence.coverage, UnifiedEvidenceCoverage::Unknown)
         || evidence.authority_digest == [0; 32]
@@ -826,7 +992,17 @@ fn check(
 }
 
 fn unchanged(initial: &Checked, current: &Checked) -> bool {
-    current.engine_capture_started_at > initial.evaluated_at
+    initial
+        .evidence
+        .local_snapshot_guard
+        .as_ref()
+        .is_none_or(|guard| guard.guard.is_current())
+        && current
+            .evidence
+            .local_snapshot_guard
+            .as_ref()
+            .is_none_or(|guard| guard.guard.is_current())
+        && current.engine_capture_started_at > initial.evaluated_at
         && initial.evidence.authority_digest == current.evidence.authority_digest
         && initial.heads == current.heads
         && fact_commitment::hash(&initial.evidence) == fact_commitment::hash(&current.evidence)
@@ -838,6 +1014,88 @@ fn unchanged(initial: &Checked, current: &Checked) -> bool {
             current.evidence.observed_at,
             initial.analysis.next_transition,
         ) == CandidateFreshness::Unchanged
+}
+
+// This observation adds a deny-only condition. The verified publication heads
+// identify rule-set dependencies, while the authenticated evidence identifies
+// the session, family and principal. It does not establish cross-node coverage
+// or database freshness.
+fn local_fence_observation(
+    engine: &PolicyEngine,
+    request: &UnifiedPolicyRequest,
+    checked: &Checked,
+) -> Result<Option<Arc<DecisionLocalFence>>, UnifiedPendingReason> {
+    let Some(fence) = engine.unified_local_fence.as_ref() else {
+        return Ok(None);
+    };
+    if engine
+        .unified_owned_request_digests
+        .as_ref()
+        .is_some_and(|digests| !digests.contains(request.request_digest()))
+    {
+        return Err(UnifiedPendingReason::Changed);
+    }
+    let session = checked.evidence.dependencies.input().session.token.binding;
+    let mut scopes = Vec::with_capacity(checked.heads.len() + 4);
+    scopes.extend([
+        LocalFenceScope::Session {
+            session: session.session_id,
+        },
+        LocalFenceScope::SessionFamily {
+            family: session.family_id,
+        },
+        LocalFenceScope::PrincipalSessions {
+            user: request.identity.user_id,
+        },
+    ]);
+    scopes.push(LocalFenceScope::Card {
+        tenant: request.identity.tenant_id,
+        card: request.identity.user_card_id,
+    });
+    for head in checked.heads.values() {
+        scopes.push(match head.scope.kind {
+            PublicationScopeKind::CardBindings => LocalFenceScope::Card {
+                tenant: head.scope.tenant_id,
+                card: head.scope.aggregate_id,
+            },
+            PublicationScopeKind::SharedRuleSet => LocalFenceScope::RuleSet {
+                tenant: head.scope.tenant_id,
+                rule_set: head.scope.aggregate_id,
+            },
+        });
+    }
+    let observed = match engine.unified_owned_fence.as_ref() {
+        Some(lease) => fence.observe_for_owned_operation(&scopes, lease),
+        None => fence.observe(&scopes),
+    };
+    observed
+        .map(|observation| {
+            Some(Arc::new(DecisionLocalFence {
+                owner: Arc::clone(fence),
+                observation,
+                owned_lease: engine.unified_owned_fence.clone(),
+            }))
+        })
+        .map_err(|_| UnifiedPendingReason::Changed)
+}
+
+fn local_fence_unchanged(
+    engine: &PolicyEngine,
+    observation: Option<&Arc<DecisionLocalFence>>,
+) -> bool {
+    match (engine.unified_local_fence.as_ref(), observation) {
+        (None, None) => true,
+        (Some(fence), Some(observation)) => {
+            Arc::ptr_eq(fence, &observation.owner)
+                && match (&engine.unified_owned_fence, &observation.owned_lease) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                    _ => false,
+                }
+                && observation.unchanged()
+        }
+        _ => false,
+    }
 }
 
 fn authority_binding(
@@ -1075,17 +1333,28 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
         Ok(value) => value,
         Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
     };
+    let local_fence = match local_fence_observation(engine, request, &first) {
+        Ok(observation) => observation,
+        Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
+    };
     let second = match capture(engine, request, repository, deadline).await {
         Ok(value) => value,
         Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
     };
-    if !unchanged(&first, &second) {
+    if !unchanged(&first, &second) || !local_fence_unchanged(engine, local_fence.as_ref()) {
         return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
     }
     if second.analysis.outcome == CandidateOutcome::PossibleAllow {
-        let Some(validity) = decision_validity(request, &second) else {
+        let Some(mut validity) = decision_validity(request, &second) else {
             return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
         };
+        validity.local_fence = local_fence.clone();
+        if let Some(guard) = &first.evidence.local_snapshot_guard {
+            validity.snapshot_guards.push(guard.clone());
+        }
+        if validity.remaining().is_none() {
+            return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
+        }
         if request.kind == UnifiedRequestKind::Mutation {
             if !permit_probe {
                 return EvaluationResult::Decision(pending(
@@ -1114,6 +1383,8 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
                     tenant_scope,
                     evaluated_at: second.evaluated_at,
                     deadline: validity.deadline,
+                    local_fence,
+                    snapshot_guards: validity.snapshot_guards.clone(),
                 }));
             }
             return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None));
@@ -1174,11 +1445,11 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
         Ok(value) => value,
         Err(reason) => return EvaluationResult::Decision(pending(reason, Some(intent))),
     };
-    if !unchanged(&second, &final_read) {
+    if !unchanged(&second, &final_read) || !local_fence_unchanged(engine, local_fence.as_ref()) {
         tracing::warn!("unified deny facts changed after audit");
         return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, Some(intent)));
     }
-    let Some(validity) = decision_validity(request, &final_read) else {
+    let Some(mut validity) = decision_validity(request, &final_read) else {
         tracing::warn!(
             observed_at = final_read.evidence.observed_at,
             target_valid_until = ?request.target_valid_until,
@@ -1187,6 +1458,16 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
         );
         return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, Some(intent)));
     };
+    validity.local_fence = local_fence;
+    if let Some(guard) = &first.evidence.local_snapshot_guard {
+        validity.snapshot_guards.push(guard.clone());
+    }
+    if let Some(guard) = &second.evidence.local_snapshot_guard {
+        validity.snapshot_guards.push(guard.clone());
+    }
+    if validity.remaining().is_none() {
+        return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, Some(intent)));
+    }
     EvaluationResult::Decision(UnifiedPolicyDecision::Deny {
         reason,
         audit_id: request.audit_id,
@@ -1217,6 +1498,7 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationRecheck
             Err(reason) => UnifiedMutationRecheckDecision::Pending(reason),
             Ok(current) => {
                 let unchanged = current.engine_capture_started_at > self.candidate.evaluated_at
+                    && local_fence_unchanged(engine, self.candidate.local_fence.as_ref())
                     && self
                         .candidate
                         .matches_request_at(self.request, current.evidence.observed_at)

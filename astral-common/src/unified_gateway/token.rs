@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 
 mod refresh;
 pub use refresh::{
-    UnifiedRefreshClaims, UnifiedRefreshVerifier, VerifiedUnifiedRefresh, UNIFIED_REFRESH_TYP,
+    HistoricalUnifiedRefresh, UnifiedRefreshClaims, UnifiedRefreshVerifier, VerifiedUnifiedRefresh,
+    UNIFIED_REFRESH_TYP,
 };
 
 use crate::config::JwtTokenProfile;
@@ -176,6 +177,18 @@ impl UnifiedAccessVerifier {
         token: &str,
         expected_type: &str,
     ) -> Result<T, UnifiedTokenError> {
+        self.decode_claims_with_time_validation(token, expected_type, true)
+    }
+
+    // A signature-checked historical credential is only evidence for an
+    // already authorized operation. The caller must check an authenticated
+    // historical time; it must never turn this into current authorization.
+    fn decode_claims_with_time_validation<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        expected_type: &str,
+        validate_current_time: bool,
+    ) -> Result<T, UnifiedTokenError> {
         if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
             return Err(UnifiedTokenError::InvalidToken);
         }
@@ -202,7 +215,8 @@ impl UnifiedAccessVerifier {
         let mut validation = Validation::new(self.algorithm);
         validation.algorithms = vec![self.algorithm];
         validation.leeway = 0;
-        validation.validate_nbf = true;
+        validation.validate_exp = validate_current_time;
+        validation.validate_nbf = validate_current_time;
         validation.set_required_spec_claims(&["iss", "aud", "sub", "exp", "nbf"]);
         validation.set_issuer(&[self.issuer.as_str()]);
         validation.set_audience(&[self.audience.as_str()]);

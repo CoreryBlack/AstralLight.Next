@@ -46,6 +46,7 @@ tracing = { workspace = true }
 metrics = { workspace = true }
 time = { workspace = true }
 futures-util = "0.3"
+arc-swap = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tower-http = { workspace = true }
@@ -56,6 +57,7 @@ once_cell = "1"
 uuid = { workspace = true }
 
 [dev-dependencies]
+policy-engine = { path = "../policy-engine", features = ["test-support"] }
 astral-sdk-axum = { path = "../astral-sdk-axum" }
 argon2 = { workspace = true }
 tower = { workspace = true, features = ["util"] }

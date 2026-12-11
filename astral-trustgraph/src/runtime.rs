@@ -347,7 +347,8 @@ where
         JwtValidationRole::Gateway,
     )?);
     let (unified_self_routes, unified_authority) =
-        match crate::service::unified_bootstrap_authority::startup::from_env(&config).await? {
+        match crate::service::unified_bootstrap_authority::startup::from_env(&config, false).await?
+        {
             Some(authority) => {
                 authority.verify_sensitive_read_schema().await?;
                 let registry = authority.startup_registry().await?;

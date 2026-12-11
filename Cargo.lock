@@ -223,6 +223,7 @@ dependencies = [
 name = "astral-db"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "argon2",
  "astral-common",
  "astral-sdk-contracts",
@@ -452,6 +453,7 @@ name = "astral-trustgraph"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "argon2",
  "astral-common",
  "astral-db",

@@ -12,8 +12,9 @@ use lapin::Connection;
 
 use super::{
     auth::unified::{
-        relay_enabled_from_env, CredentialFenceWorker, SessionFenceConsumerWorker,
-        SessionFenceRelayRunner, SessionFenceRelayWorker,
+        relay_enabled_from_env, CredentialFenceWorker, SessionBarrierRelayState,
+        SessionBarrierRelayWorker, SessionFenceConsumerWorker, SessionFenceRelayRunner,
+        SessionFenceRelayWorker,
     },
     unified_identity_authority, unified_login_http, wait_unified_relay_death,
     IdentityRabbitConnectionGuard,
@@ -32,6 +33,30 @@ async fn wait_credential_fence_death(worker: &mut Option<CredentialFenceWorker>)
     match worker.as_mut() {
         Some(worker) => worker.wait_unexpected_exit().await,
         None => "credential fence worker missing".to_owned(),
+    }
+}
+
+async fn wait_session_barrier_relay_block<T>(
+    worker: &mut Option<SessionBarrierRelayWorker<T>>,
+) -> String
+where
+    T: astral_mq::unified_session_barrier::SessionBarrierTransport + Send + Sync + 'static,
+{
+    let Some(worker) = worker else {
+        return "session barrier relay missing".to_owned();
+    };
+    let mut observation = worker.observation();
+    loop {
+        match *observation.borrow_and_update() {
+            SessionBarrierRelayState::Blocked => {
+                return "session barrier relay requires reconciliation".to_owned()
+            }
+            SessionBarrierRelayState::Failed => return "session barrier relay failed".to_owned(),
+            _ => {}
+        }
+        if observation.changed().await.is_err() {
+            return "session barrier relay observation stopped".to_owned();
+        }
     }
 }
 
@@ -125,7 +150,7 @@ where
     let publisher = Arc::new(
         tokio::time::timeout(
             Duration::from_secs(10),
-            astral_mq::unified_session_fence::LapinSessionFencePublisher::new(channel),
+            astral_mq::unified_session_fence::LapinSessionFencePublisher::new(channel.clone()),
         )
         .await
         .map_err(|_| anyhow::anyhow!("unified Identity publisher setup timed out"))?
@@ -173,6 +198,38 @@ where
         .await
         .map_err(anyhow::Error::msg)?,
     );
+    let barrier_publisher = if login.session_barrier.relay_enabled {
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                astral_mq::unified_session_barrier::LapinSessionBarrierPublisher::new(
+                    channel.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("session barrier publisher setup timed out"))?
+            .map_err(|_| anyhow::anyhow!("session barrier publisher unavailable"))?,
+        )
+    } else {
+        None
+    };
+    let mut barrier_relay = if let (true, Some(authorities), Some(publisher)) = (
+        login.session_barrier.relay_enabled,
+        login.session_barrier.authorities.clone(),
+        barrier_publisher,
+    ) {
+        Some(
+            SessionBarrierRelayWorker::start(
+                login.service.clone(),
+                (*authorities).clone(),
+                Arc::new(publisher),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("session barrier relay startup failed: {error}"))?,
+        )
+    } else {
+        None
+    };
     let app: Router = Router::new()
         .merge(login.router)
         .merge(creation)
@@ -213,6 +270,11 @@ where
             let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
             Err(anyhow::anyhow!("unified Identity session fence consumer stopped: {reason}; HTTP drain outcome: {drain:?}"))
         }
+        reason = wait_session_barrier_relay_block(&mut barrier_relay) => {
+            let _ = stop.send(());
+            let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
+            Err(anyhow::anyhow!("session barrier relay stopped: {reason}; HTTP drain outcome: {drain:?}"))
+        }
         reason = wait_credential_fence_death(&mut credential_worker) => {
             let _ = stop.send(());
             let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
@@ -231,6 +293,10 @@ where
         Some(worker) => worker.shutdown_join().await,
         None => Err("unified Identity credential fence worker missing".to_owned()),
     };
+    let barrier_relay_stopped = match barrier_relay.take() {
+        Some(worker) => worker.shutdown().await,
+        None => Ok(()),
+    };
     let barrier = tokio::time::timeout(Duration::from_secs(4_200), producers_drained).await;
     let closed = connection_owner
         .shutdown("unified Identity runtime shutdown")
@@ -244,5 +310,6 @@ where
     stopped.map_err(anyhow::Error::msg)?;
     consumer_stopped.map_err(anyhow::Error::msg)?;
     credential_stopped.map_err(anyhow::Error::msg)?;
+    barrier_relay_stopped.map_err(anyhow::Error::msg)?;
     closed.map_err(anyhow::Error::msg)
 }

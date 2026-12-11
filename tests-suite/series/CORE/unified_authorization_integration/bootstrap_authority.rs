@@ -2546,7 +2546,7 @@ async fn real_login_gateway_and_policy_engine_form_one_authorization_chain() {
         .unwrap(),
     );
     let identity = Arc::new(
-        UnifiedLoginHttp::new(identity_service, vec![42; 32], "test-region".into()).unwrap(),
+        UnifiedLoginHttp::new(identity_service, vec![42; 32], "test-region".into(), None).unwrap(),
     );
     let identity_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await

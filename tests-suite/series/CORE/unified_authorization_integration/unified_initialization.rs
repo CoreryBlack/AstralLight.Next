@@ -474,8 +474,9 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         )
         .unwrap(),
     );
-    let identity =
-        Arc::new(UnifiedLoginHttp::new(login_service, vec![42; 32], "test-region".into()).unwrap());
+    let identity = Arc::new(
+        UnifiedLoginHttp::new(login_service, vec![42; 32], "test-region".into(), None).unwrap(),
+    );
     let identity_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();

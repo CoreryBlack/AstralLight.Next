@@ -42,13 +42,15 @@ use axum::{
 use sqlx::mysql::MySqlPoolOptions;
 
 use crate::auth::unified::{
-    IssuedUnifiedSession, RevokedSessionSet, UnifiedLoginError, UnifiedLoginService,
+    IssuedUnifiedSession, RevokedSessionSet, SessionBarrierAuthorityPins, UnifiedLoginError,
+    UnifiedLoginService,
 };
 
 pub struct UnifiedLoginHttp {
     service: Arc<UnifiedLoginService>,
     gateway_secret: Vec<u8>,
     region_id: String,
+    session_barrier: Option<SessionBarrierAuthorityPins>,
 }
 
 impl UnifiedLoginHttp {
@@ -56,6 +58,7 @@ impl UnifiedLoginHttp {
         service: Arc<UnifiedLoginService>,
         gateway_secret: Vec<u8>,
         region_id: String,
+        session_barrier: Option<SessionBarrierAuthorityPins>,
     ) -> anyhow::Result<Self> {
         if !(32..=1024).contains(&gateway_secret.len()) {
             return Err(anyhow::anyhow!("invalid unified Gateway key"));
@@ -66,6 +69,7 @@ impl UnifiedLoginHttp {
             service,
             gateway_secret,
             region_id,
+            session_barrier,
         })
     }
 
@@ -365,17 +369,35 @@ async fn switch(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) ->
             Ok(context) => context,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };
-    match state
-        .service
-        .switch_session(
-            request.operation_id,
-            &request.refresh_token,
-            request.target_user_card_id,
-            request.target_tenant_id,
-            &context,
-        )
-        .await
+    let fenced = if let Some(authority) = state
+        .session_barrier
+        .as_ref()
+        .filter(|pins| pins.relay_enabled)
     {
+        state
+            .service
+            .fenced_switch_session(
+                authority,
+                request.operation_id,
+                &request.refresh_token,
+                request.target_user_card_id,
+                request.target_tenant_id,
+                &context,
+            )
+            .await
+    } else {
+        state
+            .service
+            .switch_session(
+                request.operation_id,
+                &request.refresh_token,
+                request.target_user_card_id,
+                request.target_tenant_id,
+                &context,
+            )
+            .await
+    };
+    match fenced {
         Ok(session) => session_response(session),
         Err(error) => login_error(error),
     }
@@ -497,10 +519,12 @@ fn no_store(response: &mut Response) {
 /// Configured writer identity is deployment-owned and independently verified.
 /// The router and relay share the same startup-pinned database authority.
 pub(crate) struct UnifiedLoginRuntime {
+    pub(crate) service: Arc<UnifiedLoginService>,
     pub(crate) router: Router,
     pub(crate) pool: sqlx::MySqlPool,
     pub(crate) authority: UnifiedDatabaseAuthority,
     pub(crate) revoked: Arc<RevokedSessionSet>,
+    pub(crate) session_barrier: SessionBarrierAuthorityPins,
 }
 
 pub(crate) async fn from_env(
@@ -559,6 +583,8 @@ pub(crate) async fn from_env(
     )
     .await
     .map_err(|_| anyhow::anyhow!("unified Identity security schema unavailable"))?;
+    let session_barrier = crate::auth::unified::session_barrier_authority::from_env(&authority)
+        .map_err(|error| anyhow::anyhow!("session barrier authority unavailable: {error}"))?;
     let service = Arc::new(UnifiedLoginService::new(
         pool.clone(),
         authority.clone(),
@@ -568,15 +594,18 @@ pub(crate) async fn from_env(
     )?);
     let revoked = service.revoked_sessions();
     let owner = Arc::new(UnifiedLoginHttp::new(
-        service,
+        service.clone(),
         secret.into_bytes(),
         config.region_id.clone(),
+        Some(session_barrier.clone()),
     )?);
     let router = owner.runtime_router(credential_revocation);
     Ok(Some(UnifiedLoginRuntime {
+        service,
         router,
         pool,
         authority,
         revoked,
+        session_barrier,
     }))
 }

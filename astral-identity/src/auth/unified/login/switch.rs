@@ -188,7 +188,7 @@ impl UnifiedLoginService {
         })
     }
 
-    async fn stage_switch(
+    pub(super) async fn stage_switch(
         &self,
         tx: &mut Transaction<'_, MySql>,
         operation: AuthorizationId,
@@ -330,7 +330,7 @@ impl UnifiedLoginService {
         Ok((rotation, access, refresh))
     }
 
-    async fn verify_switch(
+    pub(super) async fn verify_switch(
         &self,
         rotation: &Rotation,
         context: &SessionFenceContext,

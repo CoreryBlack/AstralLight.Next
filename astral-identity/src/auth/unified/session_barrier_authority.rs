@@ -67,6 +67,17 @@ pub struct SessionBarrierAuthorityPins {
     pub signer: Option<Arc<UnifiedSessionFenceSigner>>,
 }
 
+impl SessionBarrierAuthorityPins {
+    /// HTTP serving requires the complete pinned authority set; absent or
+    /// partial test pins stay deny-only and never fall back to source commits.
+    pub fn serving_authority(&self) -> Option<&Self> {
+        match (self.authorities.as_ref(), self.signer.as_ref()) {
+            (Some(_), Some(_)) if self.relay_enabled => Some(self),
+            _ => None,
+        }
+    }
+}
+
 /// Read an owner-approved membership file and independently pinned keys.
 /// Missing relay enablement returns disabled; any malformed enabled setup
 /// fails startup. This function performs no database read or network I/O.

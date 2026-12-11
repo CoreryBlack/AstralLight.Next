@@ -56,6 +56,7 @@ impl UnifiedLoginService {
     /// committed revocation; a different operation cannot reuse a revoked
     /// credential. After an unknown result, callers must use the read-only
     /// reconciliation method rather than submit a new revocation attempt.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn revoke_credential(
         &self,
         operation: AuthorizationId,

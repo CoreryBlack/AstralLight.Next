@@ -106,6 +106,7 @@ impl UnifiedLoginService {
 
     /// Switch one authenticated session once. The same operation, old refresh,
     /// target and trusted context are required to recover an unknown outcome.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn switch_session(
         &self,
         operation: AuthorizationId,

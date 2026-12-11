@@ -56,6 +56,7 @@ impl UnifiedLoginService {
 
     /// A successful return proves the exact logout record and revoked session
     /// were reread from the configured writer. No automatic retry is made.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn logout(
         &self,
         operation: AuthorizationId,

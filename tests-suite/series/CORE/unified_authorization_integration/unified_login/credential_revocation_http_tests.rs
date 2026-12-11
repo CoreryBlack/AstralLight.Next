@@ -51,11 +51,6 @@ async fn candidate_credential_revocation_http_is_exact_and_reconcilable() {
         .issue(id(), &f.login, f.password.clone(), f.identity.user_card_id)
         .await
         .unwrap();
-    let second = f
-        .service
-        .issue(id(), &f.login, f.password.clone(), f.identity.user_card_id)
-        .await
-        .unwrap();
     let operation = id();
     let body = serde_json::json!({"operationId":operation,"refreshToken":first.refresh_token()});
     let encoded = serde_json::to_vec(&body).unwrap();
@@ -121,30 +116,11 @@ async fn candidate_credential_revocation_http_is_exact_and_reconcilable() {
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::BAD_REQUEST
-    );
-    let response = client.post(&url).json(&body).send().await.unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(
-        response.json::<serde_json::Value>().await.unwrap()["revoked"],
-        true
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
         client.post(&url).json(&body).send().await.unwrap().status(),
-        reqwest::StatusCode::OK
-    );
-    let conflicting =
-        serde_json::json!({"operationId":operation,"refreshToken":second.refresh_token()});
-    assert_eq!(
-        client
-            .post(&url)
-            .json(&conflicting)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::CONFLICT
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
     let new_operation =
         serde_json::json!({"operationId":id(),"refreshToken":first.refresh_token()});

@@ -54,7 +54,17 @@ pub struct UnifiedLoginHttp {
 }
 
 impl UnifiedLoginHttp {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(
+        service: Arc<UnifiedLoginService>,
+        gateway_secret: Vec<u8>,
+        region_id: String,
+        session_barrier: Option<SessionBarrierAuthorityPins>,
+    ) -> anyhow::Result<Self> {
+        Self::new_inner(service, gateway_secret, region_id, session_barrier)
+    }
+
+    fn new_inner(
         service: Arc<UnifiedLoginService>,
         gateway_secret: Vec<u8>,
         region_id: String,
@@ -260,26 +270,22 @@ async fn logout(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) ->
             Ok(context) => context,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };
-    let result = if let Some(authority) = state
+    let Some(authority) = state
         .session_barrier
         .as_ref()
-        .filter(|pins| pins.relay_enabled)
-    {
-        state
-            .service
-            .fenced_logout_session(
-                authority,
-                request.operation_id,
-                &request.refresh_token,
-                &context,
-            )
-            .await
-    } else {
-        state
-            .service
-            .logout(request.operation_id, &request.refresh_token, &context)
-            .await
+        .and_then(|pins| pins.serving_authority())
+    else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
+    let result = state
+        .service
+        .fenced_logout_session(
+            authority,
+            request.operation_id,
+            &request.refresh_token,
+            &context,
+        )
+        .await;
     match result {
         Ok(()) => {
             let mut response = Json(serde_json::json!({"revoked": true})).into_response();
@@ -333,26 +339,22 @@ async fn revoke_credential(
             Ok(context) => context,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };
-    let result = if let Some(authority) = state
+    let Some(authority) = state
         .session_barrier
         .as_ref()
-        .filter(|pins| pins.relay_enabled)
-    {
-        state
-            .service
-            .fenced_revoke_credential(
-                authority,
-                request.operation_id,
-                &request.refresh_token,
-                &context,
-            )
-            .await
-    } else {
-        state
-            .service
-            .revoke_credential(request.operation_id, &request.refresh_token, &context)
-            .await
+        .and_then(|pins| pins.serving_authority())
+    else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
+    let result = state
+        .service
+        .fenced_revoke_credential(
+            authority,
+            request.operation_id,
+            &request.refresh_token,
+            &context,
+        )
+        .await;
     match result {
         Ok(()) => {
             let mut response = Json(serde_json::json!({"revoked": true})).into_response();
@@ -401,34 +403,24 @@ async fn switch(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) ->
             Ok(context) => context,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };
-    let fenced = if let Some(authority) = state
+    let Some(authority) = state
         .session_barrier
         .as_ref()
-        .filter(|pins| pins.relay_enabled)
-    {
-        state
-            .service
-            .fenced_switch_session(
-                authority,
-                request.operation_id,
-                &request.refresh_token,
-                request.target_user_card_id,
-                request.target_tenant_id,
-                &context,
-            )
-            .await
-    } else {
-        state
-            .service
-            .switch_session(
-                request.operation_id,
-                &request.refresh_token,
-                request.target_user_card_id,
-                request.target_tenant_id,
-                &context,
-            )
-            .await
+        .and_then(|pins| pins.serving_authority())
+    else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
+    let fenced = state
+        .service
+        .fenced_switch_session(
+            authority,
+            request.operation_id,
+            &request.refresh_token,
+            request.target_user_card_id,
+            request.target_tenant_id,
+            &context,
+        )
+        .await;
     match fenced {
         Ok(session) => session_response(session),
         Err(error) => login_error(error),
@@ -625,7 +617,7 @@ pub(crate) async fn from_env(
         Duration::from_secs(25),
     )?);
     let revoked = service.revoked_sessions();
-    let owner = Arc::new(UnifiedLoginHttp::new(
+    let owner = Arc::new(UnifiedLoginHttp::new_inner(
         service.clone(),
         secret.into_bytes(),
         config.region_id.clone(),

@@ -1,7 +1,7 @@
-//! Candidate service lease renewal against both durable fence families.
+//! Owned lease renewal against both durable fence families.
 //!
-//! This component is not wired to a worker and does not prove ingress or
-//! writer coverage. Failure or cancellation isolates the local fence.
+//! This is the production renewal path for recovered nodes. It does not prove
+//! external ingress or writer coverage. Failure or cancellation isolates.
 
 use astral_db::{
     unified_governance_fence::{FenceNodeState, SessionFenceVerifier},

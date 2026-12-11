@@ -38,45 +38,6 @@ impl GovernanceFenceNode {
             .await
     }
 
-    /// Renew only after checking the dedicated node ownership session. The
-    /// local deadline is anchored before the ownership query, so a successor
-    /// which acquired the same lock and waited the maximum lease window does
-    /// not overlap this renewal. All serving incarnations and writer failover
-    /// must independently obey the same protocol.
-    pub async fn renew_owned_candidate_service_lease(
-        &self,
-        ownership: &super::GovernanceFenceNodeOwnership,
-        epoch: &LocalServiceLeaseEpoch,
-        valid_for: Duration,
-        timeout: Duration,
-    ) -> Result<(), GovernanceFenceNodeError> {
-        use GovernanceFenceNodeError as Error;
-        if valid_for.is_zero()
-            || valid_for > MAX_LOCAL_SERVICE_LEASE
-            || timeout.is_zero()
-            || timeout > valid_for
-        {
-            return Err(Error::Invalid);
-        }
-        let started = Instant::now();
-        let deadline = started.checked_add(timeout).ok_or(Error::Invalid)?;
-        let mut guard = UnsettledRenewal {
-            fence: &self.fence,
-            complete: false,
-        };
-        let result = tokio::time::timeout_at(deadline.into(), async {
-            ownership.check(self).await?;
-            self.renew_candidate_service_lease_from(epoch, started, valid_for, timeout)
-                .await
-        })
-        .await
-        .unwrap_or(Err(Error::Unknown));
-        if result.is_ok() {
-            guard.complete = true;
-        }
-        result
-    }
-
     async fn renew_candidate_service_lease_from(
         &self,
         epoch: &LocalServiceLeaseEpoch,

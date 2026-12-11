@@ -351,3 +351,174 @@ impl GovernanceFenceNode {
             && observed.fenced.material.evidence_digest == *observed.local.digest()
     }
 }
+
+struct UnsettledGovernancePublicationGuard<'a> {
+    fence: &'a LocalRequestFence,
+    acknowledged: bool,
+}
+
+impl Drop for UnsettledGovernancePublicationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.acknowledged {
+            let _ = self.fence.isolate();
+        }
+    }
+}
+
+fn governance_applied_evidence(
+    fenced: &SignedFenceAck,
+    notice_digest: &[u8; 32],
+    content_commitment: &[u8; 32],
+    plan_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"astrallight/unified-governance-published-applied-evidence/1\0");
+    hash.update(fenced.material.evidence_digest);
+    hash.update(notice_digest);
+    hash.update(content_commitment);
+    hash.update(plan_digest);
+    hash.finalize().into()
+}
+
+impl GovernanceFenceNode {
+    /// Consume one exact PUBLISHED governance delivery: recover and compare
+    /// content, persist/reconcile APPLIED, release this node's scope, then ACK.
+    pub async fn consume_published_delivery(
+        self: &Arc<Self>,
+        authority: Arc<UnifiedBootstrapSelfAuthority>,
+        delivery: GovernanceFenceBrokerDelivery,
+        bounds: crate::service::unified_bootstrap_authority::FenceContentBounds,
+        timeout: Duration,
+    ) -> Result<(), GovernanceFenceNodeError> {
+        use astral_db::unified_governance_fence::{
+            reconcile_applied_ack, stage_applied_ack_in_transaction, GovernanceFenceVerifiers,
+            SignedFenceAckPair,
+        };
+        use astral_types::unified_authorization::{FenceAckPhase, SignedFenceAck};
+        use sqlx::Connection;
+
+        let mut guard = UnsettledGovernancePublicationGuard {
+            fence: &self.fence,
+            acknowledged: false,
+        };
+        validate_timeout(timeout)?;
+        let result = tokio::time::timeout(timeout, async {
+            let observed = self
+                .observe_published_message(delivery.bytes(), delivery.message_id(), timeout)
+                .await?;
+            let content = self
+                .apply_recovered_published_content(&authority, observed, bounds, timeout)
+                .await?;
+            let commitment = content
+                .candidate
+                .content_commitment(&authority)
+                .ok_or(GovernanceFenceNodeError::Unknown)?;
+            let evidence = governance_applied_evidence(
+                content.fenced(),
+                content.observed.notice_digest(),
+                &commitment,
+                content.observed.plan().digest(),
+            );
+            let mut applied_material = content.fenced().material.clone();
+            applied_material.phase = FenceAckPhase::Applied;
+            applied_material.evidence_digest = evidence;
+            let message = applied_material
+                .signature_message(content.observed.plan())
+                .map_err(|_| GovernanceFenceNodeError::Invalid)?;
+            let applied = SignedFenceAck {
+                material: applied_material,
+                signature: self.signer.sign(&message).to_bytes(),
+            };
+            self.verifier
+                .verify(content.observed.plan(), &applied)
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+            let pair = SignedFenceAckPair::new(content.fenced(), &applied);
+            let checks = GovernanceFenceVerifiers::new(&self.verifier, &self.governance);
+            let map_store_error =
+                |error: astral_db::unified_governance_fence::AppliedAckError| match error {
+                    astral_db::unified_governance_fence::AppliedAckError::Conflict => {
+                        GovernanceFenceNodeError::Invalid
+                    }
+                    _ => GovernanceFenceNodeError::Unknown,
+                };
+            let mut connection = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+            connection.close_on_drop();
+            let mut tx = connection
+                .begin()
+                .await
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+            let staged = stage_applied_ack_in_transaction(
+                &mut tx,
+                &self.database,
+                content.observed.plan(),
+                content.observed.request_digest(),
+                pair,
+                checks,
+                timeout,
+            )
+            .await;
+            if let Err(error) = staged {
+                tx.rollback()
+                    .await
+                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                return Err(map_store_error(error));
+            }
+            if !self.published_content_is_locally_current(&authority, &content) {
+                tx.rollback()
+                    .await
+                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                return Err(GovernanceFenceNodeError::Unknown);
+            }
+            let committed = tx.commit().await;
+            drop(connection);
+            let receipt = reconcile_applied_ack(
+                &self.pool,
+                &self.database,
+                content.observed.plan(),
+                content.observed.request_digest(),
+                pair,
+                checks,
+                timeout,
+            )
+            .await
+            .map_err(map_store_error)?;
+            if committed.is_err() {
+                metrics::counter!("astral_unified_governance_applied_commit_ambiguous_total")
+                    .increment(1);
+            }
+            if receipt.batch_id() != content.observed.plan().batch_id()
+                || receipt.node_id() != self.node
+                || receipt.incarnation_id() != self.incarnation
+                || receipt.node_generation() != self.runtime_generation()
+                || receipt.evidence_digest() != &evidence
+            {
+                return Err(GovernanceFenceNodeError::Unknown);
+            }
+            if !self.published_content_is_locally_current(&authority, &content)
+                || !self.published_observation_is_current(&content.observed)
+            {
+                return Err(GovernanceFenceNodeError::Unknown);
+            }
+            self.fence
+                .finish_after_external_reconciliation(
+                    content.observed.plan().batch_id(),
+                    *content.observed.local.digest(),
+                )
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(GovernanceFenceNodeError::Unknown));
+        result?;
+        tokio::time::timeout(timeout, delivery.ack())
+            .await
+            .map_err(|_| GovernanceFenceNodeError::Unknown)?
+            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+        guard.acknowledged = true;
+        Ok(())
+    }
+}

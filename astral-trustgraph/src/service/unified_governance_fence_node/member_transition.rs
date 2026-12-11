@@ -117,52 +117,173 @@ impl GovernanceFenceNode {
         })
     }
 
-    /// Register a newly pinned initial incarnation for recovery. This is only
-    /// for the fresh ISOLATED generation-zero row created by the bootstrap
-    /// owner; an existing serving incarnation must use its explicit transition.
-    pub async fn ensure_initial_begin_recovery(
+    fn prepare_observed_member_transition(
+        &self,
+        material: FenceMemberTransitionMaterial,
+    ) -> Result<PreparedNodeMemberTransition, GovernanceFenceNodeError> {
+        use GovernanceFenceNodeError as Error;
+        if material.node_id != self.node
+            || material.validate_for(&self.membership).is_err()
+            || !matches!(
+                material.kind,
+                FenceMemberTransitionKind::IsolateReady
+                    | FenceMemberTransitionKind::IsolateRecovering
+            )
+            || material
+                .expected_incarnation
+                .is_none_or(|value| value != self.incarnation)
+            || material.next_incarnation != self.incarnation
+        {
+            return Err(Error::Invalid);
+        }
+        self.fence.isolate().map_err(|_| Error::Unknown)?;
+        let checkpoint = self
+            .fence
+            .recovery_checkpoint()
+            .map_err(|_| Error::Unknown)?;
+        let message = material
+            .signature_message(&self.membership)
+            .map_err(|_| Error::Invalid)?;
+        let signed = SignedFenceMemberTransition {
+            material,
+            signature: self.signer.sign(&message).to_bytes(),
+        };
+        self.verifier
+            .verify_member_transition(&signed)
+            .map_err(|_| Error::Unknown)?;
+        if !self.fence.recovery_checkpoint_is_current(&checkpoint) {
+            return Err(Error::Unknown);
+        }
+        Ok(PreparedNodeMemberTransition {
+            owner: Arc::clone(&self.owner),
+            checkpoint,
+            signed,
+            reconciled_digest: None,
+            started: AtomicBool::new(false),
+        })
+    }
+
+    /// Bring the exact pinned incarnation/generation into RECOVERING. A fresh
+    /// row begins directly; an older READY/RECOVERING/ISOLATED incarnation is
+    /// isolated first when the deployment's pinned target is exactly two (or
+    /// one, when already isolated) generations ahead. Any other relationship is
+    /// a manifest drift and fails closed.
+    pub async fn ensure_pinned_recovery(
         &self,
         timeout: Duration,
     ) -> Result<(), GovernanceFenceNodeError> {
         use astral_db::unified_governance_fence::FenceNodeState;
         use GovernanceFenceNodeError as Error;
         validate_timeout(timeout)?;
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
         let member = {
-            let locked = lock_fence_membership_in_transaction(
-                &mut tx,
-                &self.database,
-                &self.membership,
-                timeout,
-            )
-            .await
-            .map_err(|_| Error::Unknown)?;
-            locked
-                .nodes()
-                .iter()
-                .find(|node| node.node_id() == self.node)
-                .cloned()
+            let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+            let member = {
+                let locked = lock_fence_membership_in_transaction(
+                    &mut tx,
+                    &self.database,
+                    &self.membership,
+                    timeout,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
+                locked
+                    .nodes()
+                    .iter()
+                    .find(|node| node.node_id() == self.node)
+                    .cloned()
+            };
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            member.ok_or(Error::Unknown)?
         };
-        let Some(member) = member else {
-            return Err(Error::Unknown);
-        };
+        // The pinned recovery state is already durable and owned by this
+        // process incarnation.
         if member.state() == FenceNodeState::Recovering
             && member.incarnation_id() == Some(self.incarnation)
             && member.generation() == self.generation.get()
         {
-            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            self.fence_isolate()?;
             return Ok(());
         }
-        if member.state() != FenceNodeState::Isolated
-            || member.incarnation_id().is_some()
-            || member.generation() != 0
-        {
-            tx.rollback().await.map_err(|_| Error::Unknown)?;
+        let pinned = self.generation.get();
+        let existing = member.generation();
+        let existing_incarnation = member.incarnation_id();
+        if existing_incarnation == Some(self.incarnation) {
             return Err(Error::Unknown);
         }
-        tx.rollback().await.map_err(|_| Error::Unknown)?;
-        // Re-read the exact CAS base after releasing membership locks; the
-        // signed transition rechecks it atomically before changing any row.
+        let base = FenceMemberTransitionMaterial {
+            operation_id: AuthorizationId::from_bytes(*uuid::Uuid::new_v4().as_bytes()),
+            cluster_id: self.membership.cluster_id(),
+            database_fingerprint: self.database.fingerprint(),
+            membership_generation: self.membership.generation(),
+            membership_digest: *self.membership.digest(),
+            node_id: self.node,
+            expected_revision: self.current_membership_revision(timeout).await?,
+            expected_node_generation: existing,
+            expected_incarnation: existing_incarnation,
+            next_incarnation: existing_incarnation.unwrap_or(self.incarnation),
+            kind: FenceMemberTransitionKind::BeginRecovery,
+        };
+        let first = match member.state() {
+            FenceNodeState::Isolated
+                if (member.incarnation_id().is_none() && existing == 0)
+                    || existing.checked_add(1) == Some(pinned) =>
+            {
+                let prepared = self.prepare_member_transition(FenceMemberTransitionMaterial {
+                    kind: FenceMemberTransitionKind::BeginRecovery,
+                    next_incarnation: self.incarnation,
+                    ..base
+                })?;
+                self.persist_member_transition(&prepared, timeout).await?;
+                // The pinned incarnation is already RECOVERING; startup now
+                // hands the isolated fence to the recovery owner.
+                return Ok(());
+            }
+            FenceNodeState::Ready if existing.checked_add(2) == Some(pinned) => self
+                .prepare_observed_member_transition(FenceMemberTransitionMaterial {
+                    kind: FenceMemberTransitionKind::IsolateReady,
+                    ..base
+                })?,
+            FenceNodeState::Recovering if existing.checked_add(2) == Some(pinned) => self
+                .prepare_observed_member_transition(FenceMemberTransitionMaterial {
+                    kind: FenceMemberTransitionKind::IsolateRecovering,
+                    ..base
+                })?,
+            _ => return Err(Error::Unknown),
+        };
+        let isolated = self.persist_member_transition(&first, timeout).await?;
+        let begin = FenceMemberTransitionMaterial {
+            operation_id: AuthorizationId::from_bytes(*uuid::Uuid::new_v4().as_bytes()),
+            cluster_id: self.membership.cluster_id(),
+            database_fingerprint: self.database.fingerprint(),
+            membership_generation: self.membership.generation(),
+            membership_digest: *self.membership.digest(),
+            node_id: self.node,
+            expected_revision: self.current_membership_revision(timeout).await?,
+            expected_node_generation: isolated.generation(),
+            expected_incarnation: existing_incarnation,
+            next_incarnation: self.incarnation,
+            kind: FenceMemberTransitionKind::BeginRecovery,
+        };
+        // BeginRecovery requires a new incarnation after isolation. The pinned
+        // target must therefore be one generation ahead of the isolated row.
+        if begin.next_incarnation != self.incarnation
+            || begin.expected_incarnation != existing_incarnation
+            || begin.next_generation().ok() != Some(pinned)
+            || begin.expected_node_generation.checked_add(1) != Some(pinned)
+        {
+            return Err(Error::Unknown);
+        }
+        let prepared = self.prepare_member_transition(begin)?;
+        self.persist_member_transition(&prepared, timeout).await?;
+        Ok(())
+    }
+
+    async fn current_membership_revision(
+        &self,
+        timeout: Duration,
+    ) -> Result<std::num::NonZeroU64, GovernanceFenceNodeError> {
+        use astral_db::unified_governance_fence::lock_fence_membership_in_transaction;
+        use GovernanceFenceNodeError as Error;
         let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
         let locked = lock_fence_membership_in_transaction(
             &mut tx,
@@ -172,24 +293,9 @@ impl GovernanceFenceNode {
         )
         .await
         .map_err(|_| Error::Unknown)?;
-        let expected_revision = locked.cluster_revision();
+        let revision = locked.cluster_revision();
         tx.rollback().await.map_err(|_| Error::Unknown)?;
-        let material = FenceMemberTransitionMaterial {
-            operation_id: AuthorizationId::from_bytes(*uuid::Uuid::new_v4().as_bytes()),
-            cluster_id: self.membership.cluster_id(),
-            database_fingerprint: self.database.fingerprint(),
-            membership_generation: self.membership.generation(),
-            membership_digest: *self.membership.digest(),
-            node_id: self.node,
-            expected_revision,
-            expected_node_generation: 0,
-            expected_incarnation: None,
-            next_incarnation: self.incarnation,
-            kind: FenceMemberTransitionKind::BeginRecovery,
-        };
-        let prepared = self.prepare_member_transition(material)?;
-        self.persist_member_transition(&prepared, timeout).await?;
-        Ok(())
+        Ok(revision)
     }
 
     fn check_member_transition(

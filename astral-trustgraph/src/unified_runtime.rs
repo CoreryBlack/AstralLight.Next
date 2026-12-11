@@ -190,7 +190,7 @@ where
         }
     };
     fence_node
-        .ensure_initial_begin_recovery(Duration::from_secs(30))
+        .ensure_pinned_recovery(Duration::from_secs(30))
         .await
         .map_err(|error| anyhow::anyhow!("initial session fence transition failed: {error}"))?;
     let node_identity =

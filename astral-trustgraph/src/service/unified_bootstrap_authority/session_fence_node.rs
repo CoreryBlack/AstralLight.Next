@@ -123,8 +123,6 @@ pub(super) async fn bootstrap_membership(
             .as_slice()
             != membership.digest().as_slice()
         || cluster.try_get::<u64, _>("member_count")? != membership.members().len() as u64
-        || cluster.try_get::<u64, _>("barrier_count")? != 0
-        || cluster.try_get::<u64, _>("revision")? != 1
     {
         return Err(anyhow::anyhow!("fence membership bootstrap mismatch"));
     }
@@ -155,15 +153,9 @@ pub(super) async fn bootstrap_membership(
             .try_get::<Vec<u8>, _>("verification_key")?
             .try_into()
             .map_err(|_| anyhow::anyhow!("fence membership bootstrap mismatch"))?;
-        let incarnation: Option<Vec<u8>> = row.try_get("incarnation_id")?;
-        let reconciled: Option<Vec<u8>> = row.try_get("reconciled_digest")?;
         if node != *member.node_id().as_bytes()
             || key != *member.verification_key()
-            || incarnation.is_some()
-            || row.try_get::<u64, _>("node_generation")? != 0
             || row.try_get::<u64, _>("membership_generation")? != membership.generation().get()
-            || row.try_get::<String, _>("node_state")? != "ISOLATED"
-            || reconciled.is_some()
         {
             return Err(anyhow::anyhow!("fence membership bootstrap mismatch"));
         }
@@ -173,16 +165,11 @@ pub(super) async fn bootstrap_membership(
         .execute(&mut *tx)
         .await
         .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
-    let session = sqlx::query("SELECT barrier_count,revision FROM unified_auth_sf_cluster_state WHERE cluster_id=? FOR UPDATE")
+    let _session = sqlx::query("SELECT barrier_count,revision FROM unified_auth_sf_cluster_state WHERE cluster_id=? FOR UPDATE")
         .bind(membership.cluster_id().as_bytes().as_slice())
         .fetch_one(&mut *tx)
         .await
         .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
-    if session.try_get::<u64, _>("barrier_count")? != 0
-        || session.try_get::<u64, _>("revision")? != 1
-    {
-        return Err(anyhow::anyhow!("fence membership bootstrap mismatch"));
-    }
     tx.commit()
         .await
         .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;

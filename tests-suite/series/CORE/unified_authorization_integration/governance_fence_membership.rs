@@ -1825,9 +1825,12 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
     };
     use astral_trustgraph::service::unified_governance_fence_node::GovernanceFenceNode;
     use astral_types::unified_authorization::{
-        FenceMemberTransitionKind, FenceMemberTransitionMaterial,
+        FenceMemberTransitionKind, FenceMemberTransitionMaterial, SignedFenceMemberTransition,
     };
-    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
+    use policy_engine::unified_request_fence::{
+        LocalFenceError, LocalFenceScope, LocalRequestFence,
+    };
+    use std::time::Instant;
 
     let pool = isolated_pool().await;
     let authority = UnifiedDatabaseAuthority::new(
@@ -1862,7 +1865,7 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
         .bind([42u8;32].as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
 
-    let fence = Arc::new(LocalRequestFence::new(8, 8).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(8, 8).unwrap());
     let checkpoint = fence.recovery_checkpoint().unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
     let old = GovernanceFenceNode::new(GovernanceFenceNodeConfig {
@@ -1986,6 +1989,78 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
         .reconcile_member_transition(&prepared, CAPTURE_DEADLINE)
         .await
         .is_err());
+
+    // A signed storage transition and a local release are separate facts. The
+    // local fence may clear only after READY is durable and its recovery
+    // checkpoint has a bounded service deadline.
+    let recovery_checkpoint = fence.recovery_checkpoint().unwrap();
+    fence
+        .install_recovery_service_lease(
+            &recovery_checkpoint,
+            Instant::now(),
+            Duration::from_secs(4),
+        )
+        .unwrap();
+    let finish = FenceMemberTransitionMaterial {
+        operation_id: id(),
+        cluster_id: membership.cluster_id(),
+        database_fingerprint: authority.fingerprint(),
+        membership_generation: membership.generation(),
+        membership_digest: *membership.digest(),
+        node_id,
+        expected_revision: NonZeroU64::new(3).unwrap(),
+        expected_node_generation: 3,
+        expected_incarnation: Some(new_incarnation),
+        next_incarnation: new_incarnation,
+        kind: FenceMemberTransitionKind::FinishRecovery,
+    };
+    let finish_message = finish.signature_message(&membership).unwrap();
+    let finish_signed = SignedFenceMemberTransition {
+        material: finish,
+        signature: signer.sign(&finish_message).to_bytes(),
+    };
+    assert!(verifier.verify_member_transition(&finish_signed).is_ok());
+    let finish_digest = [88u8; 32];
+    let mut tx = pool.begin().await.unwrap();
+    let finished = stage_member_transition_in_transaction(
+        &mut tx,
+        &authority,
+        &membership,
+        &finish_signed,
+        &verifier,
+        Some(&finish_digest),
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(finished.generation(), 4);
+    tx.commit().await.unwrap();
+    let receipt = reconcile_member_transition(
+        &pool,
+        &authority,
+        &membership,
+        &finish_signed,
+        &verifier,
+        Some(&finish_digest),
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.generation(), 4);
+    assert!(fence.is_isolated().unwrap());
+    let epoch = fence
+        .record_recovery_completed(&recovery_checkpoint, 4, &finish_digest)
+        .unwrap();
+    assert!(!fence.is_isolated().unwrap());
+    assert!(fence
+        .observe(&[LocalFenceScope::Tenant { tenant: id() }])
+        .is_ok());
+    drop(epoch);
+    assert!(!fence.is_isolated().unwrap());
+    assert!(matches!(
+        fence.record_recovery_completed(&recovery_checkpoint, 4, &finish_digest),
+        Err(LocalFenceError::Blocked)
+    ));
 
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("DELETE FROM unified_auth_gf_member_transition WHERE cluster_id=?")

@@ -7,10 +7,12 @@ use super::*;
 use astral_db::unified_governance_fence::lock_active_fence_snapshot;
 use policy_engine::unified_request_fence::{LocalServiceLeaseEpoch, MAX_LOCAL_SERVICE_LEASE};
 
+#[cfg(any(test, feature = "test-support"))]
 struct UnsettledRenewal<'a> {
     fence: &'a LocalRequestFence,
     complete: bool,
 }
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for UnsettledRenewal<'_> {
     fn drop(&mut self) {
         if !self.complete {
@@ -38,6 +40,7 @@ impl GovernanceFenceNode {
             .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn renew_candidate_service_lease_from(
         &self,
         epoch: &LocalServiceLeaseEpoch,

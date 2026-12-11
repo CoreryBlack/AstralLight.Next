@@ -4,7 +4,9 @@
 //! transport, membership ownership, or recovery admission.
 
 use super::*;
+#[cfg(any(test, feature = "test-support"))]
 use astral_db::unified_governance_fence::lock_active_fence_snapshot;
+#[cfg(any(test, feature = "test-support"))]
 use policy_engine::unified_request_fence::{LocalServiceLeaseEpoch, MAX_LOCAL_SERVICE_LEASE};
 
 #[cfg(any(test, feature = "test-support"))]

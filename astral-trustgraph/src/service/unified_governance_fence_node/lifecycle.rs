@@ -12,7 +12,10 @@ use astral_db::unified_content_mirror::{ContentMirrorLimits, ContentPublicationB
 use astral_db::unified_governance_fence::SessionFenceVerifier;
 use astral_mq::{
     config::NodeIdentity,
-    unified_governance_fence::{GovernanceFenceBrokerDelivery, LapinGovernanceFenceSubscription},
+    unified_governance_fence::{
+        GovernanceFenceBrokerDelivery, GovernanceFenceNoticePhase,
+        LapinGovernanceFenceSubscription, UnifiedGovernanceFenceNotice,
+    },
     unified_session_barrier::{SessionBarrierNoticePhase, UnifiedSessionBarrierNotice},
 };
 use policy_engine::unified_request_fence::LocalRequestFence;
@@ -113,6 +116,31 @@ impl Driver for RabbitDriver {
             metrics::histogram!("astral_unified_session_prepare_delivery_seconds")
                 .record(started.elapsed().as_secs_f64());
             metrics::counter!("astral_unified_session_prepare_delivery_total", "outcome" => if result.is_ok() { "fenced" } else { "unavailable" }).increment(1);
+            return result.map_err(|_| ());
+        }
+        if UnifiedGovernanceFenceNotice::decode(delivery.bytes())
+            .is_ok_and(|notice| notice.payload().phase == GovernanceFenceNoticePhase::Published)
+        {
+            let started = std::time::Instant::now();
+            let Some(handoff) = self.session_publication.as_ref() else {
+                return Err(());
+            };
+            let authority = Arc::clone(&handoff.authority);
+            let bounds = crate::service::unified_bootstrap_authority::FenceContentBounds::new(
+                handoff.limits,
+                handoff.budget,
+            );
+            let result = self
+                .node
+                .consume_published_delivery(authority, delivery, bounds, timeout)
+                .await;
+            metrics::histogram!("astral_unified_governance_published_delivery_seconds")
+                .record(started.elapsed().as_secs_f64());
+            metrics::counter!(
+                "astral_unified_governance_published_delivery_total",
+                "outcome" => if result.is_ok() { "applied" } else { "unavailable" }
+            )
+            .increment(1);
             return result.map_err(|_| ());
         }
         self.node

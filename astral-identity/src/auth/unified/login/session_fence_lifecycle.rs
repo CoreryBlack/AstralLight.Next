@@ -4,12 +4,13 @@
 //! acquired the unaffected-writer guard. This function stages the signed
 //! plan, all scopes, every pinned member and canonical PREPARE bytes in that
 //! transaction; it never commits or authorizes the source mutation.
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, time::Duration};
 
 use astral_db::{
     unified_session_barrier::{
-        lock_combined_recovery_fences, lock_unaffected_session_writer,
-        LockedUnaffectedSessionWriter, SessionWriterGuardError, SessionWriterScopeSet,
+        lock_all_session_fenced, lock_combined_recovery_fences, lock_unaffected_session_writer,
+        session_fenced_receipts_from_store, AllSessionFencedError, LockedUnaffectedSessionWriter,
+        SessionFencedAckReceipt, SessionWriterGuardError, SessionWriterScopeSet,
     },
     unified_session_candidate::lock_session_switch_candidate,
 };
@@ -37,6 +38,7 @@ use super::{
     session_fence_reconcile::{
         RefreshFencePrepareReceipt, RefreshFenceReconcileAuthorities, RefreshFenceReconcileRequest,
     },
+    session_fence_source::RefreshFencedSourceError,
     unknown, UnifiedLoginError, UnifiedLoginService,
 };
 
@@ -56,6 +58,15 @@ pub(super) struct LifecycleFencePrepareRequest<'a> {
     pub checked_at: i64,
     pub observed_at: i64,
     pub valid_until: i64,
+}
+
+pub struct SwitchFenceCommitRequest<'a> {
+    pub prepare: &'a RefreshFencePrepareReceipt,
+    pub refresh_token: &'a str,
+    pub target_card: AuthorizationId,
+    pub target_tenant: AuthorizationId,
+    pub context: &'a SessionFenceContext,
+    pub node_receipts: &'a [SessionFencedAckReceipt],
 }
 
 impl UnifiedLoginService {
@@ -739,6 +750,212 @@ impl UnifiedLoginService {
             staged,
         )
         .await
+    }
+
+    /// Poll durable per-node receipts without acquiring source rows. Every
+    /// receipt is signature-checked from the complete participant set.
+    pub async fn wait_lifecycle_fenced(
+        &self,
+        authorities: RefreshFenceReconcileAuthorities<'_>,
+        prepare: &RefreshFencePrepareReceipt,
+        timeout: Duration,
+    ) -> Result<Vec<SessionFencedAckReceipt>, RefreshFencedSourceError> {
+        use RefreshFencedSourceError as Error;
+        let operation = prepare.signed_plan().material.operation_id();
+        if timeout.is_zero() || timeout > Duration::from_secs(30) {
+            return Err(Error::Conflict);
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .filter(|value| !value.is_zero())
+                .ok_or(Error::Unknown)?;
+            let receipts = session_fenced_receipts_from_store(
+                &self.pool,
+                &self.authority,
+                authorities.membership,
+                authorities.session_fence,
+                operation,
+                remaining.min(Duration::from_secs(2)),
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            if receipts.len() == authorities.membership.members().len() {
+                return Ok(receipts);
+            }
+            if started.elapsed() >= timeout {
+                return Err(Error::Pending);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Commit a card switch only while every pinned member's signed FENCED
+    /// receipt remains current; source mutation and COMMITTED transition are
+    /// staged in the same transaction and independently reverified.
+    pub async fn commit_switch_fence(
+        &self,
+        authorities: RefreshFenceCoordinatorAuthorities<'_>,
+        request: SwitchFenceCommitRequest<'_>,
+        timeout: Duration,
+    ) -> Result<crate::auth::unified::IssuedUnifiedSession, RefreshFencedSourceError> {
+        use RefreshFencedSourceError as Error;
+        let SwitchFenceCommitRequest {
+            prepare,
+            refresh_token,
+            target_card,
+            target_tenant,
+            context,
+            node_receipts,
+        } = request;
+        let plan = prepare.signed_plan();
+        let operation = plan.material.operation_id();
+        if plan.material.kind() != SessionFenceKind::CardSwitch
+            || plan.material.target_user_card_id() != target_card
+            || plan.material.target_tenant_id() != target_tenant
+            || node_receipts.len() != authorities.recovery.membership.members().len()
+        {
+            return Err(Error::Conflict);
+        }
+        let refresh = self
+            .refresh_verifier
+            .verify(refresh_token)
+            .map_err(|_| Error::Conflict)?;
+        let durable_context = prepare.notice().context().map_err(|_| Error::Conflict)?;
+        if durable_context != *context {
+            return Err(Error::Conflict);
+        }
+        let request_digest = refresh_fence_request_digest(
+            self.authority.fingerprint(),
+            operation,
+            &refresh,
+            context,
+        );
+        if prepare.signed_admission().material.request_digest != request_digest
+            || self.revoked.contains(plan.material.session_id())
+        {
+            return Err(Error::Conflict);
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+        let issued = async {
+            let combined = lock_combined_recovery_fences(
+                &mut tx,
+                &self.authority,
+                authorities.recovery.membership,
+                authorities.recovery.governance_fence,
+                authorities.recovery.governance_admission,
+                authorities.recovery.session_fence,
+                timeout,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            let session_revision = combined.sessions().state().session_revision();
+            let active_count = combined.sessions().state().active_barriers();
+            let mut all = lock_all_session_fenced(
+                combined.into_session_snapshot(),
+                &self.authority,
+                authorities.recovery.session_fence,
+                operation,
+                &request_digest,
+                node_receipts,
+                timeout,
+            )
+            .await
+            .map_err(|error| match error {
+                AllSessionFencedError::Pending => Error::Pending,
+                AllSessionFencedError::Invalid | AllSessionFencedError::Conflict => Error::Conflict,
+                AllSessionFencedError::Unknown => Error::Unknown,
+            })?;
+            if all.plan() != plan || all.admission() != prepare.signed_admission() {
+                return Err(Error::Conflict);
+            }
+            let (rotation, access, refresh_issued) = self
+                .stage_switch(
+                    all.transaction(),
+                    operation,
+                    &refresh,
+                    target_card,
+                    target_tenant,
+                    context,
+                )
+                .await
+                .map_err(|error| match error {
+                    UnifiedLoginError::Conflict | UnifiedLoginError::InvalidCredentials => {
+                        Error::Conflict
+                    }
+                    _ => Error::Unknown,
+                })?;
+            let final_time = database_time(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let changed = sqlx::query(
+                "UPDATE unified_auth_sf_barrier SET barrier_state='COMMITTED',transition_generation=2,updated_at=? \
+                 WHERE operation_id=? AND cluster_id=? AND plan_digest=? AND request_digest=? \
+                 AND barrier_state IN ('PREPARING','FENCED') AND transition_generation=1",
+            )
+            .bind(final_time)
+            .bind(operation.as_bytes().as_slice())
+            .bind(authorities.recovery.membership.cluster_id().as_bytes().as_slice())
+            .bind(plan.material.digest().map_err(|_| Error::Unknown)?.as_slice())
+            .bind(request_digest.as_slice())
+            .execute({
+                let tx = all.transaction();
+                &mut **tx
+            })
+            .await
+            .map_err(|_| Error::Unknown)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Unknown);
+            }
+            let changed = sqlx::query(
+                "UPDATE unified_auth_sf_cluster_state SET revision=revision+1 WHERE cluster_id=? AND revision=? AND barrier_count=?",
+            )
+            .bind(authorities.recovery.membership.cluster_id().as_bytes().as_slice())
+            .bind(session_revision.get())
+            .bind(active_count)
+            .execute({
+                let tx = all.transaction();
+                &mut **tx
+            })
+            .await
+            .map_err(|_| Error::Unknown)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Unknown);
+            }
+            let commit_time = database_time(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            if commit_time < final_time
+                || commit_time >= prepare.signed_admission().material.valid_until
+                || self.revoked.contains(plan.material.session_id())
+            {
+                return Err(Error::Unknown);
+            }
+            self.refresh_verifier
+                .verify(refresh_token)
+                .map_err(|_| Error::Conflict)?;
+            self.authority
+                .verify_in_tx(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            tx.commit().await.map_err(|_| Error::Unknown)?;
+            self.verify_switch(&rotation, context)
+                .await
+                .map_err(|error| match error {
+                    UnifiedLoginError::Conflict | UnifiedLoginError::InvalidCredentials => {
+                        Error::Conflict
+                    }
+                    _ => Error::Unknown,
+                })?;
+            Ok(crate::auth::unified::IssuedUnifiedSession {
+                identity: rotation.identity,
+                access,
+                refresh: refresh_issued,
+            })
+        }
+        .await;
+        issued
     }
 
     async fn finish_lifecycle_prepare(

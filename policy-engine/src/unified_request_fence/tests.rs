@@ -1459,3 +1459,36 @@ fn service_transition_and_recovery_checkpoint_fail_closed() {
     fence.service_transition.store(false, Ordering::Release);
     assert!(fence.recheck(&observed).is_ok());
 }
+
+#[test]
+fn verified_recovery_release_requires_checkpoint_generation_and_service_deadline() {
+    let fence = LocalRequestFence::new_with_required_service_lease(8, 8).unwrap();
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    let digest = [91; 32];
+    assert!(matches!(
+        fence.record_recovery_completed(&checkpoint, 1, &digest),
+        Err(LocalFenceError::Blocked)
+    ));
+    fence
+        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(
+        fence.record_recovery_completed(&checkpoint, 2, &digest),
+        Err(LocalFenceError::Changed)
+    ));
+    assert!(matches!(
+        fence.record_recovery_completed(&checkpoint, 1, &[0; 32]),
+        Err(LocalFenceError::Changed)
+    ));
+    let epoch = fence
+        .record_recovery_completed(&checkpoint, 1, &digest)
+        .unwrap();
+    assert_eq!(fence.is_isolated(), Ok(false));
+    assert!(fence.service_lease_epoch_is_current(&epoch));
+    drop(epoch);
+    assert_eq!(fence.is_isolated(), Ok(false));
+    assert!(matches!(
+        fence.record_recovery_completed(&checkpoint, 1, &digest),
+        Err(LocalFenceError::Blocked)
+    ));
+}

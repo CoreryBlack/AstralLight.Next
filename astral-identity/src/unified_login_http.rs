@@ -260,11 +260,27 @@ async fn logout(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) ->
             Ok(context) => context,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };
-    match state
-        .service
-        .logout(request.operation_id, &request.refresh_token, &context)
-        .await
+    let result = if let Some(authority) = state
+        .session_barrier
+        .as_ref()
+        .filter(|pins| pins.relay_enabled)
     {
+        state
+            .service
+            .fenced_logout_session(
+                authority,
+                request.operation_id,
+                &request.refresh_token,
+                &context,
+            )
+            .await
+    } else {
+        state
+            .service
+            .logout(request.operation_id, &request.refresh_token, &context)
+            .await
+    };
+    match result {
         Ok(()) => {
             let mut response = Json(serde_json::json!({"revoked": true})).into_response();
             no_store(&mut response);
@@ -317,11 +333,27 @@ async fn revoke_credential(
             Ok(context) => context,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };
-    match state
-        .service
-        .revoke_credential(request.operation_id, &request.refresh_token, &context)
-        .await
+    let result = if let Some(authority) = state
+        .session_barrier
+        .as_ref()
+        .filter(|pins| pins.relay_enabled)
     {
+        state
+            .service
+            .fenced_revoke_credential(
+                authority,
+                request.operation_id,
+                &request.refresh_token,
+                &context,
+            )
+            .await
+    } else {
+        state
+            .service
+            .revoke_credential(request.operation_id, &request.refresh_token, &context)
+            .await
+    };
+    match result {
         Ok(()) => {
             let mut response = Json(serde_json::json!({"revoked": true})).into_response();
             no_store(&mut response);

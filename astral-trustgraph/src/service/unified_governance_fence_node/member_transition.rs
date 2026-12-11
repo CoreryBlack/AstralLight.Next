@@ -129,10 +129,8 @@ impl GovernanceFenceNode {
                 FenceMemberTransitionKind::IsolateReady
                     | FenceMemberTransitionKind::IsolateRecovering
             )
-            || material
-                .expected_incarnation
-                .is_none_or(|value| value != self.incarnation)
-            || material.next_incarnation != self.incarnation
+            || material.expected_incarnation.is_none()
+            || material.next_incarnation != material.expected_incarnation.unwrap()
         {
             return Err(Error::Invalid);
         }
@@ -169,6 +167,23 @@ impl GovernanceFenceNode {
     /// one, when already isolated) generations ahead. Any other relationship is
     /// a manifest drift and fails closed.
     pub async fn ensure_pinned_recovery(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), GovernanceFenceNodeError> {
+        // Concurrent cluster membership changes are safe to re-read: each
+        // attempt rebuilds the signed transition from the new CAS base. A
+        // durable unknown is never retried here.
+        for attempt in 0..4 {
+            match self.ensure_pinned_recovery_once(timeout).await {
+                Ok(()) => return Ok(()),
+                Err(GovernanceFenceNodeError::Conflict) if attempt < 3 => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(GovernanceFenceNodeError::Conflict)
+    }
+
+    async fn ensure_pinned_recovery_once(
         &self,
         timeout: Duration,
     ) -> Result<(), GovernanceFenceNodeError> {
@@ -352,7 +367,7 @@ impl GovernanceFenceNode {
             if let Err(error) = staged {
                 tx.rollback().await.map_err(|_| Error::Unknown)?;
                 return Err(match error {
-                    FenceMemberTransitionError::Conflict => Error::Invalid,
+                    FenceMemberTransitionError::Conflict => Error::Conflict,
                     FenceMemberTransitionError::Unknown => Error::Unknown,
                 });
             }
@@ -412,7 +427,10 @@ impl GovernanceFenceNode {
             timeout,
         )
         .await
-        .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+        .map_err(|error| match error {
+            FenceMemberTransitionError::Conflict => GovernanceFenceNodeError::Conflict,
+            _ => GovernanceFenceNodeError::Unknown,
+        })?;
         self.check_member_transition(prepared)?;
         Ok(receipt)
     }

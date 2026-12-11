@@ -70,6 +70,8 @@ pub use session_published::SessionPublishedNodeObservation;
 pub enum GovernanceFenceNodeError {
     #[error("invalid node configuration or notification")]
     Invalid,
+    #[error("membership generation or state conflicts")]
+    Conflict,
     #[error("node fence or acknowledgement outcome is unknown")]
     Unknown,
 }

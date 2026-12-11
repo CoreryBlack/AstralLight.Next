@@ -18,6 +18,7 @@ mod applied_ack;
 mod combined_snapshot;
 mod fenced_ack;
 mod fenced_ack_reconcile;
+mod fenced_receipts;
 mod writer_guard;
 pub use active_snapshot::{
     lock_active_session_barriers, ActiveSessionBarrier, ActiveSessionBarrierPhase,
@@ -35,6 +36,7 @@ pub use fenced_ack::{
     stage_session_fenced_ack, SessionFencedAckError, UncommittedSessionFencedAck,
 };
 pub use fenced_ack_reconcile::{reconcile_session_fenced_ack, SessionFencedAckReceipt};
+pub use fenced_receipts::{session_fenced_receipts_from_store, SessionFencedReceiptError};
 pub use writer_guard::{
     lock_unaffected_session_writer, LockedUnaffectedSessionWriter, SessionWriterGuardError,
     SessionWriterScopeSet,

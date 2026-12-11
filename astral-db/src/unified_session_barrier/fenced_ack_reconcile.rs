@@ -60,6 +60,23 @@ impl SessionFencedAckReceipt {
     pub fn recorded_at(&self) -> i64 {
         self.recorded_at
     }
+    pub(crate) fn from_verified_parts(
+        operation_id: AuthorizationId,
+        signed: &SignedSessionFenceAck,
+        recorded_at: i64,
+    ) -> Self {
+        Self {
+            operation_id,
+            node_id: signed.material.node_id,
+            incarnation_id: signed.material.incarnation_id,
+            node_generation: signed.material.node_generation,
+            signed_revision: signed.material.cluster_revision,
+            plan_digest: signed.material.plan_digest,
+            evidence_digest: signed.material.evidence_digest,
+            signature: signed.signature,
+            recorded_at,
+        }
+    }
 }
 
 /// Always acquires a separate pool connection and starts READ COMMITTED before

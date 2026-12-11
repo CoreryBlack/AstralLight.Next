@@ -92,6 +92,7 @@ mod sdk_read_http;
 mod sdk_recovery_ticket;
 mod sdk_write_execution_http;
 mod sdk_write_transaction;
+mod session_fence_node;
 pub(crate) mod startup;
 mod transaction_probe;
 mod user_card_read;
@@ -331,6 +332,14 @@ impl UnifiedBootstrapSelfAuthority {
 
     /// Production distributed assembly must not fall back to the local-only
     /// governance commit when distributed fencing is not yet available.
+    pub(crate) fn pool(&self) -> &MySqlPool {
+        &self.pool
+    }
+
+    pub(crate) fn database(&self) -> &UnifiedDatabaseAuthority {
+        &self.database
+    }
+
     pub(crate) fn require_distributed_governance(mut self) -> Self {
         self.distributed_governance_required = true;
         self

@@ -55,7 +55,9 @@ mod session_published;
 pub use advanced_prepare::AdvancedPrepareObservation;
 pub use candidate_persist::PreparedCandidateObservation;
 pub use lease_worker::{GovernanceFenceLeaseWorker, LeaseWorkerObservation};
-pub use lifecycle::{GovernanceFenceNodeWorker, NodeSubscriptionObservation};
+pub use lifecycle::{
+    FullSessionWorkerConfig, GovernanceFenceNodeWorker, NodeSubscriptionObservation,
+};
 pub use member_transition::PreparedNodeMemberTransition;
 pub use ownership::{GovernanceFenceNodeOwnership, GovernanceFenceOwnershipObservation};
 pub use published::{PublishedNodeContent, PublishedNodeObservation};

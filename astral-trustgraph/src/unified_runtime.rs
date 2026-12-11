@@ -8,10 +8,19 @@ use std::{future::IntoFuture, sync::Arc, time::Duration};
 use astral_common::config::{AppConfig, JwtValidationRole, MessageTransport};
 use axum::{http::StatusCode, Router};
 
+use astral_db::unified_content_mirror::{ContentMirrorLimits, ContentPublicationBudget};
+use astral_mq::config::NodeIdentity;
+use lapin::Connection;
+use tokio::sync::watch;
+
 use super::{unified_routes, wait_unified_publication_death};
 use crate::service::unified_bootstrap_authority::{
     startup, CandidateUnifiedSdkBusinessRegistry, UnifiedPublicationWorker,
     UnifiedSdkBusinessRegistration, UnifiedSdkBusinessRegistrationConfig,
+};
+use crate::service::unified_governance_fence_node::{
+    FullSessionWorkerConfig, GovernanceFenceNode, GovernanceFenceNodeConfig,
+    GovernanceFenceNodeWorker, NodeSubscriptionObservation,
 };
 
 async fn unavailable() -> StatusCode {
@@ -116,9 +125,10 @@ where
             }
         }
     }
-    let authority = startup::from_env(&config, true)
+    let startup_components = startup::from_env_with_components(&config, true)
         .await?
         .ok_or_else(|| anyhow::anyhow!("unified authorization manifest is required"))?;
+    let authority = startup_components.authority;
     authority.verify_runtime_schema().await?;
     let registry = authority.startup_registry().await?;
     let mut routes = unified_routes(authority.clone(), &registry)?;
@@ -143,6 +153,96 @@ where
         .map_err(anyhow::Error::msg)?;
         routes = routes.merge(Arc::new(registry).router());
     }
+    let fence_node = startup_components.session_fence.as_ref().map(|pins| {
+        GovernanceFenceNode::new_owned(GovernanceFenceNodeConfig {
+            pool: authority.pool().clone(),
+            database: authority.database().clone(),
+            membership: pins.membership.clone(),
+            node: pins.node,
+            incarnation: pins.incarnation,
+            generation: pins.generation,
+            signing_seed: pins.signing_seed,
+            governance_key: pins.governance_key,
+            fence: Arc::clone(&pins.fence),
+        })
+    });
+    let fence_node = match fence_node {
+        Some(Ok(node)) => Some(Arc::new(node)),
+        Some(Err(error)) => {
+            return Err(anyhow::anyhow!(
+                "session fence node assembly failed: {error}"
+            ))
+        }
+        None => None,
+    };
+    let node_identity = fence_node.as_ref().map(|node| {
+        NodeIdentity::try_from_parts(config.region_id.clone(), node.node_id().to_string())
+    });
+    let node_identity = match node_identity {
+        Some(Ok(identity)) => Some(identity),
+        Some(Err(error)) => {
+            return Err(anyhow::anyhow!(
+                "invalid session fence node identity: {error}"
+            ))
+        }
+        None => None,
+    };
+    let fence_connection = if fence_node.is_some() {
+        Some(Arc::new(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                Connection::connect(
+                    &config.rabbitmq_url,
+                    lapin::ConnectionProperties::default().enable_auto_recover(),
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("session fence broker connection timed out"))?
+            .map_err(|_| anyhow::anyhow!("session fence broker unavailable"))?,
+        ))
+    } else {
+        None
+    };
+    let mut fence_worker = match (&fence_node, &node_identity, &fence_connection) {
+        (Some(node), Some(identity), Some(connection)) => Some(
+            GovernanceFenceNodeWorker::start_with_full_session_fence(FullSessionWorkerConfig {
+                node: Arc::clone(node),
+                session: startup_components
+                    .session_fence
+                    .as_ref()
+                    .map(|pins| pins.session.clone())
+                    .unwrap_or_else(|| unreachable!("node pins imply session pins")),
+                authority: Arc::clone(&authority),
+                connection,
+                identity,
+                prefetch: 8,
+                timeout: Duration::from_secs(30),
+                limits: ContentMirrorLimits::new(
+                    100_000,
+                    256 * 1024 * 1024,
+                    Duration::from_secs(900),
+                )
+                .map_err(|error| anyhow::anyhow!("session fence mirror limits invalid: {error}"))?,
+                budget: ContentPublicationBudget::new(
+                    4096,
+                    100_000,
+                    100_000,
+                    65_536,
+                    1_000_000,
+                    64 * 1024 * 1024,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("session fence publication budget invalid: {error}")
+                })?,
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("session fence worker startup failed: {error}"))?,
+        ),
+        _ => None,
+    };
+    let fence_observation = fence_worker
+        .as_ref()
+        .map(|worker: &GovernanceFenceNodeWorker| worker.observation());
     let app: Router = routes
         .fallback(unavailable)
         .layer(axum::middleware::from_fn(
@@ -173,6 +273,11 @@ where
             Ok(result) => result.map_err(anyhow::Error::from),
             Err(_) => Err(anyhow::anyhow!("unified TrustGraph HTTP drain timed out; outcome unknown")),
         },
+        reason = wait_session_fence_node_death(fence_observation.as_ref()) => {
+            let _ = stop.send(());
+            let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
+            Err(anyhow::anyhow!("session fence worker stopped: {reason}; HTTP drain outcome: {drain:?}"))
+        }
         reason = wait_unified_publication_death(&mut worker) => {
             let _ = stop.send(());
             let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
@@ -183,6 +288,11 @@ where
         Some(worker) => worker.shutdown(Duration::from_secs(60)).await,
         None => Err("unified publication worker missing"),
     };
+    let fence_stopped = match fence_worker.take() {
+        Some(worker) => worker.shutdown().await,
+        None => Ok(()),
+    };
+    fence_stopped.map_err(anyhow::Error::msg)?;
     if tokio::time::timeout(Duration::from_secs(4_200), producers_drained)
         .await
         .is_err()
@@ -193,4 +303,23 @@ where
     }
     served?;
     stopped.map_err(anyhow::Error::msg)
+}
+
+async fn wait_session_fence_node_death(
+    observation: Option<&watch::Receiver<NodeSubscriptionObservation>>,
+) -> &'static str {
+    let Some(mut observation) = observation.cloned() else {
+        return "session fence worker missing";
+    };
+    loop {
+        match *observation.borrow_and_update() {
+            NodeSubscriptionObservation::Consuming
+            | NodeSubscriptionObservation::WaitingRecovery => {}
+            NodeSubscriptionObservation::Failed => return "worker failed",
+            NodeSubscriptionObservation::Stopped => return "worker stopped",
+        }
+        if observation.changed().await.is_err() {
+            return "worker observation stopped";
+        }
+    }
 }

@@ -2,6 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
+use astral_types::unified_authorization::AuthorizationId;
+
 use astral_db::unified_content_mirror::{ContentMirrorLimits, ContentPublicationBudget};
 use astral_db::unified_governance_fence::SessionFenceVerifier;
 use astral_mq::{
@@ -287,6 +289,12 @@ async fn run_loop<D: Driver, H: Health>(
 
 /// Owns exactly one consumer task. Merely connecting never clears isolation;
 /// a separate recovery owner must first prove local/database consistency.
+impl GovernanceFenceNode {
+    pub fn node_id(&self) -> AuthorizationId {
+        self.node
+    }
+}
+
 pub struct GovernanceFenceNodeWorker {
     fence: Arc<LocalRequestFence>,
     node_owner: Option<Arc<()>>,

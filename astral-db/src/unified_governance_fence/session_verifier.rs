@@ -21,6 +21,7 @@ pub enum SessionFenceVerificationError {
     Conflict,
 }
 
+#[derive(Clone)]
 pub struct SessionFenceVerifier {
     membership: FenceMembership,
     identity_key: VerifyingKey,

@@ -129,12 +129,29 @@ fn digest(value: &str) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("invalid unified bootstrap digest"))
 }
 
+pub(crate) struct TrustGraphStartupComponents {
+    pub authority: Arc<UnifiedBootstrapSelfAuthority>,
+    pub session_fence: Option<Arc<super::session_fence_node::SessionFenceNodePins>>,
+}
+
 /// Absence of a manifest leaves the new route unregistered. Once configured,
 /// incomplete input or a mismatched writer aborts startup before workers run.
 pub(crate) async fn from_env(
     config: &astral_common::config::AppConfig,
     require_distributed_governance: bool,
 ) -> anyhow::Result<Option<Arc<UnifiedBootstrapSelfAuthority>>> {
+    Ok(
+        from_env_with_components(config, require_distributed_governance)
+            .await?
+            .map(|components| components.authority),
+    )
+}
+
+/// Loaded bootstrap authority plus optional fail-closed fence components.
+pub(crate) async fn from_env_with_components(
+    config: &astral_common::config::AppConfig,
+    require_distributed_governance: bool,
+) -> anyhow::Result<Option<TrustGraphStartupComponents>> {
     let Some(path) = std::env::var_os("ASTRAL_UNIFIED_BOOTSTRAP_MANIFEST") else {
         return Ok(None);
     };
@@ -189,7 +206,7 @@ pub(crate) async fn from_env(
     let authority = UnifiedBootstrapSelfAuthority::new(
         pool,
         UnifiedBootstrapAuthorityConfig {
-            database,
+            database: database.clone(),
             gateway_secret,
             signing_seed,
             route: UnifiedBootstrapSelfRoute::new(
@@ -218,7 +235,14 @@ pub(crate) async fn from_env(
     } else {
         authority
     };
-    Ok(Some(Arc::new(authority)))
+    let fence_pins = super::session_fence_node::pins(database.fingerprint())
+        .map_err(|error| anyhow::anyhow!("session fence node pins unavailable: {error}"))?;
+    let components =
+        super::session_fence_node::attach(authority, database.fingerprint(), fence_pins)?;
+    Ok(Some(TrustGraphStartupComponents {
+        authority: components.authority,
+        session_fence: components.pins,
+    }))
 }
 
 #[cfg(test)]

@@ -69,6 +69,20 @@ pub struct SwitchFenceCommitRequest<'a> {
     pub node_receipts: &'a [SessionFencedAckReceipt],
 }
 
+pub struct LogoutFenceCommitRequest<'a> {
+    pub prepare: &'a RefreshFencePrepareReceipt,
+    pub refresh_token: &'a str,
+    pub context: &'a SessionFenceContext,
+    pub node_receipts: &'a [SessionFencedAckReceipt],
+}
+
+pub struct CredentialRevokeFenceCommitRequest<'a> {
+    pub prepare: &'a RefreshFencePrepareReceipt,
+    pub refresh_token: &'a str,
+    pub context: &'a SessionFenceContext,
+    pub node_receipts: &'a [SessionFencedAckReceipt],
+}
+
 impl UnifiedLoginService {
     pub(super) async fn stage_lifecycle_fence_prepare(
         &self,
@@ -956,6 +970,315 @@ impl UnifiedLoginService {
         }
         .await;
         issued
+    }
+
+    /// Commit an authenticated logout while every member remains FENCED.
+    /// Token, session, family, source record, COMMITTED transition and cluster
+    /// revision advance in one transaction before independent source reproof.
+    pub async fn commit_logout_fence(
+        &self,
+        authorities: RefreshFenceCoordinatorAuthorities<'_>,
+        request: LogoutFenceCommitRequest<'_>,
+        timeout: Duration,
+    ) -> Result<(), RefreshFencedSourceError> {
+        use RefreshFencedSourceError as Error;
+        let LogoutFenceCommitRequest {
+            prepare,
+            refresh_token,
+            context,
+            node_receipts,
+        } = request;
+        let plan = prepare.signed_plan();
+        let operation = plan.material.operation_id();
+        if plan.material.kind() != SessionFenceKind::Logout
+            || node_receipts.len() != authorities.recovery.membership.members().len()
+        {
+            return Err(Error::Conflict);
+        }
+        let refresh = self
+            .refresh_verifier
+            .verify(refresh_token)
+            .map_err(|_| Error::Conflict)?;
+        let durable_context = prepare.notice().context().map_err(|_| Error::Conflict)?;
+        if durable_context != *context {
+            return Err(Error::Conflict);
+        }
+        let request_digest = refresh_fence_request_digest(
+            self.authority.fingerprint(),
+            operation,
+            &refresh,
+            context,
+        );
+        if prepare.signed_admission().material.request_digest != request_digest
+            || self.revoked.contains(plan.material.session_id())
+        {
+            return Err(Error::Conflict);
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+        let result = async {
+            let combined = lock_combined_recovery_fences(
+                &mut tx,
+                &self.authority,
+                authorities.recovery.membership,
+                authorities.recovery.governance_fence,
+                authorities.recovery.governance_admission,
+                authorities.recovery.session_fence,
+                timeout,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            let session_revision = combined.sessions().state().session_revision();
+            let active_count = combined.sessions().state().active_barriers();
+            let mut all = lock_all_session_fenced(
+                combined.into_session_snapshot(),
+                &self.authority,
+                authorities.recovery.session_fence,
+                operation,
+                &request_digest,
+                node_receipts,
+                timeout,
+            )
+            .await
+            .map_err(|error| match error {
+                AllSessionFencedError::Pending => Error::Pending,
+                AllSessionFencedError::Invalid | AllSessionFencedError::Conflict => Error::Conflict,
+                AllSessionFencedError::Unknown => Error::Unknown,
+            })?;
+            if all.plan() != plan || all.admission() != prepare.signed_admission() {
+                return Err(Error::Conflict);
+            }
+            self.stage_logout(
+                all.transaction(),
+                operation,
+                &refresh,
+                context,
+            )
+            .await
+            .map_err(|error| match error {
+                UnifiedLoginError::Conflict | UnifiedLoginError::InvalidCredentials => Error::Conflict,
+                _ => Error::Unknown,
+            })?;
+            let final_time = database_time(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let changed = sqlx::query(
+                "UPDATE unified_auth_sf_barrier SET barrier_state='COMMITTED',transition_generation=2,updated_at=? \
+                 WHERE operation_id=? AND cluster_id=? AND plan_digest=? AND request_digest=? \
+                 AND barrier_state IN ('PREPARING','FENCED') AND transition_generation=1",
+            )
+            .bind(final_time)
+            .bind(operation.as_bytes().as_slice())
+            .bind(authorities.recovery.membership.cluster_id().as_bytes().as_slice())
+            .bind(plan.material.digest().map_err(|_| Error::Unknown)?.as_slice())
+            .bind(request_digest.as_slice())
+            .execute({
+                let tx = all.transaction();
+                &mut **tx
+            })
+            .await
+            .map_err(|_| Error::Unknown)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Unknown);
+            }
+            let changed = sqlx::query(
+                "UPDATE unified_auth_sf_cluster_state SET revision=revision+1 WHERE cluster_id=? AND revision=? AND barrier_count=?",
+            )
+            .bind(authorities.recovery.membership.cluster_id().as_bytes().as_slice())
+            .bind(session_revision.get())
+            .bind(active_count)
+            .execute({
+                let tx = all.transaction();
+                &mut **tx
+            })
+            .await
+            .map_err(|_| Error::Unknown)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Unknown);
+            }
+            let commit_time = database_time(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            if commit_time < final_time
+                || commit_time >= prepare.signed_admission().material.valid_until
+                || self.revoked.contains(plan.material.session_id())
+            {
+                return Err(Error::Unknown);
+            }
+            self.refresh_verifier
+                .verify(refresh_token)
+                .map_err(|_| Error::Conflict)?;
+            self.authority
+                .verify_in_tx(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            tx.commit().await.map_err(|_| Error::Unknown)?;
+            self.verify_logout(operation, &refresh, context)
+                .await
+                .map_err(|error| match error {
+                    UnifiedLoginError::Conflict | UnifiedLoginError::InvalidCredentials => Error::Conflict,
+                    _ => Error::Unknown,
+                })
+        }
+        .await;
+        result
+    }
+
+    /// Commit credential revocation under the complete signed FENCED set.
+    /// The source writer independently checks the actor, credential CAS and
+    /// every session/family/token side effect before COMMIT is accepted.
+    pub async fn commit_credential_revoke_fence(
+        &self,
+        authorities: RefreshFenceCoordinatorAuthorities<'_>,
+        request: CredentialRevokeFenceCommitRequest<'_>,
+        timeout: Duration,
+    ) -> Result<(), RefreshFencedSourceError> {
+        use RefreshFencedSourceError as Error;
+        let CredentialRevokeFenceCommitRequest {
+            prepare,
+            refresh_token,
+            context,
+            node_receipts,
+        } = request;
+        let plan = prepare.signed_plan();
+        let operation = plan.material.operation_id();
+        if plan.material.kind() != SessionFenceKind::CredentialRevoke
+            || node_receipts.len() != authorities.recovery.membership.members().len()
+        {
+            return Err(Error::Conflict);
+        }
+        let refresh = self
+            .refresh_verifier
+            .verify(refresh_token)
+            .map_err(|_| Error::Conflict)?;
+        let durable_context = prepare.notice().context().map_err(|_| Error::Conflict)?;
+        if durable_context != *context {
+            return Err(Error::Conflict);
+        }
+        let request_digest = refresh_fence_request_digest(
+            self.authority.fingerprint(),
+            operation,
+            &refresh,
+            context,
+        );
+        if prepare.signed_admission().material.request_digest != request_digest
+            || self.revoked.contains(plan.material.session_id())
+        {
+            return Err(Error::Conflict);
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+        let result = async {
+            let combined = lock_combined_recovery_fences(
+                &mut tx,
+                &self.authority,
+                authorities.recovery.membership,
+                authorities.recovery.governance_fence,
+                authorities.recovery.governance_admission,
+                authorities.recovery.session_fence,
+                timeout,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            let session_revision = combined.sessions().state().session_revision();
+            let active_count = combined.sessions().state().active_barriers();
+            let mut all = lock_all_session_fenced(
+                combined.into_session_snapshot(),
+                &self.authority,
+                authorities.recovery.session_fence,
+                operation,
+                &request_digest,
+                node_receipts,
+                timeout,
+            )
+            .await
+            .map_err(|error| match error {
+                AllSessionFencedError::Pending => Error::Pending,
+                AllSessionFencedError::Invalid | AllSessionFencedError::Conflict => Error::Conflict,
+                AllSessionFencedError::Unknown => Error::Unknown,
+            })?;
+            if all.plan() != plan || all.admission() != prepare.signed_admission() {
+                return Err(Error::Conflict);
+            }
+            let mutated = self
+                .stage_credential_revocation(
+                    all.transaction(),
+                    operation,
+                    &refresh,
+                    context,
+                )
+                .await
+                .map_err(|error| match error {
+                    UnifiedLoginError::Conflict | UnifiedLoginError::InvalidCredentials => Error::Conflict,
+                    _ => Error::Unknown,
+                })?;
+            if !mutated {
+                return Err(Error::Conflict);
+            }
+            let final_time = database_time(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let changed = sqlx::query(
+                "UPDATE unified_auth_sf_barrier SET barrier_state='COMMITTED',transition_generation=2,updated_at=? \
+                 WHERE operation_id=? AND cluster_id=? AND plan_digest=? AND request_digest=? \
+                 AND barrier_state IN ('PREPARING','FENCED') AND transition_generation=1",
+            )
+            .bind(final_time)
+            .bind(operation.as_bytes().as_slice())
+            .bind(authorities.recovery.membership.cluster_id().as_bytes().as_slice())
+            .bind(plan.material.digest().map_err(|_| Error::Unknown)?.as_slice())
+            .bind(request_digest.as_slice())
+            .execute({
+                let tx = all.transaction();
+                &mut **tx
+            })
+            .await
+            .map_err(|_| Error::Unknown)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Unknown);
+            }
+            let changed = sqlx::query(
+                "UPDATE unified_auth_sf_cluster_state SET revision=revision+1 WHERE cluster_id=? AND revision=? AND barrier_count=?",
+            )
+            .bind(authorities.recovery.membership.cluster_id().as_bytes().as_slice())
+            .bind(session_revision.get())
+            .bind(active_count)
+            .execute({
+                let tx = all.transaction();
+                &mut **tx
+            })
+            .await
+            .map_err(|_| Error::Unknown)?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Unknown);
+            }
+            let commit_time = database_time(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            if commit_time < final_time
+                || commit_time >= prepare.signed_admission().material.valid_until
+                || self.revoked.contains(plan.material.session_id())
+            {
+                return Err(Error::Unknown);
+            }
+            self.refresh_verifier
+                .verify(refresh_token)
+                .map_err(|_| Error::Conflict)?;
+            self.authority
+                .verify_in_tx(all.transaction())
+                .await
+                .map_err(|_| Error::Unknown)?;
+            tx.commit().await.map_err(|_| Error::Unknown)?;
+            if self
+                .verify_existing_credential_revocation(operation, &refresh)
+                .await
+                .map_err(|_| Error::Unknown)?
+            {
+                Ok(())
+            } else {
+                Err(Error::Unknown)
+            }
+        }
+        .await;
+        result
     }
 
     async fn finish_lifecycle_prepare(

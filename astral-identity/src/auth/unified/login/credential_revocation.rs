@@ -184,7 +184,7 @@ impl UnifiedLoginService {
         Ok(())
     }
 
-    async fn verify_existing_credential_revocation(
+    pub(super) async fn verify_existing_credential_revocation(
         &self,
         operation: AuthorizationId,
         refresh: &VerifiedUnifiedRefresh,
@@ -284,7 +284,7 @@ impl UnifiedLoginService {
         Ok(record)
     }
 
-    async fn stage_credential_revocation(
+    pub(super) async fn stage_credential_revocation(
         &self,
         tx: &mut Transaction<'_, MySql>,
         operation: AuthorizationId,

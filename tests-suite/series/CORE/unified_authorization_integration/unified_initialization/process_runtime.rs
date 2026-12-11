@@ -56,6 +56,7 @@ impl Drop for TemporaryFiles {
             "manifest.json",
             "trustgraph.log",
             "trustgraph-two.log",
+            "trustgraph-restart.log",
             "identity.log",
             "identity-two.log",
             "gateway.log",
@@ -391,6 +392,19 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
     let barrier_manifest = temporary.write(
         "session-barrier-identity.json",
         &serde_json::to_vec(&fence_membership).unwrap(),
+    );
+    let fence_incarnation_one_restart = Uuid::new_v4();
+    let fence_manifest_one_restart = temporary.write(
+        "session-fence-node-one-restart.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "clusterId": fence_membership["clusterId"],
+            "membershipGeneration": 1u64,
+            "members": fence_member_manifest,
+            "nodeId": fence_node_one.to_string(),
+            "incarnationId": fence_incarnation_one_restart.to_string(),
+            "nodeGeneration": 4u64,
+        }))
+        .unwrap(),
     );
     let redactions = Arc::new(vec![
         db_url.clone(),
@@ -849,7 +863,7 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         "astral-gateway",
         gateway_two_addr,
         &second_variables,
-        redactions,
+        redactions.clone(),
     );
     gateway_two.ready(gateway_two_addr).await;
 
@@ -1222,10 +1236,75 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         }
     }).await.expect("both Identity nodes did not apply the credential fence");
 
+    // Restart node one through the pinned recovery state machine. Initial
+    // recovery left it READY at generation 2; SIGINT loses its process-local
+    // fence, and the replacement pins a new incarnation to generation 4 so
+    // startup must isolate generation 2, begin generation 4, compare content,
+    // and reach READY before HTTP accepts this probe again.
+    trustgraph.stop().await;
+    let mut restart_variables = trustgraph_variables.clone();
+    restart_variables.push((
+        "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".to_string(),
+        fence_manifest_one_restart.to_string_lossy().into_owned(),
+    ));
+    let mut trustgraph_restart = spawn(
+        &temporary,
+        "trustgraph-restart",
+        "astral-trustgraph",
+        trustgraph_addr,
+        &restart_variables,
+        redactions.clone(),
+    );
+    trustgraph_restart.ready(trustgraph_addr).await;
+    let restarted_state: (u64, u64, String, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT node_generation,membership_generation,CAST(node_state AS CHAR) AS node_state,incarnation_id FROM unified_auth_gf_member WHERE cluster_id=? AND node_id=?",
+    )
+    .bind(fence_cluster.as_bytes().as_slice())
+    .bind(fence_node_one.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (restarted_generation, restarted_membership, restarted_state, restarted_incarnation) =
+        restarted_state;
+    assert_eq!(restarted_generation, 4);
+    assert_eq!(restarted_membership, 1);
+    assert_eq!(restarted_state, "READY");
+    assert_eq!(
+        restarted_incarnation,
+        Some(fence_incarnation_one_restart.as_bytes().to_vec())
+    );
+    let restart_login = client
+        .post(format!("{base}/api/v1/auth/sessions"))
+        .json(&serde_json::json!({
+            "operationId": id(),
+            "loginName": spec.login_name,
+            "password": password,
+            "userCardId": spec.admin_user_card_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restart_login.status(), reqwest::StatusCode::OK);
+    let restart_tokens: serde_json::Value = restart_login.json().await.unwrap();
+    let restart_access = restart_tokens["accessToken"].as_str().unwrap();
+    for url in [&context, &second_context] {
+        let response = client
+            .get(url)
+            .bearer_auth(restart_access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "restarted fence node must serve an unfenced session"
+        );
+    }
+
     gateway_two.stop().await;
     gateway.stop().await;
     identity_two.stop().await;
     identity.stop().await;
+    trustgraph_restart.stop().await;
     trustgraph_two.stop().await;
-    trustgraph.stop().await;
 }

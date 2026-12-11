@@ -311,6 +311,16 @@ impl GovernanceFenceNode {
     pub(crate) fn fence_requires_service_lease(&self) -> bool {
         self.fence.requires_service_lease()
     }
+    pub(crate) fn fence_service_lease_epoch(
+        &self,
+    ) -> Result<
+        policy_engine::unified_request_fence::LocalServiceLeaseEpoch,
+        GovernanceFenceNodeError,
+    > {
+        self.fence
+            .service_lease_epoch()
+            .map_err(|_| GovernanceFenceNodeError::Unknown)
+    }
     pub(crate) fn runtime_generation(&self) -> NonZeroU64 {
         let generation = self.runtime_generation.load(Ordering::Acquire);
         NonZeroU64::new(generation).expect("fence node generation is never zero")

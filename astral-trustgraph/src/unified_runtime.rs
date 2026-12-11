@@ -250,10 +250,27 @@ where
                 .recover_owned_session_fence_node(node, worker)
                 .await
                 .map_err(|error| anyhow::anyhow!("session fence recovery failed: {error}"))?;
+            let session = startup_components
+                .session_fence
+                .as_ref()
+                .map(|pins| pins.session.clone())
+                .unwrap_or_else(|| unreachable!("node pins imply session pins"));
+            node.renew_owned_mixed_candidate_service_lease(
+                &ownership,
+                &session,
+                &node.fence_service_lease_epoch()?,
+                Duration::from_secs(4),
+                Duration::from_secs(1),
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("initial mixed session fence lease failed: {error}")
+            })?;
             Some(
                 GovernanceFenceLeaseWorker::start_owned(
                     Arc::clone(node),
                     ownership,
+                    &session,
                     worker,
                     Duration::from_secs(4),
                     Duration::from_secs(1),

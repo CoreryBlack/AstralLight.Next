@@ -10,7 +10,7 @@ use tower::ServiceExt;
 
 async fn candidate_http(service: Arc<UnifiedLoginService>) -> Http {
     let owner =
-        Arc::new(UnifiedLoginHttp::new(service, vec![42; 32], "test-region".into()).unwrap());
+        Arc::new(UnifiedLoginHttp::new(service, vec![42; 32], "test-region".into(), None).unwrap());
     let identity_router = owner
         .clone()
         .router()
@@ -60,7 +60,7 @@ async fn candidate_credential_revocation_http_is_exact_and_reconcilable() {
     let body = serde_json::json!({"operationId":operation,"refreshToken":first.refresh_token()});
     let encoded = serde_json::to_vec(&body).unwrap();
     let owner = Arc::new(
-        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into()).unwrap(),
+        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into(), None).unwrap(),
     );
     let default_router = owner.clone().router();
     let ordinary = Request::builder()

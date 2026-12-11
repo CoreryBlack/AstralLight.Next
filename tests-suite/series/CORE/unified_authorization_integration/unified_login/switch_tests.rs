@@ -28,7 +28,7 @@ impl Drop for Http {
 
 async fn http(service: Arc<UnifiedLoginService>) -> Http {
     let identity =
-        Arc::new(UnifiedLoginHttp::new(service, vec![42; 32], "test-region".into()).unwrap());
+        Arc::new(UnifiedLoginHttp::new(service, vec![42; 32], "test-region".into(), None).unwrap());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();

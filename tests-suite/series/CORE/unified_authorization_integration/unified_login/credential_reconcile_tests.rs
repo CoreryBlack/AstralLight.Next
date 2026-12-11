@@ -60,7 +60,7 @@ async fn credential_reconcile_http_requires_original_refresh_and_never_replays()
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
     let direct = Arc::new(
-        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into()).unwrap(),
+        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into(), None).unwrap(),
     )
     .router();
     let request = Request::builder()

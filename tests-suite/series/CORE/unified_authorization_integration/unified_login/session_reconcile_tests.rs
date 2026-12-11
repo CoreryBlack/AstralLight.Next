@@ -104,7 +104,7 @@ async fn session_reconcile_requires_exact_operation_and_intact_invalidation() {
         reqwest::StatusCode::CONFLICT
     );
     let direct_issue = Arc::new(
-        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into()).unwrap(),
+        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into(), None).unwrap(),
     )
     .router();
     let direct_request = Request::builder()
@@ -412,7 +412,7 @@ async fn session_reconcile_requires_exact_operation_and_intact_invalidation() {
         reqwest::StatusCode::BAD_REQUEST
     );
     let direct = Arc::new(
-        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into()).unwrap(),
+        UnifiedLoginHttp::new(f.service.clone(), vec![42; 32], "test-region".into(), None).unwrap(),
     )
     .router();
     let request = Request::builder()

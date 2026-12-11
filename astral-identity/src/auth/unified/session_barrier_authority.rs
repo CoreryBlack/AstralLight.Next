@@ -11,7 +11,7 @@ use astral_db::{
 };
 use astral_types::unified_authorization::{AuthorizationId, FenceMember, FenceMembership};
 
-use super::login::SessionBarrierRelayAuthorities;
+use super::login::{SessionBarrierRelayAuthorities, UnifiedSessionFenceSigner};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -64,6 +64,7 @@ fn strict_bool(name: &str) -> anyhow::Result<bool> {
 pub struct SessionBarrierAuthorityPins {
     pub relay_enabled: bool,
     pub authorities: Option<Arc<SessionBarrierRelayAuthorities>>,
+    pub signer: Option<Arc<UnifiedSessionFenceSigner>>,
 }
 
 /// Read an owner-approved membership file and independently pinned keys.
@@ -78,6 +79,7 @@ pub fn from_env(
         return Ok(SessionBarrierAuthorityPins {
             relay_enabled: false,
             authorities: None,
+            signer: None,
         });
     }
     let path = std::env::var_os("ASTRAL_UNIFIED_SESSION_BARRIER_MANIFEST")
@@ -116,6 +118,13 @@ pub fn from_env(
     let membership =
         FenceMembership::prepare(cluster_id, database_fingerprint, generation, members)
             .map_err(|_| anyhow::anyhow!("session barrier membership is invalid"))?;
+    let signing_seed = hex_32(
+        &std::env::var("ASTRAL_UNIFIED_SESSION_FENCE_SIGNING_SEED")
+            .map_err(|_| anyhow::anyhow!("session fence signing seed unavailable"))?,
+        "session fence signing seed",
+    )?;
+    let signer = UnifiedSessionFenceSigner::new(signing_seed)
+        .map_err(|_| anyhow::anyhow!("session fence signing seed is invalid"))?;
     let governance_key = hex_32(
         &std::env::var("ASTRAL_UNIFIED_GOVERNANCE_PUBLIC_KEY")
             .map_err(|_| anyhow::anyhow!("unified governance public key unavailable"))?,
@@ -134,6 +143,7 @@ pub fn from_env(
             .map_err(|_| anyhow::anyhow!("session fence verifier is invalid"))?;
     Ok(SessionBarrierAuthorityPins {
         relay_enabled: true,
+        signer: Some(Arc::new(signer)),
         authorities: Some(Arc::new(SessionBarrierRelayAuthorities {
             membership,
             governance_fence: Arc::new(governance_fence),

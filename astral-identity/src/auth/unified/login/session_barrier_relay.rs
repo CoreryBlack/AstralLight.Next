@@ -24,7 +24,10 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, Row, Transaction};
 use tokio::{sync::watch, task::JoinHandle};
 
-use super::{database_time, UnifiedLoginService};
+use super::{
+    database_time, session_fence_lifecycle::SwitchFenceCommitRequest, UnifiedLoginError,
+    UnifiedLoginService,
+};
 
 const MAX_ATTEMPTS: u64 = 8;
 const LEASE_SECONDS: i64 = 30;
@@ -472,6 +475,71 @@ impl UnifiedLoginService {
             .await
             .map_err(|_| Error::Unknown)?;
         tx.commit().await.map_err(|_| Error::Unknown)
+    }
+
+    /// Execute one complete fenced switch lifecycle while the caller awaits.
+    /// A timeout returns Unknown with the original operation; callers reconcile
+    /// the same operation and token and never replay blindly.
+    pub async fn fenced_switch_session(
+        &self,
+        authority: &crate::auth::unified::session_barrier_authority::SessionBarrierAuthorityPins,
+        operation: AuthorizationId,
+        refresh_token: &str,
+        target_card: AuthorizationId,
+        target_tenant: AuthorizationId,
+        context: &astral_mq::unified_session_fence::SessionFenceContext,
+    ) -> Result<crate::auth::unified::IssuedUnifiedSession, UnifiedLoginError> {
+        use crate::auth::unified::login::session_fence_coordinator::RefreshFenceCoordinatorAuthorities;
+        use crate::auth::unified::login::session_fence_reconcile::RefreshFenceReconcileAuthorities;
+        use crate::auth::unified::login::session_fence_source::RefreshFencedSourceError;
+
+        let (Some(authorities), Some(signer)) =
+            (authority.authorities.as_ref(), authority.signer.as_ref())
+        else {
+            return Err(UnifiedLoginError::Unknown);
+        };
+        let coordinator = RefreshFenceCoordinatorAuthorities {
+            recovery: RefreshFenceReconcileAuthorities {
+                membership: &authorities.membership,
+                governance_fence: &authorities.governance_fence,
+                governance_admission: &authorities.governance_admission,
+                session_fence: &authorities.session_fence,
+            },
+            signer,
+        };
+        let recovery = &coordinator.recovery;
+        let prepare = self
+            .prepare_switch_fence(
+                coordinator,
+                operation,
+                refresh_token,
+                target_card,
+                target_tenant,
+                context,
+            )
+            .await
+            .map_err(|_| UnifiedLoginError::Unknown)?;
+        let receipts = self
+            .wait_lifecycle_fenced(*recovery, &prepare, RELAY_TIMEOUT)
+            .await
+            .map_err(|_| UnifiedLoginError::Unknown)?;
+        self.commit_switch_fence(
+            coordinator,
+            SwitchFenceCommitRequest {
+                prepare: &prepare,
+                refresh_token,
+                target_card,
+                target_tenant,
+                context,
+                node_receipts: &receipts,
+            },
+            RELAY_TIMEOUT,
+        )
+        .await
+        .map_err(|error| match error {
+            RefreshFencedSourceError::Conflict => UnifiedLoginError::Conflict,
+            _ => UnifiedLoginError::Unknown,
+        })
     }
 }
 

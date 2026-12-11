@@ -39,6 +39,8 @@ mod invalidation_proof;
 mod refresh;
 #[path = "login/revocation.rs"]
 mod revocation;
+#[path = "login/session_barrier_relay.rs"]
+mod session_barrier_relay;
 #[path = "login/session_fence_coordinator.rs"]
 mod session_fence_coordinator;
 #[path = "login/session_fence_delivery.rs"]
@@ -61,6 +63,10 @@ mod switch;
 mod switch_proof;
 
 pub use card_options::{UnifiedCardOption, UnifiedCardOptions};
+pub use session_barrier_relay::{
+    SessionBarrierRelayAuthorities, SessionBarrierRelayError, SessionBarrierRelayState,
+    SessionBarrierRelayTick, SessionBarrierRelayWorker,
+};
 pub use session_fence_coordinator::RefreshFenceCoordinatorAuthorities;
 pub use session_fence_delivery::{
     SessionNoticeDeliveryAttempt, SessionNoticeDeliveryError, SessionNoticeDeliveryObservation,

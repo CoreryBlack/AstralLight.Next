@@ -9,9 +9,7 @@ use crate::service::unified_bootstrap_authority::{
 };
 use astral_db::unified_governance_fence::recover_published_plan_under_membership;
 use astral_mq::unified_session_fence::SessionFenceContext;
-use astral_types::unified_authorization::{
-    CandidateContentMaterial, GovernanceBatch, SignedCandidateContent,
-};
+use astral_types::unified_authorization::GovernanceBatch;
 
 /// The exact node notification joined to the same owner's compared candidate
 /// content. This is not an APPLIED acknowledgement or a release capability.
@@ -25,9 +23,6 @@ impl PublishedNodeContent {
     }
     pub fn plan_digest(&self) -> &[u8; 32] {
         self.observed.plan.digest()
-    }
-    pub(super) fn plan(&self) -> &FencePlan {
-        &self.observed.plan
     }
     pub(super) fn fenced(&self) -> &SignedFenceAck {
         &self.observed.fenced
@@ -195,46 +190,6 @@ impl GovernanceFenceNode {
         self.matches_content_owner(authority)
             && self.published_observation_is_current(&content.observed)
             && content.candidate.is_locally_current(authority)
-    }
-
-    /// Sign the exact current candidate comparison for a future durable owner.
-    /// This is deliberately not APPLIED and never releases or acknowledges.
-    pub fn attest_candidate_content(
-        &self,
-        authority: &UnifiedBootstrapSelfAuthority,
-        content: &PublishedNodeContent,
-    ) -> Result<SignedCandidateContent, GovernanceFenceNodeError> {
-        use GovernanceFenceNodeError as Error;
-        if !self.published_content_is_locally_current(authority, content) {
-            return Err(Error::Unknown);
-        }
-        let commitment = content
-            .candidate
-            .content_commitment(authority)
-            .ok_or(Error::Unknown)?;
-        let material = CandidateContentMaterial {
-            fenced: content.observed.fenced.material.clone(),
-            request_digest: content.observed.request_digest,
-            notice_id: content.observed.notice_id,
-            notice_digest: content.observed.notice_digest,
-            content_commitment: commitment,
-        };
-        let message = material
-            .signature_message(&content.observed.plan)
-            .map_err(|_| Error::Unknown)?;
-        let signed = SignedCandidateContent {
-            material,
-            signature: self.signer.sign(&message).to_bytes(),
-        };
-        self.verifier
-            .verify_candidate_content(&content.observed.plan, &signed)
-            .map_err(|_| Error::Unknown)?;
-        if !self.published_content_is_locally_current(authority, content)
-            || content.candidate.content_commitment(authority) != Some(commitment)
-        {
-            return Err(Error::Unknown);
-        }
-        Ok(signed)
     }
 
     /// Re-read the original signed plan, exact outbox bytes and this node's

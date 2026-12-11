@@ -7,8 +7,8 @@
 //! acknowledgement before a governance source transaction may commit.
 
 use astral_types::unified_authorization::{
-    fence_plan_admission_message, FenceMembership, FencePlan, SignedCandidateContent,
-    SignedFenceAck, SignedFenceMemberTransition, SignedFencePlanAdmission, SignedFenceRecovery,
+    fence_plan_admission_message, FenceMembership, FencePlan, SignedFenceAck,
+    SignedFenceMemberTransition, SignedFencePlanAdmission, SignedFenceRecovery,
     SignedFenceRecoverySet,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -20,7 +20,6 @@ mod active_snapshot;
 mod all_applied;
 mod all_fenced;
 mod applied_ack;
-mod candidate_observation;
 mod committed;
 mod fenced_ack;
 mod member_transition;
@@ -45,10 +44,6 @@ pub use all_fenced::{
 pub use applied_ack::{
     reconcile_applied_ack, stage_applied_ack_in_transaction, AppliedAckError, AppliedAckReceipt,
     SignedFenceAckPair, UncommittedAppliedAck,
-};
-pub use candidate_observation::{
-    reconcile_candidate_observation, stage_candidate_observation_in_transaction,
-    CandidateObservationError, CandidateObservationReceipt, UncommittedCandidateObservation,
 };
 pub use committed::{
     reconcile_committed_fence_in_transaction, reconcile_published_fence_in_transaction,
@@ -236,31 +231,6 @@ impl GovernanceFenceVerifier {
 
     pub fn database_fingerprint(&self) -> &[u8; 32] {
         self.membership.database_fingerprint()
-    }
-
-    /// Cryptographic verification of a candidate observation only. The
-    /// caller must separately verify the durable predecessor and local state.
-    pub fn verify_candidate_content(
-        &self,
-        plan: &FencePlan,
-        candidate: &SignedCandidateContent,
-    ) -> Result<(), GovernanceFenceVerificationError> {
-        if plan.membership() != &self.membership {
-            return Err(GovernanceFenceVerificationError::Conflict);
-        }
-        let member = candidate
-            .material
-            .fenced
-            .validate_for(plan)
-            .map_err(|_| GovernanceFenceVerificationError::Conflict)?;
-        let message = candidate
-            .material
-            .signature_message(plan)
-            .map_err(|_| GovernanceFenceVerificationError::Conflict)?;
-        let key = VerifyingKey::from_bytes(member.verification_key())
-            .map_err(|_| GovernanceFenceVerificationError::Invalid)?;
-        key.verify_strict(&message, &Signature::from_bytes(&candidate.signature))
-            .map_err(|_| GovernanceFenceVerificationError::Invalid)
     }
 
     pub fn verify(

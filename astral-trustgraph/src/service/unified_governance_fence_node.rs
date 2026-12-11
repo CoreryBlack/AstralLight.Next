@@ -37,7 +37,6 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySqlPool, Row};
 
 mod advanced_prepare;
-mod candidate_persist;
 mod fenced_notice;
 mod lease_worker;
 mod lifecycle;
@@ -53,7 +52,6 @@ mod session_delivery;
 mod session_prepare;
 mod session_published;
 pub use advanced_prepare::AdvancedPrepareObservation;
-pub use candidate_persist::PreparedCandidateObservation;
 pub use lease_worker::{GovernanceFenceLeaseWorker, LeaseWorkerObservation};
 pub use lifecycle::{
     FullSessionWorkerConfig, GovernanceFenceNodeWorker, NodeSubscriptionObservation,

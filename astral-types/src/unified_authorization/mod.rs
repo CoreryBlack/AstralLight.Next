@@ -47,12 +47,11 @@ pub use governance_admission::{
 };
 pub use governance_batch::{governance_batch_digest, GovernanceBatch, GovernanceBatchError};
 pub use governance_fence::{
-    fence_plan_admission_message, fence_recovery_claims_digest, CandidateContentMaterial,
-    FenceAckMaterial, FenceAckPhase, FenceMember, FenceMemberTransitionKind,
-    FenceMemberTransitionMaterial, FenceMembership, FencePlan, FenceProtocolError,
-    FenceRecoveryMaterial, FenceRecoveryPhase, FenceRecoverySetMaterial, FenceScope, FenceScopes,
-    SignedCandidateContent, SignedFenceAck, SignedFenceMemberTransition, SignedFencePlanAdmission,
-    SignedFenceRecovery, SignedFenceRecoverySet,
+    fence_plan_admission_message, fence_recovery_claims_digest, FenceAckMaterial, FenceAckPhase,
+    FenceMember, FenceMemberTransitionKind, FenceMemberTransitionMaterial, FenceMembership,
+    FencePlan, FenceProtocolError, FenceRecoveryMaterial, FenceRecoveryPhase,
+    FenceRecoverySetMaterial, FenceScope, FenceScopes, SignedFenceAck, SignedFenceMemberTransition,
+    SignedFencePlanAdmission, SignedFenceRecovery, SignedFenceRecoverySet,
 };
 pub use governance_material::{
     verify_governance_change_confirmation, verify_governance_change_material,

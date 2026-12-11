@@ -3519,48 +3519,47 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
     assert_eq!(applied.notice_id(), publication.message_id());
     assert_eq!(applied.plan_digest(), plan.digest());
     assert!(node.published_content_is_locally_current(apply_service, &applied));
-    assert!(node.attest_candidate_content(service, &applied).is_err());
-    let candidate_attestation = node
-        .attest_candidate_content(apply_service, &applied)
-        .unwrap();
-    let candidate_verifier = astral_db::unified_governance_fence::GovernanceFenceVerifier::new(
-        *plan.membership().database_fingerprint(),
-        plan.membership().clone(),
-    )
-    .unwrap();
-    assert!(candidate_verifier
-        .verify_candidate_content(plan, &candidate_attestation)
-        .is_ok());
     {
-        use astral_db::unified_governance_fence::{
-            reconcile_candidate_observation, stage_candidate_observation_in_transaction,
+        use astral_types::unified_authorization::{
+            FenceAckMaterial, FenceAckPhase, SignedFenceAck,
         };
-        use astral_types::unified_authorization::SignedFenceAck;
-        let node_id = candidate_attestation.material.fenced.node_id;
-        let key = plan
-            .membership()
-            .member(node_id)
-            .unwrap()
-            .verification_key();
+        let node_id = node.node_id();
+        let member = plan.membership().member(node_id).unwrap();
         let left = SigningKey::from_bytes(&[51; 32]);
         let right = SigningKey::from_bytes(&[52; 32]);
-        let signer = if &left.verifying_key().to_bytes() == key {
+        let signer = if &left.verifying_key().to_bytes() == member.verification_key() {
             left
         } else {
             right
         };
+        let row = sqlx::query("SELECT incarnation_id,node_generation,fenced_evidence,fenced_signature FROM unified_auth_gf_participant WHERE batch_id=? AND node_id=?")
+            .bind(batch.batch_id().as_bytes().as_slice())
+            .bind(node_id.as_bytes().as_slice())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let incarnation: Vec<u8> = row.try_get("incarnation_id").unwrap();
+        let generation: u64 = row.try_get("node_generation").unwrap();
+        let evidence: Vec<u8> = row.try_get("fenced_evidence").unwrap();
+        let signature: Vec<u8> = row.try_get("fenced_signature").unwrap();
         let fenced = SignedFenceAck {
-            signature: signer
-                .sign(
-                    &candidate_attestation
-                        .material
-                        .fenced
-                        .signature_message(plan)
-                        .unwrap(),
-                )
-                .to_bytes(),
-            material: candidate_attestation.material.fenced.clone(),
+            material: FenceAckMaterial {
+                cluster_id: plan.membership().cluster_id(),
+                database_fingerprint: owner.fingerprint(),
+                membership_generation: plan.membership().generation(),
+                membership_digest: *plan.membership().digest(),
+                node_id,
+                incarnation_id: AuthorizationId::from_bytes(incarnation.try_into().unwrap()),
+                node_generation: NonZeroU64::new(generation).unwrap(),
+                batch_id: plan.batch_id(),
+                batch_digest: *plan.batch_digest(),
+                plan_digest: *plan.digest(),
+                phase: FenceAckPhase::Fenced,
+                evidence_digest: evidence.try_into().unwrap(),
+            },
+            signature: signature.try_into().unwrap(),
         };
+        assert!(node.published_content_is_locally_current(apply_service, &applied));
         // A legitimate APPLIED row remains readable after publication; an
         // altered signed claim or a pre-publication timestamp must fail.
         {
@@ -3628,116 +3627,7 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
                 .bind(fenced_at).bind(batch.batch_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
             tx.commit().await.unwrap();
         }
-        let governance = service.governance_admission_verifier().unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        let staged = stage_candidate_observation_in_transaction(
-            &mut tx,
-            owner,
-            plan,
-            &fenced,
-            &candidate_attestation,
-            astral_db::unified_governance_fence::GovernanceFenceVerifiers::new(
-                &candidate_verifier,
-                &governance,
-            ),
-            CAPTURE_DEADLINE,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            staged.commitment(),
-            &candidate_attestation.material.content_commitment
-        );
-        tx.rollback().await.unwrap();
-        assert!(reconcile_candidate_observation(
-            pool,
-            owner,
-            plan,
-            &fenced,
-            &candidate_attestation,
-            astral_db::unified_governance_fence::GovernanceFenceVerifiers::new(
-                &candidate_verifier,
-                &governance
-            ),
-            CAPTURE_DEADLINE,
-        )
-        .await
-        .is_err());
-
-        let prepared = node
-            .prepare_candidate_observation(apply_service, &applied)
-            .unwrap();
-        assert_eq!(prepared.signed(), &candidate_attestation);
-        let receipt = node
-            .persist_candidate_observation(apply_service, &applied, &prepared, CAPTURE_DEADLINE)
-            .await
-            .unwrap();
-        assert_eq!(receipt.node_id(), node_id);
-        assert_eq!(
-            receipt.commitment(),
-            &candidate_attestation.material.content_commitment
-        );
-        assert!(node
-            .persist_candidate_observation(apply_service, &applied, &prepared, CAPTURE_DEADLINE,)
-            .await
-            .is_err());
-        assert!(node
-            .reconcile_candidate_observation(apply_service, &applied, &prepared, CAPTURE_DEADLINE,)
-            .await
-            .is_ok());
-        let mut tx = pool.begin().await.unwrap();
-        assert!(stage_candidate_observation_in_transaction(
-            &mut tx,
-            owner,
-            plan,
-            &fenced,
-            &candidate_attestation,
-            astral_db::unified_governance_fence::GovernanceFenceVerifiers::new(
-                &candidate_verifier,
-                &governance
-            ),
-            CAPTURE_DEADLINE,
-        )
-        .await
-        .is_err());
-        tx.rollback().await.unwrap();
-        let mut altered_signature = candidate_attestation.signature;
-        altered_signature[0] ^= 1;
-        for signature in [&altered_signature, &candidate_attestation.signature] {
-            sqlx::query("UPDATE unified_auth_gf_candidate SET signature=? WHERE batch_id=? AND node_id=? AND node_generation=? AND content_commitment=?")
-                .bind(signature.as_slice()).bind(batch.batch_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice())
-                .bind(candidate_attestation.material.fenced.node_generation.get())
-                .bind(candidate_attestation.material.content_commitment.as_slice()).execute(pool).await.unwrap();
-            let recovered = reconcile_candidate_observation(
-                pool,
-                owner,
-                plan,
-                &fenced,
-                &candidate_attestation,
-                astral_db::unified_governance_fence::GovernanceFenceVerifiers::new(
-                    &candidate_verifier,
-                    &governance,
-                ),
-                CAPTURE_DEADLINE,
-            )
-            .await;
-            assert_eq!(
-                recovered.is_ok(),
-                signature == &candidate_attestation.signature
-            );
-        }
-        let state: String = sqlx::query_scalar("SELECT CAST(participant_state AS CHAR) FROM unified_auth_gf_participant WHERE batch_id=? AND node_id=?")
-            .bind(batch.batch_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice()).fetch_one(pool).await.unwrap();
-        assert_eq!(state, "FENCED");
     }
-    let mut forged_candidate = candidate_attestation.clone();
-    forged_candidate.material.content_commitment[0] ^= 1;
-    assert!(candidate_verifier
-        .verify_candidate_content(plan, &forged_candidate)
-        .is_err());
-    let stale_prepared = node
-        .prepare_candidate_observation(apply_service, &applied)
-        .unwrap();
     assert!(local_fence
         .observe(&[
             policy_engine::unified_request_fence::LocalFenceScope::Card {
@@ -3829,19 +3719,6 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
     assert_eq!(confirmed.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     local_fence.isolate().unwrap();
     assert!(!node.published_content_is_locally_current(apply_service, &applied));
-    assert!(node
-        .attest_candidate_content(apply_service, &applied)
-        .is_err());
-    assert!(
-        node.reconcile_candidate_observation(
-            apply_service,
-            &applied,
-            &stale_prepared,
-            CAPTURE_DEADLINE,
-        )
-        .await
-        .is_err()
-    );
     assert!(!node.advanced_prepare_is_current(&duplicate));
 }
 

@@ -1373,27 +1373,6 @@ CREATE TABLE unified_auth_gf_outbox (
             REFERENCES unified_auth_gf_barrier(batch_id) ON UPDATE RESTRICT ON DELETE RESTRICT
     ) ENGINE=InnoDB;
 
-CREATE TABLE unified_auth_gf_candidate (
-        batch_id BINARY(16) NOT NULL, node_id BINARY(16) NOT NULL,
-        node_generation BIGINT UNSIGNED NOT NULL, incarnation_id BINARY(16) NOT NULL,
-        notice_id BINARY(16) NOT NULL, notice_digest BINARY(32) NOT NULL,
-        content_commitment BINARY(32) NOT NULL, signature BINARY(64) NOT NULL,
-        recorded_at BIGINT NOT NULL,
-        PRIMARY KEY(batch_id,node_id,node_generation,content_commitment),
-        KEY ix_gf_candidate_outbox(notice_id),
-        CONSTRAINT ck_gf_candidate_facts CHECK (
-            node_generation BETWEEN 1 AND 18446744073709551614 AND recorded_at>0
-            AND incarnation_id<>0x00000000000000000000000000000000
-            AND notice_id<>0x00000000000000000000000000000000
-            AND notice_digest<>0x0000000000000000000000000000000000000000000000000000000000000000
-            AND content_commitment<>0x0000000000000000000000000000000000000000000000000000000000000000
-            AND signature<>0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000),
-        CONSTRAINT fk_gf_candidate_participant FOREIGN KEY(batch_id,node_id)
-            REFERENCES unified_auth_gf_participant(batch_id,node_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-        CONSTRAINT fk_gf_candidate_outbox FOREIGN KEY(notice_id)
-            REFERENCES unified_auth_gf_outbox(message_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-    ) ENGINE=InnoDB;
-
 CREATE TABLE unified_auth_gf_recovery_set (
         operation_id BINARY(16) NOT NULL, cluster_id BINARY(16) NOT NULL,
         node_id BINARY(16) NOT NULL, incarnation_id BINARY(16) NOT NULL,

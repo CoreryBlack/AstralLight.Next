@@ -34,6 +34,23 @@ pub use policy_session::compare_policy_session;
 pub(super) use policy_session::read_policy_session_candidate;
 pub(super) use policy_tenant_read::read_tenant_relation;
 
+pub(super) fn publication_checkpoint_time(
+    image: &CandidateContentImage,
+    scope: astral_types::unified_authorization::PublicationScope,
+) -> Result<i64, CoreContentRelationError> {
+    publication::checkpoint_time(image, scope)
+}
+
+pub(super) fn validate_incremental_publication(
+    old: &CandidateContentImage,
+    changes: &CandidateContentImage,
+    merged: &CandidateContentImage,
+    scopes: &[astral_types::unified_authorization::PublicationScope],
+    deadline: Instant,
+) -> Result<(), CoreContentRelationError> {
+    publication::validate_incremental(old, changes, merged, scopes, deadline)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CoreContentRelationError {
     #[error("candidate content is malformed or references missing facts")]
@@ -150,7 +167,7 @@ fn version_key(id: &Id, version: &[u8]) -> Vec<u8> {
 fn family(
     image: &CandidateContentImage,
     family: ContentFamily,
-) -> Result<&BTreeMap<Vec<u8>, std::sync::Arc<[u8]>>, Error> {
+) -> Result<&im::OrdMap<Vec<u8>, std::sync::Arc<[u8]>>, Error> {
     image.rows.get(&family).ok_or(Error::Inconsistent)
 }
 
@@ -226,7 +243,21 @@ pub fn validate_core_content_relations(
         }
         complete.extend(path);
     }
-    for (key, value) in family(image, F::UserCards)? {
+    validate_governance_rows(image, image, deadline)?;
+    publication::validate(image, image, deadline)?;
+    sessions::validate(image, deadline)?;
+    tick(deadline)
+}
+
+/// Only iterate complete affected groups. Resolve their references against
+/// the merged root, including unchanged users, tenants and rule versions.
+pub(super) fn validate_governance_rows(
+    image: &CandidateContentImage,
+    changes: &CandidateContentImage,
+    deadline: Instant,
+) -> Result<(), Error> {
+    use ContentFamily as F;
+    for (key, value) in family(changes, F::UserCards)? {
         tick(deadline)?;
         parse_id(key)?;
         let mut r = Reader::new(value, F::UserCards)?;
@@ -238,11 +269,11 @@ pub fn validate_core_content_relations(
         r.generation()?;
         r.window()?;
         r.end()?;
-        if !contains(image, F::Users, &user) || !parents.contains_key(&tenant) {
+        if !contains(image, F::Users, &user) || !contains(image, F::Tenants, &tenant) {
             return Err(Error::Inconsistent);
         }
     }
-    for (key, value) in family(image, F::RuleSets)? {
+    for (key, value) in family(changes, F::RuleSets)? {
         tick(deadline)?;
         let set = parse_id(key)?;
         let mut r = Reader::new(value, F::RuleSets)?;
@@ -253,7 +284,7 @@ pub fn validate_core_content_relations(
         }
         r.generation()?;
         r.end()?;
-        if !parents.contains_key(&tenant)
+        if !contains(image, F::Tenants, &tenant)
             || image
                 .get(F::RuleSetVersions, &version_key(&set, version))
                 .is_none()
@@ -261,7 +292,7 @@ pub fn validate_core_content_relations(
             return Err(Error::Inconsistent);
         }
     }
-    for (key, value) in family(image, F::RuleSetVersions)? {
+    for (key, value) in family(changes, F::RuleSetVersions)? {
         tick(deadline)?;
         let set = parse_id(key.get(..16).ok_or(Error::Inconsistent)?)?;
         let raw = key.get(16..).ok_or(Error::Inconsistent)?;
@@ -279,7 +310,7 @@ pub fn validate_core_content_relations(
     }
     let mut active = BTreeSet::<(Id, Id)>::new();
     let mut overlays = BTreeSet::<Id>::new();
-    for (key, value) in family(image, F::Bindings)? {
+    for (key, value) in family(changes, F::Bindings)? {
         tick(deadline)?;
         parse_id(key)?;
         let mut r = Reader::new(value, F::Bindings)?;
@@ -307,9 +338,7 @@ pub fn validate_core_content_relations(
             return Err(Error::Inconsistent);
         }
     }
-    confirmations::validate(image, deadline)?;
-    sessions::validate(image, deadline)?;
-    publication::validate(image, deadline)?;
+    confirmations::validate(image, changes, deadline)?;
     tick(deadline)
 }
 

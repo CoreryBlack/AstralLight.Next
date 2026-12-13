@@ -6,17 +6,24 @@
 use std::{future::IntoFuture, sync::Arc, time::Duration};
 
 use astral_common::config::{AppConfig, JwtValidationRole, MessageTransport};
-use axum::{http::StatusCode, Router};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Router,
+};
 
-use astral_db::unified_content_mirror::{ContentMirrorLimits, ContentPublicationBudget};
+use astral_db::unified_content_mirror::ContentMirrorLimits;
 use astral_mq::config::NodeIdentity;
 use lapin::Connection;
 use tokio::sync::watch;
 
-use super::{unified_routes, wait_unified_publication_death};
+use super::unified_routes;
 use crate::service::unified_bootstrap_authority::{
-    startup, CandidateUnifiedSdkBusinessRegistry, UnifiedPublicationWorker,
-    UnifiedSdkBusinessRegistration, UnifiedSdkBusinessRegistrationConfig,
+    startup, CandidateUnifiedSdkBusinessRegistry, UnifiedSdkBusinessRegistration,
+    UnifiedSdkBusinessRegistrationConfig,
 };
 use crate::service::unified_governance_fence_node::{
     FullSessionWorkerConfig, GovernanceFenceLeaseWorker, GovernanceFenceNode,
@@ -26,6 +33,47 @@ use crate::service::unified_governance_fence_node::{
 
 async fn unavailable() -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
+}
+
+async fn rollback_guard_middleware(
+    State(guard): State<
+        Arc<astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard>,
+    >,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let is_self_context =
+        request.uri().path() == astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH;
+    if is_self_context {
+        tracing::info!("rollback witness check started before self-context");
+    }
+    if let Err(error) = guard.check().await {
+        tracing::error!(
+            ?error,
+            is_self_context,
+            "rollback witness check rejected request before handler"
+        );
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if is_self_context {
+        tracing::info!("rollback witness check passed before self-context");
+    }
+    let response = next.run(request).await;
+    if is_self_context {
+        tracing::info!("rollback witness check started after self-context");
+    }
+    if let Err(error) = guard.check().await {
+        tracing::error!(
+            ?error,
+            is_self_context,
+            "rollback witness check rejected response after handler"
+        );
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if is_self_context {
+        tracing::info!("rollback witness check passed after self-context");
+    }
+    response
 }
 
 pub(super) enum SdkStartup {
@@ -129,17 +177,29 @@ where
     let startup_components = startup::from_env_with_components(&config, true)
         .await?
         .ok_or_else(|| anyhow::anyhow!("unified authorization manifest is required"))?;
-    startup_components
-        .bootstrap_session_fence()
-        .await
-        .map_err(|error| anyhow::anyhow!("session fence bootstrap failed: {error}"))?;
-    let authority = startup_components.authority;
     if startup_components.session_fence.is_none() {
         return Err(anyhow::anyhow!(
             "unified TrustGraph requires session fence node pins"
         ));
     }
-    authority.verify_runtime_schema().await?;
+    let rollback_guard = Arc::new(
+        astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard::from_env(
+            startup_components.authority.pool().clone(),
+            startup_components.authority.database().clone(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?,
+    );
+    startup_components
+        .authority
+        .install_rollback_request_guard(Arc::clone(&rollback_guard))
+        .map_err(|_| anyhow::anyhow!("rollback witness pin does not match runtime guard"))?;
+    startup_components.authority.verify_runtime_schema().await?;
+    startup_components
+        .bootstrap_session_fence()
+        .await
+        .map_err(|error| anyhow::anyhow!("session fence bootstrap failed: {error}"))?;
+    let authority = startup_components.authority;
     let registry = authority.startup_registry().await?;
     let mut routes = unified_routes(authority.clone(), &registry)?;
     if let Some(mapping) = startup::sdk_mapping_from_env(authority.clone(), &registry).await? {
@@ -181,12 +241,12 @@ where
         Some(Err(error)) => {
             return Err(anyhow::anyhow!(
                 "session fence node assembly failed: {error}"
-            ))
+            ));
         }
         None => {
             return Err(anyhow::anyhow!(
                 "unified TrustGraph requires a session fence node"
-            ))
+            ));
         }
     };
     fence_node
@@ -221,20 +281,12 @@ where
             connection: &fence_connection,
             identity: &node_identity,
             prefetch: 8,
-            timeout: Duration::from_secs(30),
-            limits: ContentMirrorLimits::new(100_000, 256 * 1024 * 1024, Duration::from_secs(900))
-                .map_err(|error| anyhow::anyhow!("session fence mirror limits invalid: {error}"))?,
-            budget: ContentPublicationBudget::new(
-                4096,
-                100_000,
-                100_000,
-                65_536,
-                1_000_000,
-                64 * 1024 * 1024,
-            )
-            .map_err(|error| {
-                anyhow::anyhow!("session fence publication budget invalid: {error}")
-            })?,
+            timeout: astral_common::unified_runtime::unified_authority_timeout()?
+                .min(Duration::from_secs(30)),
+            limits: ContentMirrorLimits::new(4096, 4 * 1024 * 1024, Duration::from_secs(30))
+                .map_err(|error| {
+                    anyhow::anyhow!("session fence capture limits invalid: {error}")
+                })?,
         })
         .await
         .map_err(|error| anyhow::anyhow!("session fence worker startup failed: {error}"))?,
@@ -242,6 +294,9 @@ where
     let fence_observation = fence_worker
         .as_ref()
         .map(|worker: &GovernanceFenceNodeWorker| worker.observation());
+    let session_fence_lease_valid_for = Duration::from_secs(4);
+    let session_fence_lease_timeout = Duration::from_secs(3);
+    let session_fence_lease_interval = Duration::from_millis(500);
     let mut lease_worker = {
         let worker = fence_worker
             .as_ref()
@@ -249,14 +304,14 @@ where
         let ownership = authority
             .recover_owned_session_fence_node(&fence_node, worker)
             .await
-            .map_err(|error| anyhow::anyhow!("session fence recovery failed: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("session fence recovery failed at {error:#}"))?;
         fence_node
             .renew_owned_mixed_candidate_service_lease(
                 &ownership,
                 &session,
                 &fence_node.fence_service_lease_epoch()?,
-                Duration::from_secs(4),
-                Duration::from_secs(1),
+                session_fence_lease_valid_for,
+                session_fence_lease_timeout,
             )
             .await
             .map_err(|error| {
@@ -268,9 +323,9 @@ where
                 ownership,
                 &session,
                 worker,
-                Duration::from_secs(4),
-                Duration::from_secs(1),
-                Duration::from_millis(500),
+                session_fence_lease_valid_for,
+                session_fence_lease_timeout,
+                session_fence_lease_interval,
             )
             .await
             .map_err(|error| anyhow::anyhow!("session fence lease worker failed: {error}"))?,
@@ -279,7 +334,23 @@ where
     let lease_observation = lease_worker
         .as_ref()
         .map(|worker: &GovernanceFenceLeaseWorker| worker.observation());
-    let app: Router = routes
+    let delivery = crate::service::unified_bootstrap_authority::GovernanceDelivery {
+        membership: startup_components
+            .session_fence
+            .as_ref()
+            .expect("required pins")
+            .membership
+            .clone(),
+        region: config.region_id.clone(),
+        owner: fence_node.node_id(),
+        publisher: Arc::new(
+            astral_mq::unified_governance_fence::LapinGovernanceFencePublisher::new(
+                fence_connection.create_channel().await?,
+            )
+            .await?,
+        ),
+    };
+    let app: Router = routes.layer(axum::Extension(delivery.clone()))
         .fallback(unavailable)
         .layer(axum::middleware::from_fn(
             astral_common::error::global_exception_handler,
@@ -288,9 +359,13 @@ where
             |request: &axum::http::Request<axum::body::Body>| {
                 tracing::info_span!("http_request", method = %request.method(), path = %request.uri().path())
             },
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            rollback_guard,
+            rollback_guard_middleware,
         ));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let mut worker = Some(UnifiedPublicationWorker::start(authority));
+
     let (stop, stop_rx) = tokio::sync::oneshot::channel();
     let (drain_started, mut drain_rx) = tokio::sync::oneshot::channel();
     let server = axum::serve(listener, app)
@@ -319,15 +394,7 @@ where
             let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
             Err(anyhow::anyhow!("session fence worker stopped: {reason}; HTTP drain outcome: {drain:?}"))
         }
-        reason = wait_unified_publication_death(&mut worker) => {
-            let _ = stop.send(());
-            let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
-            Err(anyhow::anyhow!("unified publication worker stopped: {reason}; HTTP drain outcome: {drain:?}"))
-        }
-    };
-    let stopped = match worker.take() {
-        Some(worker) => worker.shutdown(Duration::from_secs(60)).await,
-        None => Err("unified publication worker missing"),
+        _ = delivery.run(&authority) => Err(anyhow::anyhow!("governance relay stopped")),
     };
     let lease_stopped = match lease_worker.take() {
         Some(worker) => worker.shutdown().await,
@@ -347,8 +414,7 @@ where
             "unified TrustGraph producer drain timed out; outcome unknown"
         ));
     }
-    served?;
-    stopped.map_err(anyhow::Error::msg)
+    served
 }
 
 async fn wait_session_fence_lease_death(

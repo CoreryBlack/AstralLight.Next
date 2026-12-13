@@ -6,70 +6,11 @@ use std::{path::PathBuf, process::Stdio, time::Instant};
 use astral_common::config::JwtTokenProfile;
 use tokio::process::{Child, Command};
 
-const IDENTITY_MIGRATION: &str = include_str!(
-    "../../../../../astral-db/unified-migrations/20261208000002_unified_identity_creation.sql"
-);
-const SESSION_MIGRATION: &str = include_str!(
-    "../../../../../astral-db/unified-migrations/20261208000003_unified_session_operation_identity.sql"
-);
-const SECURITY_MIGRATION: &str = include_str!(
-    "../../../../../astral-db/unified-migrations/20261208000004_unified_identity_security_audit.sql"
-);
-const SENSITIVE_READ_MIGRATION: &str = include_str!(
-    "../../../../../astral-db/unified-migrations/20261209000008_unified_sensitive_read_audit.sql"
-);
+const FRESH_SCHEMA: &str =
+    include_str!("../../../../../astral-db/fresh-schema/unified_authorization.sql");
 
-pub(super) async fn migrate_runtime_dependencies(pool: &MySqlPool) {
-    for (sql, call, drop_routine) in [
-        (
-            IDENTITY_MIGRATION,
-            "CALL unified_identity_migrate_20261208000002()",
-            "DROP PROCEDURE unified_identity_migrate_20261208000002",
-        ),
-        (
-            SESSION_MIGRATION,
-            "CALL unified_session_op_migrate_20261208000003()",
-            "DROP PROCEDURE unified_session_op_migrate_20261208000003",
-        ),
-        (
-            SECURITY_MIGRATION,
-            "CALL unified_identity_security_migrate_20261208000004()",
-            "DROP PROCEDURE unified_identity_security_migrate_20261208000004",
-        ),
-        (
-            SENSITIVE_READ_MIGRATION,
-            "CALL unified_sensitive_read_migrate_20261209000008()",
-            "DROP PROCEDURE unified_sensitive_read_migrate_20261209000008",
-        ),
-    ] {
-        let body = sql
-            .split_once("DELIMITER $$\n")
-            .unwrap()
-            .1
-            .split_once("END$$\nDELIMITER ;")
-            .unwrap()
-            .0;
-        let routine = format!("{body}END");
-        let mut connection = pool.acquire().await.unwrap();
-        sqlx::query("SET @unified_expected_database=?, @unified_expected_server_uuid=?, @unified_run_id=?, @unified_artifact_sha256=?, @unified_base_artifact_sha256=?, @unified_approval_ref=?, @unified_backup_ref=?, @unified_recovery_ref=?")
-            .bind(std::env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap())
-            .bind(std::env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap())
-            .bind(std::env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap())
-            .bind(hex::encode(Sha256::digest(sql.as_bytes())))
-            .bind(std::env::var("ASTRAL_UNIFIED_TEST_SCHEMA_SHA256").unwrap())
-            .bind("isolated-rehearsal").bind("disposable-empty").bind("discard-container")
-            .execute(&mut *connection).await.unwrap();
-        sqlx::raw_sql(&routine)
-            .execute(&mut *connection)
-            .await
-            .unwrap();
-        sqlx::raw_sql(call).execute(&mut *connection).await.unwrap();
-        sqlx::raw_sql(drop_routine)
-            .execute(&mut *connection)
-            .await
-            .unwrap();
-    }
-    crate::credential_operation_fixture::migrate(pool).await;
+pub(super) async fn initialize_fresh_schema(pool: &MySqlPool) {
+    sqlx::raw_sql(FRESH_SCHEMA).execute(pool).await.unwrap();
 }
 
 pub(super) struct RuntimeCase<'a> {

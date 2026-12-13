@@ -266,7 +266,7 @@ pub(crate) fn typed_grant(
         _ => {
             return Err(AstralError::Database(
                 "code=org_scope.grant_subject_kind_invalid".into(),
-            ))
+            ));
         }
     };
     Ok(astral_types::org_scope::OrgGrant {

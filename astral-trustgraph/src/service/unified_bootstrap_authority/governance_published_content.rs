@@ -1,7 +1,7 @@
-//! Apply and compare a published batch's local candidate content under its fence.
+//! Verify the exact current signed source scopes under the local publication fence.
 //!
 //! This does not issue APPLIED, release a scope, or prove deployment-wide
-//! writer coverage. The mirror is a deny-only candidate, not policy authority.
+//! writer coverage. The stable commitment binds only the signed affected scopes.
 
 use std::{
     sync::Arc,
@@ -9,17 +9,18 @@ use std::{
 };
 
 use astral_db::unified_content_mirror::{
-    capture_content_snapshot_with_signed_dynamic_publications, compare_publication_checked_content,
-    compare_session_plan_content, ContentMatchObservation, ContentMirror, ContentMirrorLimits,
-    ContentPublicationBudget,
+    capture_session_plan_content, ContentMirrorLimits, SessionPlanContentObservation,
 };
 use astral_mq::unified_session_fence::SessionFenceContext;
 use astral_types::unified_authorization::{
-    AuthorizationId, FenceMembership, FencePlan, GovernanceBatch, SessionFenceMaterial,
+    AuthorizationId, FenceMembership, FencePlan, FenceScope, FenceScopes, GovernanceBatch,
+    PublicationScope, PublicationScopeKind, SessionFenceMaterial,
 };
 use policy_engine::unified_request_fence::{
     LocalDrainEvidence, LocalRequestFence, LocalSessionDrainEvidence, LocalSessionFencePlan,
 };
+use sha2::{Digest, Sha256};
+use sqlx::Connection;
 
 use super::UnifiedBootstrapSelfAuthority;
 
@@ -35,14 +36,10 @@ pub enum FenceContentApplyError {
 #[derive(Clone, Copy)]
 pub struct FenceContentBounds {
     pub(crate) limits: ContentMirrorLimits,
-    pub(crate) publication: ContentPublicationBudget,
 }
 impl FenceContentBounds {
-    pub fn new(limits: ContentMirrorLimits, publication: ContentPublicationBudget) -> Self {
-        Self {
-            limits,
-            publication,
-        }
+    pub fn new(limits: ContentMirrorLimits) -> Self {
+        Self { limits }
     }
 }
 
@@ -54,7 +51,7 @@ pub struct FenceContentAppliedCandidate {
     notice_id: AuthorizationId,
     notice_digest: [u8; 32],
     local: LocalDrainEvidence,
-    content: ContentMatchObservation,
+    content_commitment: [u8; 32],
     deadline: Instant,
 }
 impl FenceContentAppliedCandidate {
@@ -68,7 +65,7 @@ impl FenceContentAppliedCandidate {
         self.plan.digest()
     }
 
-    /// Checks local continuity only; it does not reread the writer.
+    /// Checks local fence continuity only; it does not reread the writer.
     pub fn is_locally_current(&self, authority: &UnifiedBootstrapSelfAuthority) -> bool {
         authority.instance_id == self.authority_instance
             && Instant::now() < self.deadline
@@ -77,10 +74,6 @@ impl FenceContentAppliedCandidate {
                     .recheck_drain_evidence(&self.local, &self.plan)
                     .is_ok()
             })
-            && authority
-                .candidate_content_mirror
-                .as_ref()
-                .is_some_and(|mirror| self.content.is_current(mirror))
     }
 
     pub(crate) fn content_commitment(
@@ -90,23 +83,8 @@ impl FenceContentAppliedCandidate {
         if !self.is_locally_current(authority) {
             return None;
         }
-        let mirror = authority.candidate_content_mirror.as_ref()?;
-        let commitment = self.content.commitment(mirror)?;
-        self.is_locally_current(authority).then_some(commitment)
-    }
-}
-
-// After CAS, cancellation or any later failure must not leave the node serving
-// based on a candidate that did not survive the independent comparison.
-struct IncompleteMirrorApply {
-    fence: Arc<LocalRequestFence>,
-    completed: bool,
-}
-impl Drop for IncompleteMirrorApply {
-    fn drop(&mut self) {
-        if !self.completed {
-            let _ = self.fence.isolate();
-        }
+        self.is_locally_current(authority)
+            .then_some(self.content_commitment)
     }
 }
 
@@ -127,13 +105,12 @@ impl UnifiedBootstrapSelfAuthority {
                 .governance_fence_verifier
                 .as_ref()
                 .is_some_and(|verifier| verifier.matches_membership(membership))
-            && self.candidate_content_mirror.is_some()
     }
 
-    /// Reconcile the exact durable PUBLISHED event, capture and CAS-install the
-    /// configured candidate mirror, independently capture and compare all
-    /// represented content, then recheck publication and local fence. The
-    /// fence remains installed throughout and after this operation.
+    /// Reconcile PUBLISHED and CAS-install its verified scope delta over a
+    /// live, checked base. Recheck the batch's signed scope chains
+    /// against its installed heads, then recheck publication and the local
+    /// fence. The fence remains installed throughout and after this operation.
     pub async fn apply_fence_publication_content(
         &self,
         plan: &FencePlan,
@@ -154,7 +131,7 @@ impl UnifiedBootstrapSelfAuthority {
         .await
     }
 
-    /// Rebuild and compare the same candidate content from a signed published
+    /// Apply the same scope delta from a signed published
     /// ledger and notice, without retaining the original governance batch.
     pub async fn apply_recovered_fence_publication_content(
         &self,
@@ -182,28 +159,18 @@ impl UnifiedBootstrapSelfAuthority {
         &self,
         material: &SessionFenceMaterial,
         local: &LocalSessionDrainEvidence,
-        notice_id: AuthorizationId,
-        notice_digest: &[u8; 32],
+        _notice_id: AuthorizationId,
+        _notice_digest: &[u8; 32],
         bounds: FenceContentBounds,
         timeout: Duration,
-    ) -> Result<ContentMatchObservation, FenceContentApplyError> {
+    ) -> Result<SessionPlanContentObservation, FenceContentApplyError> {
         use FenceContentApplyError as Error;
-        let FenceContentBounds {
-            limits,
-            publication: publication_budget,
-        } = bounds;
+        let FenceContentBounds { limits } = bounds;
         let started = Instant::now();
         if timeout.is_zero() || timeout > Duration::from_secs(30) || timeout > self.limits.timeout {
             return Err(Error::Conflict);
         }
         let fence = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
-        let mirror: &Arc<ContentMirror> = self
-            .candidate_content_mirror
-            .as_ref()
-            .ok_or(Error::Conflict)?;
-        let verifier = self
-            .governance_admission_verifier()
-            .map_err(|_| Error::Conflict)?;
         let local_plan =
             LocalSessionFencePlan::from_material(material).map_err(|_| Error::Conflict)?;
         let deadline = Instant::now().checked_add(timeout).ok_or(Error::Conflict)?;
@@ -217,66 +184,21 @@ impl UnifiedBootstrapSelfAuthority {
             fence
                 .recheck_session_drain_evidence(local, &local_plan)
                 .map_err(|_| Error::Unknown)?;
-            let expected = mirror.observe();
-            let anchors: Vec<_> = self.anchors.values().cloned().collect();
-            let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
+            let content = capture_session_plan_content(
                 &self.pool,
                 &self.database,
+                material,
                 limits,
                 remaining()?,
-                &anchors,
-                &verifier,
-                publication_budget,
             )
             .await
             .map_err(|_| Error::Unknown)?;
             fence
                 .recheck_session_drain_evidence(local, &local_plan)
                 .map_err(|_| Error::Unknown)?;
-            if !mirror.is_current(&expected) {
+            if !content.is_current(material) || Instant::now() >= deadline {
                 return Err(Error::Unknown);
             }
-            let image = snapshot
-                .into_snapshot()
-                .into_image()
-                .map_err(|_| Error::Unknown)?;
-            let applied = mirror
-                .publish(&expected, image)
-                .map_err(|_| Error::Unknown)?;
-            let mut guard = IncompleteMirrorApply {
-                fence: Arc::clone(fence),
-                completed: false,
-            };
-            fence
-                .recheck_session_drain_evidence(local, &local_plan)
-                .map_err(|_| Error::Unknown)?;
-            if !mirror.is_current(&applied) {
-                return Err(Error::Unknown);
-            }
-            let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
-                &self.pool,
-                &self.database,
-                limits,
-                remaining()?,
-                &anchors,
-                &verifier,
-                publication_budget,
-            )
-            .await
-            .map_err(|_| Error::Unknown)?;
-            let content = compare_session_plan_content(mirror, &snapshot, material, remaining()?)
-                .map_err(|_| Error::Unknown)?;
-            fence
-                .recheck_session_drain_evidence(local, &local_plan)
-                .map_err(|_| Error::Unknown)?;
-            let _ = (notice_id, notice_digest);
-            if !mirror.is_current(&applied)
-                || !content.is_current(mirror)
-                || Instant::now() >= deadline
-            {
-                return Err(Error::Unknown);
-            }
-            guard.completed = true;
             Ok(content)
         })
         .await
@@ -323,10 +245,7 @@ impl UnifiedBootstrapSelfAuthority {
         timeout: Duration,
     ) -> Result<FenceContentAppliedCandidate, FenceContentApplyError> {
         use FenceContentApplyError as Error;
-        let FenceContentBounds {
-            limits,
-            publication: publication_budget,
-        } = bounds;
+        let _ = bounds;
         if timeout.is_zero() || timeout > Duration::from_secs(30) || timeout > self.limits.timeout {
             return Err(Error::Conflict);
         }
@@ -338,15 +257,14 @@ impl UnifiedBootstrapSelfAuthority {
             }
         }
         let fence = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
-        let mirror: &Arc<ContentMirror> = self
-            .candidate_content_mirror
-            .as_ref()
-            .ok_or(Error::Conflict)?;
         let verifier = self
             .governance_admission_verifier()
             .map_err(|_| Error::Conflict)?;
         let started = Instant::now();
         let deadline = started.checked_add(timeout).ok_or(Error::Conflict)?;
+        self.check_rollback_witness()
+            .await
+            .map_err(|_| Error::Unknown)?;
         let remaining = || {
             deadline
                 .checked_duration_since(Instant::now())
@@ -357,65 +275,89 @@ impl UnifiedBootstrapSelfAuthority {
             let local = fence.drain_active_plan(plan).map_err(|_| Error::Unknown)?;
             let first = self
                 .publication_identity(plan, batch, request_digest, context)
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(?error, "governance publication identity failed")
+                })?;
             fence
                 .recheck_drain_evidence(&local, plan)
                 .map_err(|_| Error::Unknown)?;
-            let expected = mirror.observe();
-            let anchors: Vec<_> = self.anchors.values().cloned().collect();
-            let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
-                &self.pool,
-                &self.database,
-                limits,
-                remaining()?,
-                &anchors,
-                &verifier,
-                publication_budget,
-            )
-            .await
-            .map_err(|_| Error::Unknown)?;
-            fence
-                .recheck_drain_evidence(&local, plan)
+            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
+            connection.close_on_drop();
+            sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *connection)
+                .await
                 .map_err(|_| Error::Unknown)?;
-            if !mirror.is_current(&expected) {
+            // The ledger verifier takes row locks with SELECT ... FOR UPDATE.
+            // Keep this transaction mutation-free and roll it back below, but
+            // MySQL cannot run those locking reads in a READ ONLY transaction.
+            let mut tx = connection
+                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let fence_verifier = self
+                .governance_fence_verifier
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let recovered =
+                astral_db::unified_governance_fence::recover_published_fence_ledger_in_transaction(
+                    &mut tx,
+                    &self.database,
+                    plan,
+                    request_digest,
+                    fence_verifier,
+                    &verifier,
+                    remaining()?,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let scopes = recovered
+                .signed_scopes_in_transaction(&mut tx, &verifier)
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let signed_fence_scopes =
+                FenceScopes::recover(scopes.iter().copied().map(|scope| match scope.kind {
+                    PublicationScopeKind::CardBindings => FenceScope::Card {
+                        tenant: scope.tenant_id,
+                        card: scope.aggregate_id,
+                    },
+                    PublicationScopeKind::SharedRuleSet => FenceScope::SharedRuleSet {
+                        rule_set: scope.aggregate_id,
+                    },
+                }))
+                .map_err(|_| Error::Unknown)?;
+            if signed_fence_scopes != *plan.scopes() {
                 return Err(Error::Unknown);
             }
-            let image = snapshot
-                .into_snapshot()
-                .into_image()
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            // Read only the exact signed affected scopes. This does not build
+            // a database-wide content image or walk their historical chains.
+            let mut tx = connection
+                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+                .await
                 .map_err(|_| Error::Unknown)?;
-            let applied = mirror
-                .publish(&expected, image)
-                .map_err(|_| Error::Unknown)?;
-            let mut guard = IncompleteMirrorApply {
-                fence: Arc::clone(fence),
-                completed: false,
-            };
-            fence
-                .recheck_drain_evidence(&local, plan)
-                .map_err(|_| Error::Unknown)?;
-            if !mirror.is_current(&applied) {
-                return Err(Error::Unknown);
-            }
-            let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
-                &self.pool,
-                &self.database,
-                limits,
-                remaining()?,
-                &anchors,
+            let checked = super::governance_recovery::verify_anchored_current(
+                self,
+                &mut tx,
                 &verifier,
-                publication_budget,
+                scopes.iter().copied(),
+                deadline,
             )
-            .await
-            .map_err(|_| Error::Unknown)?;
-            let content = compare_publication_checked_content(mirror, &snapshot, remaining()?)
-                .map_err(|_| Error::Unknown)?;
+            .await;
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            let checked = checked.map_err(|error| {
+                tracing::error!(?error, "governance current scope proof failed");
+                Error::Unknown
+            })?;
+            let content_commitment =
+                current_scope_commitment(plan, &checked, Some(plan.batch_id()))?;
             let last = self
                 .publication_identity(plan, batch, request_digest, context)
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(?error, "governance publication identity failed")
+                })?;
             if first != last
-                || !mirror.is_current(&applied)
-                || !content.is_current(mirror)
                 || fence.recheck_drain_evidence(&local, plan).is_err()
                 || Instant::now() >= deadline
             {
@@ -427,14 +369,16 @@ impl UnifiedBootstrapSelfAuthority {
                 notice_id: last.0,
                 notice_digest: last.1,
                 local,
-                content,
+                content_commitment,
                 deadline,
             };
-            guard.completed = true;
             Ok(candidate)
         })
         .await
         .unwrap_or(Err(Error::Unknown));
+        if result.is_ok() && self.check_rollback_witness().await.is_err() {
+            return Err(Error::Unknown);
+        }
         metrics::histogram!("astral_unified_governance_published_content_apply_seconds")
             .record(started.elapsed().as_secs_f64());
         metrics::counter!("astral_unified_governance_published_content_apply_total", "outcome" => if result.is_ok() { "compared" } else { "unavailable" }).increment(1);
@@ -442,31 +386,88 @@ impl UnifiedBootstrapSelfAuthority {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn serving_fence() -> Arc<LocalRequestFence> {
-        let fence = Arc::new(LocalRequestFence::new(8, 8).unwrap());
-        let checkpoint = fence.recovery_checkpoint().unwrap();
-        fence.record_externally_reconciled(&checkpoint).unwrap();
-        fence
+/// Bind a plan's exact scopes to their current signed source heads.
+/// `expected_current_batch` is required for a fresh APPLIED comparison. During
+/// recovery, a later active batch may already own the current head for a scope;
+/// the recovery caller verifies every active batch and this commitment includes
+/// the observed current batch identity.
+pub(super) fn current_scope_commitment(
+    plan: &FencePlan,
+    checked: &[astral_db::unified_atomic_commit::AtomicScopeCurrentObservation],
+    expected_current_batch: Option<AuthorizationId>,
+) -> Result<[u8; 32], FenceContentApplyError> {
+    use FenceContentApplyError as Error;
+    if checked.len() != plan.scopes().items().len() || checked.is_empty() {
+        return Err(Error::Unknown);
     }
-
-    #[test]
-    fn incomplete_mirror_apply_isolates_but_completed_apply_preserves_state() {
-        let cancelled = serving_fence();
-        drop(IncompleteMirrorApply {
-            fence: Arc::clone(&cancelled),
-            completed: false,
-        });
-        assert_eq!(cancelled.is_isolated(), Ok(true));
-
-        let completed = serving_fence();
-        drop(IncompleteMirrorApply {
-            fence: Arc::clone(&completed),
-            completed: true,
-        });
-        assert_eq!(completed.is_isolated(), Ok(false));
+    let checked_scopes = FenceScopes::recover(checked.iter().map(|item| {
+        let scope = item.scope();
+        match scope.kind {
+            PublicationScopeKind::CardBindings => FenceScope::Card {
+                tenant: scope.tenant_id,
+                card: scope.aggregate_id,
+            },
+            PublicationScopeKind::SharedRuleSet => FenceScope::SharedRuleSet {
+                rule_set: scope.aggregate_id,
+            },
+        }
+    }))
+    .map_err(|_| Error::Unknown)?;
+    if checked_scopes != *plan.scopes() {
+        return Err(Error::Unknown);
     }
+    let mut ordered = checked.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|item| {
+        let scope = item.scope();
+        let kind = match scope.kind {
+            PublicationScopeKind::CardBindings => 1_u8,
+            PublicationScopeKind::SharedRuleSet => 2_u8,
+        };
+        (kind, scope.tenant_id, scope.aggregate_id)
+    });
+    let mut hash = Sha256::new();
+    hash.update(b"astrallight/unified-governance-current-source-proof/1\0");
+    hash.update(plan.membership().database_fingerprint());
+    hash.update(plan.batch_id().as_bytes());
+    hash.update(plan.batch_digest());
+    hash.update(plan.digest());
+    hash.update((ordered.len() as u32).to_be_bytes());
+    for item in ordered {
+        let scope: PublicationScope = item.scope();
+        let kind = match scope.kind {
+            PublicationScopeKind::CardBindings => 1_u8,
+            PublicationScopeKind::SharedRuleSet => 2_u8,
+        };
+        if expected_current_batch.is_some_and(|expected| item.batch_id() != Some(expected)) {
+            tracing::error!(
+                batch_id = %plan.batch_id(),
+                expected_current_batch = ?expected_current_batch,
+                current_batch_id = ?item.batch_id(),
+                "current-scope head does not match the expected governance batch"
+            );
+            return Err(Error::Unknown);
+        }
+        if expected_current_batch.is_none() && item.batch_id() != Some(plan.batch_id()) {
+            tracing::info!(
+                plan_batch_id = %plan.batch_id(),
+                current_batch_id = ?item.batch_id(),
+                "recovery scope is currently anchored by another verified batch"
+            );
+        }
+        hash.update([kind]);
+        hash.update(scope.tenant_id.as_bytes());
+        hash.update(scope.aggregate_id.as_bytes());
+        match item.batch_id() {
+            Some(batch_id) => {
+                hash.update([1]);
+                hash.update(batch_id.as_bytes());
+            }
+            None => hash.update([0]),
+        }
+        hash.update(item.publication_revision().to_be_bytes());
+        hash.update(item.generation().to_be_bytes());
+        hash.update(item.artifact_hash());
+        hash.update(item.commitment_hash());
+    }
+    Ok(hash.finalize().into())
 }

@@ -218,7 +218,17 @@ impl GovernanceFenceLeaseWorker {
             fence: Arc::clone(&node.fence),
             complete: false,
         };
-        let subscription_state = subscription.observation();
+        let mut subscription_state = subscription.observation();
+        // The subscription observes release on its next health check. Do not
+        // admit traffic before the same live consumer reports readiness.
+        tokio::time::timeout(
+            timeout,
+            subscription_state
+                .wait_for(|state| *state != NodeSubscriptionObservation::WaitingRecovery),
+        )
+        .await
+        .map_err(|_| GovernanceFenceNodeError::Unknown)?
+        .map_err(|_| GovernanceFenceNodeError::Unknown)?;
         if !consuming(&subscription_state) {
             return Err(GovernanceFenceNodeError::Unknown);
         }

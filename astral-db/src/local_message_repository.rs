@@ -204,8 +204,7 @@ pub(crate) const SCOPE_SEQUENCE_ATTACH_SQL: &str =
 /// same (queue_name, ordering_key) scope; the "prior" comparison uses the
 /// commit-ordered scope_sequence when both rows carry one and falls back to the
 /// legacy (created_at, message_id) comparison whenever either side is NULL.
-pub(crate) const CLAIM_CANDIDATES_SQL: &str =
-    "SELECT message_id, operation_id, message_type, queue_name, ordering_key, tenant_id, \
+pub(crate) const CLAIM_CANDIDATES_SQL: &str = "SELECT message_id, operation_id, message_type, queue_name, ordering_key, tenant_id, \
             origin_region, target_region, schema_version, payload_json, headers_json, \
             payload_sha256, status, attempts, next_attempt_at, lease_owner, \
             lease_expires_at, processed_at, last_error, created_at, updated_at \
@@ -242,8 +241,7 @@ pub(crate) const UNOWNED_PROCESSING_CANDIDATES_SQL: &str =
      ORDER BY created_at ASC, message_id ASC LIMIT ? FOR UPDATE SKIP LOCKED";
 
 /// Lease-expired PROCESSING rows require explicit reconciliation before replay.
-pub(crate) const MARK_UNOWNED_PROCESSING_IN_DOUBT_SQL: &str =
-    "UPDATE al_message_outbox SET status = 'IN_DOUBT', lease_owner = NULL, \
+pub(crate) const MARK_UNOWNED_PROCESSING_IN_DOUBT_SQL: &str = "UPDATE al_message_outbox SET status = 'IN_DOUBT', lease_owner = NULL, \
         lease_expires_at = NULL, next_attempt_at = NULL, \
         last_error = LEFT('processing lease expired or missing; explicit reconciliation required', 512), \
         updated_at = UTC_TIMESTAMP(6) \

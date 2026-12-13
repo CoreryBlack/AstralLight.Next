@@ -34,6 +34,9 @@ pub enum CommittedFenceReconcileError {
 /// A historical observation, never permission to release a fence or serve.
 pub struct CommittedFenceReceipt {
     ledger: SignedGovernanceLedgerReceipt,
+    created_at: i64,
+    published_at: Option<i64>,
+    all_applied: bool,
     plan_digest: [u8; 32],
 }
 
@@ -44,6 +47,7 @@ pub struct RecoveredCommittedFenceLedger {
     plan_digest: [u8; 32],
     created_at: i64,
     updated_at: i64,
+    all_applied: bool,
 }
 impl RecoveredCommittedFenceLedger {
     pub fn ledger(&self) -> &RecoveredSignedGovernanceLedger {
@@ -58,6 +62,29 @@ impl RecoveredCommittedFenceLedger {
     pub fn updated_at(&self) -> i64 {
         self.updated_at
     }
+
+    /// Recover the exact source scopes committed by this signed ledger. The
+    /// current head for each scope must still be checked independently.
+    pub async fn signed_scopes_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        verifier: &UnifiedGovernanceAdmissionVerifier,
+    ) -> Result<
+        Vec<astral_types::unified_authorization::PublicationScope>,
+        CommittedFenceReconcileError,
+    > {
+        use crate::unified_atomic_commit::{reconstruct_scope_batch, verify_scope_signatures};
+        let (batch, signatures) = reconstruct_scope_batch(tx, self.ledger.capture())
+            .await
+            .map_err(|_| CommittedFenceReconcileError::Unknown)?;
+        verify_scope_signatures(verifier, &signatures)
+            .map_err(|_| CommittedFenceReconcileError::Unknown)?;
+        Ok(batch
+            .scopes()
+            .iter()
+            .map(|item| item.change().scope)
+            .collect())
+    }
 }
 
 /// Signed PUBLISHED barrier and historical ledger recovered without the
@@ -67,8 +94,38 @@ pub struct RecoveredPublishedFenceLedger {
     plan_digest: [u8; 32],
     created_at: i64,
     published_at: i64,
+    all_applied: bool,
 }
 impl RecoveredPublishedFenceLedger {
+    /// Historical signatures only. Current membership, content and the
+    /// replacement process's own recovery proof are separate requirements.
+    pub fn all_historically_applied(&self) -> bool {
+        self.all_applied
+    }
+
+    /// Recover signed scope changes for this ledger, including superseded
+    /// versions. The caller must still verify each anchored chain to its head.
+    pub async fn signed_scopes_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        verifier: &UnifiedGovernanceAdmissionVerifier,
+    ) -> Result<
+        Vec<astral_types::unified_authorization::PublicationScope>,
+        CommittedFenceReconcileError,
+    > {
+        use crate::unified_atomic_commit::{reconstruct_scope_batch, verify_scope_signatures};
+        let (batch, signatures) = reconstruct_scope_batch(tx, self.ledger.capture())
+            .await
+            .map_err(|_| CommittedFenceReconcileError::Unknown)?;
+        verify_scope_signatures(verifier, &signatures)
+            .map_err(|_| CommittedFenceReconcileError::Unknown)?;
+        Ok(batch
+            .scopes()
+            .iter()
+            .map(|item| item.change().scope)
+            .collect())
+    }
+
     pub fn ledger(&self) -> &RecoveredSignedGovernanceLedger {
         &self.ledger
     }
@@ -110,6 +167,7 @@ pub async fn recover_published_fence_ledger_in_transaction(
         plan_digest: recovered.plan_digest,
         created_at: recovered.created_at,
         published_at: recovered.updated_at,
+        all_applied: recovered.all_applied,
     })
 }
 
@@ -213,7 +271,7 @@ async fn recover_fence_ledger_in_transaction(
         {
             return Err(Error::Unknown);
         }
-        verify_fenced_history(
+        let all_applied = verify_fenced_history(
             tx,
             authority,
             plan,
@@ -241,12 +299,54 @@ async fn recover_fence_ledger_in_transaction(
             plan_digest: *plan.digest(),
             created_at,
             updated_at,
+            all_applied,
         })
     })
     .await
     .unwrap_or(Err(Error::Unknown))
 }
 impl CommittedFenceReceipt {
+    /// Historical participant proofs cannot authorize a live node release.
+    pub fn all_historically_applied(&self) -> bool {
+        self.all_applied
+    }
+
+    pub fn publication_times(&self) -> Option<(i64, i64)> {
+        self.published_at.map(|at| (self.created_at, at))
+    }
+
+    pub async fn signed_scopes_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        authority: &UnifiedDatabaseAuthority,
+        verifier: &UnifiedGovernanceAdmissionVerifier,
+        timeout: Duration,
+    ) -> Result<
+        Vec<astral_types::unified_authorization::PublicationScope>,
+        CommittedFenceReconcileError,
+    > {
+        let ledger = self.ledger.ledger();
+        let (batch, committed_at) =
+            crate::unified_atomic_commit::recover_atomic_plan_in_transaction(
+                tx,
+                authority,
+                verifier,
+                ledger.batch_id(),
+                ledger.batch_digest(),
+                timeout,
+            )
+            .await
+            .map_err(|_| CommittedFenceReconcileError::Unknown)?;
+        if committed_at != ledger.committed_at() {
+            return Err(CommittedFenceReconcileError::Unknown);
+        }
+        Ok(batch
+            .scopes()
+            .iter()
+            .map(|item| item.change().scope)
+            .collect())
+    }
+
     pub fn ledger(&self) -> &SignedGovernanceLedgerReceipt {
         &self.ledger
     }
@@ -384,7 +484,7 @@ async fn reconcile_in_state(
         if created_at <= 0 || committed_at < created_at || updated_at < committed_at {
             return Err(Error::Unknown);
         }
-        verify_fenced_history(
+        let all_applied = verify_fenced_history(
             tx,
             authority,
             plan,
@@ -409,6 +509,9 @@ async fn reconcile_in_state(
         }
         Ok(CommittedFenceReceipt {
             ledger,
+            created_at,
+            published_at: published.then_some(updated_at),
+            all_applied,
             plan_digest: *plan.digest(),
         })
     })
@@ -431,7 +534,7 @@ async fn verify_fenced_history(
     verifier: &GovernanceFenceVerifier,
     times: BarrierTimes,
     deadline: Instant,
-) -> Result<(), CommittedFenceReconcileError> {
+) -> Result<bool, CommittedFenceReconcileError> {
     use CommittedFenceReconcileError as Error;
     let BarrierTimes {
         created_at,
@@ -447,6 +550,7 @@ async fn verify_fenced_history(
     let now = crate::unified_authority::database_time(tx)
         .await
         .map_err(|_| Error::Unknown)?;
+    let mut all_applied = published_at.is_some();
     for (row, member) in rows.into_iter().zip(plan.membership().members()) {
         let node: Vec<u8> = row.try_get("node_id").map_err(|_| Error::Unknown)?;
         let incarnation: Vec<u8> = row.try_get("incarnation_id").map_err(|_| Error::Unknown)?;
@@ -574,6 +678,7 @@ async fn verify_fenced_history(
             };
             verifier.verify(plan, &signed).map_err(|_| Error::Unknown)?;
         }
+        all_applied &= found_applied;
         if !found_current
             || participant_updated != previous_time
             || (state == "APPLIED") != found_applied
@@ -585,5 +690,5 @@ async fn verify_fenced_history(
     if Instant::now() >= deadline {
         return Err(Error::Unknown);
     }
-    Ok(())
+    Ok(all_applied)
 }

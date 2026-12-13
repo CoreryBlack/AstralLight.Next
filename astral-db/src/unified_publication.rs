@@ -1,4 +1,4 @@
-//! Strict, bounded reads of committed unified publication chains.
+//! Strict, bounded reads of signed atomic scope versions and genesis anchors.
 //!
 //! A checked chain proves only that the selected database returned a consistent
 //! committed head, event history and associated ledger rows matching the trusted
@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use astral_types::unified_authorization::{
-    PublicationBootstrapAnchor, PublicationBoundary, SignedGovernanceAdmission,
+    AuthorizationId, PublicationBootstrapAnchor, PublicationBoundary, SignedGovernanceAdmission,
 };
 use sqlx::{MySql, MySqlPool, Transaction};
 
@@ -31,14 +31,10 @@ pub use dynamic_rule_set::{
     stage_dynamic_rule_set_creation, verify_dynamic_rule_set_bootstrap,
     DynamicRuleSetBootstrapError, DynamicRuleSetBootstrapMaterial, DynamicRuleSetCreationReceipt,
 };
-pub(crate) use publisher::stage_unified_bootstrap_in_tx;
+pub(crate) use publisher::stage_scope_bootstrap_in_tx;
 pub use publisher::{
-    bootstrap_unified_publication, commit_unified_publication, inspect_unified_bootstrap_source,
-    prepare_authorized_unified_publication, prepare_unified_publication,
-    reconcile_authorized_publication_event_in_transaction, reconcile_unified_bootstrap,
-    reconcile_unified_publication, reconcile_unified_publication_event, CommittedPublication,
-    PreparedPublication, PublicationBootstrapCandidate, PublicationWriteBudget,
-    PublicationWriteError,
+    bootstrap_unified_scope, inspect_uninitialized_scope, reconcile_unified_scope_bootstrap,
+    CommittedScopeBootstrap, ScopeBootstrapBudget, ScopeBootstrapCandidate, ScopeBootstrapError,
 };
 
 /// Compatibility name for the shared, externally configured writer identity.
@@ -133,8 +129,78 @@ pub struct DurablePublicationChain {
     admissions: Vec<PublicationAdmission>,
 }
 
+/// A constant-size proof of one scope's current atomic version. It carries the
+/// pinned bootstrap boundary and, when the scope has advanced, only the signed
+/// batch that installed the current head. It does not prove historical
+/// continuity by itself; callers using this form must enforce the independent
+/// source rollback witness around the complete request and verify current
+/// source facts in the same database snapshot.
+#[derive(Debug)]
+pub struct CurrentAtomicScopeProof {
+    head: PublicationBoundary,
+    batch_id: Option<AuthorizationId>,
+    admission: Option<PublicationAdmission>,
+    revision_count: usize,
+    event_count: usize,
+    batch_item_count: usize,
+    audit_change_bytes: usize,
+}
+
+impl CurrentAtomicScopeProof {
+    pub fn head(&self) -> &PublicationBoundary {
+        &self.head
+    }
+
+    pub fn revision_count(&self) -> usize {
+        self.revision_count
+    }
+
+    pub fn event_count(&self) -> usize {
+        self.event_count
+    }
+
+    pub fn batch_count(&self) -> usize {
+        usize::from(self.admission.is_some())
+    }
+
+    pub fn batch_id(&self) -> Option<AuthorizationId> {
+        self.batch_id
+    }
+
+    pub fn verify_governance_admissions(
+        &self,
+        verifier: &crate::unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
+    ) -> Result<(), PublicationReadError> {
+        let Some(admission) = &self.admission else {
+            return if self.event_count == 0 {
+                Ok(())
+            } else {
+                Err(PublicationReadError::Incomplete)
+            };
+        };
+        crate::unified_atomic_commit::verify_scope_signatures(verifier, &admission.signatures)
+            .map_err(|_| PublicationReadError::Conflict)?;
+        let signed = admission
+            .signed
+            .as_ref()
+            .ok_or(PublicationReadError::Incomplete)?;
+        verifier
+            .verify_ledger_header(&admission.header, signed)
+            .map_err(|_| PublicationReadError::Conflict)
+    }
+
+    pub(crate) fn batch_item_count(&self) -> usize {
+        self.batch_item_count
+    }
+
+    pub(crate) fn audit_change_bytes(&self) -> usize {
+        self.audit_change_bytes
+    }
+}
+
 #[derive(Debug)]
 struct PublicationAdmission {
+    signatures: Vec<crate::unified_atomic_commit::ScopeSignature>,
     header: crate::unified_governance_ledger::BatchLedgerHeader,
     signed: Option<SignedGovernanceAdmission>,
 }
@@ -165,6 +231,8 @@ impl DurablePublicationChain {
             return Err(PublicationReadError::Incomplete);
         }
         for admission in &self.admissions {
+            crate::unified_atomic_commit::verify_scope_signatures(verifier, &admission.signatures)
+                .map_err(|_| PublicationReadError::Conflict)?;
             let signed = admission
                 .signed
                 .as_ref()
@@ -191,6 +259,30 @@ pub(crate) async fn read_committed_publication_chain_in_tx(
     budget: PublicationReadBudget,
 ) -> Result<DurablePublicationChain, PublicationReadError> {
     read::read_chain_in_tx(tx, anchor, budget).await
+}
+
+/// Read only the pinned bootstrap or the single batch that installed the
+/// current scope head. The caller must compare the captured source generation
+/// and artifact hash and enforce an independent rollback witness.
+pub(crate) async fn read_current_atomic_scope_in_tx(
+    tx: &mut Transaction<'_, MySql>,
+    anchor: &PublicationBootstrapAnchor,
+    budget: PublicationReadBudget,
+) -> Result<CurrentAtomicScopeProof, PublicationReadError> {
+    read::read_current_scope_in_tx(tx, anchor, budget).await
+}
+
+/// Verify only rows after a content root's previously checked scope boundary.
+/// The caller must keep the checkpoint root current and verify current source
+/// in the same transaction before accepting the returned head.
+pub(crate) async fn read_committed_publication_suffix_in_tx(
+    tx: &mut Transaction<'_, MySql>,
+    anchor: &PublicationBootstrapAnchor,
+    checkpoint: &PublicationBoundary,
+    checkpoint_time: i64,
+    budget: PublicationReadBudget,
+) -> Result<DurablePublicationChain, PublicationReadError> {
+    read::read_suffix_in_tx(tx, anchor, checkpoint, checkpoint_time, budget).await
 }
 
 /// Reconstruct and check the whole bounded chain from a pinned bootstrap through

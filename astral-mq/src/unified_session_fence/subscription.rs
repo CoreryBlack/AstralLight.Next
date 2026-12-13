@@ -212,6 +212,10 @@ impl LapinSessionFenceSubscription {
         }
     }
 
+    pub(crate) fn channel(&self) -> &Channel {
+        &self.channel
+    }
+
     pub(crate) fn channel_status(&self) -> lapin::ChannelStatus {
         self.channel.status().clone()
     }

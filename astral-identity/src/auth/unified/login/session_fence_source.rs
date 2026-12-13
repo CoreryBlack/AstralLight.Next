@@ -6,6 +6,8 @@
 use std::time::Duration;
 
 use astral_db::{
+    unified_rollback_source::RollbackSourceWriter,
+    unified_rollback_witness::ReservedWitnessIntent,
     unified_session_barrier::{
         lock_all_session_fenced, lock_combined_recovery_fences, AllSessionFencedError,
         SessionFencedAckReceipt,
@@ -40,6 +42,7 @@ pub enum RefreshFencedSourceError {
 
 /// Exact original PREPARE and independently reconciled node receipts.
 /// The refresh token remains sensitive and must not be logged.
+#[derive(Clone, Copy)]
 pub struct RefreshFencedSourceRequest<'a> {
     pub prepare: &'a RefreshFencePrepareReceipt,
     pub refresh_token: &'a str,
@@ -69,6 +72,58 @@ impl UncommittedFencedRefreshSource {
 }
 
 impl UnifiedLoginService {
+    pub(super) fn matches_refresh_witness(
+        &self,
+        prepare: &RefreshFencePrepareReceipt,
+        source: &RollbackSourceWriter,
+        reservation: &ReservedWitnessIntent,
+    ) -> bool {
+        let transition = &reservation.signed().transition;
+        self.rollback_witness_pin
+            == Some((*reservation.witness_fingerprint(), *reservation.root_key()))
+            && source.matches_witness(&self.authority.fingerprint(), reservation.root_key())
+            && transition.source_authority() == &self.authority.fingerprint()
+            && transition.operation_id() == prepare.signed_plan().material.operation_id()
+            && prepare.refresh_witness_mutation_digest().ok().as_ref()
+                == Some(transition.mutation_digest())
+            && transition.previous().keyset_commitment == transition.next().keyset_commitment
+            && reservation.is_live()
+    }
+
+    /// Stage the exact fenced refresh and the independently reserved rollback
+    /// transition in the same source transaction. On any error or cancellation
+    /// the caller must roll back the transaction and keep all fences closed.
+    /// The caller must recheck the reservation immediately before COMMIT and
+    /// independently reconcile source and witness before any node can serve.
+    pub async fn stage_witnessed_fenced_refresh_source(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        authorities: RefreshFenceReconcileAuthorities<'_>,
+        request: RefreshFencedSourceRequest<'_>,
+        source: &RollbackSourceWriter,
+        reservation: &ReservedWitnessIntent,
+        timeout: Duration,
+    ) -> Result<UncommittedFencedRefreshSource, RefreshFencedSourceError> {
+        use RefreshFencedSourceError as Error;
+        if !self.matches_refresh_witness(request.prepare, source, reservation) {
+            return Err(Error::Conflict);
+        }
+        let staged = self
+            .stage_fenced_refresh_source(tx, authorities, request, timeout)
+            .await?;
+        if !reservation.is_live() {
+            return Err(Error::Unknown);
+        }
+        source
+            .stage_transition(tx, reservation.signed())
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if !reservation.is_live() {
+            return Err(Error::Unknown);
+        }
+        Ok(staged)
+    }
+
     /// Claim operation identity first, lock its authenticated source and
     /// identity, then lock both fence families and all signed FENCED receipts.
     /// Source mutation, existing invalidation intent and COMMITTED barrier

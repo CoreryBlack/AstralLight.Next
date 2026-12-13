@@ -8,10 +8,16 @@ use std::{sync::Arc, time::Instant};
 
 use astral_common::unified_gateway::UNIFIED_GOVERNANCE_BATCH_PATH;
 use astral_db::{
-    unified_candidate::LockedGovernanceScope, unified_governance_fence::lock_all_fenced_from_store,
-    unified_governance_write::stage_verified_governance,
+    unified_atomic_commit::{
+        stage_atomic_governance, stage_witnessed_atomic_governance, AtomicGovernanceWriteOptions,
+        UncommittedAtomicGovernance, WitnessedAtomicWriteOptions,
+    },
+    unified_candidate::LockedGovernanceScope,
+    unified_governance_fence::lock_all_fenced_from_store,
+    unified_rollback_source::RollbackSourceWriter,
+    unified_rollback_witness::ReservedWitnessIntent,
 };
-use astral_types::unified_authorization::{AuthorizationId, FencePlan};
+use astral_types::unified_authorization::{AtomicCommitPlan, AuthorizationId, FencePlan};
 use policy_engine::unified_request_fence::{
     LocalDrainEvidence, LocalFenceEvaluationPermit, LocalFenceLease, LocalRequestFence,
 };
@@ -30,10 +36,8 @@ pub enum FencedCommitStageError {
 
 /// These fields identify uncommitted rows, not a committed receipt or permit.
 pub struct UncommittedFencedGovernance {
-    batch_id: AuthorizationId,
-    batch_digest: [u8; 32],
+    atomic: UncommittedAtomicGovernance,
     plan_digest: [u8; 32],
-    recorded_at: i64,
     scope_id: AuthorizationId,
     scope_digest: [u8; 32],
     request_digest: [u8; 32],
@@ -43,31 +47,49 @@ pub struct UncommittedFencedGovernance {
     local_fence: Arc<LocalRequestFence>,
     drain: LocalDrainEvidence,
     permit: LocalFenceEvaluationPermit,
+    witness_reservation: Option<Arc<ReservedWitnessIntent>>,
+}
+
+#[derive(Clone, Copy)]
+enum SourceStage<'a> {
+    Atomic,
+    Witnessed {
+        source: &'a RollbackSourceWriter,
+        reservation: &'a Arc<ReservedWitnessIntent>,
+    },
 }
 impl UncommittedFencedGovernance {
     pub fn batch_id(&self) -> AuthorizationId {
-        self.batch_id
+        self.atomic.plan().batch_id()
     }
     pub fn batch_digest(&self) -> &[u8; 32] {
-        &self.batch_digest
+        self.atomic.plan().batch_digest()
     }
     pub fn plan_digest(&self) -> &[u8; 32] {
         &self.plan_digest
     }
     pub fn recorded_at(&self) -> i64 {
-        self.recorded_at
+        self.atomic.recorded_at()
+    }
+
+    /// Every fenced write stages its version in the source transaction.
+    pub fn atomic_plan(&self) -> &AtomicCommitPlan {
+        self.atomic.plan()
     }
 
     /// Local continuity only; this is not a new durable node acknowledgement.
     pub(super) fn is_locally_current(&self, plan: &FencePlan) -> bool {
-        recheck_owned_commit(
-            &self.local_fence,
-            &self.drain,
-            plan,
-            &self.permit,
-            &self.preflight,
-        )
-        .is_ok()
+        self.witness_reservation
+            .as_ref()
+            .is_none_or(|reservation| reservation.is_live())
+            && recheck_owned_commit(
+                &self.local_fence,
+                &self.drain,
+                plan,
+                &self.permit,
+                &self.preflight,
+            )
+            .is_ok()
     }
 }
 
@@ -104,8 +126,8 @@ impl UnifiedBootstrapSelfAuthority {
             || trusted.authority_digest != self.authority_digest
             || trusted.request().gateway().context().path_and_query != UNIFIED_GOVERNANCE_BATCH_PATH
             || trusted.request().gateway().context().body_digest != staged.request_digest
-            || trusted.request().batch().batch_id() != staged.batch_id
-            || trusted.request().batch().digest() != &staged.batch_digest
+            || trusted.request().batch().batch_id() != staged.batch_id()
+            || trusted.request().batch().digest() != staged.batch_digest()
             || plan.digest() != &staged.plan_digest
             || scope.scope_id() != staged.scope_id
             || scope.scope_digest() != staged.scope_digest
@@ -116,18 +138,28 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Conflict);
         }
-        if Instant::now() >= trusted.gateway_deadline || !staged.is_locally_current(plan) {
+        if Instant::now() >= trusted.gateway_deadline
+            || !staged.is_locally_current(plan)
+            || staged
+                .witness_reservation
+                .as_ref()
+                .is_some_and(|reservation| !reservation.is_live())
+        {
             return Err(Error::Unknown);
         }
         let now = scope
             .database_time(&self.database, self.limits.timeout)
             .await
             .map_err(|_| Error::Unknown)?;
-        if now < staged.recorded_at
+        if now < staged.recorded_at()
             || now >= staged.valid_until
             || Instant::now() >= trusted.gateway_deadline
             || !staged.preflight.is_current_at(now)
             || !staged.is_locally_current(plan)
+            || staged
+                .witness_reservation
+                .as_ref()
+                .is_some_and(|reservation| !reservation.is_live())
         {
             return Err(Error::Unknown);
         }
@@ -177,7 +209,7 @@ impl UnifiedBootstrapSelfAuthority {
         let started = Instant::now();
         let result = tokio::time::timeout(
             self.limits.timeout,
-            self.stage_fenced_governance_inner(scope, trusted, plan, permit),
+            self.stage_fenced_governance_inner(scope, trusted, plan, permit, SourceStage::Atomic),
         )
         .await
         .unwrap_or(Err(FencedCommitStageError::Unknown));
@@ -187,12 +219,53 @@ impl UnifiedBootstrapSelfAuthority {
         result
     }
 
+    /// Stage the already reserved witness intent under the same policy,
+    /// all-FENCED and local-drain checks as the existing source transaction.
+    /// This neither commits nor finalizes the witness or releases any fence.
+    pub async fn stage_witnessed_fenced_governance_with_permit(
+        &self,
+        scope: &mut LockedGovernanceScope<'_, '_>,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        plan: &FencePlan,
+        permit: &LocalFenceEvaluationPermit,
+        source: &RollbackSourceWriter,
+        reservation: &Arc<ReservedWitnessIntent>,
+    ) -> Result<UncommittedFencedGovernance, FencedCommitStageError> {
+        if !reservation.is_live()
+            || self.rollback_witness_pin
+                != Some((*reservation.witness_fingerprint(), *reservation.root_key()))
+            || !source.matches_witness(
+                reservation.signed().transition.source_authority(),
+                reservation.root_key(),
+            )
+            || reservation.signed().transition.operation_id() != plan.batch_id()
+        {
+            return Err(FencedCommitStageError::Unknown);
+        }
+        tokio::time::timeout(
+            self.limits.timeout,
+            self.stage_fenced_governance_inner(
+                scope,
+                trusted,
+                plan,
+                permit,
+                SourceStage::Witnessed {
+                    source,
+                    reservation,
+                },
+            ),
+        )
+        .await
+        .unwrap_or(Err(FencedCommitStageError::Unknown))
+    }
+
     async fn stage_fenced_governance_inner(
         &self,
         scope: &mut LockedGovernanceScope<'_, '_>,
         trusted: &TrustedUnifiedGovernanceRequest,
         plan: &FencePlan,
         permit: &LocalFenceEvaluationPermit,
+        source_stage: SourceStage<'_>,
     ) -> Result<UncommittedFencedGovernance, FencedCommitStageError> {
         use FencedCommitStageError as Error;
         if trusted.instance_id != self.instance_id
@@ -265,24 +338,58 @@ impl UnifiedBootstrapSelfAuthority {
         // is dropped; source locks were taken before the cluster locks.
         drop(all_fenced);
         recheck_owned_commit(local, &drain, plan, permit, &preflight)?;
-        let staged = stage_verified_governance(
-            scope,
-            &self.database,
-            &governance,
-            trusted.request(),
-            &admission,
+        let options = AtomicGovernanceWriteOptions::new(
+            &self.signer,
+            self.limits.max_bindings,
             self.limits.timeout,
-        )
-        .await
+        );
+        let atomic = match source_stage {
+            SourceStage::Atomic => {
+                stage_atomic_governance(
+                    scope,
+                    &self.database,
+                    &governance,
+                    trusted.request(),
+                    &admission,
+                    &options,
+                )
+                .await
+            }
+            SourceStage::Witnessed {
+                source,
+                reservation,
+            } => {
+                if !reservation.is_live() {
+                    return Err(Error::Unknown);
+                }
+                stage_witnessed_atomic_governance(
+                    scope,
+                    &self.database,
+                    &governance,
+                    trusted.request(),
+                    &admission,
+                    &WitnessedAtomicWriteOptions {
+                        atomic: options,
+                        source,
+                        transition: reservation.signed(),
+                        keyset: reservation.keys(),
+                    },
+                )
+                .await
+            }
+        }
         .map_err(|_| Error::Unknown)?;
-        if staged.batch_id() != plan.batch_id() || staged.batch_digest() != plan.batch_digest() {
+        let recorded_at = atomic.recorded_at();
+        if atomic.plan().batch_id() != plan.batch_id()
+            || atomic.plan().batch_digest() != plan.batch_digest()
+        {
             return Err(Error::Conflict);
         }
         let now = scope
             .database_time(&self.database, self.limits.timeout)
             .await
             .map_err(|_| Error::Unknown)?;
-        if now < staged.recorded_at()
+        if now < recorded_at
             || now >= admission.material.valid_until
             || Instant::now() >= trusted.gateway_deadline
         {
@@ -290,18 +397,14 @@ impl UnifiedBootstrapSelfAuthority {
         }
         recheck_owned_commit(local, &drain, plan, permit, &preflight)?;
         let tx = scope.transaction();
-        let barrier = sqlx::query("UPDATE unified_auth_gf_barrier SET barrier_state='COMMITTED',transition_generation=2,updated_at=? WHERE batch_id=? AND cluster_id=? AND batch_digest=? AND plan_digest=? AND barrier_state='PREPARING' AND transition_generation=1")
-            .bind(now).bind(plan.batch_id().as_bytes().as_slice()).bind(plan.membership().cluster_id().as_bytes().as_slice())
-            .bind(plan.batch_digest().as_slice()).bind(plan.digest().as_slice()).execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-        if barrier.rows_affected() != 1 {
-            return Err(Error::Conflict);
-        }
-        let cluster = sqlx::query("UPDATE unified_auth_gf_cluster SET revision=revision+1 WHERE cluster_id=? AND revision=? AND barrier_count>0")
-            .bind(plan.membership().cluster_id().as_bytes().as_slice()).bind(revision)
-            .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-        if cluster.rows_affected() != 1 {
-            return Err(Error::Conflict);
-        }
+        // The all-FENCED locks still belong to this source transaction.
+        // Check the exact signed versions, then advance the barrier once.
+        self.verify_atomic_governance_commit(tx, trusted.request().batch(), &governance)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        self.stage_published_notice(tx, plan, revision, recorded_at, now)
+            .await
+            .map_err(|_| Error::Unknown)?;
         let later = scope
             .database_time(&self.database, self.limits.timeout)
             .await
@@ -315,10 +418,8 @@ impl UnifiedBootstrapSelfAuthority {
         }
         recheck_owned_commit(local, &drain, plan, permit, &preflight)?;
         Ok(UncommittedFencedGovernance {
-            batch_id: staged.batch_id(),
-            batch_digest: *staged.batch_digest(),
+            atomic,
             plan_digest: *plan.digest(),
-            recorded_at: staged.recorded_at(),
             scope_id: scope.scope_id(),
             scope_digest: scope.scope_digest(),
             request_digest,
@@ -328,6 +429,10 @@ impl UnifiedBootstrapSelfAuthority {
             local_fence: Arc::clone(local),
             drain,
             permit: permit.clone(),
+            witness_reservation: match source_stage {
+                SourceStage::Witnessed { reservation, .. } => Some(Arc::clone(reservation)),
+                _ => None,
+            },
         })
     }
 }

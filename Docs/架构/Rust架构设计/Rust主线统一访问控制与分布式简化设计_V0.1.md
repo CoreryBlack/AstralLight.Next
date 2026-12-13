@@ -1,16 +1,46 @@
 # Rust 主线统一访问控制与分布式简化设计 V0.1
 
-> 状态：2026-12-07 主线目标设计。用户决定采用 DarkStar 已确认的统一基础模型，不以 main 旧模型、生产行为或生产数据兼容作为设计前提；保留外部权威与分布式组件，不采用实验性的单机共享授权根。同一请求所有适用分支的 DENY 优先已由用户确认。本文不代表目标代码或分布式验收已经完成。
+> **BREAKING CHANGE（2026-12-12，main 分布式统一授权）** 本次切换随新库初始化生效。下文早期设计中有关独立投影发布器的描述仅供追溯。
+
+1. Gateway 将 `POST /main/api/v1/authorization-batches` 转交 TrustGraph。受影响节点安装围栏，排空在途访问并签署 FENCED。成员、影响范围、授权或旧版本无法核对时停止推进。
+2. TrustGraph 在同一事务中复核前置条件并写入源事实、签名范围承诺及其前序、审计、待投递事件和 PUBLISHED 状态。共享规则正文按版本保存。网络投递和重试在事务外执行。HTTP 202 的 `COMMITTED_PENDING_APPLICATION` 仅说明已提交。
+3. 节点核验通知、签名历史和源内容，更新本机镜像并持久化 APPLIED。治理围栏在必要节点证明全部对账后释放。投递 ACK 不能代替 APPLIED。失联、版本缺口及恢复不明时保持隔离。提交结果未知时使用原批次调用 `POST /main/api/v1/authorization-batches/reconcile`，核对完整证明后返回 `COMPLETED`。
+4. TrustGraph 已移除独立 publication worker 及启动入口。astral-db 已移除待发布扫描、租约领取、PublicationPlan 和二次发布写入。节点读取和内容校验改用 `unified_auth_atomic_scope_commit` 与 `unified_auth_atomic_scope_head`。新库不创建 `unified_auth_publication_` 前缀的 record、event、head、lease、lease_claim 表。bootstrap 只提供初始锚点。旧库无兼容入口，研发回退须隔离节点，配套切回旧代码和独立初始化的旧版测试库。
+5. `UncommittedFencedGovernance::atomic_plan()` 直接返回必有的版本计划。提交协调器和版本测试均按此核对。状态查询在同一事务重验当前操作者、原批次、PREPARE 与 PUBLISHED、历史签名及从初始锚点到当前源版本的连续性。原成员的 APPLIED 可以证明该批次历史完成。替换进程必须重新验证自身成员身份、恢复镜像并取得服务租约，历史查询不能代替这些检查。治理发布从已签名的批次账本恢复受影响范围，在一致性快照内读取并验证各范围，合并后再独立复核当前源摘要、签名历史、通知身份和本地围栏。
+
+**治理发布与恢复的增量核验（2026-12-13）** APPLIED 和节点恢复不再构造或安装全库 ContentMirror。流程从签名批次恢复精确受影响 scopes，在同一 MySQL 快照中验证当前 atomic scope head 与 source facts，并将 publication revision、generation、artifact、commitment 和当前 batch 身份绑定到稳定摘要。恢复可接受同一 scope 已被后续仍受围栏保护的批次推进；APPLIED 仍要求当前 head 属于待确认批次。签名 scope 不全、当前版本不可验证、版本缺口或预算超限均保持隔离。会话发布仍只抓取本次计划涉及的 session、credential、family 和 token 行，当前上限为 4096 行、4 MiB、30 秒；不扫描全库。ContentMirror 仍保留在 `astral-db` 作为受限会话/测试组件，但不再是治理授权运行时的全局读面。
+
+治理节点的 APPLIED 与启动恢复改为读取和核验精确的已签名 scopes，不再复制整库内容到本地镜像。会话发布保留单次会话的有界内容核验。恢复成本随活动围栏数量和受影响 scope 的当前内容增长；没有大规模性能压测，因此不报告加速倍数。研发回退须按上面的整套版本隔离回退并冷启动。
+
+恢复最多核验 4096 个活动围栏，单范围历史最多核验 256 个提交，超过预算保持隔离。尚未实现已完成历史的压缩。正常路径和当前服务器验收不能替代跨主机故障域、全部写者覆盖或完整部署证据。
+
+**回退见证与密钥轮换候选（2026-12-13）**：每次受保护变更先在独立 MySQL witness 预留连续序号，source 变更与业务侧 marker 同一事务提交，核验精确 marker 后再确认见证；中途失败或结果未知时保持待确认，不因缺失行认定回滚。服务器验收在两台不同 `@@server_uuid` 的 MySQL 实例上完成；实际仅 dump source 数据库，推进 witness 后仅恢复 source，marker 回到 generation 1、witness 保持 generation 5，比较拒绝。source 和 witness 位于同一测试主机，不证明跨主机或物理存储故障隔离。见证自身整体回退、双主或丢失后的重新初始化仍须由部署保证持久性和单写者。
+
+**全源写事务包装器候选（2026-12-13）**：`RollbackProtectedWriteCoordinator::begin` 与 `begin_lazy` 将一次 DML 与 source marker 绑定到同一事务，并以独立 witness 预留、确认和 operation 对账处理提交、回滚及未知结果。真实双 MySQL 测试通过 `real_source_database_restore_is_detected_by_independent_witness` 的 prepare→仅 dump source→advance→仅恢复 source→verify 阶段；另验证 lazy DML 回滚、丢弃事务恢复、显式回滚和成功提交。整库恢复被检测的机制已在隔离实例实测，但完整生产写者覆盖尚未完成：Identity、TrustGraph、SDK、worker 和 astral-db 仍存在未接该通用协调器的 DML/autocommit/direct executor，因此不能称为整库写保护已闭合。当前验收也没有覆盖 source 与 witness 的跨主机故障域。
+
+**根密钥交接候选（2026-12-12）**：根轮换证书绑定业务库、独立见证身份、精确前序检查点、稳定操作 ID、前序根链摘要及新旧根公钥，并要求新旧根共同签名。新增 `prepare_root_rotation` 生成可带外保存/重启解码的计划，`commit_root_rotation` 在注入的部署级写围栏下预留见证、推进业务 marker、复核并确认；未知提交按 operation ID 对账，重复提交只接受同一计划。精确交接转移及其完成确认可由任一共同签名根签署，使新根可在旧根不可用时完成已核实的提交恢复。`RollbackRootSigner` 提供外部签名器接口，但目前仅有 `SigningKey` 适配，没有 HSM/KMS 实现。新增 `MySqlSingleNodeRollbackMaintenanceFence` 复用 `astral-single-node` 的 `astral_single_node_writer` 锁，独占专用连接并在每个持久化边界异步核验锁归属和源身份；只适用于所有写者均由单节点组合服务托管的 profile，不是分布式 writer fence，轮换需在组合服务停止后执行。新增锁竞争集成用例已编译，尚未在真实 MySQL 执行。此前双 MySQL 集成用例通过 genesis 初始化、计划编码/解码、新根提交及重复调用对账、旧配置拒绝和新配置继续验证；测试围栏只校验 source/operation/schedule 参数，不证明生产围栏或集群 writer fencing。双库在同宿主机不同实例/volume，未证明跨主机或物理存储故障域。旧根丢失/泄露后的无旧签名灾难重锚定、可信证书链备份和生产配置分发仍未实现。
+
+**根链分发载荷 v2（候选）**：`RootKeySchedule::encode/decode` 使用 8 字节 magic、版本号、证书数和最多 64 个定长 408 字节双签名交接项；每项包含完整源转移（source、operation ID、前序 checkpoint、mutation digest、next keyset）和根证书。source、witness、genesis 根由带外配置固定，解码会重建转移并重新验证整条双签名链；载荷不包含私钥。新增 `astral-unified-witness-fresh-schema` 仅在 source/witness server identity 不同且 witness 数据库为空时创建独立见证表，并核对创建后的表集合；它不 provision genesis。Identity 与 TrustGraph 分布式启动从固定环境变量加载见证端点、初始根公钥及有界链文件，并在 HTTP 请求前后比较源标记与独立见证；缺配置或不一致时启动失败/返回 503。该检查是边界观察，不绑定处理请求的数据库快照，也不覆盖后台任务及未接入的写者；当前业务 handler 也未全部接入签名转移协调器。新增 `provision_rollback_genesis` 可在双库中按外部签名幂等对账初始标记，但尚未接入 bootstrap 命令或服务启动路径；轮换计划和提交协调器也尚无生产集群写围栏适配。因此这些 library API 和运行时检查均不代表整库保护已启用。计划载荷可由调用方写到带外存储，但尚无可信文件分发、在线重载及密钥托管实现。
+
+密钥清单保存在见证库，由见证头承诺；签名绑定业务库身份、密钥 ID 和见证序号。正常治理密钥轮换保留旧公钥及其有效 epoch，新密钥从下一序号生效；已退役密钥不得重激活，标记泄露的密钥默认连历史签名也拒绝。2026-12-13 的隔离双 MySQL 测试 `witness_detects_source_snapshot_rollback_and_key_rotation_is_epoch_bound` 实际验证源 marker 回退检测和 epoch 绑定的治理密钥轮换。根密钥交接仍是候选，旧根丢失/泄露后的灾难重锚定、跨主机 writer fence、可信证书链备份和生产密钥分发尚未闭合。全部业务写者也尚未接入，记录上限为 64 个密钥、历史后缀最多 256 条且没有可信压缩机制；该测试不代表整库写覆盖或已投产。
+
+**治理候选与见证的提交、对账边界（2026-12-13）**：治理请求经引擎预检、节点围栏和本地排空后，把治理事实、范围承诺、审计、签名及 source marker 放入同一业务事务；见证结果待确认时节点保持隔离。真实进程测试 `real_services_start_with_only_unified_schema_and_enforce_session_state` 通过两节点 TrustGraph 重启恢复；双 MySQL 治理测试 `witnessed_fenced_commit_keeps_node_isolated_until_recovery` 通过原批次对账和 APPLIED 恢复。两个 MySQL 实例位于同一测试主机，不能证明跨主机故障域。未接协调器的 source 写者、root key handover 的分布式写围栏、见证自身回退及生产密钥托管仍未闭合，保守隔离会降低可用性。
+
+**Identity 刷新见证候选（2026-12-12）**：调用链将固定见证实例、根公钥和已签名的刷新计划、准入及通知摘要关联，经全部固定成员 FENCED 后，在调用者持有的同一事务暂存刷新、失效事件、审计、围栏状态和源回退标记。逻辑链仅接受相同操作及未改变密钥集的预留；业务事务错误或取消须由调用者回滚，提交前仍须重查预留并保持围栏。事故链未知结果不得重做，待确认与已确认对账分别返回不可作为发布凭据的观察，见证或来源不匹配保持等待。数据链在同一业务事务中复核源记录、事件、审计、围栏和标记，并将已确认记录与相同根公钥下的当前见证头及密钥集关联；审计链仍使用原刷新操作和失效证明。隔离双 MySQL 测试覆盖回滚、提交、错误根、源标记回退、见证确认及后续推进后的历史对账；后续推进使用合成操作，不证明其他写者接线。测试还发现并修复读取与复核跨秒时被反向时间检查错误拒绝的故障。预留仅是有界快照，固定时间窗口不证明见证仍待确认；最终提交协调器、全部会话与身份写者、读门和节点恢复尚未接入，不得将此候选视为服务已受整库回退保护。
+
+**见证重读与刷新提交协调候选（2026-12-12）**：治理和刷新协调器在打开业务事务前，重新从固定的独立见证实例读取完全相同的待确认操作，且不延长原预留期限；已经确认或见证不可读时拒绝写入。刷新协调器还绑定进程实例和一次性派发标识，核对本节点排空与持久 FENCED 回执，并在提交后先隔离本节点，再独立复核待确认见证、源变更及审计。超时、取消、错误或提交结果不明时保持隔离，禁止盲目重复提交。隔离双 MySQL 场景验证旧预留已确认时不改会话、正常提交后隔离，以及治理密钥轮换后的历史对账；取消隔离另有 Rust 单测。重读并不为后续事务提供远端写者租约，观察后的竞争、全部写者覆盖和运行时读门仍依赖尚未完成的围栏与部署合同；不能据此开放节点或声称整库保护完成。
+
+> 状态（2026-12-13）：本文记录 main 的分布式统一授权实现及当前证据。用户决定采用 DarkStar 已确认的统一基础模型，不兼容 main 旧授权模型或旧数据；保留外部权威、跨节点围栏、MQ 和恢复，不采用 DarkStar 的单机共享授权根。同一请求所有适用分支 DENY 优先已由用户确认。分布式发布简化的远端真实进程、APPLIED、恢复及回退检测场景已通过；全源写覆盖、根密钥交接部署和跨主机故障域仍未完成，不能将阶段 PASS 当作整库保护或上线验收。
 >
-> 基线：引入本设计前的 `main` 提交 `5a8c800d80198490eb1818ef8726c67f4a479420`。当前 CURRENT V6 行为仍以[规则语义](Rust权限判定与规则集语义_V1.0.md)、[投影与版本栅栏](Rust权限投影快照与版本栅栏_V1.0.md)及[工程规范 §15.7–§15.8](../../规范/Rust后端编码规范_V1.0.md)为准；本文不直接修改现有运行合同。
+> 基线：引入本设计前的 `main` 提交 `5a8c800d80198490eb1818ef8726c67f4a479420`。下文引用的旧 CURRENT V6 规则和发布方式仅作为迁移背景；当前目标以本文顶部的 main 分布式 BREAKING CHANGE 和现有实现为准，不能从 DarkStar 单机路径推断 main 的运行合同。
 >
 > 设计来源：DarkStar `d42be17a60bbb507c17cc161e7344486efc0835b` 的[权限引擎与规则结构](https://github.com/CoreryBlack/AstralLight.Next/blob/d42be17a60bbb507c17cc161e7344486efc0835b/Docs/memory-v1/权限引擎与规则结构设计.md)、[统一规则集结构](https://github.com/CoreryBlack/AstralLight.Next/blob/d42be17a60bbb507c17cc161e7344486efc0835b/Docs/memory-v1/统一规则集结构设计.md)、[网关与物理双卡](https://github.com/CoreryBlack/AstralLight.Next/blob/d42be17a60bbb507c17cc161e7344486efc0835b/Docs/memory-v1/网关与物理双卡设计.md)及[用户、双卡、租户与规则集](https://github.com/CoreryBlack/AstralLight.Next/blob/d42be17a60bbb507c17cc161e7344486efc0835b/Docs/memory-v1/用户双卡租户与规则集设计.md)。主线采用其中已确认的领域结构和约束；用户另行确认的全适用分支 DENY 优先覆盖 main 多来源场景。具体存储、标识和分布式一致性按本文适配，不搬入单机共享根及其内存权威、A/A1 本机日志协议。来源中尚未确定的语义不因引用而自动冻结。
 >
-> 当前实现切片：统一模型已提供双卡、规则集、治理计划、MySQL 一致快照、发布写入和拒绝审计；[`unified_bootstrap_authority`](../../../astral-trustgraph/src/service/unified_bootstrap_authority.rs) 与 Gateway 为本人上下文读取接入初始锚点、签名观察和 `PolicyEngine.evaluate()`。新版 Identity 登录、续期、登出和受限切卡已接入统一会话路径，切卡、续期和登出均在同一权威事务写入带类型的 rotation/outbox 失效消息；签名治理批次及后台发布器在隔离环境验证了授权、撤权和发布后读取，未发布或签名不符时保持 PENDING。已实现一次性首个管理员初始化、为已有用户签发初始无绑定卡、创建初始空规则集及读取同租户已发布的规则集列表和详情；受限的用户与身份卡创建也已接入，完整身份生命周期仍未完成。三种服务可显式选择只连接新库的统一分布式启动路径；同机双 Gateway、双 TrustGraph 和单 Identity 的真实进程已验证创建、跨节点读取、登出及发布 DENY，未迁移路由返回 503。默认启动仍依赖旧链和旧 schema；统一分布式 Identity 已装配节点失效消费者（deny-only 加速），默认旧路径、跨主机故障、崩溃接管、主备切换及其余业务路由仍未完成。[独立 SQL 草案](../../../astral-db/unified-migrations/20261207000001_unified_authorization.sql)仅经隔离 MySQL 验证，不由现有迁移器执行；这不是完整平台上线证明。
+> 当前实现切片：治理事实、签名范围版本、审计和待投递通知已合并到一次 source 事务，独立 publication worker/head/event/lease 路径已物理删除。治理 APPLIED 和恢复验证精确签名 scopes，不重建全库镜像。远端真实进程覆盖 session 状态、治理 APPLIED 和重启恢复；额外双 MySQL 用例覆盖治理见证、source 回退及密钥 epoch。完整身份生命周期、全源写者接线、分布式 root rotation fence、跨主机故障和大规模性能测试仍未完成；此处通过的用例不构成完整平台上线证明。
 
 ## 1. 目标和保留边界
 
-主线继续使用分布式服务、外部权威持久化、投影发布、跨节点失效、消息和恢复机制。Identity、Gateway、TrustGraph、PolicyEngine、数据库、MQ 及现有接入组件保留各自职责；各节点的本地内存和缓存只是有界派生读面，不成为独立授权权威。**主线不引入或依赖 DarkStar 的单机共享授权根，也不以内存发布或本机日志前缀作为授权权威或跨节点提交证明。** 这不禁止一般的进程装配根或受约束的本地缓存。实际部署的权威、故障域及一致性保证必须分别举证。
+主线继续使用分布式服务、外部权威持久化、作用域化原子发布、跨节点围栏、消息和恢复机制。Identity、Gateway、TrustGraph、PolicyEngine、数据库、MQ 及现有接入组件保留各自职责；各节点的本地内存和缓存只是有界派生读面，不成为独立授权权威。**主线不引入或依赖 DarkStar 的单机共享授权根，也不以内存发布或本机日志前缀作为授权权威或跨节点提交证明。** 这不禁止一般的进程装配根或受约束的本地缓存。实际部署的权威、故障域及一致性保证必须分别举证。
 
 目标是以 DarkStar 的**用户、身份卡、租户、用户卡、规则集及其版本、卡片绑定和确认**作为唯一授权基础模型，并共享规则内容，减少按卡复制和发布。组织、委托与审批等业务能力以该模型表达，不再为其保留独立的旧授权运行面。用户已明确不要求兼容 main 旧授权模型、历史数据或既有生产行为；允许新模型带来接口、消息和 schema 的破坏性变化。保留的业务功能须按新模型完成资源登记和调用方改造，不因旧协议而改变新规则语义。
 
@@ -25,11 +55,11 @@
 ### 1.1 外部权威与最小运行链
 
 - **授权事实**：授权 source owner 在部署选定的一致性权威数据库中，通过受限事务提交规则集及当前版本、用户卡绑定、确认、范围、状态和必要的版本/撤权事实。当前主线使用 MySQL；身份会话、资源归属和组织资格仍分别由其已有 owner 的权威事实证明。权威的具体拓扑、一致性域和故障边界必须在部署合同中明确，不能假定异步副本或其他区域天然同步。
-- **授权生效证明**：source 提交是持久事实，不自动等于规则已发布或请求允许。projector 基于已批准 source 生成分布式可验证的发布证据，严格读门从权威持久存储取得并校验该证据；新 edition 可以精简其表示，但不得省略完整范围、确认、版本、撤权与发布完成证明。source 行、进程内对象或旧 snapshot 不能单独替代证据。
+- **授权生效证明**：治理事务将授权事实、精确作用域的签名版本/摘要、审计、待投递消息和 PUBLISHED 状态原子提交；不再由独立 projector 扫描 source 并另建发布 head/event 链。节点仍须核验签名范围、当前 source 与历史连续性，并持久化 APPLIED；严格读门仍须按权威状态复核，source 行、进程内对象或旧 snapshot 不能单独替代证明。
 - **传输与加速**：MQ 负责按协议传递事件与失效通知，ACK 不证明授权状态或发布完成；本地缓存和索引只加速已验证读面，须有容量、TTL 与清理，并受作用域、完整性和权威新鲜度复核约束。消息延迟、遗漏、重复或节点离线时，不能仅凭本地缓存继续放行。
 - **决策**：Gateway/Identity 提供可信双卡上下文，业务 owner 提供可信目标归属；`PolicyEngine.evaluate()` 在完整有效的已发布证据上聚合所选卡的全部适用绑定，最终复核必要权威依赖与可信时间后才可 ALLOW。数据库或其他必需权威不可用、数据不完整或无法证明当前状态时 PENDING/DENY。
 
-目标调用顺序为：`已授权治理变更 → 权威 DB 短事务及 outbox/审计 → 分布式发布 → 权威 DB 严格读门 → PolicyEngine → 最终权威复核`。MQ 与缓存服务于通知、恢复和加速，不是新的授权事实源。分布式发布应按统一模型重做和简化，不以保留 CURRENT V6 的 grant、manifest、segment、表结构或旧投影算法为目标；但新的发布完成、范围覆盖与撤权证明必须完整、可恢复且与当前权威状态一致。
+分布式治理依次执行管理鉴权、影响范围核验、节点围栏与排空、权威事务提交、节点核验及 APPLIED 对账。读取仍须经过权威读门、PolicyEngine 和最终准入复核。MQ 负责投递，缓存仅加速读取。
 
 ## 2. 统一领域结构
 
@@ -90,9 +120,9 @@ v1 使用 DarkStar 的**资源类型和动作精确匹配**：资源和动作须
 
 ### 4.1 持久 source 与发布顺序
 
-治理请求经 Gateway/Identity 与 PolicyEngine 验证后，由对应 source owner 执行受限变更。同一短事务内原子保存授权事实、确认及版本、稳定 operation/message 身份、必要的撤权/依赖栅栏、durable 事件和审计关联；不在事务中进行网络、MQ、缓存或重试。只有 source COMMIT 被证明后才能交付 exact receipt；UNKNOWN 先按原身份对账，不能假定回滚并重复执行。
+治理请求经 Gateway/Identity 与 PolicyEngine 验证后，由 TrustGraph 在一个受限短事务中复核前置条件，并原子保存授权事实、签名范围版本/摘要、稳定 operation/message 身份、必要的撤权/依赖栅栏、durable outbox 事件、审计关联及 PUBLISHED 状态；不在事务中进行网络、MQ、缓存或重试。提交结果 UNKNOWN 时沿原身份对账，不能假定回滚并重复执行。
 
-发布 worker 只是已批准事实的物化者，不产生新授权。worker 继续受适用的 ownership、CAS/lease、generation/token fence、幂等、有限重试和恢复约束；分区内顺序与跨分区依赖必须可证明。发布必须形成完整、已提交且与来源及作用域绑定的内容完整性和完成证明，不要求沿用 V6 的 manifest/segment 格式；READY、缓存安装、消息 ACK 和旧 outbox 行均不能代替发布提交证明。最终权威复核还须覆盖候选绑定集合本身的版本：新增绑定、新增 DENY、解绑或确认变化均推进相应集合/依赖版本，防止只复核已读对象而漏掉新出现的分支。
+投递 worker 只负责可靠发送 outbox 消息及状态对账，不构造权限版本或第二套发布证明。节点核验同事务签名记录、源事实与范围承诺，并持久化 APPLIED；最终复核须覆盖绑定集合本身的版本，新增绑定、新增 DENY、解绑及确认变化都要推进相应版本。
 
 ### 4.2 共享内容，缩小逐卡投影
 
@@ -181,7 +211,7 @@ v1 使用 DarkStar 的**资源类型和动作精确匹配**：资源和动作须
 - **本轮冻结回归**：`cargo test --workspace --offline --quiet` 退出 0；73 组输出合计 3,352 项通过、123 项 ignored。`cargo clippy --workspace --offline -- -D warnings`、集成测试目标 Clippy、格式和差异检查均退出 0。以隔离 MySQL 8.0.46 和 RabbitMQ 单线程运行 `RUST_INTEGRATION_REQUIRED=1 cargo test -p testsuite --test unified_authorization_integration --offline -- --ignored --nocapture --test-threads=1`，11 项通过、0 项失败，耗时 279.42 秒；SQL 草案 SHA-256 为 `a20967f8daa24fe5ccc1e4df0a18e9b2ed3df6c3b32f568cc626259df47d16e0`。此后仅收紧测试夹具对失败连接的关闭方式，单独重跑切卡并发用例通过（53.15 秒）并通过该测试目标 Clippy；生产代码未再改变。工作区日志和集成日志分别位于构建目录 `target/unified-auth-workspace-frozen-20261207.log`、`target/unified-auth-integration-frozen-20261207.log`，它们不是被跟踪的交付物。ignored 项、外部 `integrations/` 与多节点运行不包含在上述通过数量中。
 - **隔离资源对账**：`ual-20261207-1245` 的 MySQL 和 RabbitMQ 均采用临时数据及自动到期机制。回归结束后按完整容器 ID 和 run 标签核对，只停止本次两只容器；确认专用网络无其他容器后移除，并检查对应定时清理进程已退出。SSH 转发、本次临时环境凭据和临时 host key 文件已清理；用户提供的密钥和现有服务未改动。
 - **资源与职责**：新 DB 读取和拒绝审计连接保留 SQLx 连接池配额，并在结束时关闭，避免连接隔离状态泄漏；失败或超时不自动重放。切卡候选行锁设置不超过 30 秒的有限预算，失败时调用方必须回滚并丢弃连接；整个事务仍须由未来 owner 另行限制时间。身份候选、DB 行锁、审计写入和未来外部资格证明各自独立，未通过扩大共享状态或重复实现正式授权链来绕开边界。事务锁序为 family、session、refresh、user、identity、tenant、target card；其他写者、授权治理和资源 owner 尚未迁移到该协议，不能称为完整锁序覆盖。
-- **分布式发布租约推进**：新增 [`unified_publication_lease`](../../../astral-db/src/unified_publication_lease.rs) 的真实 MySQL 领取、对账、释放和事务内重验；每次领取使用不可复用 token，领取记录与当前租约同事务提交，按 `publication_head → claim → lease` 锁序、数据库时间和代际执行。UNKNOWN 不自动重放；缺记录保持 UNKNOWN，过期/已释放/被接管为 STALE，token 与作用域、owner 或 TTL 冲突为 Conflict。持有者通过事务守卫保留行锁并须在提交前重验，租约本身不证明治理准入或发布完成。对应 SQL 草案新增 `unified_auth_publication_lease_claim` 和必要外键，该轮草案 SHA-256 为 `4551ff3a13132b6f9647282fcb1843f60eff663e79c0c3a3689aa74b6ab23148`。真实 MySQL 上 6 项测试通过，覆盖同作用域争用、锁等待 UNKNOWN、到期交接、旧持有者拒绝、token 跨 owner/作用域/TTL 冲突、事务锁及数据库时间早于已提交领取时的 UNKNOWN；单次运行耗时 54.67 秒。该轮只追加领取记录；后续版本新增一次性释放标记，生产采用前仍须以数据库列权限保护领取身份，并确定不会破坏 token 防复用的保留与压缩策略。
+- **历史分布式发布租约（已移除）** 当时新增 `unified_publication_lease` 的真实 MySQL 领取、对账、释放和事务内重验；每次领取使用不可复用 token，领取记录与当前租约同事务提交，按 `publication_head → claim → lease` 锁序、数据库时间和代际执行。UNKNOWN 不自动重放；缺记录保持 UNKNOWN，过期/已释放/被接管为 STALE，token 与作用域、owner 或 TTL 冲突为 Conflict。持有者通过事务守卫保留行锁并须在提交前重验，租约本身不证明治理准入或发布完成。对应 SQL 草案新增 `unified_auth_publication_lease_claim` 和必要外键，该轮草案 SHA-256 为 `4551ff3a13132b6f9647282fcb1843f60eff663e79c0c3a3689aa74b6ab23148`。真实 MySQL 上 6 项测试通过，覆盖同作用域争用、锁等待 UNKNOWN、到期交接、旧持有者拒绝、token 跨 owner/作用域/TTL 冲突、事务锁及数据库时间早于已提交领取时的 UNKNOWN；单次运行耗时 54.67 秒。该轮只追加领取记录；后续版本新增一次性释放标记，生产采用前仍须以数据库列权限保护领取身份，并确定不会破坏 token 防复用的保留与压缩策略。
 - **权威端点绑定**：后续将 MySQL server UUID 和当前数据库名纳入不可复用的领取身份，并在领取、对账、释放和事务重验时检查端点及 `read_only` / `super_read_only`；任何不匹配均返回 UNKNOWN。该轮草案 SHA-256 为 `acafe0f9f62c01e5211992895201b99ee9cbaec5820afee258d2b0f984957f22`，在同一隔离容器的新空库独立执行，未修改前一测试库。7 项租约测试通过（65.65 秒），覆盖错误服务器、错误数据库、只读实例与前述锁/对账场景；测试后独立核对两项只读标志均已恢复。UUID、库名和只读标志只防误连，不能证明唯一主库、复制持久性或切主安全；生产切主前仍须隔离旧主并证明新权威的数据与 fence 完整。
 - **释放持久证明**：当前草案 SHA-256 为 `0c2b240573c10095cf459c4c3b517082ed4b0f269bf4947e6a32c352b1a466a9`。领取身份字段保持不可变，`released_at` 只允许从 NULL 一次推进，并与清空当前持有者同事务提交；接管前按上一代核对对应领取及释放记录和数据库身份，缺失或冲突保持 UNKNOWN。部署账号必须限制领取身份字段的 UPDATE/DELETE，并限制释放字段的合法写入；当前隔离测试使用 root，不能证明这些生产权限。该版本在新的隔离空库执行并通过 8 项租约测试（68.71 秒）；随后增加历史记录数据库名被篡改时拒绝接管的断言，该针对性测试也通过（9.45 秒）。
 - **本轮完整验证与资源**：最终源码上的 `cargo test --workspace --offline --quiet` 退出 0，73 组输出合计 3,354 项通过、131 项 ignored；workspace Clippy 与集成测试目标 Clippy 均退出 0。指定隔离 MySQL 和 RabbitMQ 的完整集成回归 19 项通过（126.79 秒），包括 8 项发布租约用例；日志分别为构建目录 `target/unified-auth-goal-release-workspace-20261207.log` 与 `target/unified-auth-goal-release-integration-20261207.log`。测试账号为隔离容器 root，外部 `integrations/`、多节点故障及生产权限未验收。结束后核对 run 标签和网络成员，仅移除本轮两只容器、专用网络及其远端 watchdog，关闭 SSH 转发并删除本地临时凭据。曾尝试设置本地凭据到期 watchdog，但核对时发现进程未保持运行；本次改为人工核对并删除，未来跨会话测试不得将该启动方式当作自动清理证明。用户原密钥和现有服务未改动。
@@ -872,3 +902,12 @@ v1 使用 DarkStar 的**资源类型和动作精确匹配**：资源和动作须
 - **refresh 历史源对账候选（未接线）**：新增与实时授权类型分离的历史签名校验，只判断原 refresh 凭据在签名准入时刻的有效性；实时请求仍使用原有效期校验。即使进程丢失内存中的 PREPARE 回执，对账也可从 COMMITTED 围栏和原通知重建后，再以独立事务核验源记录、审计及 outbox；提交时刻亦须落在凭据有效期内。调用链是只读结果观察，不签发 token、不重做变更，对外入口仍须独立鉴权；逻辑链绑定数据库、operation、签名准入、原凭据摘要与通知；事故链未知、缺记录或超时不重试写入；数据链区分持久源提交和尚未证明的 PUBLISHED/APPLIED；审计链复核原审计而不新增业务审计。攻击包括过期凭据用于当前访问、替换原 token 或伪造准入时间；阻断点为不同 Rust 类型、签名准入及原请求摘要，代价是资料缺失时不能对账。当前仅支持屏障仍处于 COMMITTED 的重建，后续状态、密钥轮换和真实进程重启尚未验证；单测和集成场景已写但未运行。`cargo check -p astral-common -p astral-identity -p testsuite --all-targets --locked --offline` 退出 0，仅编译。
 - **refresh 会话发布与独立回读候选（未接线）**：源提交已经独立对账后，发布事务重新锁定完整成员及围栏集合，复核原请求、源 rotation、审计和失效 outbox，以 CAS 将围栏从 COMMITTED 推进到 PUBLISHED，并在同一事务写入规范发布通知和会话修订。事务内结果不是提交证明；独立连接重建原 PREPARE，并再次核验源、审计和精确 PUBLISHED 通知后才返回只读回执。调用链不发送消息、不释放本机范围，也不返回 token；逻辑链依赖原签名准入、operation、源代际和固定成员，已持久对账不等于节点在线；事故链超时或未知要求调用者回滚并对账，不盲目重放；数据链保留原 PREPARE 和源 outbox，PUBLISHED 与其消息同事务落盘；审计链复用并核对原源变更审计。威胁包括更换原 token、篡改通知以及把未提交值冒充持久证明，阻断点是请求摘要、精确字节复核和独立连接回读；代价是来源或状态未知时保持等待。增加 Rust 场景覆盖事务回滚、提交后回读及通知摘要篡改，未执行。`cargo check -p astral-identity -p testsuite --all-targets --locked --offline` 退出 0；未运行测试、数据库 DDL 或 MQ。PUBLISHED 发送、节点内容一致与 APPLIED、范围释放、自请求排空及全部写者接线仍未完成。
 - **会话围栏通知发送候选（未接线）**：新库 outbox 区分 PENDING、SENDING、DELIVERED、IN_DOUBT 与 QUARANTINED。发送前以原 PREPARE/PUBLISHED 持久回执构造稳定 operation、消息、租约 owner/token 与代际；在成员和完整围栏锁下核对原签名计划及精确消息，将 PENDING 条件更新为 SENDING 并提交，独立回读本次租约后才调用 broker；网络调用不持数据库事务。调用链只提供单次发送与独立状态观察，不安装 worker；逻辑链仅明确不可路由可进入下一代尝试，最多八次，确认只表示 broker 接受；事故链取消、超时和未知不重发，过期 SENDING 只可依原消息与代际转为 IN_DOUBT；数据链校验原计划、消息字节、摘要、代际与租约 CAS，状态观察和过期收束均重新读 writer；审计链保留原 operation、消息 ID 和当前尝试代际，尚无单独逐次尝试历史。重启可从原凭据及已持久 PREPARE/PUBLISHED 重建检查句柄；已推进的 PREPARE 只允许查看和收束，不能重新发送。威胁包括双发送、伪造原通知、错误将未知回执作为失败；阻断点为一次发送租约、独立回读、精确消息与 IN_DOUBT，代价是未知发送需后续节点证据对账。已编写 Rust 场景覆盖确认、不可路由、未知、取消、过期和重启后不重发；未执行测试、真实 broker 或数据库 DDL。`cargo check -p astral-identity -p testsuite --all-targets --locked --offline` 退出 0，仅编译；节点 PUBLISHED 内容校验、APPLIED 与生产接线仍未完成。
+
+## 增量内容获取与恢复边界（2026-12-13）
+
+- **治理发布与恢复**：APPLIED 和活动围栏恢复直接从已签名批次取出精确 scopes，在一致的 source 快照中核验 atomic scope head、当前授权事实及签名连续性；治理读面不再构造或安装全库 `ContentMirror`。每个受影响 scope 仍须检查其当前绑定、确认及关联规则内容，因此工作量会随该 scope 保留的事实数量增长；恢复还受活动围栏与历史核验预算约束。无可验证的签名范围、head 或完整覆盖时保持隔离。
+- **会话发布**：节点按已验签的 `SessionFenceMaterial` 只捕获该 plan 指定的会话、凭证、family、token 及受影响令牌行；比较和提交摘要绑定 plan、writer、观察时间和捕获预算，不再扫描全部会话内容。缺行、范围不完整、超时或 writer 漂移均失败关闭。该观察仍不代替 APPLIED 回执或释放屏障。
+- **会话缓存未命中**：`capture_session_cache_miss` 已有按 token ID 联查 token、session、family、credential 和身份/用户卡关联的有界读取实现，但尚无生产调用方；本地 `GovernanceDelta` 的局部合并也尚未接入运行时授权读面。因此这两项只能记为候选/库级能力，不能宣称缓存未命中已在服务路径完成迁移。新的 `(family_id, session_id)` 查询索引位于 [`20261213000014_unified_session_family_lookup.sql`](../../../astral-db/unified-migrations/20261213000014_unified_session_family_lookup.sql)，fresh schema 已同步，迁移文件尚未对数据库执行。
+- **冷启动边界**：治理活动围栏恢复不再对全库执行重复 capture，而是按活动签名 scopes 核验当前 head 与 source。没有活动围栏时的服务初始化、空本地镜像的重新装载仍不是跨进程持久增量 checkpoint；通用 `ContentMirror` API 也不能据此安全省略自身所需的初始完整 capture。若要跨重启复用局部基线，仍需 checkpoint、连续 source frontier 和独立 witness 的绑定合同。
+- **验证证据**：本地 `cargo test --locked -p astral-types -p policy-engine -p astral-db -p astral-trustgraph --lib` 退出 0；`cargo check --workspace --locked`、`cargo clippy --locked -p astral-trustgraph -p astral-identity -p testsuite -p policy-engine -p astral-db --all-targets -- -D warnings`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。隔离服务器上真实进程测试 `real_services_start_with_only_unified_schema_and_enforce_session_state` 通过，覆盖 unified-only schema、会话状态和两节点 TrustGraph 重启恢复；`witnessed_fenced_commit_keeps_node_isolated_until_recovery` 通过；见证回退/epoch 密钥轮换测试 `witness_detects_source_snapshot_rollback_and_key_rotation_is_epoch_bound` 通过；另以独立 prepare/advance/verify 进程执行真实 source-only MySQL dump/restore，`real_source_database_restore_is_detected_by_independent_witness` 通过，dump SHA-256 为 `43f94836bc440364ac9f3d7da35ed227055ca3114f181f834228a881fdb15f32`。source 和 witness 是不同 MySQL server UUID，但位于同一物理主机；未证明跨主机故障隔离。没有大规模性能压测，不报告加速倍数。
+- **仍未闭合**：全源 DML 尚未全部接入 `RollbackProtectedWriteCoordinator`；治理密钥 epoch 测试不等于所有服务与读门均使用轮换后的密钥；root-key handover 缺少分布式 writer fence、可信配置/证书链备份及 KMS/HSM 接线；见证自身回退/丢失、冷启动持久 checkpoint、运行时 session-cache-miss 增量接线和跨主机故障域仍待实现或验证。当前远端真实测试证明列出的场景，不构成整库回退保护、完整密钥轮换或生产就绪证明。

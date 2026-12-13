@@ -384,12 +384,12 @@ impl UnifiedPolicyRepository for UnifiedTransactionPolicyRepository<'_, '_> {
             limits: self.authority.limits,
             max_gateway_skew_ms: self.authority.max_gateway_skew_ms,
         };
-        let (evidence, mirror_observation) = self
+        let evidence = self
             .authority
-            .capture_locked_candidate(
+            .capture_locked_source(
                 &mut transaction,
                 &pins,
-                super::mirror_policy::LockedCandidateInput {
+                super::source_policy::LockedCandidateInput {
                     bound: self.bound,
                     request,
                     scopes: astral_db::unified_policy_snapshot::UnifiedPolicyScopes {
@@ -397,22 +397,15 @@ impl UnifiedPolicyRepository for UnifiedTransactionPolicyRepository<'_, '_> {
                         rule_sets: &self.rule_set_scopes,
                     },
                     authority_digest: self.authority_digest,
-                    nonce,
                 },
             )
             .await?;
-        self.authority
-            .recheck_locked_candidate(&mirror_observation)?;
         let message = unified_authority_attestation_message(request, &evidence, nonce)?;
-        let evidence = evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
-            self.authority.signer.sign(&message).to_bytes(),
-        ));
-        let evidence = self
-            .authority
-            .attach_locked_candidate(evidence, &mirror_observation)?;
-        self.authority
-            .recheck_locked_candidate(&mirror_observation)?;
-        Ok(evidence)
+        Ok(
+            evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
+                self.authority.signer.sign(&message).to_bytes(),
+            )),
+        )
     }
 
     async fn persist_deny(

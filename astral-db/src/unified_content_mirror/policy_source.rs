@@ -154,12 +154,6 @@ impl LocalPolicySourceObservation {
         }
     }
 }
-impl policy_engine::UnifiedSnapshotGuard for LocalPolicySourceObservation {
-    fn is_current(&self) -> bool {
-        LocalPolicySourceObservation::is_current(self)
-    }
-}
-
 impl ContentMirror {
     /// Decode all represented source families from one local root and recheck
     /// the resulting scopes together. The caller must bind and retain its

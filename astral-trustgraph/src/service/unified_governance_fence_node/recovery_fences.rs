@@ -713,10 +713,18 @@ impl GovernanceFenceNode {
                 return Err(Error::Unknown);
             }
         }
-        self.fence
-            .record_recovery_completed(&completed.checkpoint_for_check(), next_generation, digest)
+        let checkpoint = completed.checkpoint_for_check();
+        let local = checkpoint
+            .next_local_generation()
             .map_err(|_| Error::Unknown)?;
-        self.advance_runtime_generation(next_generation)?;
-        self.fence.service_lease_epoch().map_err(|_| Error::Unknown)
+        let epoch = self
+            .fence
+            .record_recovery_completed(&checkpoint, local, digest)
+            .map_err(|_| Error::Unknown)?;
+        self.advance_runtime_generation(next_generation)
+            .inspect_err(|_| {
+                let _ = self.fence.isolate();
+            })?;
+        Ok(epoch)
     }
 }

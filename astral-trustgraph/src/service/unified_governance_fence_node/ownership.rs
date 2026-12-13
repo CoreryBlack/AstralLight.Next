@@ -48,23 +48,18 @@ pub struct GovernanceFenceNodeOwnership {
     failed: AtomicBool,
 }
 
-/// A bounded observation made before later recovery locks are acquired. It
-/// does not prove that the session remains connected or admit a node; any
-/// lease using it must expire within the previous-owner wait window.
+/// A bounded observation of the session owner. It does not prove that the
+/// session remains connected or admit a node; any lease using it must expire
+/// within the previous-owner wait window.
 pub struct GovernanceFenceOwnershipObservation {
     owner: Arc<GovernanceFenceNodeOwnership>,
     observed_at: Instant,
-    completed_at: Instant,
     deadline: Instant,
 }
 
 impl GovernanceFenceOwnershipObservation {
     pub(crate) fn observed_at(&self) -> Instant {
         self.observed_at
-    }
-
-    pub(crate) fn completed_at(&self) -> Instant {
-        self.completed_at
     }
 
     pub(crate) fn is_current_for(&self, node: &GovernanceFenceNode) -> bool {
@@ -189,9 +184,10 @@ impl GovernanceFenceNodeOwnership {
         Ok(())
     }
 
-    /// Observe the session before acquiring recovery transaction locks. A
-    /// successor waits the full local lease window after it acquires the lock;
-    /// callers must anchor their local deadline no later than this observation.
+    /// Check that the dedicated session still owns the named lock and anchor
+    /// the next local service deadline to that observation. Call after slower
+    /// recovery verification so the successor's full wait window covers the
+    /// resulting short lease.
     pub async fn observe(
         self: &Arc<Self>,
         node: &GovernanceFenceNode,
@@ -211,7 +207,6 @@ impl GovernanceFenceNodeOwnership {
         let observation = GovernanceFenceOwnershipObservation {
             owner: Arc::clone(self),
             observed_at,
-            completed_at: Instant::now(),
             deadline,
         };
         if !observation.is_current_for(node) {

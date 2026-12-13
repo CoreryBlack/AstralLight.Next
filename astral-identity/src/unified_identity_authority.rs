@@ -19,9 +19,8 @@ use astral_db::{
     unified_deny_audit::UnifiedPolicyDenyAuditStore,
     unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
     unified_policy_snapshot::{
-        capture_pinned_policy_evidence_in_transaction,
-        capture_pinned_policy_evidence_with_scoped_mirror_in_transaction, unified_policy_scope_key,
-        UnifiedPolicyMirror, UnifiedPolicyScopeKey, UnifiedPolicyScopes, UnifiedPolicySnapshotPins,
+        capture_pinned_policy_evidence_in_transaction, unified_policy_scope_key,
+        UnifiedPolicyScopeKey, UnifiedPolicySnapshotPins,
     },
     unified_snapshot::UnifiedSnapshotLimits,
     UnifiedDatabaseAuthority,
@@ -82,8 +81,6 @@ pub struct UnifiedIdentityAuthority {
     max_gateway_skew_ms: u64,
     authority_digest: [u8; 32],
     local_request_fence: Option<Arc<policy_engine::unified_request_fence::LocalRequestFence>>,
-    candidate_content_mirror: Option<Arc<astral_db::unified_content_mirror::ContentMirror>>,
-    snapshot_guard_domain: Option<policy_engine::UnifiedSnapshotGuardDomain>,
 }
 
 impl UnifiedIdentityAuthority {
@@ -164,8 +161,6 @@ impl UnifiedIdentityAuthority {
             max_gateway_skew_ms,
             authority_digest: hash.finalize().into(),
             local_request_fence: None,
-            candidate_content_mirror: None,
-            snapshot_guard_domain: None,
         })
     }
 
@@ -178,26 +173,20 @@ impl UnifiedIdentityAuthority {
             Some(fence) => engine.with_unified_local_fence(Arc::clone(fence)),
             None => engine,
         };
-        Ok(match &self.snapshot_guard_domain {
-            Some(domain) => engine.with_unified_snapshot_guard_domain(domain.clone()),
-            None => engine,
-        })
+        Ok(engine)
     }
 
-    /// Configure the same local deny-only fence and candidate mirror as the
-    /// distributed node. The pin itself does not prove complete deployment.
-    pub fn with_distributed_candidate_fence(
+    /// Configure the local deny-only request fence. The pin itself does not
+    /// prove complete deployment membership or writer coverage.
+    pub fn with_distributed_request_fence(
         mut self,
         fence: Arc<policy_engine::unified_request_fence::LocalRequestFence>,
-        mirror: Arc<astral_db::unified_content_mirror::ContentMirror>,
         verifier: &astral_db::unified_governance_fence::GovernanceFenceVerifier,
     ) -> Result<Self, UnifiedIdentityAuthorityError> {
         if verifier.database_fingerprint() != &self.database.fingerprint() {
             return Err(UnifiedIdentityAuthorityError::Configuration);
         }
         self.local_request_fence = Some(fence);
-        self.candidate_content_mirror = Some(mirror);
-        self.snapshot_guard_domain = Some(policy_engine::UnifiedSnapshotGuardDomain::new());
         Ok(self)
     }
 
@@ -325,71 +314,23 @@ impl UnifiedPolicyRepository for UnifiedIdentityTransactionRepository<'_, '_> {
             limits: self.authority.limits,
             max_gateway_skew_ms: self.authority.max_gateway_skew_ms,
         };
-        let (evidence, mirror_observation) = match &self.authority.candidate_content_mirror {
-            Some(mirror) => {
-                let remaining = request
-                    .timeout()
-                    .checked_sub(nonce.elapsed())
-                    .filter(|value| !value.is_zero())
-                    .ok_or(UnifiedPolicyRepositoryError)?;
-                let deadline = Instant::now()
-                    .checked_add(remaining)
-                    .ok_or(UnifiedPolicyRepositoryError)?
-                    .min(self.gateway_deadline);
-                let (evidence, observation) =
-                    capture_pinned_policy_evidence_with_scoped_mirror_in_transaction(
-                        &mut tx,
-                        &pins,
-                        self.bound,
-                        request,
-                        UnifiedPolicyScopes {
-                            card: self.card_scope,
-                            rule_sets: &self.rule_set_scopes,
-                        },
-                        self.authority.authority_digest,
-                        UnifiedPolicyMirror { mirror, deadline },
-                    )
-                    .await?;
-                (evidence, Some(observation))
-            }
-            None => (
-                capture_pinned_policy_evidence_in_transaction(
-                    &mut tx,
-                    &pins,
-                    self.bound,
-                    request,
-                    self.card_scope,
-                    &self.rule_set_scopes,
-                    self.authority.authority_digest,
-                )
-                .await?,
-                None,
-            ),
-        };
+        let evidence = capture_pinned_policy_evidence_in_transaction(
+            &mut tx,
+            &pins,
+            self.bound,
+            request,
+            self.card_scope,
+            &self.rule_set_scopes,
+            self.authority.authority_digest,
+        )
+        .await?;
         if Instant::now() >= self.gateway_deadline {
             return Err(UnifiedPolicyRepositoryError);
         }
         let message = unified_authority_attestation_message(request, &evidence, nonce)?;
-        let mut evidence = evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
+        let evidence = evidence.with_authority_proof(UnifiedAuthorityProof::from_signature(
             self.authority.observation_signer.sign(&message).to_bytes(),
         ));
-        match (&self.authority.candidate_content_mirror, mirror_observation) {
-            (None, None) if self.authority.snapshot_guard_domain.is_none() => {}
-            (Some(mirror), Some(observation)) => {
-                let domain = self
-                    .authority
-                    .snapshot_guard_domain
-                    .as_ref()
-                    .ok_or(UnifiedPolicyRepositoryError)?;
-                let guard = astral_db::unified_content_mirror::ScopedPolicyGuard::new(
-                    Arc::clone(mirror),
-                    observation,
-                )
-                .map_err(|_| UnifiedPolicyRepositoryError)?;
-                evidence = evidence.with_local_snapshot_guard(domain, Arc::new(guard));
-            }
-            _ => return Err(UnifiedPolicyRepositoryError),
-        }
         if Instant::now() >= self.gateway_deadline {
             return Err(UnifiedPolicyRepositoryError);
         }

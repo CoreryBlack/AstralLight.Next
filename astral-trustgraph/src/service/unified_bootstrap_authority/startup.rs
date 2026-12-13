@@ -8,6 +8,7 @@ use astral_db::{
         parse_unified_bootstrap_manifest as parse_manifest, UnifiedBootstrapManifest,
     },
     unified_snapshot::UnifiedSnapshotLimits,
+    UnifiedDatabaseAuthority,
 };
 use sqlx::mysql::MySqlPoolOptions;
 
@@ -247,7 +248,21 @@ pub(crate) async fn from_env_with_components(
         },
     )?;
     let authority = if require_distributed_governance {
-        authority.require_distributed_governance()
+        let witness = UnifiedDatabaseAuthority::new(
+            std::env::var("ASTRAL_UNIFIED_WITNESS_SERVER_ID")?
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid rollback witness server id"))?,
+            std::env::var("ASTRAL_UNIFIED_WITNESS_DATABASE_NAME")?,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid rollback witness database authority"))?;
+        let genesis_root = digest(
+            &std::env::var("ASTRAL_UNIFIED_ROLLBACK_GENESIS_ROOT")
+                .map_err(|_| anyhow::anyhow!("rollback witness root pin unavailable"))?,
+        )?;
+        authority
+            .with_rollback_witness_pin(&witness, genesis_root)
+            .map_err(|_| anyhow::anyhow!("rollback witness pin is invalid"))?
+            .require_distributed_governance()
     } else {
         authority
     };

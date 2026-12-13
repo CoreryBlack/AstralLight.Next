@@ -7,6 +7,11 @@
 use std::time::Duration;
 
 use astral_db::{
+    unified_rollback_source::RollbackSourceWriter,
+    unified_rollback_witness::{
+        RecoveredWitnessOperation, ReservedWitnessIntent, WitnessKeySetObservation,
+        WitnessOperationObservation,
+    },
     unified_session_barrier::{lock_combined_recovery_fences, ActiveSessionBarrierPhase},
     unified_session_operation::{verify_session_writer_in_tx, SessionOperationWriter},
 };
@@ -56,6 +61,47 @@ pub struct CommittedFencedRefreshSource {
     source_recorded_at: i64,
     prepare_cluster_revision: u64,
     pub(super) publication: Option<PublishedNoticeObservation>,
+}
+
+/// Matching source and still-pending witness snapshot. This does not grant a
+/// publication receipt, token delivery, or permission to release a node.
+pub struct PendingWitnessRefreshObservation {
+    operation: AuthorizationId,
+    source_version: u64,
+}
+
+/// Matching finalized witness and source snapshot; not a service permit.
+pub struct SettledWitnessRefreshObservation {
+    operation: AuthorizationId,
+    source_version: u64,
+}
+
+impl SettledWitnessRefreshObservation {
+    pub fn operation_id(&self) -> AuthorizationId {
+        self.operation
+    }
+    pub fn source_version(&self) -> u64 {
+        self.source_version
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RefreshWitnessCheck<'a> {
+    Pending(&'a RollbackSourceWriter, &'a ReservedWitnessIntent),
+    Settled(
+        &'a RollbackSourceWriter,
+        &'a RecoveredWitnessOperation,
+        &'a WitnessKeySetObservation,
+    ),
+}
+
+impl PendingWitnessRefreshObservation {
+    pub fn operation_id(&self) -> AuthorizationId {
+        self.operation
+    }
+    pub fn source_version(&self) -> u64 {
+        self.source_version
+    }
 }
 
 impl CommittedFencedRefreshSource {
@@ -132,6 +178,100 @@ impl UnifiedLoginService {
         authorities: RefreshFenceReconcileAuthorities<'_>,
         request: RefreshFencedSourceReconcileRequest<'_>,
         timeout: Duration,
+    ) -> Result<CommittedFencedRefreshSource, RefreshFencedSourceReconcileError> {
+        self.reconcile_fenced_refresh_source_inner(authorities, request, timeout, None)
+            .await
+    }
+
+    /// Check the signed pending intent and the exact refresh source/audit in
+    /// one source transaction. Fences remain held; a separate witness
+    /// completion and recovery proof are required before any node can serve.
+    pub async fn reconcile_pending_witnessed_fenced_refresh_source(
+        &self,
+        authorities: RefreshFenceReconcileAuthorities<'_>,
+        request: RefreshFencedSourceReconcileRequest<'_>,
+        source: &RollbackSourceWriter,
+        reservation: &ReservedWitnessIntent,
+        timeout: Duration,
+    ) -> Result<PendingWitnessRefreshObservation, RefreshFencedSourceReconcileError> {
+        use RefreshFencedSourceReconcileError as Error;
+        if !self.matches_refresh_witness(request.prepare, source, reservation) {
+            return Err(Error::Conflict);
+        }
+        let observed = self
+            .reconcile_fenced_refresh_source_inner(
+                authorities,
+                request,
+                timeout,
+                Some(RefreshWitnessCheck::Pending(source, reservation)),
+            )
+            .await?;
+        Ok(PendingWitnessRefreshObservation {
+            operation: observed.operation,
+            source_version: observed.source_version,
+        })
+    }
+
+    /// Check the finalized, possibly historical witness operation together
+    /// with its current keyset and the exact source transaction. This does
+    /// not authorize publication or release a node fence.
+    pub async fn reconcile_settled_witnessed_fenced_refresh_source(
+        &self,
+        authorities: RefreshFenceReconcileAuthorities<'_>,
+        request: RefreshFencedSourceReconcileRequest<'_>,
+        source: &RollbackSourceWriter,
+        recovered: &RecoveredWitnessOperation,
+        keys: &WitnessKeySetObservation,
+        timeout: Duration,
+    ) -> Result<SettledWitnessRefreshObservation, RefreshFencedSourceReconcileError> {
+        use RefreshFencedSourceReconcileError as Error;
+        if !self.matches_settled_refresh_witness(request.prepare, source, recovered, keys) {
+            return Err(Error::Conflict);
+        }
+        let observed = self
+            .reconcile_fenced_refresh_source_inner(
+                authorities,
+                request,
+                timeout,
+                Some(RefreshWitnessCheck::Settled(source, recovered, keys)),
+            )
+            .await?;
+        Ok(SettledWitnessRefreshObservation {
+            operation: observed.operation,
+            source_version: observed.source_version,
+        })
+    }
+
+    fn matches_settled_refresh_witness(
+        &self,
+        prepare: &RefreshFencePrepareReceipt,
+        source: &RollbackSourceWriter,
+        recovered: &RecoveredWitnessOperation,
+        keys: &WitnessKeySetObservation,
+    ) -> bool {
+        let transition = &recovered.signed().transition;
+        self.rollback_witness_pin == Some((*recovered.witness_fingerprint(), *recovered.root_key()))
+            && recovered.witness_fingerprint() == keys.witness_fingerprint()
+            && recovered.root_key() == keys.root_key()
+            && recovered.head() == keys.head()
+            && recovered.head().pending_operation.is_none()
+            && recovered.observation() != WitnessOperationObservation::Pending
+            && source.matches_witness(&self.authority.fingerprint(), recovered.root_key())
+            && transition.source_authority() == &self.authority.fingerprint()
+            && keys.keys().source_authority() == &self.authority.fingerprint()
+            && keys.keys().commitment() == &keys.head().checkpoint.keyset_commitment
+            && transition.operation_id() == prepare.signed_plan().material.operation_id()
+            && prepare.refresh_witness_mutation_digest().ok().as_ref()
+                == Some(transition.mutation_digest())
+            && transition.previous().keyset_commitment == transition.next().keyset_commitment
+    }
+
+    async fn reconcile_fenced_refresh_source_inner(
+        &self,
+        authorities: RefreshFenceReconcileAuthorities<'_>,
+        request: RefreshFencedSourceReconcileRequest<'_>,
+        timeout: Duration,
+        witness: Option<RefreshWitnessCheck<'_>>,
     ) -> Result<CommittedFencedRefreshSource, RefreshFencedSourceReconcileError> {
         use RefreshFencedSourceReconcileError as Error;
 
@@ -354,6 +494,23 @@ impl UnifiedLoginService {
                     .verify_in_tx(tx)
                     .await
                     .map_err(|_| Error::Unknown)?;
+
+                if let Some(witness) = witness {
+                    let (source, checkpoint, operation) = match witness {
+                        RefreshWitnessCheck::Pending(source, reservation) => {
+                            if !self.matches_refresh_witness(prepare, source, reservation) { return Err(Error::Unknown); }
+                            (source, *reservation.signed().transition.next(), Some(operation))
+                        }
+                        RefreshWitnessCheck::Settled(source, recovered, keys) => {
+                            if !self.matches_settled_refresh_witness(prepare, source, recovered, keys) { return Err(Error::Unknown); }
+                            (source, keys.head().checkpoint, keys.head().committed_operation)
+                        }
+                    };
+                    let marker = source.observe_in_transaction(tx).await.map_err(|_| Error::Unknown)?;
+                    if marker.checkpoint != checkpoint || marker.operation_id != operation
+                        || matches!(witness, RefreshWitnessCheck::Pending(_, reservation) if !reservation.is_live())
+                    { return Err(Error::Unknown); }
+                }
 
                 Ok(CommittedFencedRefreshSource {
                     operation,

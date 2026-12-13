@@ -52,5 +52,6 @@ base32 = "0.5"
 base64 = "0.22"
 
 [dev-dependencies]
+policy-engine = { path = "../policy-engine", features = ["test-support"] }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

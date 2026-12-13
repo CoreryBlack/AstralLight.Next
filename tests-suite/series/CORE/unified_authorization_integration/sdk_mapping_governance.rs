@@ -1376,7 +1376,7 @@ async fn sdk_mapping_governance_move_requires_permission_in_both_tenants() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires an empty run-owned MySQL 8 database and built service binaries"]
 async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
     use astral_db::unified_sdk_mapping::{
         inspect_sdk_mapping_trigger_absence, verify_sdk_mapping_writer_privileges,
@@ -1386,6 +1386,8 @@ async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
     use sqlx::mysql::MySqlPoolOptions;
 
     let pool = isolated_pool().await;
+    #[cfg(unix)]
+    process_deployment::initialize_fresh_schema(&pool).await;
     let f = fixture_with_rules(
         &pool,
         false,
@@ -1395,8 +1397,6 @@ async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
         true,
     )
     .await;
-    #[cfg(unix)]
-    process_deployment::migrate_runtime_dependencies(&pool).await;
     let (context, expiry) = database_clock::live_context(&pool, &f, 600).await;
     let database = std::env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap();
     assert!(

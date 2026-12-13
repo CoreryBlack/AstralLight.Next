@@ -4,11 +4,10 @@ use std::sync::Arc;
 
 use astral_common::unified_gateway::{
     encode_unified_gateway_headers, UNIFIED_GOVERNANCE_BATCH_PATH,
-    UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH, UNIFIED_GOVERNANCE_RECONCILE_PATH,
+    UNIFIED_GOVERNANCE_RECONCILE_PATH,
 };
 use astral_trustgraph::service::unified_bootstrap_authority::{
     UnifiedBootstrapAuthorityConfig, UnifiedBootstrapSelfAuthority, UnifiedBootstrapSelfRoute,
-    UnifiedPublicationWorker,
 };
 use serde_json::json;
 
@@ -17,16 +16,45 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires explicitly guarded isolated MySQL writer"]
 async fn self_ruleset_governance_retains_owned_preflight_through_response() {
-    exercise_self_ruleset_governance(false).await;
+    exercise_self_ruleset_governance(false, false, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires explicitly guarded isolated MySQL writer with governance fence"]
 async fn distributed_self_ruleset_preflight_preserves_strict_node_ack() {
-    exercise_self_ruleset_governance(true).await;
+    exercise_self_ruleset_governance(true, false, false, false).await;
 }
 
-async fn exercise_self_ruleset_governance(distributed: bool) {
+#[tokio::test]
+#[ignore = "requires fresh isolated MySQL with atomic candidate and governance fence"]
+async fn atomic_fenced_ruleset_commit_reconciles_exact_source_version() {
+    exercise_self_ruleset_governance(true, true, false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires two distinct guarded MySQL instances and a governance fence"]
+async fn witnessed_fenced_governance_stages_one_atomic_transaction() {
+    exercise_self_ruleset_governance(true, false, true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires two distinct guarded MySQL instances and a governance fence"]
+async fn witnessed_fenced_commit_keeps_node_isolated_until_recovery() {
+    exercise_self_ruleset_governance(true, true, true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires two distinct guarded MySQL instances and a governance fence"]
+async fn witnessed_fenced_invalid_commit_isolates_without_source_write() {
+    exercise_self_ruleset_governance(true, true, true, true).await;
+}
+
+async fn exercise_self_ruleset_governance(
+    distributed: bool,
+    commit_atomic: bool,
+    with_witness: bool,
+    invalid_timeout: bool,
+) {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     use tower::ServiceExt;
 
@@ -123,6 +151,68 @@ async fn exercise_self_ruleset_governance(distributed: bool) {
     } else {
         service
     };
+    let witness_config = if with_witness {
+        Some(crate::rollback_witness::witness_pool().await)
+    } else {
+        None
+    };
+    let service = if let Some((_, witness_authority)) = &witness_config {
+        service
+            .with_rollback_witness_pin(
+                witness_authority,
+                ed25519_dalek::SigningKey::from_bytes(&[74; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            )
+            .unwrap()
+    } else {
+        service
+    };
+    let rotated_service = if let (Some((_, witness_authority)), Some((membership, _))) =
+        (&witness_config, &membership)
+    {
+        Some(Arc::new(
+            UnifiedBootstrapSelfAuthority::new(
+                pool.clone(),
+                UnifiedBootstrapAuthorityConfig {
+                    database: authority(),
+                    gateway_secret: vec![42; 32],
+                    signing_seed: [79; 32],
+                    route: UnifiedBootstrapSelfRoute::new(
+                        "trustgraph".into(),
+                        "/main/api/v1/test".into(),
+                        "rule_set".into(),
+                        "read".into(),
+                    )
+                    .unwrap(),
+                    registry_generation: registry.generation(),
+                    registry_hash: *registry.content_hash(),
+                    anchors: fixture.anchors.clone(),
+                    limits: budget,
+                    max_gateway_skew_ms: 60_000,
+                },
+            )
+            .unwrap()
+            .with_local_request_fence(Arc::clone(&fence))
+            .with_governance_fence_verifier(Arc::new(
+                astral_db::unified_governance_fence::GovernanceFenceVerifier::new(
+                    authority().fingerprint(),
+                    membership.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap()
+            .with_rollback_witness_pin(
+                witness_authority,
+                ed25519_dalek::SigningKey::from_bytes(&[74; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            )
+            .unwrap(),
+        ))
+    } else {
+        None
+    };
     let service = Arc::new(service);
     let version = "v2";
     let timestamp = "200";
@@ -159,9 +249,18 @@ async fn exercise_self_ruleset_governance(distributed: bool) {
             &pool,
             &service,
             &trusted,
-            &fence,
-            membership,
-            incarnation,
+            FencedSelfRulesetSetup {
+                anchors: &fixture.anchors,
+                fence: &fence,
+                node: (membership, incarnation),
+            },
+            FencedTestMode {
+                commit_atomic,
+                invalid_timeout,
+                witness_config,
+                rotated_service,
+            },
+            (&context, &body),
         )
         .await;
         return;
@@ -204,13 +303,29 @@ async fn exercise_self_ruleset_governance(distributed: bool) {
     assert_eq!(fence.operation_drained(concurrent, [92; 32]), Ok(true));
 }
 
+struct FencedTestMode {
+    commit_atomic: bool,
+    invalid_timeout: bool,
+    witness_config: Option<(MySqlPool, astral_db::UnifiedDatabaseAuthority)>,
+    rotated_service: Option<Arc<UnifiedBootstrapSelfAuthority>>,
+}
+
+struct FencedSelfRulesetSetup<'a> {
+    anchors: &'a [astral_types::unified_authorization::PublicationBootstrapAnchor],
+    fence: &'a Arc<policy_engine::unified_request_fence::LocalRequestFence>,
+    node: (
+        astral_types::unified_authorization::FenceMembership,
+        AuthorizationId,
+    ),
+}
+
 async fn exercise_distributed_self_ruleset(
     pool: &MySqlPool,
     service: &Arc<UnifiedBootstrapSelfAuthority>,
     trusted: &astral_trustgraph::service::unified_bootstrap_authority::TrustedUnifiedGovernanceRequest,
-    fence: &Arc<policy_engine::unified_request_fence::LocalRequestFence>,
-    membership: astral_types::unified_authorization::FenceMembership,
-    incarnation: AuthorizationId,
+    setup: FencedSelfRulesetSetup<'_>,
+    mode: FencedTestMode,
+    request: (&UnifiedGatewayContext, &[u8]),
 ) {
     use astral_mq::{
         unified_governance_fence::UnifiedGovernanceFenceNotice,
@@ -220,11 +335,26 @@ async fn exercise_distributed_self_ruleset(
         GovernanceFenceNode, GovernanceFenceNodeConfig,
     };
     use astral_types::unified_authorization::FencePlan;
+    use ed25519_dalek::Signer;
     use ed25519_dalek::SigningKey;
     use policy_engine::unified_request_fence::{
         LocalFenceBegin, LocalFenceError, LocalGovernanceFencePlan,
     };
 
+    let FencedSelfRulesetSetup {
+        anchors,
+        fence,
+        node,
+    } = setup;
+    let (membership, incarnation) = node;
+    let FencedTestMode {
+        commit_atomic,
+        invalid_timeout,
+        witness_config,
+        rotated_service,
+    } = mode;
+    let with_witness = witness_config.is_some();
+    let (gateway_context, body) = request;
     let plan = FencePlan::prepare(trusted.request().batch(), membership.clone()).unwrap();
     let context = SessionFenceContext::new("local".into(), "self-ruleset-test".into()).unwrap();
     service
@@ -267,6 +397,235 @@ async fn exercise_distributed_self_ruleset(
         .unwrap();
     node.persist_ack(&prepared, CAPTURE_DEADLINE).await.unwrap();
     let permit = fence.evaluation_permit_for_plan(&plan).unwrap();
+    let mut witnessed = if let Some((witness_pool, witness_authority)) = witness_config {
+        use astral_db::unified_governance_keys::{
+            GovernanceKeyRecord, GovernanceKeySet, GovernanceKeyStatus,
+        };
+        use astral_db::unified_rollback_source::RollbackSourceWriter;
+        use astral_db::unified_rollback_witness::{
+            genesis_signature_message, IndependentRollbackWitness,
+        };
+        use astral_types::unified_authorization::{
+            witness_governance_mutation_digest, RollbackCheckpoint, RollbackTransition,
+            SignedRollbackTransition,
+        };
+        let root = SigningKey::from_bytes(&[74; 32]);
+        let key = GovernanceKeyRecord::new(
+            SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+            GovernanceKeyStatus::Active {
+                first: NonZeroU64::MIN,
+            },
+        )
+        .unwrap();
+        let keys = GovernanceKeySet::prepare(authority().fingerprint(), [key]).unwrap();
+        let genesis = RollbackCheckpoint {
+            generation: NonZeroU64::MIN,
+            source_commitment: [76; 32],
+            keyset_commitment: *keys.commitment(),
+        };
+        let genesis_signature = root
+            .sign(&genesis_signature_message(&authority().fingerprint(), &genesis).unwrap())
+            .to_bytes();
+        let source = RollbackSourceWriter::new(
+            authority(),
+            root.verifying_key().to_bytes(),
+            CAPTURE_DEADLINE,
+        )
+        .unwrap();
+        let mut genesis_tx = pool.begin().await.unwrap();
+        source
+            .stage_genesis(&mut genesis_tx, genesis, &genesis_signature)
+            .await
+            .unwrap();
+        genesis_tx.commit().await.unwrap();
+        let transition = RollbackTransition::prepare(
+            authority().fingerprint(),
+            plan.batch_id(),
+            genesis,
+            witness_governance_mutation_digest(trusted.request().batch()),
+            *keys.commitment(),
+        )
+        .unwrap();
+        let signed = SignedRollbackTransition {
+            signature: root.sign(&transition.signature_message()).to_bytes(),
+            transition,
+        };
+        let witness = IndependentRollbackWitness::new(
+            witness_pool,
+            witness_authority,
+            &authority(),
+            root.verifying_key().to_bytes(),
+            CAPTURE_DEADLINE,
+        )
+        .unwrap();
+        witness
+            .provision_genesis(genesis, &keys, genesis_signature)
+            .await
+            .unwrap();
+        witness.reserve(&signed, &keys).await.unwrap();
+        let reservation = Arc::new(witness.observe_reserved(plan.batch_id()).await.unwrap());
+        Some((source, reservation, witness))
+    } else {
+        None
+    };
+    if commit_atomic && with_witness {
+        let (source, reservation, witness) = witnessed.as_mut().unwrap();
+        *reservation = Arc::new(witness.observe_reserved(plan.batch_id()).await.unwrap());
+        let intent = service.prepare_fenced_commit(trusted, &plan).unwrap();
+        if invalid_timeout {
+            let result = service.commit_witnessed_prepared_fenced_governance(
+                &intent, trusted, &plan, &permit,
+                astral_trustgraph::service::unified_bootstrap_authority::WitnessedFencedCommitOptions {
+                    source, witness, reservation, timeout: Duration::ZERO,
+                },
+            ).await;
+            assert!(result.is_err());
+            assert_eq!(fence.is_isolated(), Ok(true));
+            assert_eq!(
+                witness
+                    .observe_operation(reservation.signed())
+                    .await
+                    .unwrap(),
+                astral_db::unified_rollback_witness::WitnessOperationObservation::Pending
+            );
+            let mut tx = pool.begin().await.unwrap();
+            let marker = source.observe_in_transaction(&mut tx).await.unwrap();
+            tx.rollback().await.unwrap();
+            assert_eq!(
+                marker.checkpoint,
+                *reservation.signed().transition.previous()
+            );
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM unified_auth_governance_batch WHERE batch_id=?",
+            )
+            .bind(plan.batch_id().as_bytes().as_slice())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(count, 0);
+            return;
+        }
+        let receipt = service.commit_witnessed_prepared_fenced_governance(
+            &intent, trusted, &plan, &permit,
+            astral_trustgraph::service::unified_bootstrap_authority::WitnessedFencedCommitOptions {
+                source, witness, reservation, timeout: CAPTURE_DEADLINE,
+            },
+        ).await.unwrap();
+        assert_eq!(
+            receipt.fence().ledger().ledger().batch_id(),
+            plan.batch_id()
+        );
+        assert_eq!(receipt.atomic().plan().batch_id(), plan.batch_id());
+        assert_eq!(fence.is_isolated(), Ok(true));
+        assert_eq!(
+            witness
+                .observe_operation(reservation.signed())
+                .await
+                .unwrap(),
+            astral_db::unified_rollback_witness::WitnessOperationObservation::Pending
+        );
+        let root = SigningKey::from_bytes(&[74; 32]);
+        let completion = root
+            .sign(
+                &astral_db::unified_rollback_witness::completion_signature_message(
+                    &reservation.signed().transition,
+                ),
+            )
+            .to_bytes();
+        witness
+            .finalize(reservation.signed(), &completion)
+            .await
+            .unwrap();
+        assert_eq!(
+            witness
+                .observe_operation(reservation.signed())
+                .await
+                .unwrap(),
+            astral_db::unified_rollback_witness::WitnessOperationObservation::Current
+        );
+        assert_eq!(fence.is_isolated(), Ok(true));
+        // A later normal rotation retains the historical key only for its
+        // witnessed epoch. Reconciliation uses it even when the running
+        // service's configured signer is the new key.
+        use astral_db::unified_governance_keys::{
+            GovernanceKeyRecord, GovernanceKeySet, GovernanceKeyStatus,
+        };
+        use astral_types::unified_authorization::{RollbackTransition, SignedRollbackTransition};
+        let old = GovernanceKeyRecord::new(
+            SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+            GovernanceKeyStatus::Retired {
+                first: NonZeroU64::MIN,
+                last: NonZeroU64::new(2).unwrap(),
+            },
+        )
+        .unwrap();
+        let new = GovernanceKeyRecord::new(
+            SigningKey::from_bytes(&[79; 32]).verifying_key().to_bytes(),
+            GovernanceKeyStatus::Active {
+                first: NonZeroU64::new(3).unwrap(),
+            },
+        )
+        .unwrap();
+        let rotated = GovernanceKeySet::prepare(authority().fingerprint(), [old, new]).unwrap();
+        let transition = RollbackTransition::prepare(
+            authority().fingerprint(),
+            id(),
+            *reservation.signed().transition.next(),
+            [80; 32],
+            *rotated.commitment(),
+        )
+        .unwrap();
+        let signed = SignedRollbackTransition {
+            signature: root.sign(&transition.signature_message()).to_bytes(),
+            transition,
+        };
+        witness.reserve(&signed, &rotated).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        source.stage_transition(&mut tx, &signed).await.unwrap();
+        tx.commit().await.unwrap();
+        witness
+            .finalize(
+                &signed,
+                &root
+                    .sign(
+                        &astral_db::unified_rollback_witness::completion_signature_message(
+                            &signed.transition,
+                        ),
+                    )
+                    .to_bytes(),
+            )
+            .await
+            .unwrap();
+        let recovered = witness.recover_operation(plan.batch_id()).await.unwrap();
+        let keys = witness.observe_current_keyset().await.unwrap();
+        let mut retry_context = gateway_context.clone();
+        retry_context.path_and_query = UNIFIED_GOVERNANCE_RECONCILE_PATH.into();
+        retry_context.issued_at_ms =
+            sqlx::query_scalar::<_, i64>("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+                .fetch_one(pool)
+                .await
+                .unwrap()
+                * 1_000;
+        let headers = encode_unified_gateway_headers(&[42; 32], &retry_context).unwrap();
+        let observed = ObservedGatewayRequest {
+            audience: "trustgraph",
+            method: "POST",
+            path_and_query: UNIFIED_GOVERNANCE_RECONCILE_PATH,
+            body,
+            operation_id: Some(plan.batch_id()),
+        };
+        let rotated_service = rotated_service.as_ref().unwrap();
+        let retry = rotated_service
+            .bind_governance_reconcile(&headers, &observed)
+            .unwrap();
+        let historical = rotated_service
+            .reconcile_witnessed_fenced_governance(&retry, &plan, &recovered, &keys)
+            .await
+            .unwrap();
+        assert_eq!(historical.atomic().plan().batch_id(), plan.batch_id());
+        assert_eq!(fence.is_isolated(), Ok(true));
+        return;
+    }
     let mut tx = pool.begin().await.unwrap();
     {
         let mut session = lock_access_session_candidate(
@@ -286,6 +645,80 @@ async fn exercise_distributed_self_ruleset(
             .lock_governance_scope(&authority(), trusted.request(), CAPTURE_DEADLINE)
             .await
             .unwrap();
+        sqlx::raw_sql("SAVEPOINT atomic_fenced")
+            .execute(&mut **scope.transaction())
+            .await
+            .unwrap();
+        if !with_witness {
+            let atomic = service
+                .stage_fenced_governance_with_permit(&mut scope, trusted, &plan, &permit)
+                .await
+                .unwrap();
+            assert_eq!(atomic.atomic_plan().batch_id(), plan.batch_id());
+            service
+                .recheck_fenced_governance_before_commit(&mut scope, &atomic, trusted, &plan)
+                .await
+                .unwrap();
+            drop(atomic);
+            sqlx::raw_sql("ROLLBACK TO SAVEPOINT atomic_fenced")
+                .execute(&mut **scope.transaction())
+                .await
+                .unwrap();
+        }
+        if let Some((source, reservation, _)) = &witnessed {
+            let wrong_root = SigningKey::from_bytes(&[75; 32]);
+            let wrong_source = astral_db::unified_rollback_source::RollbackSourceWriter::new(
+                authority(),
+                wrong_root.verifying_key().to_bytes(),
+                CAPTURE_DEADLINE,
+            )
+            .unwrap();
+            assert!(service
+                .stage_witnessed_fenced_governance_with_permit(
+                    &mut scope,
+                    trusted,
+                    &plan,
+                    &permit,
+                    &wrong_source,
+                    reservation,
+                )
+                .await
+                .is_err());
+            let staged = service
+                .stage_witnessed_fenced_governance_with_permit(
+                    &mut scope,
+                    trusted,
+                    &plan,
+                    &permit,
+                    source,
+                    reservation,
+                )
+                .await
+                .unwrap();
+            assert_eq!(staged.atomic_plan().batch_id(), plan.batch_id());
+            let marker = source
+                .observe_in_transaction(scope.transaction())
+                .await
+                .unwrap();
+            assert_eq!(marker.checkpoint, *reservation.signed().transition.next());
+            service
+                .recheck_fenced_governance_before_commit(&mut scope, &staged, trusted, &plan)
+                .await
+                .unwrap();
+            drop(staged);
+            sqlx::raw_sql("ROLLBACK TO SAVEPOINT atomic_fenced")
+                .execute(&mut **scope.transaction())
+                .await
+                .unwrap();
+            let marker = source
+                .observe_in_transaction(scope.transaction())
+                .await
+                .unwrap();
+            assert_eq!(
+                marker.checkpoint,
+                *reservation.signed().transition.previous()
+            );
+        }
         let staged = service
             .stage_fenced_governance_with_permit(&mut scope, trusted, &plan, &permit)
             .await
@@ -301,13 +734,92 @@ async fn exercise_distributed_self_ruleset(
         drop(staged);
     }
     tx.rollback().await.unwrap();
+    if let Some((_, reservation, witness)) = &witnessed {
+        assert_eq!(
+            witness
+                .observe_operation(reservation.signed())
+                .await
+                .unwrap(),
+            astral_db::unified_rollback_witness::WitnessOperationObservation::Pending
+        );
+        return;
+    }
     assert!(fence.drain_evidence_for_permit(&permit, &plan).is_ok());
     let intent = service.prepare_fenced_commit(trusted, &plan).unwrap();
-    let receipt = service
-        .commit_prepared_fenced_governance(&intent, trusted, &plan, &permit, CAPTURE_DEADLINE)
-        .await
-        .unwrap();
-    assert_eq!(receipt.ledger().ledger().batch_id(), plan.batch_id());
+    if commit_atomic {
+        let started = std::time::Instant::now();
+        let result = service
+            .commit_atomic_prepared_fenced_governance(
+                &intent,
+                trusted,
+                &plan,
+                &permit,
+                CAPTURE_DEADLINE,
+            )
+            .await;
+        if result.is_err() {
+            // A failed response can follow COMMIT. Read the stable batch on a
+            // new transaction before reporting the diagnostic; never replay.
+            let mut recovery = pool.begin().await.unwrap();
+            let observed =
+                astral_db::unified_atomic_commit::observe_atomic_governance_in_transaction(
+                    &mut recovery,
+                    &authority(),
+                    &service.governance_admission_verifier().unwrap(),
+                    plan.batch_id(),
+                    plan.batch_digest(),
+                    64,
+                    CAPTURE_DEADLINE,
+                )
+                .await;
+            eprintln!(
+                "atomic commit response={:?}, independent observation={:?}, elapsed={:?}",
+                result.as_ref().err(),
+                observed.as_ref().err(),
+                started.elapsed()
+            );
+            recovery.rollback().await.unwrap();
+        }
+        let receipt = result.unwrap();
+        assert_eq!(
+            receipt.fence().ledger().ledger().batch_id(),
+            plan.batch_id()
+        );
+        assert_eq!(receipt.atomic().plan().batch_id(), plan.batch_id());
+        assert_eq!(receipt.atomic().plan().scopes().len(), 1);
+        // An independently authenticated actor can reconcile the exact batch
+        // without retrying COMMIT; it does not release the node fence.
+        let mut retry_context = gateway_context.clone();
+        retry_context.path_and_query = UNIFIED_GOVERNANCE_RECONCILE_PATH.into();
+        retry_context.issued_at_ms =
+            sqlx::query_scalar::<_, i64>("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+                .fetch_one(pool)
+                .await
+                .unwrap()
+                * 1_000;
+        let retry_headers = encode_unified_gateway_headers(&[42; 32], &retry_context).unwrap();
+        let retry_observed = ObservedGatewayRequest {
+            audience: "trustgraph",
+            method: "POST",
+            path_and_query: UNIFIED_GOVERNANCE_RECONCILE_PATH,
+            body,
+            operation_id: Some(plan.batch_id()),
+        };
+        let retry_trusted = service
+            .bind_governance_reconcile(&retry_headers, &retry_observed)
+            .unwrap();
+        let recovered = service
+            .reconcile_atomic_fenced_governance(&retry_trusted, &plan)
+            .await
+            .unwrap();
+        assert_eq!(recovered.atomic().plan(), receipt.atomic().plan());
+    } else {
+        let receipt = service
+            .commit_prepared_fenced_governance(&intent, trusted, &plan, &permit, CAPTURE_DEADLINE)
+            .await
+            .unwrap();
+        assert_eq!(receipt.ledger().ledger().batch_id(), plan.batch_id());
+    }
     let stored: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_governance_batch WHERE batch_id=?")
             .bind(plan.batch_id().as_bytes().as_slice())
@@ -321,12 +833,94 @@ async fn exercise_distributed_self_ruleset(
             .fetch_one(pool)
             .await
             .unwrap();
-    assert_eq!(state, b"COMMITTED");
+    assert_eq!(state, b"PUBLISHED");
+
+    let operations: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_operation WHERE batch_id=?",
+    )
+    .bind(plan.batch_id().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(operations > 0);
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_operation o \
+         JOIN unified_auth_governance_audit a ON a.operation_id=o.operation_id WHERE o.batch_id=?",
+    )
+    .bind(plan.batch_id().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mutation_notices: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_operation o \
+         JOIN unified_auth_mutation_outbox m ON m.operation_id=o.operation_id WHERE o.batch_id=?",
+    )
+    .bind(plan.batch_id().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, operations);
+    assert_eq!(mutation_notices, operations);
+
+    let committed_versions: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_atomic_scope_commit \
+         WHERE batch_id=?",
+    )
+    .bind(plan.batch_id().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(committed_versions, 1);
+    let current_version_matches: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_atomic_scope_commit c \
+         JOIN unified_auth_atomic_scope_head h USING (tenant_id,event_kind,aggregate_id) \
+         WHERE c.batch_id=? AND c.source_generation=h.source_generation \
+         AND c.artifact_hash=h.artifact_hash AND c.commitment_hash=h.commitment_hash",
+    )
+    .bind(plan.batch_id().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(current_version_matches, committed_versions);
+
+    let published_notices: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_gf_outbox \
+         WHERE batch_id=? AND transition_generation=3 AND notice_kind='PUBLISHED' \
+         AND delivery_state='PENDING'",
+    )
+    .bind(plan.batch_id().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(published_notices, 1);
+
+    let history_anchor = anchors
+        .iter()
+        .find(|anchor| {
+            anchor.scope().kind
+                == astral_types::unified_authorization::PublicationScopeKind::SharedRuleSet
+        })
+        .expect("the fixture has the shared-rule-set genesis anchor");
+    let mut history_tx = pool.begin().await.unwrap();
+    let history = astral_db::unified_atomic_commit::verify_atomic_scope_current_in_transaction(
+        &mut history_tx,
+        &authority(),
+        &service.governance_admission_verifier().unwrap(),
+        history_anchor,
+        8,
+        64,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(history.batch_id(), Some(plan.batch_id()));
+    assert_eq!(history.scope(), history_anchor.scope());
+    history_tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
-async fn signed_version_change_is_pending_until_published_then_denies() {
+async fn signed_version_change_denies_immediately_without_a_worker() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(
         &pool,
@@ -589,42 +1183,54 @@ async fn signed_version_change_is_pending_until_published_then_denies() {
     let reconciled = service.reconcile_governance(&trusted).await.unwrap();
     assert_eq!(reconciled.ledger().batch_id(), restrictive_batch);
     assert_eq!(reconciled.ledger().operation_count(), 1);
-    let mut publication_context = context.clone();
-    publication_context.path_and_query = UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH.into();
-    let publication_headers =
-        encode_unified_gateway_headers(&[42; 32], &publication_context).unwrap();
-    let publication_observed = ObservedGatewayRequest {
-        audience: "trustgraph",
-        method: "POST",
-        path_and_query: UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
-        body: &body,
-        operation_id: Some(restrictive_batch),
-    };
-    let publication_trusted = service
-        .bind_governance_publication_reconcile(&publication_headers, &publication_observed)
-        .unwrap();
-    assert!(service
-        .reconcile_governance_publication(&publication_trusted)
-        .await
-        .is_err());
-
     // A valid session token alone must not recover a batch when the actor's
     // current identity, card or tenant is disabled or the card has expired.
     for (disable, restore, subject) in [
-        ("UPDATE unified_auth_user SET user_state='DISABLED' WHERE user_id=?", "UPDATE unified_auth_user SET user_state='ACTIVE' WHERE user_id=?", f.identity.user_id),
-        ("UPDATE unified_auth_identity_card SET identity_state='DISABLED' WHERE identity_card_id=?", "UPDATE unified_auth_identity_card SET identity_state='ACTIVE' WHERE identity_card_id=?", f.identity.identity_card_id),
-        ("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?", "UPDATE unified_auth_user_card SET card_state='ACTIVE' WHERE user_card_id=?", f.identity.user_card_id),
-        ("UPDATE unified_auth_tenant SET tenant_state='DISABLED' WHERE tenant_id=?", "UPDATE unified_auth_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?", f.identity.tenant_id),
+        (
+            "UPDATE unified_auth_user SET user_state='DISABLED' WHERE user_id=?",
+            "UPDATE unified_auth_user SET user_state='ACTIVE' WHERE user_id=?",
+            f.identity.user_id,
+        ),
+        (
+            "UPDATE unified_auth_identity_card SET identity_state='DISABLED' WHERE identity_card_id=?",
+            "UPDATE unified_auth_identity_card SET identity_state='ACTIVE' WHERE identity_card_id=?",
+            f.identity.identity_card_id,
+        ),
+        (
+            "UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?",
+            "UPDATE unified_auth_user_card SET card_state='ACTIVE' WHERE user_card_id=?",
+            f.identity.user_card_id,
+        ),
+        (
+            "UPDATE unified_auth_tenant SET tenant_state='DISABLED' WHERE tenant_id=?",
+            "UPDATE unified_auth_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?",
+            f.identity.tenant_id,
+        ),
     ] {
-        sqlx::query(disable).bind(subject.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query(disable)
+            .bind(subject.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut fresh_context = context.clone();
-        fresh_context.issued_at_ms = i64::try_from(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap();
+        fresh_context.issued_at_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
         let fresh_headers = encode_unified_gateway_headers(&[42; 32], &fresh_context).unwrap();
-        let fresh = service.bind_governance_reconcile(&fresh_headers, &reconcile_observed).unwrap();
+        let fresh = service
+            .bind_governance_reconcile(&fresh_headers, &reconcile_observed)
+            .unwrap();
         assert!(matches!(service.reconcile_governance(&fresh).await,
             Err(astral_trustgraph::service::unified_bootstrap_authority::UnifiedGovernanceReconcileError::Conflict)));
-        sqlx::query(restore).bind(subject.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query(restore)
+            .bind(subject.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     sqlx::query(
         "UPDATE unified_auth_user_card SET valid_from=NULL,valid_until=? WHERE user_card_id=?",
@@ -761,49 +1367,32 @@ async fn signed_version_change_is_pending_until_published_then_denies() {
     let request = pending.policy_request(id(), CAPTURE_DEADLINE).unwrap();
     assert!(matches!(
         engine.evaluate(&request, &pending).await,
-        UnifiedPolicyDecision::Pending { .. }
+        UnifiedPolicyDecision::Deny { .. }
     ));
 
-    let worker = UnifiedPublicationWorker::start(service.clone());
-    tokio::time::timeout(Duration::from_secs(55), async {
-        loop {
-            let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='RULE_SET_VERSION_CHANGED' AND aggregate_id=?")
-                .bind(f.identity.tenant_id.as_bytes().as_slice()).bind(f.rule_set.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-            if generation == 2 && worker.is_ready() { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.unwrap();
-    worker.shutdown(Duration::from_secs(35)).await.unwrap();
     let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
         .fetch_one(&pool)
         .await
         .unwrap();
-    publication_context.issued_at_ms = now * 1_000;
-    let publication_headers =
-        encode_unified_gateway_headers(&[42; 32], &publication_context).unwrap();
-    let publication_trusted = service
-        .bind_governance_publication_reconcile(&publication_headers, &publication_observed)
+    context.method = "POST".into();
+    context.path_and_query = UNIFIED_GOVERNANCE_RECONCILE_PATH.into();
+    context.operation_id = Some(restrictive_batch);
+    context.body_digest = unified_gateway_body_digest(&body);
+    context.issued_at_ms = now * 1_000;
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let reconcile_observed = ObservedGatewayRequest {
+        audience: "trustgraph",
+        method: "POST",
+        path_and_query: UNIFIED_GOVERNANCE_RECONCILE_PATH,
+        body: &body,
+        operation_id: Some(restrictive_batch),
+    };
+    let reconciled = service
+        .bind_governance_reconcile(&headers, &reconcile_observed)
         .unwrap();
-    let published = service
-        .reconcile_governance_publication(&publication_trusted)
-        .await
-        .unwrap();
+    let published = service.reconcile_governance(&reconciled).await.unwrap();
     assert_eq!(published.ledger().batch_id(), restrictive_batch);
-    let event = publication_trusted.request().batch().changes()[0].event();
-    let anchor = f
-        .anchors
-        .iter()
-        .find(|anchor| {
-            anchor.scope().aggregate_id == event.aggregate_id
-                && anchor.scope().tenant_id == event.tenant_id
-        })
-        .unwrap();
-    let read =
-        astral_db::unified_publication::PublicationReadBudget::new(8, 8, 8, 16, CAPTURE_DEADLINE)
-            .unwrap();
-    let write_budget =
-        astral_db::unified_publication::PublicationWriteBudget::new(read, 8, CAPTURE_DEADLINE)
-            .unwrap();
+    let batch_digest = *reconciled.request().batch().digest();
     let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[99; 32])
         .verifying_key()
         .to_bytes();
@@ -815,48 +1404,55 @@ async fn signed_version_change_is_pending_until_published_then_denies() {
         .unwrap();
     let mut publication_tx = pool.begin().await.unwrap();
     assert!(
-        astral_db::unified_publication::reconcile_authorized_publication_event_in_transaction(
+        astral_db::unified_atomic_commit::observe_atomic_governance_in_transaction(
             &mut publication_tx,
             &authority(),
-            anchor,
-            event,
             &wrong_verifier,
-            write_budget
+            restrictive_batch,
+            &batch_digest,
+            8,
+            CAPTURE_DEADLINE,
         )
         .await
         .is_err()
     );
     let verifier = service.governance_admission_verifier().unwrap();
     assert!(
-        astral_db::unified_publication::reconcile_authorized_publication_event_in_transaction(
+        astral_db::unified_atomic_commit::observe_atomic_governance_in_transaction(
             &mut publication_tx,
             &authority(),
-            anchor,
-            event,
             &verifier,
-            write_budget
+            restrictive_batch,
+            &batch_digest,
+            8,
+            CAPTURE_DEADLINE,
         )
         .await
         .is_ok()
     );
-    sqlx::query("DELETE FROM unified_auth_publication_event WHERE message_id=?")
-        .bind(event.message_id.as_bytes().as_slice())
+    sqlx::query("DELETE FROM unified_auth_atomic_scope_commit WHERE batch_id=?")
+        .bind(restrictive_batch.as_bytes().as_slice())
         .execute(&mut *publication_tx)
         .await
         .unwrap();
-    assert!(matches!(
-        astral_db::unified_publication::reconcile_authorized_publication_event_in_transaction(
+    assert!(
+        astral_db::unified_atomic_commit::observe_atomic_governance_in_transaction(
             &mut publication_tx,
             &authority(),
-            anchor,
-            event,
             &verifier,
-            write_budget,
+            restrictive_batch,
+            &batch_digest,
+            8,
+            CAPTURE_DEADLINE,
         )
-        .await,
-        Err(astral_db::unified_publication::PublicationWriteError::Unknown)
-    ));
+        .await
+        .is_err()
+    );
     publication_tx.rollback().await.unwrap();
+    context.method = "GET".into();
+    context.path_and_query = "/main/api/v1/test".into();
+    context.operation_id = None;
+    context.body_digest = unified_gateway_body_digest(b"");
     context.issued_at_ms = now * 1_000;
     let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
     let after = service.bind(&headers, &observed).unwrap();

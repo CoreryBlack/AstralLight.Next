@@ -317,7 +317,7 @@ pub fn verify_governance_change_confirmation(
         GovernanceAction::BindRuleSet { confirmation, .. } => Some(confirmation.confirmation_id),
         GovernanceAction::UnbindRuleSet { .. } => None,
         GovernanceAction::ReplaceRuleSetVersion { .. } => {
-            return Err(GovernanceChangeMaterialError)
+            return Err(GovernanceChangeMaterialError);
         }
     };
     let prepared = PreparedGovernanceChange::prepare(GovernanceDraft {

@@ -54,6 +54,22 @@ impl astral_mq::unified_session_barrier::SessionBarrierTransport for FixedSessio
 #[tokio::test]
 #[ignore = "requires an isolated MySQL database initialized with the unified schema"]
 async fn verified_refresh_stages_prepare_without_mutating_session_source() {
+    exercise_fenced_refresh(false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated source and independently stored witness MySQL databases"]
+async fn witnessed_fenced_refresh_and_marker_commit_together() {
+    exercise_fenced_refresh(true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated source and independently stored witness MySQL databases"]
+async fn witnessed_refresh_rejects_a_finalized_stale_reservation() {
+    exercise_fenced_refresh(true, true).await;
+}
+
+async fn exercise_fenced_refresh(with_witness: bool, stale_reservation: bool) {
     let f = fixture().await;
     let issued = f
         .service
@@ -121,6 +137,10 @@ async fn verified_refresh_stages_prepare_without_mutating_session_source() {
         .fetch_one(&mut *governance_tx)
         .await
         .unwrap();
+    let blocker: u64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
+        .fetch_one(&mut *governance_tx)
+        .await
+        .unwrap();
     let request = RefreshFencePrepareRequest {
         operation_id: operation,
         refresh_token: issued.refresh_token(),
@@ -131,7 +151,10 @@ async fn verified_refresh_stages_prepare_without_mutating_session_source() {
         async {
             tokio::time::timeout(CAPTURE_DEADLINE, async {
             loop {
-                let waiting: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT' AND trx_query LIKE 'SELECT card_state,valid_from,valid_until FROM unified_auth_user_card%'")
+                let waiting: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM performance_schema.data_lock_waits w \
+                    JOIN performance_schema.data_locks r ON r.engine=w.engine AND r.engine_lock_id=w.requesting_engine_lock_id \
+                    JOIN performance_schema.threads t ON t.thread_id=w.blocking_thread_id \
+                    WHERE r.object_schema=DATABASE() AND r.object_name='unified_auth_user_card' AND r.lock_status='WAITING' AND t.processlist_id=?").bind(blocker)
                     .fetch_one(&f.pool).await.unwrap();
                 if waiting > 0 { break; }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -346,6 +369,406 @@ async fn verified_refresh_stages_prepare_without_mutating_session_source() {
         Err(RefreshFencedSourceError::Pending)
     ));
     missing_ack_tx.rollback().await.unwrap();
+    if with_witness {
+        use astral_db::{
+            unified_governance_keys::{GovernanceKeyRecord, GovernanceKeySet, GovernanceKeyStatus},
+            unified_rollback_source::RollbackSourceWriter,
+            unified_rollback_witness::{
+                genesis_signature_message, IndependentRollbackWitness, WitnessOperationObservation,
+            },
+        };
+        use astral_types::unified_authorization::{
+            RollbackCheckpoint, RollbackTransition, SignedRollbackTransition,
+        };
+        use ed25519_dalek::Signer;
+        let (witness_pool, witness_authority) = crate::rollback_witness::witness_pool().await;
+        let root = SigningKey::from_bytes(&[74; 32]);
+        let key = GovernanceKeyRecord::new(
+            governance_key.verifying_key().to_bytes(),
+            GovernanceKeyStatus::Active {
+                first: NonZeroU64::MIN,
+            },
+        )
+        .unwrap();
+        let keys = GovernanceKeySet::prepare(authority.fingerprint(), [key]).unwrap();
+        let genesis = RollbackCheckpoint {
+            generation: NonZeroU64::MIN,
+            source_commitment: [76; 32],
+            keyset_commitment: *keys.commitment(),
+        };
+        let genesis_signature = root
+            .sign(&genesis_signature_message(&authority.fingerprint(), &genesis).unwrap())
+            .to_bytes();
+        let source = RollbackSourceWriter::new(
+            authority.clone(),
+            root.verifying_key().to_bytes(),
+            CAPTURE_DEADLINE,
+        )
+        .unwrap();
+        let mut genesis_tx = f.pool.begin().await.unwrap();
+        source
+            .stage_genesis(&mut genesis_tx, genesis, &genesis_signature)
+            .await
+            .unwrap();
+        genesis_tx.commit().await.unwrap();
+        let witness = IndependentRollbackWitness::new(
+            witness_pool,
+            witness_authority.clone(),
+            &authority,
+            root.verifying_key().to_bytes(),
+            CAPTURE_DEADLINE,
+        )
+        .unwrap();
+        witness
+            .provision_genesis(genesis, &keys, genesis_signature)
+            .await
+            .unwrap();
+        let transition = RollbackTransition::prepare(
+            authority.fingerprint(),
+            operation,
+            genesis,
+            receipt.refresh_witness_mutation_digest().unwrap(),
+            *keys.commitment(),
+        )
+        .unwrap();
+        let signed = SignedRollbackTransition {
+            signature: root.sign(&transition.signature_message()).to_bytes(),
+            transition,
+        };
+        witness.reserve(&signed, &keys).await.unwrap();
+        let pinned = UnifiedLoginService::new(
+            f.pool.clone(),
+            authority.clone(),
+            &f.access_profile,
+            &f.refresh_profile,
+            DEADLINE,
+        )
+        .unwrap()
+        .with_rollback_witness_pin(&witness_authority, root.verifying_key().to_bytes())
+        .unwrap();
+        let wrong_source = RollbackSourceWriter::new(
+            authority.clone(),
+            SigningKey::from_bytes(&[75; 32]).verifying_key().to_bytes(),
+            CAPTURE_DEADLINE,
+        )
+        .unwrap();
+        let request = || RefreshFencedSourceRequest {
+            prepare: &receipt,
+            refresh_token: issued.refresh_token(),
+            node_receipts: std::slice::from_ref(&ack),
+            local_fence: None,
+            local_drain: None,
+            owned_preflight: &[],
+        };
+        let reservation = witness.observe_reserved(operation).await.unwrap();
+        if stale_reservation {
+            // Model a previously authorized completion becoming visible after
+            // this process obtained its still-live pending snapshot.
+            witness
+                .finalize(
+                    &signed,
+                    &root
+                        .sign(
+                            &astral_db::unified_rollback_witness::completion_signature_message(
+                                &signed.transition,
+                            ),
+                        )
+                        .to_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(reservation.is_live());
+            let dispatch = pinned.prepare_witnessed_refresh_commit(&receipt).unwrap();
+            let result = pinned
+                .commit_witnessed_fenced_refresh(
+                    &dispatch,
+                    recovery,
+                    request(),
+                    astral_identity::auth::unified::WitnessedRefreshCommitOptions {
+                        source: &source,
+                        witness: &witness,
+                        reservation: &reservation,
+                        local_fence: &fence,
+                        timeout: DEADLINE,
+                    },
+                )
+                .await;
+            assert!(result.is_err());
+            assert_eq!(fence.is_isolated(), Ok(true));
+            let mut tx = f.pool.begin().await.unwrap();
+            assert_eq!(
+                source
+                    .observe_in_transaction(&mut tx)
+                    .await
+                    .unwrap()
+                    .checkpoint,
+                genesis
+            );
+            let version: u64 = sqlx::query_scalar(
+                "SELECT session_version FROM unified_auth_session WHERE session_id=?",
+            )
+            .bind(binding.session_id.as_bytes().as_slice())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(version, binding.generation.get());
+            tx.rollback().await.unwrap();
+            return;
+        }
+        let mut tx = f.pool.begin().await.unwrap();
+        assert!(f
+            .service
+            .stage_witnessed_fenced_refresh_source(
+                &mut tx,
+                recovery,
+                request(),
+                &source,
+                &reservation,
+                CAPTURE_DEADLINE
+            )
+            .await
+            .is_err());
+        assert!(pinned
+            .stage_witnessed_fenced_refresh_source(
+                &mut tx,
+                recovery,
+                request(),
+                &wrong_source,
+                &reservation,
+                CAPTURE_DEADLINE
+            )
+            .await
+            .is_err());
+        tx.rollback().await.unwrap();
+        let reservation = witness.observe_reserved(operation).await.unwrap();
+        let mut tx = f.pool.begin().await.unwrap();
+        pinned
+            .stage_witnessed_fenced_refresh_source(
+                &mut tx,
+                recovery,
+                request(),
+                &source,
+                &reservation,
+                CAPTURE_DEADLINE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            source
+                .observe_in_transaction(&mut tx)
+                .await
+                .unwrap()
+                .checkpoint,
+            *signed.transition.next()
+        );
+        tx.rollback().await.unwrap();
+        let mut tx = f.pool.begin().await.unwrap();
+        assert_eq!(
+            source
+                .observe_in_transaction(&mut tx)
+                .await
+                .unwrap()
+                .checkpoint,
+            genesis
+        );
+        tx.rollback().await.unwrap();
+        let reservation = witness.observe_reserved(operation).await.unwrap();
+        let dispatch = pinned.prepare_witnessed_refresh_commit(&receipt).unwrap();
+        let options = || astral_identity::auth::unified::WitnessedRefreshCommitOptions {
+            source: &source,
+            witness: &witness,
+            reservation: &reservation,
+            local_fence: &fence,
+            timeout: DEADLINE,
+        };
+        let committed = pinned
+            .commit_witnessed_fenced_refresh(&dispatch, recovery, request(), options())
+            .await
+            .unwrap();
+        assert_eq!(committed.operation_id(), operation);
+        assert_eq!(fence.is_isolated(), Ok(true));
+        assert!(pinned
+            .commit_witnessed_fenced_refresh(&dispatch, recovery, request(), options(),)
+            .await
+            .is_err());
+        assert_eq!(
+            witness.observe_operation(&signed).await.unwrap(),
+            WitnessOperationObservation::Pending
+        );
+        let mut tx = f.pool.begin().await.unwrap();
+        assert_eq!(
+            source
+                .observe_in_transaction(&mut tx)
+                .await
+                .unwrap()
+                .checkpoint,
+            *signed.transition.next()
+        );
+        let version: u64 = sqlx::query_scalar(
+            "SELECT session_version FROM unified_auth_session WHERE session_id=?",
+        )
+        .bind(binding.session_id.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(version, binding.generation.get() + 1);
+        tx.rollback().await.unwrap();
+        let reconcile = || RefreshFencedSourceReconcileRequest {
+            prepare: &receipt,
+            refresh_token: issued.refresh_token(),
+        };
+        let reservation = witness.observe_reserved(operation).await.unwrap();
+        let recovered = pinned
+            .reconcile_pending_witnessed_fenced_refresh_source(
+                recovery,
+                reconcile(),
+                &source,
+                &reservation,
+                CAPTURE_DEADLINE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.operation_id(), operation);
+        assert_eq!(recovered.source_version(), version);
+        assert!(pinned
+            .reconcile_pending_witnessed_fenced_refresh_source(
+                recovery,
+                reconcile(),
+                &wrong_source,
+                &reservation,
+                CAPTURE_DEADLINE,
+            )
+            .await
+            .is_err());
+        sqlx::query("UPDATE unified_auth_rollback_head SET generation=?,source_commitment=?,keyset_commitment=?,operation_id=NULL WHERE source_authority=?")
+            .bind(genesis.generation.get()).bind(genesis.source_commitment.as_slice())
+            .bind(genesis.keyset_commitment.as_slice()).bind(authority.fingerprint().as_slice())
+            .execute(&f.pool).await.unwrap();
+        let reservation = witness.observe_reserved(operation).await.unwrap();
+        assert!(pinned
+            .reconcile_pending_witnessed_fenced_refresh_source(
+                recovery,
+                reconcile(),
+                &source,
+                &reservation,
+                CAPTURE_DEADLINE,
+            )
+            .await
+            .is_err());
+        let next = signed.transition.next();
+        sqlx::query("UPDATE unified_auth_rollback_head SET generation=?,source_commitment=?,keyset_commitment=?,operation_id=? WHERE source_authority=?")
+            .bind(next.generation.get()).bind(next.source_commitment.as_slice()).bind(next.keyset_commitment.as_slice())
+            .bind(operation.as_bytes().as_slice()).bind(authority.fingerprint().as_slice())
+            .execute(&f.pool).await.unwrap();
+        witness
+            .finalize(
+                &signed,
+                &root
+                    .sign(
+                        &astral_db::unified_rollback_witness::completion_signature_message(
+                            &signed.transition,
+                        ),
+                    )
+                    .to_bytes(),
+            )
+            .await
+            .unwrap();
+        let recovered = witness.recover_operation(operation).await.unwrap();
+        let observed_keys = witness.observe_current_keyset().await.unwrap();
+        let settled = pinned
+            .reconcile_settled_witnessed_fenced_refresh_source(
+                recovery,
+                reconcile(),
+                &source,
+                &recovered,
+                &observed_keys,
+                CAPTURE_DEADLINE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.operation_id(), operation);
+        assert_eq!(settled.source_version(), version);
+        let (same_pool, same_authority) = crate::rollback_witness::witness_pool().await;
+        let wrong_witness = IndependentRollbackWitness::new(
+            same_pool,
+            same_authority,
+            &authority,
+            SigningKey::from_bytes(&[75; 32]).verifying_key().to_bytes(),
+            CAPTURE_DEADLINE,
+        )
+        .unwrap();
+        // An unpinned root is rejected before a key observation can be issued.
+        assert!(matches!(
+            wrong_witness.observe_current_keyset().await,
+            Err(astral_db::unified_rollback_witness::WitnessError::Unknown)
+        ));
+        // The settled reader must also reject a mismatched source pin even
+        // with a genuine key observation and valid recovered history.
+        assert!(pinned
+            .reconcile_settled_witnessed_fenced_refresh_source(
+                recovery,
+                reconcile(),
+                &wrong_source,
+                &recovered,
+                &observed_keys,
+                CAPTURE_DEADLINE,
+            )
+            .await
+            .is_err());
+        // A synthetic later operation advances the witness independently;
+        // it is not evidence that other production writers are covered.
+        let later = RollbackTransition::prepare(
+            authority.fingerprint(),
+            id(),
+            *signed.transition.next(),
+            [80; 32],
+            *keys.commitment(),
+        )
+        .unwrap();
+        let later = SignedRollbackTransition {
+            signature: root.sign(&later.signature_message()).to_bytes(),
+            transition: later,
+        };
+        witness.reserve(&later, &keys).await.unwrap();
+        let mut tx = f.pool.begin().await.unwrap();
+        source.stage_transition(&mut tx, &later).await.unwrap();
+        tx.commit().await.unwrap();
+        witness
+            .finalize(
+                &later,
+                &root
+                    .sign(
+                        &astral_db::unified_rollback_witness::completion_signature_message(
+                            &later.transition,
+                        ),
+                    )
+                    .to_bytes(),
+            )
+            .await
+            .unwrap();
+        let historical = witness.recover_operation(operation).await.unwrap();
+        assert_eq!(
+            historical.observation(),
+            WitnessOperationObservation::Historical
+        );
+        let latest = witness.observe_current_keyset().await.unwrap();
+        assert_eq!(
+            pinned
+                .reconcile_settled_witnessed_fenced_refresh_source(
+                    recovery,
+                    reconcile(),
+                    &source,
+                    &historical,
+                    &latest,
+                    CAPTURE_DEADLINE,
+                )
+                .await
+                .unwrap()
+                .operation_id(),
+            operation
+        );
+        return;
+    }
     let mut source_tx = f.pool.begin().await.unwrap();
     let staged_source = f
         .service

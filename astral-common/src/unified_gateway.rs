@@ -27,9 +27,6 @@ pub const UNIFIED_SELF_CONTEXT_RESOURCE: &str = "user_profile";
 pub const UNIFIED_GOVERNANCE_BATCH_PATH: &str = "/main/api/v1/authorization-batches";
 /// Exact owner-only reconciliation of one original signed governance batch.
 pub const UNIFIED_GOVERNANCE_RECONCILE_PATH: &str = "/main/api/v1/authorization-batches/reconcile";
-/// Owner-only observation of publication for an exact committed batch.
-pub const UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH: &str =
-    "/main/api/v1/authorization-batches/publications/reconcile";
 /// A new, initially unbound user card for an existing identity in this tenant.
 pub const UNIFIED_USER_CARD_ISSUANCE_PATH: &str = "/main/api/v1/user-card-issuances";
 /// Read-only reconciliation of the exact original card issuance request.

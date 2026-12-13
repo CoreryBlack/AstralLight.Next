@@ -2,11 +2,14 @@
 
 use std::{sync::Arc, time::Duration};
 
+use super::{FenceReadinessBudget, GovernanceDelivery, StartedGovernanceAdvance};
 use astral_common::unified_gateway::{
     ObservedGatewayRequest, MAX_UNIFIED_GOVERNANCE_BODY_BYTES, UNIFIED_GOVERNANCE_BATCH_PATH,
-    UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH, UNIFIED_GOVERNANCE_RECONCILE_PATH,
+    UNIFIED_GOVERNANCE_RECONCILE_PATH,
 };
-use astral_types::unified_authorization::AuthorizationId;
+use astral_db::unified_governance_reconcile::SignedGovernanceLedgerReceipt;
+use astral_mq::unified_session_fence::SessionFenceContext;
+use astral_types::unified_authorization::{AuthorizationId, FencePlan};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
@@ -47,10 +50,6 @@ impl UnifiedBootstrapSelfAuthority {
         Router::new()
             .route(UNIFIED_GOVERNANCE_BATCH_PATH, post(governance_batch))
             .route(UNIFIED_GOVERNANCE_RECONCILE_PATH, post(reconcile_batch))
-            .route(
-                UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
-                post(reconcile_publication),
-            )
             .with_state(self)
     }
 }
@@ -102,13 +101,66 @@ async fn governance_batch(
         Ok(trusted) => trusted,
         Err(_) => return status(StatusCode::UNAUTHORIZED),
     };
+    if authority.distributed_governance_required || authority.governance_fence_verifier.is_some() {
+        let batch = trusted.request().batch();
+        let id = batch.batch_id();
+        let Some(delivery) = parts.extensions.get::<GovernanceDelivery>() else {
+            return unavailable(id);
+        };
+        let Ok(plan) = FencePlan::prepare(batch, delivery.membership.clone()) else {
+            return status(StatusCode::CONFLICT);
+        };
+        let Ok(context) = SessionFenceContext::new(delivery.region.clone(), id.to_string()) else {
+            return unavailable(id);
+        };
+        let Ok(budget) = FenceReadinessBudget::new(
+            64,
+            Duration::from_millis(100),
+            authority.limits.timeout.min(Duration::from_secs(30)),
+        ) else {
+            return unavailable(id);
+        };
+        return match authority
+            .start_and_advance_distributed_governance(
+                &trusted,
+                &plan,
+                &context,
+                delivery.lease(),
+                budget,
+                delivery.publisher.as_ref(),
+            )
+            .await
+        {
+            Ok(StartedGovernanceAdvance::Committed { .. }) => {
+                let mut response = (
+                    StatusCode::ACCEPTED,
+                    Json(AcceptedBatch {
+                        batch_id: id,
+                        state: "COMMITTED_PENDING_APPLICATION",
+                    }),
+                )
+                    .into_response();
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
+                response
+            }
+            Err(UnifiedGovernanceCommitError::Denied(decision)) => {
+                super::guarded_response::hold_denial_response(*decision, trusted.gateway_deadline)
+                    .unwrap_or_else(|_| unavailable(id))
+            }
+            Err(UnifiedGovernanceCommitError::Conflict) => status(StatusCode::CONFLICT),
+            Ok(StartedGovernanceAdvance::Pending { .. })
+            | Err(UnifiedGovernanceCommitError::Unknown) => unavailable(id),
+        };
+    }
     match authority.commit_governance_guarded(&trusted).await {
         Ok((receipt, preflight)) => {
             let mut response = (
                 StatusCode::ACCEPTED,
                 Json(AcceptedBatch {
                     batch_id: receipt.ledger().batch_id(),
-                    state: "PENDING_PUBLICATION",
+                    state: "COMMITTED",
                 }),
             )
                 .into_response();
@@ -145,6 +197,14 @@ async fn governance_batch(
     }
 }
 
+fn unavailable(id: AuthorizationId) -> Response {
+    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+    if let Ok(value) = id.to_string().parse() {
+        response.headers_mut().insert("x-operation-id", value);
+    }
+    response
+}
+
 fn status(code: StatusCode) -> Response {
     let mut response = code.into_response();
     response
@@ -157,26 +217,11 @@ async fn reconcile_batch(
     State(authority): State<Arc<UnifiedBootstrapSelfAuthority>>,
     request: Request,
 ) -> Response {
-    reconcile(authority, request, false).await
+    reconcile(authority, request).await
 }
 
-async fn reconcile_publication(
-    State(authority): State<Arc<UnifiedBootstrapSelfAuthority>>,
-    request: Request,
-) -> Response {
-    reconcile(authority, request, true).await
-}
-
-async fn reconcile(
-    authority: Arc<UnifiedBootstrapSelfAuthority>,
-    request: Request,
-    publication: bool,
-) -> Response {
-    let path = if publication {
-        UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH
-    } else {
-        UNIFIED_GOVERNANCE_RECONCILE_PATH
-    };
+async fn reconcile(authority: Arc<UnifiedBootstrapSelfAuthority>, request: Request) -> Response {
+    let path = UNIFIED_GOVERNANCE_RECONCILE_PATH;
     let (parts, body) = request.into_parts();
     if parts.method != Method::POST
         || parts.uri.path_and_query().map(|value| value.as_str()) != Some(path)
@@ -216,60 +261,68 @@ async fn reconcile(
         body: &body,
         operation_id,
     };
-    let bound = if publication {
-        authority.bind_governance_publication_reconcile(&parts.headers, &observed)
-    } else {
-        authority.bind_governance_reconcile(&parts.headers, &observed)
-    };
-    let trusted = match bound {
+    let trusted = match authority.bind_governance_reconcile(&parts.headers, &observed) {
         Ok(trusted) => trusted,
         Err(_) => return status(StatusCode::UNAUTHORIZED),
     };
     let batch_id = trusted.request().batch().batch_id();
-    let result = authority
-        .reconcile_governance_for_http(&trusted, publication)
-        .await;
-    match result {
+    let distributed =
+        authority.distributed_governance_required || authority.governance_fence_verifier.is_some();
+    if distributed {
+        let Some(delivery) = parts.extensions.get::<GovernanceDelivery>() else {
+            return unavailable(batch_id);
+        };
+        let Ok(plan) = FencePlan::prepare(trusted.request().batch(), delivery.membership.clone())
+        else {
+            return status(StatusCode::CONFLICT);
+        };
+        let receipt = match authority.reconcile_fenced_governance(&trusted, &plan).await {
+            Ok(receipt) => receipt,
+            Err(super::FencedCommitReconcileError::Conflict) => {
+                return status(StatusCode::CONFLICT);
+            }
+            Err(super::FencedCommitReconcileError::Unknown) => return unavailable(batch_id),
+        };
+        let state = if receipt.all_historically_applied() {
+            "COMPLETED"
+        } else {
+            "COMMITTED_PENDING_APPLICATION"
+        };
+        return reconciled_response(receipt.ledger(), state);
+    }
+
+    match authority.reconcile_governance_for_http(&trusted).await {
         Ok((receipt, local)) => {
-            let ledger = receipt.ledger();
-            let material = &receipt.admission().material;
-            let mut response = (
-                StatusCode::OK,
-                Json(ReconciledBatch {
-                    batch_id: ledger.batch_id(),
-                    state: if publication {
-                        "PUBLISHED"
-                    } else {
-                        "COMMITTED"
-                    },
-                    committed_at: ledger.committed_at(),
-                    operation_count: ledger.operation_count(),
-                    admission_digest: hex::encode(material.decisions_digest),
-                    scope_digest: hex::encode(material.scope_digest),
-                }),
-            )
-                .into_response();
-            response
-                .headers_mut()
-                .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
+            let response = reconciled_response(&receipt, "COMMITTED");
             match local {
-                Some(guard) => guard.hold(response).unwrap_or_else(|_| {
-                    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
-                    if let Ok(value) = batch_id.to_string().parse() {
-                        response.headers_mut().insert("x-operation-id", value);
-                    }
-                    response
-                }),
+                Some(guard) => guard
+                    .hold(response)
+                    .unwrap_or_else(|_| unavailable(batch_id)),
                 None => response,
             }
         }
         Err(UnifiedGovernanceReconcileError::Conflict) => status(StatusCode::CONFLICT),
-        Err(UnifiedGovernanceReconcileError::Unknown) => {
-            let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
-            if let Ok(value) = batch_id.to_string().parse() {
-                response.headers_mut().insert("x-operation-id", value);
-            }
-            response
-        }
+        Err(UnifiedGovernanceReconcileError::Unknown) => unavailable(batch_id),
     }
+}
+
+fn reconciled_response(receipt: &SignedGovernanceLedgerReceipt, state: &'static str) -> Response {
+    let ledger = receipt.ledger();
+    let material = &receipt.admission().material;
+    let mut response = (
+        StatusCode::OK,
+        Json(ReconciledBatch {
+            batch_id: ledger.batch_id(),
+            state,
+            committed_at: ledger.committed_at(),
+            operation_count: ledger.operation_count(),
+            admission_digest: hex::encode(material.decisions_digest),
+            scope_digest: hex::encode(material.scope_digest),
+        }),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
+    response
 }

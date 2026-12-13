@@ -87,7 +87,7 @@ fn emit_optional_id(output: &mut Vec<u8>, value: Option<[u8; 16]>) {
         }
     }
 }
-fn scope(row: &MySqlRow) -> Result<Vec<u8>, Error> {
+fn row_scope(row: &MySqlRow) -> Result<Vec<u8>, Error> {
     let tenant = id(row.try_get("tenant_id").map_err(|_| Error::Unknown)?)?;
     let event: Vec<u8> = row.try_get("event_kind").map_err(|_| Error::Unknown)?;
     let aggregate = id(row.try_get("aggregate_id").map_err(|_| Error::Unknown)?)?;
@@ -113,7 +113,7 @@ pub async fn capture_publication_content_in_transaction(
         return Err(Error::Invalid);
     }
     let started = Instant::now();
-    let result = tokio::time::timeout(timeout, capture(tx, authority, limits))
+    let result = tokio::time::timeout(timeout, capture(tx, authority, limits, None, None))
         .await
         .unwrap_or(Err(Error::Unknown));
     metrics::histogram!("astral_unified_publication_content_capture_seconds")
@@ -122,10 +122,57 @@ pub async fn capture_publication_content_in_transaction(
     result
 }
 
-async fn capture(
+// Each SELECT, including both arms of the history UNION, is restricted
+// before sorting and limiting. Only static fragments enter QueryBuilder.
+fn restrict(
+    query: &mut sqlx::QueryBuilder<'_, MySql>,
+    scope: Option<astral_types::unified_authorization::PublicationScope>,
+    commit: bool,
+    after_revision: Option<u64>,
+) {
+    use astral_types::unified_authorization::PublicationScopeKind;
+    if let Some(scope) = scope {
+        let event = match scope.kind {
+            PublicationScopeKind::CardBindings => "CARD_BINDING_CHANGED",
+            PublicationScopeKind::SharedRuleSet => "RULE_SET_VERSION_CHANGED",
+        };
+        query
+            .push(if commit {
+                " WHERE c.tenant_id="
+            } else {
+                " WHERE tenant_id="
+            })
+            .push_bind(scope.tenant_id.as_bytes().to_vec())
+            .push(if commit {
+                " AND c.event_kind="
+            } else {
+                " AND event_kind="
+            })
+            .push_bind(event)
+            .push(if commit {
+                " AND c.aggregate_id="
+            } else {
+                " AND aggregate_id="
+            })
+            .push_bind(scope.aggregate_id.as_bytes().to_vec());
+    }
+    if let Some(revision) = after_revision {
+        query
+            .push(if commit {
+                " AND c.publication_revision>"
+            } else {
+                " AND publication_revision>"
+            })
+            .push_bind(revision);
+    }
+}
+
+pub(super) async fn capture(
     tx: &mut Transaction<'_, MySql>,
     authority: &UnifiedDatabaseAuthority,
     limits: ContentMirrorLimits,
+    scope: Option<astral_types::unified_authorization::PublicationScope>,
+    after_revision: Option<u64>,
 ) -> Result<PublicationContentCapture, Error> {
     authority
         .verify_in_tx(tx)
@@ -134,11 +181,15 @@ async fn capture(
     let mut budget = CaptureBudget::new(limits);
     let mut anchors = Vec::new();
     {
-        let mut rows=sqlx::query("SELECT LEFT(bootstrap_id,17) AS bootstrap_id,LEFT(tenant_id,17) AS tenant_id,LEFT(event_kind,33) AS event_kind,LEFT(aggregate_id,17) AS aggregate_id,initial_source_generation,LEFT(artifact_hash,33) AS artifact_hash,LEFT(approval_digest,33) AS approval_digest,LEFT(evidence_reference,256) AS evidence_reference,created_at FROM unified_auth_publication_bootstrap ORDER BY bootstrap_id LIMIT ?")
-            .bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut query = sqlx::QueryBuilder::<MySql>::new(
+            "SELECT LEFT(bootstrap_id,17) AS bootstrap_id,LEFT(tenant_id,17) AS tenant_id,LEFT(event_kind,33) AS event_kind,LEFT(aggregate_id,17) AS aggregate_id,initial_source_generation,LEFT(artifact_hash,33) AS artifact_hash,LEFT(approval_digest,33) AS approval_digest,LEFT(evidence_reference,256) AS evidence_reference,created_at FROM unified_auth_publication_bootstrap",
+        );
+        restrict(&mut query, scope, false, None);
+        query.push(" ORDER BY bootstrap_id LIMIT ");
+        let mut rows = query.push_bind(budget.sql_limit()).build().fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
             let key = id(row.try_get("bootstrap_id").map_err(|_| Error::Unknown)?)?;
-            let scope = scope(&row)?;
+            let scope = row_scope(&row)?;
             let source: u64 = row
                 .try_get("initial_source_generation")
                 .map_err(|_| Error::Unknown)?;
@@ -171,10 +222,42 @@ async fn capture(
     }
     let mut records = Vec::new();
     {
-        let mut rows=sqlx::query("SELECT LEFT(tenant_id,17) AS tenant_id,LEFT(event_kind,33) AS event_kind,LEFT(aggregate_id,17) AS aggregate_id,publication_revision,previous_source_generation,source_generation,event_count,LEFT(previous_commitment_hash,33) AS previous_commitment_hash,LEFT(artifact_hash,33) AS artifact_hash,LEFT(events_hash,33) AS events_hash,LEFT(commitment_hash,33) AS commitment_hash,LEFT(bootstrap_id,17) AS bootstrap_id,LEFT(last_operation_id,17) AS last_operation_id,LEFT(last_message_id,17) AS last_message_id,committed_at FROM unified_auth_publication_record ORDER BY tenant_id,event_kind,aggregate_id,publication_revision LIMIT ?")
-            .bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut query = sqlx::QueryBuilder::<MySql>::new("");
+        if after_revision.is_some() {
+            query.push("SELECT c.tenant_id,c.event_kind,c.aggregate_id,c.publication_revision,
+                 c.previous_generation AS previous_source_generation,c.source_generation,
+                 c.event_count,c.previous_commitment_hash,c.artifact_hash,b.batch_digest AS events_hash,c.commitment_hash,
+                 NULL AS bootstrap_id,o.operation_id AS last_operation_id,
+                 o.message_id AS last_message_id,c.recorded_at AS committed_at
+                 FROM unified_auth_atomic_scope_commit c JOIN unified_auth_governance_batch b ON b.batch_id=c.batch_id JOIN unified_auth_operation o
+                 ON o.batch_id=c.batch_id AND o.target_tenant_id=c.tenant_id AND o.aggregate_id=c.aggregate_id
+                 AND o.event_kind=c.event_kind AND o.next_generation=c.source_generation");
+            restrict(&mut query, scope, true, after_revision);
+        } else {
+            query.push("SELECT tenant_id,event_kind,aggregate_id,CAST(1 AS UNSIGNED) AS publication_revision,
+                 CAST(0 AS UNSIGNED) AS previous_source_generation,initial_source_generation AS source_generation,
+                 CAST(0 AS UNSIGNED) AS event_count,UNHEX(REPEAT('00',32)) AS previous_commitment_hash,
+                 artifact_hash,UNHEX(REPEAT('00',32)) AS events_hash,initial_commitment AS commitment_hash,
+                 bootstrap_id,NULL AS last_operation_id,NULL AS last_message_id,created_at AS committed_at
+                 FROM unified_auth_publication_bootstrap");
+            restrict(&mut query, scope, false, None);
+            query.push(" UNION ALL
+                 SELECT c.tenant_id,c.event_kind,c.aggregate_id,c.publication_revision,
+                 c.previous_generation AS previous_source_generation,c.source_generation,
+                 c.event_count,c.previous_commitment_hash,c.artifact_hash,b.batch_digest AS events_hash,c.commitment_hash,
+                 NULL,o.operation_id,o.message_id,c.recorded_at
+                 FROM unified_auth_atomic_scope_commit c JOIN unified_auth_governance_batch b ON b.batch_id=c.batch_id JOIN unified_auth_operation o
+                 ON o.batch_id=c.batch_id AND o.target_tenant_id=c.tenant_id AND o.aggregate_id=c.aggregate_id
+                 AND o.event_kind=c.event_kind AND o.next_generation=c.source_generation");
+            restrict(&mut query, scope, true, None);
+        }
+        query.push(
+            "
+             ORDER BY tenant_id,event_kind,aggregate_id,publication_revision LIMIT ",
+        );
+        let mut rows = query.push_bind(budget.sql_limit()).build().fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
-            let mut key = scope(&row)?;
+            let mut key = row_scope(&row)?;
             let revision = generation(
                 row.try_get("publication_revision")
                     .map_err(|_| Error::Unknown)?,
@@ -187,7 +270,11 @@ async fn capture(
                 row.try_get("source_generation")
                     .map_err(|_| Error::Unknown)?,
             )?;
-            let count: u16 = row.try_get("event_count").map_err(|_| Error::Unknown)?;
+            let count = u16::try_from(
+                row.try_get::<u64, _>("event_count")
+                    .map_err(|_| Error::Unknown)?,
+            )
+            .map_err(|_| Error::Unknown)?;
             let bootstrap = optional_id(row.try_get("bootstrap_id").map_err(|_| Error::Unknown)?)?;
             let operation = optional_id(
                 row.try_get("last_operation_id")
@@ -236,15 +323,26 @@ async fn capture(
     }
     let mut events = Vec::new();
     {
-        let mut rows=sqlx::query("SELECT LEFT(tenant_id,17) AS tenant_id,LEFT(event_kind,33) AS event_kind,LEFT(aggregate_id,17) AS aggregate_id,publication_revision,event_ordinal,LEFT(operation_id,17) AS operation_id,LEFT(message_id,17) AS message_id,previous_generation,next_generation,LEFT(change_digest,33) AS change_digest FROM unified_auth_publication_event ORDER BY tenant_id,event_kind,aggregate_id,publication_revision,event_ordinal LIMIT ?")
-            .bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut query=sqlx::QueryBuilder::<MySql>::new("SELECT c.tenant_id,c.event_kind,c.aggregate_id,c.publication_revision,
+            CAST(o.previous_generation-c.previous_generation AS UNSIGNED) AS event_ordinal,
+            o.operation_id,o.message_id,o.previous_generation,o.next_generation,o.change_digest
+            FROM unified_auth_atomic_scope_commit c JOIN unified_auth_operation o
+            ON o.batch_id=c.batch_id AND o.target_tenant_id=c.tenant_id AND o.aggregate_id=c.aggregate_id
+            AND o.event_kind=c.event_kind");
+        restrict(&mut query, scope, true, after_revision);
+        query.push(" ORDER BY c.tenant_id,c.event_kind,c.aggregate_id,c.publication_revision,event_ordinal LIMIT ");
+        let mut rows = query.push_bind(budget.sql_limit()).build().fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
-            let mut key = scope(&row)?;
+            let mut key = row_scope(&row)?;
             let revision = generation(
                 row.try_get("publication_revision")
                     .map_err(|_| Error::Unknown)?,
             )?;
-            let ordinal: u16 = row.try_get("event_ordinal").map_err(|_| Error::Unknown)?;
+            let ordinal = u16::try_from(
+                row.try_get::<u64, _>("event_ordinal")
+                    .map_err(|_| Error::Unknown)?,
+            )
+            .map_err(|_| Error::Unknown)?;
             if ordinal >= 4096 {
                 return Err(Error::Unknown);
             }
@@ -271,10 +369,14 @@ async fn capture(
     }
     let mut heads = Vec::new();
     {
-        let mut rows=sqlx::query("SELECT LEFT(tenant_id,17) AS tenant_id,LEFT(event_kind,33) AS event_kind,LEFT(aggregate_id,17) AS aggregate_id,publication_revision,source_generation,LEFT(artifact_hash,33) AS artifact_hash,LEFT(commitment_hash,33) AS commitment_hash FROM unified_auth_publication_head ORDER BY tenant_id,event_kind,aggregate_id LIMIT ?")
-            .bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut query = sqlx::QueryBuilder::<MySql>::new(
+            "SELECT LEFT(tenant_id,17) AS tenant_id,LEFT(event_kind,33) AS event_kind,LEFT(aggregate_id,17) AS aggregate_id,publication_revision,source_generation,LEFT(artifact_hash,33) AS artifact_hash,LEFT(commitment_hash,33) AS commitment_hash FROM unified_auth_atomic_scope_head",
+        );
+        restrict(&mut query, scope, false, None);
+        query.push(" ORDER BY tenant_id,event_kind,aggregate_id LIMIT ");
+        let mut rows = query.push_bind(budget.sql_limit()).build().fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
-            let key = scope(&row)?;
+            let key = row_scope(&row)?;
             let revision = generation(
                 row.try_get("publication_revision")
                     .map_err(|_| Error::Unknown)?,

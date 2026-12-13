@@ -254,7 +254,7 @@ impl GovernanceFenceNode {
         if receipt.operation_id() != prepared.operation_id()
             || receipt.node_id() != self.node
             || receipt.incarnation_id() != self.incarnation
-            || receipt.node_generation() != self.generation
+            || receipt.node_generation() != self.runtime_generation()
             || receipt.plan_digest() != prepared.plan_digest()
             || receipt.evidence_digest() != prepared.evidence.digest()
         {

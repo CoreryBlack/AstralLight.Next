@@ -357,6 +357,16 @@ pub struct LocalRecoveryCheckpoint {
     captured_at: Instant,
 }
 
+impl LocalRecoveryCheckpoint {
+    /// Each isolation invalidates local observations, even when no durable
+    /// membership transition took place.
+    pub fn next_local_generation(&self) -> Result<u64, LocalFenceError> {
+        self.node_generation
+            .checked_add(1)
+            .ok_or(LocalFenceError::Capacity)
+    }
+}
+
 /// A local, isolated observation for a restored plan. It is deliberately
 /// separate from a serving node's drain evidence and conveys no admission.
 pub struct LocalRecoveryDrainEvidence {
@@ -744,6 +754,7 @@ impl LocalRequestFence {
         valid_for: Duration,
         governance: &[&FencePlan],
         sessions: &[&SessionFenceMaterial],
+        published: &BTreeSet<AuthorizationId>,
     ) -> Result<(), LocalFenceError> {
         if !self.require_service_lease
             || !Arc::ptr_eq(&self.owner, &epoch.owner)
@@ -770,6 +781,9 @@ impl LocalRequestFence {
             expected.push((local.operation, local.digest, local.scopes));
         }
 
+        if !published.is_subset(&seen) {
+            return Err(LocalFenceError::Invalid);
+        }
         let deadline = Self::lease_deadline(observed_at, valid_for)?;
         let _guard = self.lock_writer()?;
         let mut next = (**self.snapshot.load()).clone();
@@ -794,6 +808,14 @@ impl LocalRequestFence {
                     return Err(LocalFenceError::Conflict);
                 }
                 Some(current) if current.state == OperationState::Active => continue,
+                // A durable publication can outlive local reconciliation. Only
+                // the exact completed plan may stay released during renewal.
+                Some(current)
+                    if current.state == OperationState::Completed
+                        && published.contains(operation_id) =>
+                {
+                    continue;
+                }
                 Some(current) if current.state == OperationState::RolledBack => current
                     .attempt
                     .checked_add(1)
@@ -1167,11 +1189,7 @@ impl LocalRequestFence {
     ) -> Result<LocalServiceLeaseEpoch, LocalFenceError> {
         if !Arc::ptr_eq(&self.owner, &checkpoint.owner)
             || *reconciled_digest == [0; 32]
-            || next_node_generation
-                != checkpoint
-                    .node_generation
-                    .checked_add(1)
-                    .ok_or(LocalFenceError::Capacity)?
+            || next_node_generation != checkpoint.next_local_generation()?
         {
             return Err(LocalFenceError::Changed);
         }
@@ -1273,7 +1291,7 @@ impl LocalRequestFence {
                     if existing.digest != plan.digest
                         || existing.scopes.as_slice() != plan.scopes =>
                 {
-                    return Err(LocalFenceError::Conflict)
+                    return Err(LocalFenceError::Conflict);
                 }
                 Some(existing) if existing.state == OperationState::Active => continue,
                 Some(existing) if existing.state == OperationState::RolledBack => existing

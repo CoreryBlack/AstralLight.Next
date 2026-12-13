@@ -36,7 +36,9 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    let query = format!("SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ({TABLES})");
+    let query = format!(
+        "SELECT CAST(TABLE_NAME AS CHAR) AS name,CAST(ENGINE AS CHAR) AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ({TABLES})"
+    );
     let mut tables = BTreeSet::new();
     for row in sqlx::query(&query)
         .fetch_all(&mut *tx)
@@ -61,7 +63,9 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     {
         return Err(Error::Unknown);
     }
-    let query = format!("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(COLUMN_TYPE AS CHAR) AS typ,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS coll,CAST(EXTRA AS CHAR) AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ({TABLES})");
+    let query = format!(
+        "SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(COLUMN_NAME AS CHAR) AS col,CAST(COLUMN_TYPE AS CHAR) AS typ,CAST(IS_NULLABLE AS CHAR) AS nullable,CAST(COLLATION_NAME AS CHAR) AS coll,CAST(EXTRA AS CHAR) AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ({TABLES})"
+    );
     let mut columns = BTreeSet::new();
     for row in sqlx::query(&query)
         .fetch_all(&mut *tx)
@@ -125,7 +129,9 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     if columns != expected {
         return Err(Error::Unknown);
     }
-    let query = format!("SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,NON_UNIQUE AS non_unique,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col,SUB_PART,CAST(INDEX_TYPE AS CHAR) AS typ,CAST(IS_VISIBLE AS CHAR) AS visible FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ({TABLES})");
+    let query = format!(
+        "SELECT CAST(TABLE_NAME AS CHAR) AS tbl,CAST(INDEX_NAME AS CHAR) AS idx,NON_UNIQUE AS non_unique,SEQ_IN_INDEX,CAST(COLUMN_NAME AS CHAR) AS col,SUB_PART,CAST(INDEX_TYPE AS CHAR) AS typ,CAST(IS_VISIBLE AS CHAR) AS visible FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ({TABLES})"
+    );
     let mut indexes = BTreeSet::new();
     for row in sqlx::query(&query)
         .fetch_all(&mut *tx)
@@ -164,7 +170,9 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
     if indexes != expected {
         return Err(Error::Unknown);
     }
-    let query = format!("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(t.ENFORCED AS CHAR) AS enforced,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ({TABLES}) AND t.CONSTRAINT_TYPE='CHECK'");
+    let query = format!(
+        "SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(t.ENFORCED AS CHAR) AS enforced,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ({TABLES}) AND t.CONSTRAINT_TYPE='CHECK'"
+    );
     let mut checks = BTreeMap::new();
     for row in sqlx::query(&query)
         .fetch_all(&mut *tx)
@@ -183,20 +191,47 @@ async fn verify_inner(pool: &MySqlPool, authority: &UnifiedDatabaseAuthority) ->
         }
     }
     let mut expected = BTreeMap::new();
-    for (name,clause) in [
-        ("ck_sdk_business_identifiers", "((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (OCTET_LENGTH(operation_id) BETWEEN 1 AND 64))"),
-        ("ck_sdk_business_actor", "((actor_user_id<>0x00000000000000000000000000000000) AND (actor_identity_card_id<>0x00000000000000000000000000000000) AND (actor_user_card_id<>0x00000000000000000000000000000000) AND (actor_tenant_id<>0x00000000000000000000000000000000))"),
-        ("ck_sdk_business_digests", "((operation_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (request_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (result_digest<>0x0000000000000000000000000000000000000000000000000000000000000000))"),
+    for (name, clause) in [
+        (
+            "ck_sdk_business_identifiers",
+            "((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (OCTET_LENGTH(operation_id) BETWEEN 1 AND 64))",
+        ),
+        (
+            "ck_sdk_business_actor",
+            "((actor_user_id<>0x00000000000000000000000000000000) AND (actor_identity_card_id<>0x00000000000000000000000000000000) AND (actor_user_card_id<>0x00000000000000000000000000000000) AND (actor_tenant_id<>0x00000000000000000000000000000000))",
+        ),
+        (
+            "ck_sdk_business_digests",
+            "((operation_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (request_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (result_digest<>0x0000000000000000000000000000000000000000000000000000000000000000))",
+        ),
         ("ck_sdk_business_time", "(recorded_at>0)"),
-        ("ck_sdk_recovery_budget", "((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (ticket_count<=8192))"),
-        ("ck_sdk_recovery_ids", "((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (OCTET_LENGTH(operation_id) BETWEEN 1 AND 64))"),
-        ("ck_sdk_recovery_ticket", "((OCTET_LENGTH(ticket_bytes) BETWEEN 1 AND 4096) AND (ticket_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (created_at>0))"),
-    ] { expected.insert(name.to_owned(), normalize_check(clause).ok_or(Error::Unknown)?); }
+        (
+            "ck_sdk_recovery_budget",
+            "((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (ticket_count<=8192))",
+        ),
+        (
+            "ck_sdk_recovery_ids",
+            "((OCTET_LENGTH(app_id) BETWEEN 1 AND 64) AND (OCTET_LENGTH(operation_id) BETWEEN 1 AND 64))",
+        ),
+        (
+            "ck_sdk_recovery_ticket",
+            "((OCTET_LENGTH(ticket_bytes) BETWEEN 1 AND 4096) AND (ticket_digest<>0x0000000000000000000000000000000000000000000000000000000000000000) AND (created_at>0))",
+        ),
+    ] {
+        expected.insert(
+            name.to_owned(),
+            normalize_check(clause).ok_or(Error::Unknown)?,
+        );
+    }
     if checks != expected {
         return Err(Error::Unknown);
     }
-    let triggers = format!("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ({TABLES})");
-    let foreign_keys = format!("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ({TABLES}) AND REFERENCED_TABLE_NAME IS NOT NULL");
+    let triggers = format!(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ({TABLES})"
+    );
+    let foreign_keys = format!(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ({TABLES}) AND REFERENCED_TABLE_NAME IS NOT NULL"
+    );
     for sql in [&triggers, &foreign_keys] {
         let count: i64 = sqlx::query_scalar(sql)
             .fetch_one(&mut *tx)

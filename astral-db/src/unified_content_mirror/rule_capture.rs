@@ -84,7 +84,7 @@ pub async fn capture_rule_content_in_transaction(
         return Err(Error::Invalid);
     }
     let started = Instant::now();
-    let result = tokio::time::timeout(timeout, capture(tx, authority, limits))
+    let result = tokio::time::timeout(timeout, capture(tx, authority, limits, None))
         .await
         .unwrap_or(Err(Error::Unknown));
     metrics::histogram!("astral_unified_rule_content_capture_seconds")
@@ -93,10 +93,11 @@ pub async fn capture_rule_content_in_transaction(
     result
 }
 
-async fn capture(
+pub(super) async fn capture(
     tx: &mut Transaction<'_, MySql>,
     authority: &UnifiedDatabaseAuthority,
     limits: ContentMirrorLimits,
+    scope: Option<astral_types::unified_authorization::PublicationScope>,
 ) -> Result<RuleContentCapture, RuleContentCaptureError> {
     use RuleContentCaptureError as Error;
     authority
@@ -104,10 +105,11 @@ async fn capture(
         .await
         .map_err(|_| Error::Unknown)?;
     let mut budget = CaptureBudget::new(limits);
+    let target = scope.as_ref().map(|s| s.aggregate_id.as_bytes().as_slice());
     let mut sets = Vec::new();
+    let mut current_version = None;
     {
-        let mut rows = sqlx::query("SELECT LEFT(rule_set_id,17) AS rule_set_id,LEFT(owner_tenant_id,17) AS owner_tenant_id,LEFT(current_version,256) AS current_version,CAST(rule_set_state AS CHAR) AS rule_set_state,generation FROM unified_auth_rule_set ORDER BY rule_set_id LIMIT ?")
-            .bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut rows = super::capture_util::target_query!(target,"SELECT LEFT(rule_set_id,17) AS rule_set_id,LEFT(owner_tenant_id,17) AS owner_tenant_id,LEFT(current_version,256) AS current_version,CAST(rule_set_state AS CHAR) AS rule_set_state,generation FROM unified_auth_rule_set", " ORDER BY rule_set_id", " WHERE rule_set_id=?").bind(budget.sql_limit()).fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
             let key = id(row.try_get("rule_set_id").map_err(|_| Error::Unknown)?)?;
             let owner = id(row.try_get("owner_tenant_id").map_err(|_| Error::Unknown)?)?;
@@ -115,6 +117,12 @@ async fn capture(
                 row.try_get("current_version").map_err(|_| Error::Unknown)?,
                 MAX_VERSION,
             )?;
+            if scope
+                .as_ref()
+                .is_some_and(|scope| scope.aggregate_id.as_bytes().as_slice() == key.as_slice())
+            {
+                current_version = Some(version.clone());
+            }
             let state: String = row.try_get("rule_set_state").map_err(|_| Error::Unknown)?;
             let tag = match state.as_str() {
                 "ACTIVE" => 1,
@@ -141,8 +149,24 @@ async fn capture(
     {
         let content_limit = limits.max_bytes.min(MAX_CONTENT) + 1;
         let input_limit = limits.max_bytes.min(MAX_HASH_INPUT) + 1;
-        let mut rows = sqlx::query("SELECT LEFT(rule_set_id,17) AS rule_set_id,LEFT(version_bytes,256) AS version_bytes,LEFT(content_bytes,?) AS content_bytes,LEFT(timestamp_bytes,256) AS timestamp_bytes,LEFT(hash_input_bytes,?) AS hash_input_bytes,LEFT(hash_bytes,33) AS hash_bytes FROM unified_auth_rule_set_version ORDER BY rule_set_id,version_bytes LIMIT ?")
-            .bind(content_limit as u64).bind(input_limit as u64).bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut query = sqlx::QueryBuilder::<MySql>::new(
+            "SELECT LEFT(rule_set_id,17) AS rule_set_id,LEFT(version_bytes,256) AS version_bytes,LEFT(content_bytes,",
+        );
+        query
+            .push_bind(content_limit as u64)
+            .push(") AS content_bytes,LEFT(timestamp_bytes,256) AS timestamp_bytes,LEFT(hash_input_bytes,")
+            .push_bind(input_limit as u64)
+            .push(") AS hash_input_bytes,LEFT(hash_bytes,33) AS hash_bytes FROM unified_auth_rule_set_version");
+        if let Some(scope) = scope {
+            let version = current_version.as_ref().ok_or(Error::Unknown)?;
+            query
+                .push(" WHERE rule_set_id=")
+                .push_bind(scope.aggregate_id.as_bytes().to_vec())
+                .push(" AND version_bytes=")
+                .push_bind(version.clone());
+        }
+        query.push(" ORDER BY rule_set_id,version_bytes LIMIT ");
+        let mut rows = query.push_bind(budget.sql_limit()).build().fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
             let set = id(row.try_get("rule_set_id").map_err(|_| Error::Unknown)?)?;
             let version = field(

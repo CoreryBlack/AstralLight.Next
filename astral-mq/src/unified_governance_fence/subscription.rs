@@ -67,6 +67,18 @@ impl LapinGovernanceFenceSubscription {
         Ok(Self { inner })
     }
 
+    /// Bind the same durable queue before the mixed node starts recovery.
+    pub async fn bind_session_barriers(&self, identity: &NodeIdentity) -> Result<(), MqError> {
+        declare_fence_node(
+            self.inner.channel(),
+            crate::unified_session_barrier::UNIFIED_SESSION_BARRIER_EXCHANGE,
+            DEAD_EXCHANGE,
+            &governance_fence_queue_name(identity),
+            &governance_fence_dead_queue_name(identity),
+        )
+        .await
+    }
+
     pub async fn next_delivery(
         &mut self,
     ) -> Option<Result<GovernanceFenceBrokerDelivery, MqError>> {

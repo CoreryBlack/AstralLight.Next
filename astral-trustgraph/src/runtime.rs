@@ -160,15 +160,6 @@ fn validate_unified_route_resources(
 #[cfg(test)]
 mod unified_route_registry_tests;
 
-async fn wait_unified_publication_death(
-    worker: &mut Option<crate::service::unified_bootstrap_authority::UnifiedPublicationWorker>,
-) -> &'static str {
-    match worker {
-        Some(worker) => worker.wait_unexpected_exit().await,
-        None => std::future::pending().await,
-    }
-}
-
 #[derive(Default)]
 struct RuntimeWorkerOwnership(Vec<tokio::task::AbortHandle>);
 
@@ -1399,8 +1390,6 @@ where
                 ));
             }
         };
-    let mut unified_publication_worker = unified_authority
-        .map(crate::service::unified_bootstrap_authority::UnifiedPublicationWorker::start);
     let (serve_stop_tx, serve_stop_rx) = tokio::sync::oneshot::channel();
     let (drain_started_tx, mut drain_started_rx) = tokio::sync::oneshot::channel();
     let server_result = axum::serve(listener, app)
@@ -1444,20 +1433,6 @@ where
             }
             Err(anyhow::anyhow!("cross-city runtime worker failed: {failure}"))
         }
-        failure = wait_unified_publication_death(&mut unified_publication_worker) => {
-            let _ = serve_stop_tx.send(());
-            let drain = tokio::time::timeout(
-                std::time::Duration::from_secs(SHUTDOWN_JOIN_TIMEOUT_SECS),
-                &mut server_result,
-            ).await;
-            Err(anyhow::anyhow!(
-                "required unified publication worker stopped: {failure}; HTTP drain outcome: {drain:?}"
-            ))
-        }
-    };
-    let unified_shutdown_result = match unified_publication_worker {
-        Some(worker) => Some(worker.shutdown(std::time::Duration::from_secs(60)).await),
-        None => None,
     };
     let batch_shutdown_result = api::async_tracker::tracker()
         .shutdown_tasks(std::time::Duration::from_secs(30))
@@ -1609,11 +1584,6 @@ where
         return Err(anyhow::anyhow!(
             "local consumer drain failed: {}",
             local_consumer_failures.join("; ")
-        ));
-    }
-    if let Some(Err(failure)) = unified_shutdown_result {
-        return Err(anyhow::anyhow!(
-            "unified publication worker shutdown failed: {failure}"
         ));
     }
     // fanout runtime：最后启动 → 关闭失败最先转为进程错误（严格逆序）。

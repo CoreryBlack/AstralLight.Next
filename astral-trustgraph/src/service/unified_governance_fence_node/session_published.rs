@@ -206,7 +206,7 @@ impl GovernanceFenceNode {
             let ack = reconcile_session_fenced_ack(&self.pool, &self.database, &self.membership, verifier, &fenced, timeout)
                 .await.map_err(|_| Error::Unknown)?;
             if ack.operation_id() != payload.operation_id || ack.node_id() != self.node
-                || ack.incarnation_id() != self.incarnation || ack.node_generation() != self.generation
+                || ack.incarnation_id() != self.incarnation || ack.node_generation() != self.runtime_generation()
                 || ack.plan_digest() != &payload.plan_digest || ack.evidence_digest() != drain.digest()
             { return Err(Error::Unknown); }
             self.fence.recheck_session_drain_evidence(&drain, &local).map_err(|_| Error::Unknown)?;

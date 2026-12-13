@@ -400,7 +400,7 @@ impl AuxiliaryAuthorizationMirror {
         let token = match hub.auxiliary_read_gate() {
             AuxiliaryReadGate::Ready(token) => token,
             AuxiliaryReadGate::WriterActive => {
-                return Some(org_pending("single_node_writer_active"))
+                return Some(org_pending("single_node_writer_active"));
             }
             AuxiliaryReadGate::Uncertain => return Some(org_pending("source_outcome_unknown")),
             AuxiliaryReadGate::StrictRequired => return None,
@@ -608,10 +608,10 @@ impl AuxiliaryAuthorizationMirror {
         let token = match hub.auxiliary_read_gate() {
             AuxiliaryReadGate::Ready(token) => token,
             AuxiliaryReadGate::WriterActive => {
-                return Some(global_admin_unavailable("writer_active"))
+                return Some(global_admin_unavailable("writer_active"));
             }
             AuxiliaryReadGate::Uncertain => {
-                return Some(global_admin_unavailable("source_outcome_unknown"))
+                return Some(global_admin_unavailable("source_outcome_unknown"));
             }
             AuxiliaryReadGate::StrictRequired => return None,
         };

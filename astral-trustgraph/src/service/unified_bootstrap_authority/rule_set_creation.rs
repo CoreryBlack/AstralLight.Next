@@ -340,10 +340,10 @@ impl UnifiedBootstrapSelfAuthority {
                     return Err(RuleSetCreationError::Denied(
                         Box::new(decision),
                         trusted.gateway_deadline,
-                    ))
+                    ));
                 }
                 UnifiedMutationProbeDecision::Rejected(_) => {
-                    return Err(RuleSetCreationError::Unknown)
+                    return Err(RuleSetCreationError::Unknown);
                 }
             };
             drop(repository);
@@ -455,7 +455,7 @@ impl UnifiedBootstrapSelfAuthority {
                 return match tx.rollback().await {
                     Ok(()) => Err(error),
                     Err(_) => Err(RuleSetCreationError::Unknown),
-                }
+                };
             }
         };
         if Instant::now() >= trusted.gateway_deadline || candidate.remaining().is_none() {

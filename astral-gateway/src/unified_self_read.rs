@@ -246,13 +246,27 @@ async fn forward_read(
         .await
     {
         Ok(response) => response,
-        Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
+        Err(error) => {
+            tracing::error!(
+                is_timeout = error.is_timeout(),
+                is_connect = error.is_connect(),
+                is_body = error.is_body(),
+                is_request = error.is_request(),
+                is_decode = error.is_decode(),
+                error = %error.without_url(),
+                "unified self-read upstream request failed"
+            );
+            return status(StatusCode::SERVICE_UNAVAILABLE);
+        }
     };
     let upstream_status = upstream.status();
     if matches!(
         upstream_status,
         StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE
     ) {
+        if upstream_status == StatusCode::SERVICE_UNAVAILABLE {
+            tracing::error!("unified self-read upstream returned service unavailable");
+        }
         let mut response = status(upstream_status);
         if let Some(value) = upstream.headers().get("x-authorization-audit-id") {
             if value

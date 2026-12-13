@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use astral_common::unified_gateway::{
-    UNIFIED_GOVERNANCE_BATCH_PATH, UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
+    UNIFIED_GOVERNANCE_BATCH_PATH, UNIFIED_GOVERNANCE_RECONCILE_PATH,
     UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_CREATION_RECONCILE_PATH,
     UNIFIED_SELF_CONTEXT_PATH, UNIFIED_SELF_CONTEXT_RESOURCE, UNIFIED_USER_CARD_ISSUANCE_PATH,
     UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
@@ -23,7 +23,6 @@ use astral_gateway::{
 use astral_identity::{auth::unified::UnifiedLoginService, unified_login_http::UnifiedLoginHttp};
 use astral_trustgraph::service::unified_bootstrap_authority::{
     UnifiedBootstrapAuthorityConfig, UnifiedBootstrapSelfAuthority, UnifiedBootstrapSelfRoute,
-    UnifiedPublicationWorker,
 };
 use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
 
@@ -214,6 +213,22 @@ async fn initial_plan_accepts_additional_empty_unified_tables() {
             .await
             .expect("an additional empty unified schema table is compatible");
     assert_eq!(receipt.plan_digest(), plan.digest());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_atomic_scope_head")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    let anchor = plan.anchors()[0].boundary();
+    sqlx::query("UPDATE unified_auth_atomic_scope_head SET commitment_hash=? WHERE tenant_id=? AND aggregate_id=?")
+        .bind([91u8; 32].as_slice())
+        .bind(anchor.scope.tenant_id.as_bytes().as_slice())
+        .bind(anchor.scope.aggregate_id.as_bytes().as_slice())
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        reconcile_unified_initialization(&pool, &plan, &plan.digest(), Duration::from_secs(100))
+            .await,
+        Err(UnifiedInitialError::Unknown)
+    ));
 }
 
 #[tokio::test]
@@ -285,7 +300,7 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
         .await
         .unwrap();
     let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_user_card), (SELECT COUNT(*) FROM unified_auth_resource), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_publication_head)"
+        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_user_card), (SELECT COUNT(*) FROM unified_auth_resource), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (0, 0, 0, 0, 0));
 
@@ -298,7 +313,7 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
     assert_eq!(left.unwrap().plan_digest(), digest);
     assert_eq!(right.unwrap().plan_digest(), digest);
     let counts: (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_publication_head)"
+        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (2, 2, 2));
 
@@ -445,7 +460,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     assert_eq!(a.unwrap().plan_digest(), digest);
     assert_eq!(b.unwrap().plan_digest(), digest);
     let counts: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_user_card), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_publication_head)"
+        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_user_card), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (2, 1, 2, 2));
     let mut changed = spec.clone();
@@ -1034,7 +1049,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     let failed_set_operation = id();
     let failed_set_body = serde_json::json!({"schemaVersion": 1, "operationId": failed_set_operation,
         "ruleSetId": failed_set});
-    sqlx::raw_sql("CREATE TRIGGER unified_auth_rehearsal_card_failure BEFORE INSERT ON unified_auth_publication_head FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rehearsal failure'")
+    sqlx::raw_sql("CREATE TRIGGER unified_auth_rehearsal_card_failure BEFORE INSERT ON unified_auth_atomic_scope_head FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rehearsal failure'")
         .execute(&pool).await.unwrap();
     assert_eq!(
         client
@@ -1243,18 +1258,17 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .status(),
         reqwest::StatusCode::ACCEPTED
     );
-    let publication_url =
-        format!("http://{gateway_address}{UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH}");
+    let reconcile_url = format!("http://{gateway_address}{UNIFIED_GOVERNANCE_RECONCILE_PATH}");
     assert_eq!(
         client
-            .post(&publication_url)
+            .post(&reconcile_url)
             .bearer_auth(access)
             .json(&version_body)
             .send()
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
+        reqwest::StatusCode::OK
     );
     assert_eq!(
         client
@@ -1265,7 +1279,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
+        reqwest::StatusCode::CREATED
     );
     assert_eq!(
         client
@@ -1275,21 +1289,15 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
+        reqwest::StatusCode::OK
     );
-    let set_worker = UnifiedPublicationWorker::start(policy.clone());
-    tokio::time::timeout(Duration::from_secs(55), async {
-        loop {
-            let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='RULE_SET_VERSION_CHANGED' AND aggregate_id=?")
+    let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind='RULE_SET_VERSION_CHANGED' AND aggregate_id=?")
                 .bind(spec.tenant_id.as_bytes().as_slice()).bind(created_set.as_bytes().as_slice())
                 .fetch_one(&pool).await.unwrap();
-            if generation == 2 && set_worker.is_ready() { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.unwrap();
-    set_worker.shutdown(Duration::from_secs(35)).await.unwrap();
+    assert_eq!(generation, 2);
+
     let publication = client
-        .post(&publication_url)
+        .post(&reconcile_url)
         .bearer_auth(access)
         .json(&version_body)
         .send()
@@ -1297,11 +1305,14 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         .unwrap();
     assert_eq!(publication.status(), reqwest::StatusCode::OK);
     let publication: serde_json::Value = publication.json().await.unwrap();
-    assert_eq!(publication["state"], "PUBLISHED");
+    assert!(matches!(
+        publication["state"].as_str(),
+        Some("COMMITTED_PENDING_APPLICATION" | "COMPLETED")
+    ));
     assert_eq!(publication["batchId"], version_body["batchId"]);
     assert_ne!(
         client
-            .post(&publication_url)
+            .post(&reconcile_url)
             .bearer_auth(beneficiary_access)
             .json(&version_body)
             .send()
@@ -1314,7 +1325,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     replaced_event["changes"][0]["messageId"] = serde_json::to_value(id()).unwrap();
     assert_ne!(
         client
-            .post(&publication_url)
+            .post(&reconcile_url)
             .bearer_auth(access)
             .json(&replaced_event)
             .send()
@@ -1349,7 +1360,6 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     );
 
     // Bind the governed dynamic rule set to the actually issued card.
-    // It must stay pending until the worker publishes the signed change.
     let grant_time: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
         .fetch_one(&pool)
         .await
@@ -1385,22 +1395,13 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
+        reqwest::StatusCode::OK
     );
-    let grant_worker = UnifiedPublicationWorker::start(policy.clone());
-    tokio::time::timeout(Duration::from_secs(55), async {
-        loop {
-            let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=?")
+    let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=?")
                 .bind(spec.tenant_id.as_bytes().as_slice()).bind(issued_card.as_bytes().as_slice())
                 .fetch_one(&pool).await.unwrap();
-            if generation == 2 && grant_worker.is_ready() { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.unwrap();
-    grant_worker
-        .shutdown(Duration::from_secs(35))
-        .await
-        .unwrap();
+    assert_eq!(generation, 2);
+
     assert_eq!(
         client
             .get(&beneficiary_read_url)
@@ -1620,7 +1621,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
     let accepted: serde_json::Value = response.json().await.unwrap();
     assert_eq!(accepted["batchId"], batch_id.to_string());
-    assert_eq!(accepted["state"], "PENDING_PUBLICATION");
+    assert_eq!(accepted["state"], "COMMITTED");
     let read_url = format!("http://{gateway_address}{UNIFIED_SELF_CONTEXT_PATH}");
     assert_eq!(
         client
@@ -1630,20 +1631,14 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
+        reqwest::StatusCode::FORBIDDEN
     );
-    let worker = UnifiedPublicationWorker::start(policy.clone());
-    tokio::time::timeout(Duration::from_secs(55), async {
-        loop {
-            let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='RULE_SET_VERSION_CHANGED' AND aggregate_id=?")
+    let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind='RULE_SET_VERSION_CHANGED' AND aggregate_id=?")
                 .bind(spec.tenant_id.as_bytes().as_slice())
                 .bind(spec.rule_set_id.as_bytes().as_slice())
                 .fetch_one(&pool).await.unwrap();
-            if generation == 2 && worker.is_ready() { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.unwrap();
-    worker.shutdown(Duration::from_secs(35)).await.unwrap();
+    assert_eq!(generation, 2);
+
     assert_eq!(
         client
             .get(&read_url)

@@ -236,7 +236,7 @@ impl GovernanceFenceNode {
                     .await.map_err(|_| Error::Unknown)?;
                 let node = membership.nodes().iter().find(|node| node.node_id() == self.node).ok_or(Error::Unknown)?;
                 if node.state() != FenceNodeState::Ready || node.incarnation_id() != Some(self.incarnation)
-                    || node.generation() != self.generation.get() { return Err(Error::Unknown); }
+                    || node.generation() != self.runtime_generation().get() { return Err(Error::Unknown); }
                 let recovered = recover_preparing_plan_under_membership(&mut membership, payload.batch_id, &self.verifier, &self.governance, timeout)
                     .await.map_err(|_| Error::Unknown)?;
                 let plan = recovered.plan().clone();
@@ -272,7 +272,7 @@ impl GovernanceFenceNode {
             };
             let material = FenceAckMaterial { cluster_id: self.membership.cluster_id(), database_fingerprint: self.database.fingerprint(),
                 membership_generation: self.membership.generation(), membership_digest: *self.membership.digest(),
-                node_id: self.node, incarnation_id: self.incarnation, node_generation: self.generation,
+                node_id: self.node, incarnation_id: self.incarnation, node_generation: self.runtime_generation(),
                 batch_id: plan.batch_id(), batch_digest: *plan.batch_digest(), plan_digest: *plan.digest(),
                 phase: FenceAckPhase::Fenced, evidence_digest: *evidence.digest() };
             let signature = self.signer.sign(&material.signature_message(&plan).map_err(|_| Error::Unknown)?).to_bytes();
@@ -359,7 +359,7 @@ impl GovernanceFenceNode {
         if receipt.batch_id() != prepared.plan.batch_id()
             || receipt.node_id() != self.node
             || receipt.incarnation_id() != self.incarnation
-            || receipt.node_generation() != self.generation
+            || receipt.node_generation() != self.runtime_generation()
             || receipt.evidence_digest() != &prepared.signed.material.evidence_digest
         {
             return Err(GovernanceFenceNodeError::Invalid);

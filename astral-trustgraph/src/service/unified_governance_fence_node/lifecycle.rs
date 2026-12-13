@@ -8,7 +8,7 @@ use std::{
 
 use astral_types::unified_authorization::AuthorizationId;
 
-use astral_db::unified_content_mirror::{ContentMirrorLimits, ContentPublicationBudget};
+use astral_db::unified_content_mirror::ContentMirrorLimits;
 use astral_db::unified_governance_fence::SessionFenceVerifier;
 use astral_mq::{
     config::NodeIdentity,
@@ -67,7 +67,6 @@ struct RabbitDriver {
 struct SessionPublicationHandoff {
     authority: Arc<UnifiedBootstrapSelfAuthority>,
     limits: ContentMirrorLimits,
-    budget: ContentPublicationBudget,
 }
 #[async_trait::async_trait]
 impl Driver for RabbitDriver {
@@ -81,9 +80,6 @@ impl Driver for RabbitDriver {
     }
     async fn handle(&mut self, delivery: Self::Delivery, timeout: Duration) -> Result<(), ()> {
         if let Ok(notice) = UnifiedSessionBarrierNotice::decode(delivery.bytes()) {
-            if notice.payload().phase != SessionBarrierNoticePhase::Prepare {
-                return Err(());
-            }
             let Some(session) = self.session.as_ref() else {
                 return Err(());
             };
@@ -99,7 +95,6 @@ impl Driver for RabbitDriver {
                     let bounds =
                         crate::service::unified_bootstrap_authority::FenceContentBounds::new(
                             handoff.limits,
-                            handoff.budget,
                         );
                     self.node
                         .consume_session_published_delivery(
@@ -128,7 +123,6 @@ impl Driver for RabbitDriver {
             let authority = Arc::clone(&handoff.authority);
             let bounds = crate::service::unified_bootstrap_authority::FenceContentBounds::new(
                 handoff.limits,
-                handoff.budget,
             );
             let result = self
                 .node
@@ -348,7 +342,6 @@ pub struct FullSessionWorkerConfig<'a> {
     pub prefetch: u16,
     pub timeout: Duration,
     pub limits: ContentMirrorLimits,
-    pub budget: ContentPublicationBudget,
 }
 
 struct GovernanceWorkerStart<'a> {
@@ -396,7 +389,6 @@ impl GovernanceFenceNodeWorker {
             prefetch,
             timeout,
             limits,
-            budget,
         } = config;
         if !node.matches_content_owner(&authority) {
             return Err(GovernanceFenceNodeError::Invalid);
@@ -404,11 +396,7 @@ impl GovernanceFenceNodeWorker {
         Self::start_inner(GovernanceWorkerStart {
             node,
             session: Some(session),
-            session_publication: Some(SessionPublicationHandoff {
-                authority,
-                limits,
-                budget,
-            }),
+            session_publication: Some(SessionPublicationHandoff { authority, limits }),
             connection,
             identity,
             prefetch,
@@ -440,6 +428,12 @@ impl GovernanceFenceNodeWorker {
         .await
         .map_err(|_| GovernanceFenceNodeError::Unknown)?
         .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+        if session.is_some() {
+            tokio::time::timeout(timeout, subscription.bind_session_barriers(identity))
+                .await
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+        }
         let health = RabbitHealth {
             channel: subscription.channel_status(),
             connection: connection.status().clone(),

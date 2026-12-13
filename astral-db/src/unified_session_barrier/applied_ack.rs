@@ -184,11 +184,17 @@ async fn read_published_locked(
     Ok((published_at, 0, transition))
 }
 
+struct Predecessor {
+    generation: u64,
+    updated_at: i64,
+    applied: bool,
+}
+
 async fn read_predecessor_locked(
     tx: &mut sqlx::Transaction<'_, MySql>,
     member: PredecessorMember,
     proof: &SessionAppliedAckProof<'_>,
-) -> Result<(u64, i64, i64, i64), SessionAppliedAckError> {
+) -> Result<Predecessor, SessionAppliedAckError> {
     use SessionAppliedAckError as Error;
     let SessionAppliedAckProof {
         membership: _,
@@ -202,7 +208,7 @@ async fn read_predecessor_locked(
     if !member.ready {
         return Err(Error::Conflict);
     }
-    let row = sqlx::query("SELECT CAST(participant_state AS CHAR) AS participant_state,incarnation_id,node_generation,fenced_revision,fenced_evidence,fenced_signature,applied_revision,applied_evidence,applied_signature,row_generation,updated_at,h.incarnation_id AS history_incarnation,h.evidence_digest AS history_evidence,h.signature AS history_signature,h.recorded_at FROM unified_auth_sf_participant p JOIN unified_auth_sf_ack_history h ON h.operation_id=p.operation_id AND h.node_id=p.node_id AND h.node_generation=p.node_generation AND h.cluster_revision=p.fenced_revision AND h.ack_phase='FENCED' WHERE p.cluster_id=? AND p.operation_id=? AND p.node_id=? FOR UPDATE")
+    let row = sqlx::query("SELECT CAST(participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,fenced_revision,fenced_evidence,fenced_signature,applied_revision,applied_evidence,applied_signature,row_generation,updated_at,h.incarnation_id AS history_incarnation,h.evidence_digest AS history_evidence,h.signature AS history_signature,h.recorded_at FROM unified_auth_sf_participant p JOIN unified_auth_sf_ack_history h ON h.operation_id=p.operation_id AND h.node_id=p.node_id AND h.node_generation=p.node_generation AND h.cluster_revision=p.fenced_revision AND h.ack_phase='FENCED' WHERE p.cluster_id=? AND p.operation_id=? AND p.node_id=? FOR UPDATE")
         .bind(member.cluster_id.as_bytes().as_slice())
         .bind(plan.material.operation_id().as_bytes().as_slice())
         .bind(fenced.material.node_id.as_bytes().as_slice())
@@ -245,15 +251,29 @@ async fn read_predecessor_locked(
         .try_get("history_signature")
         .map_err(|_| Error::Unknown)?;
     let recorded_at: i64 = row.try_get("recorded_at").map_err(|_| Error::Unknown)?;
-    if state != "FENCED"
-        || stored_incarnation.as_deref() != Some(fenced.material.incarnation_id.as_bytes())
+    let applied = match state.as_str() {
+        "FENCED"
+            if applied_revision_value.is_none()
+                && applied_evidence.is_none()
+                && applied_signature.is_none() =>
+        {
+            false
+        }
+        "APPLIED"
+            if applied_revision_value == Some(proof.applied.material.cluster_revision.get())
+                && applied_evidence.as_deref()
+                    == Some(proof.applied.material.evidence_digest.as_slice())
+                && applied_signature.as_deref() == Some(proof.applied.signature.as_slice()) =>
+        {
+            true
+        }
+        _ => return Err(Error::Conflict),
+    };
+    if stored_incarnation.as_deref() != Some(fenced.material.incarnation_id.as_bytes())
         || stored_generation != Some(fenced.material.node_generation.get())
         || fenced_revision != Some(fenced.material.cluster_revision.get())
         || fenced_evidence.as_deref() != Some(fenced.material.evidence_digest.as_slice())
         || fenced_signature.as_deref() != Some(fenced.signature.as_slice())
-        || applied_revision_value.is_some()
-        || applied_evidence.is_some()
-        || applied_signature.is_some()
         || row_generation == 0
         || row_generation == u64::MAX
         || updated_at <= 0
@@ -265,7 +285,11 @@ async fn read_predecessor_locked(
     {
         return Err(Error::Conflict);
     }
-    Ok((row_generation, updated_at, recorded_at, updated_at))
+    Ok(Predecessor {
+        generation: row_generation,
+        updated_at,
+        applied,
+    })
 }
 
 /// Exact predecessor and publication facts used by both staging and
@@ -386,7 +410,10 @@ pub async fn stage_session_applied_ack(
             .await
             .map_err(|_| Error::Unknown)?;
         let predecessor = read_predecessor_locked(tx, member, &proof).await?;
-        if now < predecessor.1 || now < predecessor.2 {
+        if predecessor.applied {
+            return Err(Error::Conflict);
+        }
+        if now < predecessor.updated_at {
             return Err(Error::Unknown);
         }
         sqlx::query("INSERT INTO unified_auth_sf_ack_history (operation_id,node_id,incarnation_id,node_generation,cluster_revision,ack_phase,evidence_digest,signature,recorded_at) VALUES (?,?,?,?,?,'APPLIED',?,?,?)")
@@ -409,7 +436,7 @@ pub async fn stage_session_applied_ack(
             .bind(proof.membership.cluster_id().as_bytes().as_slice())
             .bind(proof.plan.material.operation_id().as_bytes().as_slice())
             .bind(proof.applied.material.node_id.as_bytes().as_slice())
-            .bind(predecessor.0)
+            .bind(predecessor.generation)
             .execute(&mut **tx)
             .await
             .map_err(|_| Error::Unknown)?;
@@ -424,9 +451,16 @@ pub async fn stage_session_applied_ack(
         })
     }
     .await;
-    tx.commit().await.map_err(|_| Error::Unknown)?;
-    drop(connection);
-    observed
+    match observed {
+        Ok(staged) => {
+            tx.commit().await.map_err(|_| Error::Unknown)?;
+            Ok(staged)
+        }
+        Err(error) => {
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            Err(error)
+        }
+    }
 }
 
 pub async fn reconcile_session_applied_ack(
@@ -453,21 +487,9 @@ pub async fn reconcile_session_applied_ack(
             .await
             .map_err(|_| Error::Unknown)?;
         let predecessor = read_predecessor_locked(tx, member, &proof).await?;
-        let row = sqlx::query("SELECT applied_revision,applied_evidence,applied_signature,updated_at FROM unified_auth_sf_participant WHERE cluster_id=? AND operation_id=? AND node_id=? FOR UPDATE")
-            .bind(proof.membership.cluster_id().as_bytes().as_slice())
-            .bind(proof.plan.material.operation_id().as_bytes().as_slice())
-            .bind(proof.applied.material.node_id.as_bytes().as_slice())
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|_| Error::Unknown)?
-            .ok_or(Error::Unknown)?;
-        let applied_revision: Option<u64> =
-            row.try_get("applied_revision").map_err(|_| Error::Unknown)?;
-        let applied_evidence: Option<Vec<u8>> =
-            row.try_get("applied_evidence").map_err(|_| Error::Unknown)?;
-        let applied_signature: Option<Vec<u8>> =
-            row.try_get("applied_signature").map_err(|_| Error::Unknown)?;
-        let updated_at: i64 = row.try_get("updated_at").map_err(|_| Error::Unknown)?;
+        if !predecessor.applied {
+            return Err(Error::Unknown);
+        }
         let history = sqlx::query("SELECT incarnation_id,evidence_digest,signature,recorded_at FROM unified_auth_sf_ack_history WHERE operation_id=? AND node_id=? AND node_generation=? AND cluster_revision=? AND ack_phase='APPLIED' FOR UPDATE")
             .bind(proof.plan.material.operation_id().as_bytes().as_slice())
             .bind(proof.applied.material.node_id.as_bytes().as_slice())
@@ -484,19 +506,12 @@ pub async fn reconcile_session_applied_ack(
         let history_signature: Vec<u8> =
             history.try_get("signature").map_err(|_| Error::Unknown)?;
         let recorded_at: i64 = history.try_get("recorded_at").map_err(|_| Error::Unknown)?;
-        let applied_revision = NonZeroU64::new(applied_revision.ok_or(Error::Conflict)?)
-            .ok_or(Error::Conflict)?;
-        if applied_revision != cluster_revision {
-            return Err(Error::Conflict);
-        }
-        if applied_evidence.as_deref() != Some(proof.applied.material.evidence_digest.as_slice())
-            || applied_signature.as_deref() != Some(proof.applied.signature.as_slice())
-            || history_incarnation != proof.applied.material.incarnation_id.as_bytes().to_vec()
+        let applied_revision = proof.applied.material.cluster_revision;
+        if applied_revision != cluster_revision || history_incarnation != proof.applied.material.incarnation_id.as_bytes().to_vec()
             || history_evidence != proof.applied.material.evidence_digest.to_vec()
             || history_signature != proof.applied.signature.to_vec()
             || recorded_at <= 0
-            || updated_at < recorded_at
-            || updated_at < predecessor.1
+            || predecessor.updated_at != recorded_at
             || now < recorded_at
         {
             return Err(Error::Conflict);

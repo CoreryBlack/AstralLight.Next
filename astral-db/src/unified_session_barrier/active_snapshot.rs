@@ -72,6 +72,7 @@ impl ActiveSessionBarrier {
 
 pub struct LockedActiveSessionBarriers<'a, 'db> {
     state: LockedSessionBarrierState<'a, 'db>,
+    pub(super) verifier: SessionFenceVerifier,
     plans: Vec<ActiveSessionBarrier>,
     digest: [u8; 32],
 }
@@ -256,6 +257,7 @@ pub async fn lock_active_session_barriers<'a, 'db>(
     }).await.unwrap_or(Err(Error::Unknown))?;
     Ok(LockedActiveSessionBarriers {
         state,
+        verifier: verifier.clone(),
         plans,
         digest,
     })

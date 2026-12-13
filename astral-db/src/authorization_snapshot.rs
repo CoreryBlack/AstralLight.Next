@@ -545,7 +545,7 @@ impl PendingDeltaRawSqlRow {
                 return Err(ProjectionSnapshotError::Invalid(format!(
                     "code=authorization_snapshot.pending_delta_invalid_flag_invalid;delta_event_id={};value={other}",
                     self.delta_event_id
-                )))
+                )));
             }
         };
         Ok(PendingDeltaSnapshot {

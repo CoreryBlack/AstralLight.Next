@@ -3,17 +3,18 @@
 //! Tombstones persist until the entire root expires, so deletion and an ABA
 //! re-insertion cannot be mistaken for an unchanged live observation.
 use super::{CandidateContentImage, ContentFamily, ContentMirrorError as Error};
-use std::{collections::BTreeMap, time::Instant};
+use im::OrdMap;
+use std::time::Instant;
 
 type RowKey = (ContentFamily, Vec<u8>);
 type GroupKey = (u8, [u8; 16]);
 const MAX_TRACKED_KEYS: usize = 1_000_000;
 const MAX_TRACKED_BYTES: usize = 128 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Revisions {
-    rows: BTreeMap<RowKey, u64>,
-    groups: BTreeMap<GroupKey, u64>,
+    rows: OrdMap<RowKey, u64>,
+    groups: OrdMap<GroupKey, u64>,
     tracked_bytes: usize,
     index_epoch: u64,
 }
@@ -86,7 +87,7 @@ fn increment_group(result: &mut Revisions, kind: u8, key: [u8; 16]) -> Result<()
 fn groups(
     image: Option<&CandidateContentImage>,
     kind: u8,
-) -> Option<&BTreeMap<[u8; 16], Vec<[u8; 16]>>> {
+) -> Option<&OrdMap<[u8; 16], Vec<[u8; 16]>>> {
     let index = image?.policy_index.as_ref()?;
     match kind {
         1 => Some(&index.bindings),
@@ -226,4 +227,14 @@ pub(super) fn advance(
     }
     check(deadline)?;
     Ok(result)
+}
+
+pub(super) fn changed(
+    result: &mut Revisions,
+    family: ContentFamily,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), Error> {
+    increment_row(result, family, key)?;
+    mark_dependent_groups(result, family, key, value, true)
 }

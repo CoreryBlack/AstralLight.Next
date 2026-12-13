@@ -170,7 +170,7 @@ impl CandidateUnifiedSdkReadApi {
             Err(UnifiedSdkAdmissionError::Replay) => return status(StatusCode::CONFLICT),
             Err(UnifiedSdkAdmissionError::Invalid) => return status(StatusCode::BAD_REQUEST),
             Err(UnifiedSdkAdmissionError::Unavailable) => {
-                return status(StatusCode::SERVICE_UNAVAILABLE)
+                return status(StatusCode::SERVICE_UNAVAILABLE);
             }
         };
         tracing::info!(

@@ -19,7 +19,9 @@ use super::{
     UnifiedBootstrapSelfAuthority,
 };
 
+mod relay;
 mod store;
+pub(crate) use relay::GovernanceDelivery;
 
 const MAX_ATTEMPTS: u64 = 8;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
@@ -92,7 +94,6 @@ struct NoticeProof {
 #[derive(Clone)]
 pub struct FenceDeliveryAttempt {
     plan: FencePlan,
-    batch: GovernanceBatch,
     request_digest: [u8; 32],
     context: SessionFenceContext,
     phase: GovernanceFenceNoticePhase,
@@ -251,7 +252,6 @@ impl UnifiedBootstrapSelfAuthority {
         }
         Ok(FenceDeliveryAttempt {
             plan: plan.clone(),
-            batch: batch.clone(),
             request_digest,
             context: context.clone(),
             phase,

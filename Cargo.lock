@@ -232,6 +232,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "im",
  "metrics",
  "moka",
  "policy-engine",

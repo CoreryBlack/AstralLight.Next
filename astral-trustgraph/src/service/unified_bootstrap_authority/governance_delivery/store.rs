@@ -1,7 +1,7 @@
 //! Short writer transactions for one exact governance notice attempt.
 
 use astral_db::unified_governance_fence::{
-    lock_fence_membership_in_transaction, reconcile_published_fence_in_transaction,
+    lock_fence_membership_in_transaction, recover_published_fence_ledger_in_transaction,
     verify_preparing_plan_under_membership,
 };
 use astral_mq::unified_governance_fence::{
@@ -95,22 +95,19 @@ async fn verify_original(
             drop(locked);
         }
         GovernanceFenceNoticePhase::Published => {
-            reconcile_published_fence_in_transaction(
+            recover_published_fence_ledger_in_transaction(
                 tx,
                 &authority.database,
                 &attempt.plan,
                 &attempt.request_digest,
-                &attempt.batch,
-                astral_db::unified_governance_fence::GovernanceFenceVerifiers::new(
-                    verifier,
-                    &governance,
-                ),
+                verifier,
+                &governance,
                 authority.limits.timeout,
             )
             .await
             .map_err(|_| Error::Unknown)?;
             authority
-                .verify_governance_publications(tx, &attempt.batch, &governance)
+                .verify_atomic_governance_plan(tx, &attempt.plan, &governance)
                 .await
                 .map_err(|_| Error::Unknown)?;
         }
@@ -305,7 +302,6 @@ pub(super) async fn recover_expired(
     }
     let attempt = Attempt {
         plan: plan.clone(),
-        batch: batch.clone(),
         request_digest: *request_digest,
         context: context.clone(),
         phase,

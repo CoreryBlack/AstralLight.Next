@@ -360,10 +360,10 @@ async fn reconcile_delivery(
         let generation = match state {
             SessionFenceInboxObservation::Applied => return Ok(SessionFenceInboxOutcome::AckReady),
             SessionFenceInboxObservation::Quarantined => {
-                return Ok(SessionFenceInboxOutcome::Quarantined)
+                return Ok(SessionFenceInboxOutcome::Quarantined);
             }
             SessionFenceInboxObservation::NotSeen if attempted => {
-                return Err("session fence attempt outcome remains unknown".into())
+                return Err("session fence attempt outcome remains unknown".into());
             }
             SessionFenceInboxObservation::NotSeen => 0,
             SessionFenceInboxObservation::Pending { generation } => generation,
@@ -376,10 +376,10 @@ async fn reconcile_delivery(
                     .await
                 {
                     Ok(SessionFenceInboxOutcome::AckReady) => {
-                        return Ok(SessionFenceInboxOutcome::AckReady)
+                        return Ok(SessionFenceInboxOutcome::AckReady);
                     }
                     Ok(SessionFenceInboxOutcome::Quarantined) => {
-                        return Ok(SessionFenceInboxOutcome::Quarantined)
+                        return Ok(SessionFenceInboxOutcome::Quarantined);
                     }
                     Ok(SessionFenceInboxOutcome::Retry)
                     | Err(SessionFenceRelayError::Busy | SessionFenceRelayError::Stale)
@@ -410,10 +410,10 @@ async fn reconcile_delivery(
         .await
         {
             Ok(SessionFenceInboxOutcome::AckReady) => {
-                return Ok(SessionFenceInboxOutcome::AckReady)
+                return Ok(SessionFenceInboxOutcome::AckReady);
             }
             Ok(SessionFenceInboxOutcome::Quarantined) => {
-                return Ok(SessionFenceInboxOutcome::Quarantined)
+                return Ok(SessionFenceInboxOutcome::Quarantined);
             }
             Ok(SessionFenceInboxOutcome::Retry)
             | Err(SessionFenceRelayError::Busy | SessionFenceRelayError::Stale)

@@ -15,7 +15,7 @@ use crate::unified_candidate::LockedGovernanceImpactCandidates;
 
 mod stage;
 mod transaction;
-pub use stage::stage_verified_governance;
+pub(crate) use stage::stage_verified_governance;
 pub use transaction::{AuthorizedGovernanceTransaction, GovernanceCommitError};
 
 /// Private source writer; the public stage path validates the signed admission

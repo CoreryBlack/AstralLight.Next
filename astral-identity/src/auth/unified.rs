@@ -49,17 +49,19 @@ pub(crate) use fence_relay::{relay_enabled_from_env, SessionFenceRelayWorker};
 #[path = "unified/session_barrier_authority.rs"]
 pub(crate) mod session_barrier_authority;
 pub use login::{
-    CommittedFencedRefreshSource, IssuedUnifiedSession, RefreshFenceCoordinatorAuthorities,
-    RefreshFencePrepareError, RefreshFencePrepareReceipt, RefreshFencePrepareRequest,
-    RefreshFencePublicationError, RefreshFencePublicationReceipt, RefreshFencePublicationRequest,
+    CommittedFencedRefreshSource, IssuedUnifiedSession, PendingWitnessRefreshObservation,
+    PreparedWitnessedRefreshCommit, RefreshFenceCoordinatorAuthorities, RefreshFencePrepareError,
+    RefreshFencePrepareReceipt, RefreshFencePrepareRequest, RefreshFencePublicationError,
+    RefreshFencePublicationReceipt, RefreshFencePublicationRequest,
     RefreshFenceReconcileAuthorities, RefreshFenceReconcileRequest, RefreshFencedSourceError,
     RefreshFencedSourceReconcileError, RefreshFencedSourceReconcileRequest,
     RefreshFencedSourceRequest, SessionBarrierRelayAuthorities, SessionBarrierRelayError,
     SessionBarrierRelayState, SessionBarrierRelayTick, SessionBarrierRelayWorker,
     SessionNoticeDeliveryAttempt, SessionNoticeDeliveryError, SessionNoticeDeliveryObservation,
-    SessionNoticeDeliveryProof, SessionNoticeDeliveryState, UncommittedFencedRefreshSource,
-    UncommittedRefreshFencePublication, UnifiedCardOption, UnifiedCardOptions, UnifiedLoginError,
-    UnifiedLoginService, UnifiedSessionFenceSigner,
+    SessionNoticeDeliveryProof, SessionNoticeDeliveryState, SettledWitnessRefreshObservation,
+    UncommittedFencedRefreshSource, UncommittedRefreshFencePublication, UnifiedCardOption,
+    UnifiedCardOptions, UnifiedLoginError, UnifiedLoginService, UnifiedSessionFenceSigner,
+    WitnessedRefreshCommitOptions,
 };
 pub use rotation::{
     prepare_session_rotation, PreparedSessionRotation, SessionRotationCheckError,

@@ -96,15 +96,23 @@ pub(super) struct PublicationChecks<'a> {
     pub(super) verifier: &'a UnifiedGovernanceAdmissionVerifier,
     pub(super) budget: ContentPublicationBudget,
     pub(super) resolve_signed_dynamic: bool,
+    pub(super) base_image: Option<&'a CandidateContentImage>,
 }
 
-struct AggregateBudget {
+pub(super) struct AggregateBudget {
     rows: usize,
     bytes: usize,
     limits: ContentMirrorLimits,
 }
 impl AggregateBudget {
-    fn remaining(&self) -> Result<ContentMirrorLimits, FullContentCaptureError> {
+    pub(super) fn new(limits: ContentMirrorLimits) -> Self {
+        Self {
+            rows: 0,
+            bytes: 0,
+            limits,
+        }
+    }
+    pub(super) fn remaining(&self) -> Result<ContentMirrorLimits, FullContentCaptureError> {
         Ok(ContentMirrorLimits {
             max_rows: self
                 .limits
@@ -119,7 +127,11 @@ impl AggregateBudget {
             ttl: self.limits.ttl,
         })
     }
-    fn record(&mut self, rows: usize, bytes: usize) -> Result<(), FullContentCaptureError> {
+    pub(super) fn record(
+        &mut self,
+        rows: usize,
+        bytes: usize,
+    ) -> Result<(), FullContentCaptureError> {
         self.rows = self
             .rows
             .checked_add(rows)
@@ -171,6 +183,7 @@ pub async fn capture_content_snapshot_with_publications(
             verifier,
             budget: publication_budget,
             resolve_signed_dynamic: false,
+            base_image: None,
         },
     )
     .await
@@ -198,6 +211,7 @@ pub async fn capture_content_snapshot_with_signed_dynamic_publications(
             verifier,
             budget: publication_budget,
             resolve_signed_dynamic: true,
+            base_image: None,
         },
     )
     .await
@@ -250,7 +264,7 @@ async fn capture_internal(
             .await
             .map_err(|_| Error::Unknown)?;
         let observed = async {
-            let snapshot = collect(
+            let mut snapshot = collect(
                 &mut tx,
                 authority,
                 limits,
@@ -299,6 +313,11 @@ async fn capture_internal(
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
+                snapshot.image.checked = Some(super::delta::CheckedBase {
+                    writer: authority.fingerprint(),
+                    key: checks.verifier.pinned_key(),
+                    sdk: checked_sdk,
+                });
                 Some((checked_scopes, checked_sdk))
             } else {
                 None

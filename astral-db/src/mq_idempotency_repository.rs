@@ -254,7 +254,7 @@ impl MqConsumerLeaseStore for SqlxMqConsumerLeaseStore {
                         return Err(MqLeaseError::Database(sqlx::Error::Protocol(format!(
                             "mq_consumer_lease has unknown status {other:?} for {}/{}",
                             input.message_type, input.message_id
-                        ))))
+                        ))));
                     }
                 }
             }

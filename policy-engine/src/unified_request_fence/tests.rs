@@ -1370,6 +1370,7 @@ fn mixed_service_lease_renewal_installs_session_plan_before_its_notice_arrives()
             Duration::from_secs(5),
             &[&governance],
             &[&session],
+            &Default::default(),
         )
         .unwrap();
 
@@ -1414,8 +1415,26 @@ fn mixed_service_lease_renewal_installs_session_plan_before_its_notice_arrives()
             Duration::from_secs(5),
             &[&governance],
             &[&session],
+            &Default::default(),
         )
         .unwrap();
+    fence
+        .finish_after_external_reconciliation(session_local.operation(), *session_local.digest())
+        .unwrap();
+    let epoch = fence.service_lease_epoch().unwrap();
+    let renew = |published| {
+        fence.renew_service_lease_for_mixed_plans(
+            &epoch,
+            Instant::now(),
+            Duration::from_secs(5),
+            &[&governance],
+            &[&session],
+            &published,
+        )
+    };
+    assert_eq!(renew(Default::default()), Err(LocalFenceError::Conflict));
+    renew([session_local.operation()].into()).unwrap();
+    assert!(fence.observe(session_local.scopes()).is_ok());
 }
 
 #[test]

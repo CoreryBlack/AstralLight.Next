@@ -3,7 +3,7 @@
 use std::{fs::OpenOptions, io::Write, net::IpAddr, process::Command, str::FromStr};
 
 use argon2::{password_hash::SaltString, Algorithm, Argon2, Params, PasswordHasher, Version};
-use sqlx::{mysql::MySqlConnectOptions, mysql::MySqlPoolOptions, Row};
+use sqlx::{mysql::MySqlConnectOptions, mysql::MySqlPoolOptions};
 use uuid::Uuid;
 
 struct TemporarySpec(std::path::PathBuf);
@@ -128,21 +128,17 @@ async fn actual_cli_initializes_guarded_empty_database() {
         .connect_with(options)
         .await
         .unwrap();
-    let marker = sqlx::query("SELECT CAST(@@server_uuid AS CHAR) AS server_uuid,run_id,artifact_sha256,run_state FROM unified_auth_schema_run WHERE run_id=?")
-        .bind(run_id.as_bytes()).fetch_one(&pool).await.unwrap();
-    assert_eq!(marker.try_get::<String, _>("server_uuid").unwrap(), server);
-    assert_eq!(
-        marker.try_get::<Vec<u8>, _>("run_id").unwrap(),
-        run_id.as_bytes()
-    );
-    assert_eq!(
-        hex::encode(marker.try_get::<Vec<u8>, _>("artifact_sha256").unwrap()),
-        schema_sha
-    );
-    assert_eq!(
-        marker.try_get::<Vec<u8>, _>("run_state").unwrap(),
-        b"APPLIED"
-    );
+    let (actual_server, actual_name, count): (String,String,i64) = sqlx::query_as(
+        "SELECT CAST(@@server_uuid AS CHAR), DATABASE(), CAST(COUNT(*) AS SIGNED) FROM information_schema.tables WHERE table_schema=DATABASE()",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(actual_server, server);
+    assert_eq!(actual_name, database);
+    assert_eq!(database, format!("astral_rehearsal_{run_id}"));
+    assert_eq!(count, 0);
+    use sha2::{Digest, Sha256};
+    let ddl = include_str!("../fresh-schema/unified_authorization.sql");
+    assert_eq!(hex::encode(Sha256::digest(ddl.as_bytes())), schema_sha);
+    sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
 
     let (spec, verifier) = fixture();
     let prepare = command(&spec, "--prepare", &server)
@@ -179,7 +175,7 @@ async fn actual_cli_initializes_guarded_empty_database() {
     );
     let recovered: serde_json::Value = serde_json::from_slice(&reconciled.stdout).unwrap();
     assert_eq!(receipt, recovered);
-    let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_publication_head)")
+    let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (2, 2, 2));
     pool.close().await;

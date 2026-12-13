@@ -237,11 +237,36 @@ async fn capture(
     let mut budget = CaptureBudget::new(limits);
     let mut families = Vec::new();
     let queries = [
-        (ContentFamily::SdkMappingApplications, "SELECT LEFT(app_id,65) AS app_id,LEFT(registration_digest,33) AS registration_digest,generation,LEFT(mapping_state,17) AS mapping_state,valid_until,LEFT(operation_id,17) AS operation_id FROM unified_auth_sdk_mapping_application ORDER BY app_id LIMIT ?", APPLICATION, 1),
-        (ContentFamily::SdkMappingSubjects, "SELECT LEFT(app_id,65) AS app_id,LEFT(scope_tenant_id,17) AS scope_tenant_id,LEFT(issuer,257) AS issuer,LEFT(subject,257) AS subject,LEFT(user_id,17) AS user_id,LEFT(identity_card_id,17) AS identity_card_id,generation,LEFT(mapping_state,17) AS mapping_state,valid_until,LEFT(operation_id,17) AS operation_id FROM unified_auth_sdk_mapping_subject ORDER BY app_id,scope_tenant_id,issuer,subject LIMIT ?", SUBJECT, 4),
-        (ContentFamily::SdkMappingTenants, "SELECT LEFT(app_id,65) AS app_id,LEFT(external_tenant_id,257) AS external_tenant_id,LEFT(tenant_id,17) AS tenant_id,generation,LEFT(mapping_state,17) AS mapping_state,valid_until,LEFT(operation_id,17) AS operation_id FROM unified_auth_sdk_mapping_tenant ORDER BY app_id,external_tenant_id LIMIT ?", TENANT, 2),
-        (ContentFamily::SdkMappingChanges, "SELECT LEFT(operation_id,17) AS operation_id,LEFT(app_id,65) AS app_id,LEFT(kind,17) AS kind,LEFT(record_bytes,2049) AS record_bytes,LEFT(record_digest,33) AS record_digest,LEFT(actor_user_id,17) AS actor_user_id,LEFT(actor_identity_card_id,17) AS actor_identity_card_id,LEFT(actor_user_card_id,17) AS actor_user_card_id,LEFT(actor_tenant_id,17) AS actor_tenant_id,LEFT(target_tenant_id,17) AS target_tenant_id,LEFT(scope_id,17) AS scope_id,LEFT(database_fingerprint,33) AS database_fingerprint,LEFT(scope_digest,33) AS scope_digest,LEFT(request_digest,33) AS request_digest,LEFT(decisions_digest,33) AS decisions_digest,issued_at,valid_until,recorded_at,LEFT(signature,65) AS signature FROM unified_auth_sdk_mapping_change ORDER BY operation_id LIMIT ?", CHANGE, 1),
-        (ContentFamily::SdkMappingHistory, "SELECT LEFT(key_digest,33) AS key_digest,generation,LEFT(operation_id,17) AS operation_id,LEFT(record_digest,33) AS record_digest,LEFT(scope_bytes,1025) AS scope_bytes FROM unified_auth_sdk_mapping_history ORDER BY key_digest,generation LIMIT ?", HISTORY, 2),
+        (
+            ContentFamily::SdkMappingApplications,
+            "SELECT LEFT(app_id,65) AS app_id,LEFT(registration_digest,33) AS registration_digest,generation,LEFT(mapping_state,17) AS mapping_state,valid_until,LEFT(operation_id,17) AS operation_id FROM unified_auth_sdk_mapping_application ORDER BY app_id LIMIT ?",
+            APPLICATION,
+            1,
+        ),
+        (
+            ContentFamily::SdkMappingSubjects,
+            "SELECT LEFT(app_id,65) AS app_id,LEFT(scope_tenant_id,17) AS scope_tenant_id,LEFT(issuer,257) AS issuer,LEFT(subject,257) AS subject,LEFT(user_id,17) AS user_id,LEFT(identity_card_id,17) AS identity_card_id,generation,LEFT(mapping_state,17) AS mapping_state,valid_until,LEFT(operation_id,17) AS operation_id FROM unified_auth_sdk_mapping_subject ORDER BY app_id,scope_tenant_id,issuer,subject LIMIT ?",
+            SUBJECT,
+            4,
+        ),
+        (
+            ContentFamily::SdkMappingTenants,
+            "SELECT LEFT(app_id,65) AS app_id,LEFT(external_tenant_id,257) AS external_tenant_id,LEFT(tenant_id,17) AS tenant_id,generation,LEFT(mapping_state,17) AS mapping_state,valid_until,LEFT(operation_id,17) AS operation_id FROM unified_auth_sdk_mapping_tenant ORDER BY app_id,external_tenant_id LIMIT ?",
+            TENANT,
+            2,
+        ),
+        (
+            ContentFamily::SdkMappingChanges,
+            "SELECT LEFT(operation_id,17) AS operation_id,LEFT(app_id,65) AS app_id,LEFT(kind,17) AS kind,LEFT(record_bytes,2049) AS record_bytes,LEFT(record_digest,33) AS record_digest,LEFT(actor_user_id,17) AS actor_user_id,LEFT(actor_identity_card_id,17) AS actor_identity_card_id,LEFT(actor_user_card_id,17) AS actor_user_card_id,LEFT(actor_tenant_id,17) AS actor_tenant_id,LEFT(target_tenant_id,17) AS target_tenant_id,LEFT(scope_id,17) AS scope_id,LEFT(database_fingerprint,33) AS database_fingerprint,LEFT(scope_digest,33) AS scope_digest,LEFT(request_digest,33) AS request_digest,LEFT(decisions_digest,33) AS decisions_digest,issued_at,valid_until,recorded_at,LEFT(signature,65) AS signature FROM unified_auth_sdk_mapping_change ORDER BY operation_id LIMIT ?",
+            CHANGE,
+            1,
+        ),
+        (
+            ContentFamily::SdkMappingHistory,
+            "SELECT LEFT(key_digest,33) AS key_digest,generation,LEFT(operation_id,17) AS operation_id,LEFT(record_digest,33) AS record_digest,LEFT(scope_bytes,1025) AS scope_bytes FROM unified_auth_sdk_mapping_history ORDER BY key_digest,generation LIMIT ?",
+            HISTORY,
+            2,
+        ),
     ];
     for (family, query, columns, key_fields) in queries {
         let mut captured = Vec::new();

@@ -8,8 +8,8 @@ use astral_types::unified_authorization::PublicationBootstrapAnchor;
 use crate::{
     unified_candidate::LockedCardCreationScope,
     unified_publication::{
-        stage_unified_bootstrap_in_tx, PublicationReadBudget, PublicationWriteBudget,
-        PublicationWriteError,
+        stage_scope_bootstrap_in_tx, PublicationReadBudget, ScopeBootstrapBudget,
+        ScopeBootstrapError,
     },
     UnifiedDatabaseAuthority,
 };
@@ -53,7 +53,7 @@ pub async fn stage_dynamic_card_creation(
         return Err(Error::Conflict);
     }
     let read = PublicationReadBudget::new(8, 8, 8, 16, timeout).map_err(|_| Error::Invalid)?;
-    let budget = PublicationWriteBudget::new(read, 64, timeout).map_err(|_| Error::Invalid)?;
+    let budget = ScopeBootstrapBudget::new(read, 64, timeout).map_err(|_| Error::Invalid)?;
     tokio::time::timeout(timeout, async {
         let now = scope.database_time(authority, timeout).await.map_err(|_| Error::Unknown)?;
         if now < material.issued_at || now >= material.valid_until {
@@ -64,13 +64,12 @@ pub async fn stage_dynamic_card_creation(
             .bind(material.beneficiary_user_id.as_bytes().as_slice())
             .bind(material.tenant_id.as_bytes().as_slice())
             .execute(&mut **scope.transaction()).await.map_err(|_| Error::Unknown)?;
-        stage_unified_bootstrap_in_tx(scope.transaction(), authority, &anchor, budget)
+        stage_scope_bootstrap_in_tx(scope.transaction(), authority, &anchor, budget)
             .await.map_err(|error| match error {
-                PublicationWriteError::InvalidRequest => Error::Invalid,
-                PublicationWriteError::Conflict | PublicationWriteError::Stale
-                | PublicationWriteError::NoChanges | PublicationWriteError::Incomplete
-                | PublicationWriteError::BudgetExceeded => Error::Conflict,
-                PublicationWriteError::Unknown => Error::Unknown,
+                ScopeBootstrapError::InvalidRequest => Error::Invalid,
+                ScopeBootstrapError::Conflict | ScopeBootstrapError::Stale
+                | ScopeBootstrapError::Incomplete | ScopeBootstrapError::BudgetExceeded => Error::Conflict,
+                ScopeBootstrapError::Unknown => Error::Unknown,
             })?;
         let later = scope.database_time(authority, timeout).await.map_err(|_| Error::Unknown)?;
         if later < now || later >= material.valid_until {

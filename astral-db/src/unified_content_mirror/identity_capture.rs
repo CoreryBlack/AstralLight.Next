@@ -120,6 +120,42 @@ pub async fn capture_identity_content_in_transaction(
     result
 }
 
+pub(super) async fn cards(
+    tx: &mut Transaction<'_, MySql>,
+    budget: &mut CaptureBudget,
+    card: Option<&[u8]>,
+) -> Result<Vec<CandidateContentRow>, IdentityContentCaptureError> {
+    use IdentityContentCaptureError as Error;
+    let rows = super::capture_util::target_query!(card,"SELECT user_card_id,user_id,tenant_id,CAST(card_state AS CHAR) AS card_state,binding_set_generation,valid_from,valid_until FROM unified_auth_user_card", " ORDER BY user_card_id", " WHERE user_card_id=?").bind(budget.sql_limit()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
+    let mut output = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = id(row.try_get("user_card_id").map_err(|_| Error::Unknown)?)?;
+        let user = id(row.try_get("user_id").map_err(|_| Error::Unknown)?)?;
+        let tenant = id(row.try_get("tenant_id").map_err(|_| Error::Unknown)?)?;
+        let g = generation(
+            row.try_get("binding_set_generation")
+                .map_err(|_| Error::Unknown)?,
+        )?;
+        let s: String = row.try_get("card_state").map_err(|_| Error::Unknown)?;
+        let mut value = prefix(ContentFamily::UserCards);
+        value.extend_from_slice(&user);
+        value.extend_from_slice(&tenant);
+        value.push(state(&s, true)?);
+        value.extend_from_slice(&g.to_be_bytes());
+        window(
+            &mut value,
+            row.try_get("valid_from").map_err(|_| Error::Unknown)?,
+            row.try_get("valid_until").map_err(|_| Error::Unknown)?,
+        )?;
+        output.push(
+            budget
+                .add(key.to_vec(), value)
+                .map_err(|_| Error::Capacity)?,
+        );
+    }
+    Ok(output)
+}
+
 async fn capture(
     tx: &mut Transaction<'_, MySql>,
     authority: &UnifiedDatabaseAuthority,
@@ -202,35 +238,10 @@ async fn capture(
         );
     }
     families.push((ContentFamily::Tenants, output));
-    let rows = sqlx::query("SELECT user_card_id,user_id,tenant_id,CAST(card_state AS CHAR) AS card_state,binding_set_generation,valid_from,valid_until FROM unified_auth_user_card ORDER BY user_card_id LIMIT ?")
-        .bind(budget.sql_limit()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    let mut output = Vec::with_capacity(rows.len());
-    for row in rows {
-        let key = id(row.try_get("user_card_id").map_err(|_| Error::Unknown)?)?;
-        let user = id(row.try_get("user_id").map_err(|_| Error::Unknown)?)?;
-        let tenant = id(row.try_get("tenant_id").map_err(|_| Error::Unknown)?)?;
-        let g = generation(
-            row.try_get("binding_set_generation")
-                .map_err(|_| Error::Unknown)?,
-        )?;
-        let s: String = row.try_get("card_state").map_err(|_| Error::Unknown)?;
-        let mut value = prefix(ContentFamily::UserCards);
-        value.extend_from_slice(&user);
-        value.extend_from_slice(&tenant);
-        value.push(state(&s, true)?);
-        value.extend_from_slice(&g.to_be_bytes());
-        window(
-            &mut value,
-            row.try_get("valid_from").map_err(|_| Error::Unknown)?,
-            row.try_get("valid_until").map_err(|_| Error::Unknown)?,
-        )?;
-        output.push(
-            budget
-                .add(key.to_vec(), value)
-                .map_err(|_| Error::Capacity)?,
-        );
-    }
-    families.push((ContentFamily::UserCards, output));
+    families.push((
+        ContentFamily::UserCards,
+        cards(tx, &mut budget, None).await?,
+    ));
     authority
         .verify_in_tx(tx)
         .await

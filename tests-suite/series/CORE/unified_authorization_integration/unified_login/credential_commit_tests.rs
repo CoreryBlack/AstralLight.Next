@@ -29,24 +29,50 @@ async fn failed_intent_or_outbox_insert_rolls_back_the_whole_revocation() {
     let session = verified.claims().session_id;
     let token = verified.claims().token_id;
     for (create, drop_trigger) in [
-        ("CREATE TRIGGER unified_test_intent_failure BEFORE INSERT ON unified_auth_credential_fence_intent FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected intent failure'", "DROP TRIGGER unified_test_intent_failure"),
-        ("CREATE TRIGGER unified_test_outbox_failure BEFORE INSERT ON unified_auth_credential_fence_outbox FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected outbox failure'", "DROP TRIGGER unified_test_outbox_failure"),
+        (
+            "CREATE TRIGGER unified_test_intent_failure BEFORE INSERT ON unified_auth_credential_fence_intent FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected intent failure'",
+            "DROP TRIGGER unified_test_intent_failure",
+        ),
+        (
+            "CREATE TRIGGER unified_test_outbox_failure BEFORE INSERT ON unified_auth_credential_fence_outbox FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected outbox failure'",
+            "DROP TRIGGER unified_test_outbox_failure",
+        ),
     ] {
         sqlx::raw_sql(create).execute(&f.pool).await.unwrap();
         let operation = id();
-        let result = f.service.revoke_credential(operation, issued.refresh_token(), &test_fence_context(operation)).await;
+        let result = f
+            .service
+            .revoke_credential(
+                operation,
+                issued.refresh_token(),
+                &test_fence_context(operation),
+            )
+            .await;
         // Remove the fault before making assertions; a process interruption is
         // handled by discarding the entire isolated MySQL instance.
         sqlx::raw_sql(drop_trigger).execute(&f.pool).await.unwrap();
         assert!(matches!(result, Err(UnifiedLoginError::Unknown)));
         assert_eq!(receipt_counts(&f.pool, operation).await, (0, 0, 0));
-        let key_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_session_operation_key WHERE operation_id=?")
-            .bind(operation.as_bytes().as_slice()).fetch_one(&f.pool).await.unwrap();
+        let key_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM unified_auth_session_operation_key WHERE operation_id=?",
+        )
+        .bind(operation.as_bytes().as_slice())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
         assert_eq!(key_count, 0);
         let state: (Vec<u8>, u64, Vec<u8>, Vec<u8>) = sqlx::query_as("SELECT c.credential_state,c.generation,s.session_state,t.token_state FROM unified_auth_credential c JOIN unified_auth_session s ON s.credential_id=c.credential_id JOIN unified_auth_refresh_token t ON t.session_id=s.session_id AND t.family_id=s.family_id WHERE c.credential_id=? AND s.session_id=? AND t.token_id=?")
             .bind(f.credential.as_bytes().as_slice()).bind(session.as_bytes().as_slice()).bind(token.as_bytes().as_slice())
             .fetch_one(&f.pool).await.unwrap();
-        assert_eq!(state, (b"ACTIVE".to_vec(), 1, b"ACTIVE".to_vec(), b"ACTIVE".to_vec()));
+        assert_eq!(
+            state,
+            (
+                b"ACTIVE".to_vec(),
+                1,
+                b"ACTIVE".to_vec(),
+                b"ACTIVE".to_vec()
+            )
+        );
     }
 }
 

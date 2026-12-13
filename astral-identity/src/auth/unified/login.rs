@@ -57,6 +57,8 @@ mod session_fence_reconcile;
 mod session_fence_source;
 #[path = "login/session_fence_source_reconcile.rs"]
 mod session_fence_source_reconcile;
+#[path = "login/session_fence_witnessed_commit.rs"]
+mod session_fence_witnessed_commit;
 #[path = "login/switch.rs"]
 mod switch;
 #[path = "login/switch_proof.rs"]
@@ -86,8 +88,12 @@ pub use session_fence_source::{
     RefreshFencedSourceError, RefreshFencedSourceRequest, UncommittedFencedRefreshSource,
 };
 pub use session_fence_source_reconcile::{
-    CommittedFencedRefreshSource, RefreshFencedSourceReconcileError,
-    RefreshFencedSourceReconcileRequest,
+    CommittedFencedRefreshSource, PendingWitnessRefreshObservation,
+    RefreshFencedSourceReconcileError, RefreshFencedSourceReconcileRequest,
+    SettledWitnessRefreshObservation,
+};
+pub use session_fence_witnessed_commit::{
+    PreparedWitnessedRefreshCommit, WitnessedRefreshCommitOptions,
 };
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
@@ -133,6 +139,7 @@ impl IssuedUnifiedSession {
 /// against the pinned writer and prevent unauthorized DDL changes. Construction
 /// alone does not perform the asynchronous schema verification.
 pub struct UnifiedLoginService {
+    instance_id: AuthorizationId,
     pool: MySqlPool,
     authority: UnifiedDatabaseAuthority,
     access: UnifiedAccessIssuer,
@@ -142,6 +149,7 @@ pub struct UnifiedLoginService {
     hashing: Arc<Semaphore>,
     timeout: Duration,
     revoked: Arc<crate::auth::unified::fence_consumer::RevokedSessionSet>,
+    rollback_witness_pin: Option<([u8; 32], [u8; 32])>,
 }
 
 struct Credential {
@@ -387,6 +395,7 @@ impl UnifiedLoginService {
         let dummy_hash =
             crate::auth::hash_password(&Uuid::new_v4().to_string()).map_err(unknown)?;
         Ok(Self {
+            instance_id: id(),
             pool,
             authority,
             access,
@@ -396,7 +405,27 @@ impl UnifiedLoginService {
             hashing: Arc::new(Semaphore::new(8)),
             timeout,
             revoked: Arc::new(crate::auth::unified::fence_consumer::RevokedSessionSet::new(4096)),
+            rollback_witness_pin: None,
         })
+    }
+
+    /// Fix the independent witness identity and root before sharing the
+    /// service. This is configuration only, not a runtime admission gate.
+    pub fn with_rollback_witness_pin(
+        mut self,
+        witness: &UnifiedDatabaseAuthority,
+        root: [u8; 32],
+    ) -> Result<Self, UnifiedLoginError> {
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&root)
+            .map_err(|_| UnifiedLoginError::InvalidInput)?;
+        if key.is_weak()
+            || witness.server_id() == self.authority.server_id()
+            || self.rollback_witness_pin.is_some()
+        {
+            return Err(UnifiedLoginError::InvalidInput);
+        }
+        self.rollback_witness_pin = Some((witness.fingerprint(), root));
+        Ok(self)
     }
 
     /// Shared deny-only accelerator fed by the node session-fence consumer.
@@ -706,7 +735,9 @@ impl UnifiedLoginService {
         locking: bool,
     ) -> Result<Option<Issue>, UnifiedLoginError> {
         let suffix = if locking { " FOR UPDATE" } else { "" };
-        let sql = format!("SELECT LEFT(user_id,17) AS user_id, LEFT(identity_card_id,17) AS identity_card_id, LEFT(user_card_id,17) AS user_card_id, LEFT(tenant_id,17) AS tenant_id, LEFT(credential_id,17) AS credential_id, credential_generation, LEFT(session_id,17) AS session_id, LEFT(family_id,17) AS family_id, LEFT(access_token_id,17) AS access_token_id, LEFT(refresh_token_id,17) AS refresh_token_id, issued_at, access_expires_at, refresh_expires_at, LEFT(access_digest,33) AS access_digest, LEFT(refresh_digest,33) AS refresh_digest FROM unified_auth_session_issue WHERE operation_id=?{suffix}");
+        let sql = format!(
+            "SELECT LEFT(user_id,17) AS user_id, LEFT(identity_card_id,17) AS identity_card_id, LEFT(user_card_id,17) AS user_card_id, LEFT(tenant_id,17) AS tenant_id, LEFT(credential_id,17) AS credential_id, credential_generation, LEFT(session_id,17) AS session_id, LEFT(family_id,17) AS family_id, LEFT(access_token_id,17) AS access_token_id, LEFT(refresh_token_id,17) AS refresh_token_id, issued_at, access_expires_at, refresh_expires_at, LEFT(access_digest,33) AS access_digest, LEFT(refresh_digest,33) AS refresh_digest FROM unified_auth_session_issue WHERE operation_id=?{suffix}"
+        );
         let row = sqlx::query(&sql)
             .bind(operation.as_bytes().as_slice())
             .fetch_optional(&mut **tx)

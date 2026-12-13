@@ -376,7 +376,9 @@ async fn read_audit(
     lock: bool,
 ) -> Result<sqlx::mysql::MySqlRow, UnifiedLoginError> {
     let suffix = if lock { " FOR UPDATE" } else { "" };
-    let sql = format!("SELECT LEFT(event_kind,33) AS event_kind,LEFT(user_id,17) AS user_id,LEFT(identity_card_id,17) AS identity_card_id,identity_generation,LEFT(credential_id,17) AS credential_id,credential_generation,LEFT(input_bytes,257) AS input_bytes,LEFT(input_digest,33) AS input_digest,LEFT(output_bytes,16385) AS output_bytes,LEFT(output_digest,33) AS output_digest,created_at FROM unified_auth_identity_security_audit WHERE operation_id=?{suffix}");
+    let sql = format!(
+        "SELECT LEFT(event_kind,33) AS event_kind,LEFT(user_id,17) AS user_id,LEFT(identity_card_id,17) AS identity_card_id,identity_generation,LEFT(credential_id,17) AS credential_id,credential_generation,LEFT(input_bytes,257) AS input_bytes,LEFT(input_digest,33) AS input_digest,LEFT(output_bytes,16385) AS output_bytes,LEFT(output_digest,33) AS output_digest,created_at FROM unified_auth_identity_security_audit WHERE operation_id=?{suffix}"
+    );
     sqlx::query(&sql)
         .bind(operation.as_bytes().as_slice())
         .fetch_optional(&mut **tx)

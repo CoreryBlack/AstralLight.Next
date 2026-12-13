@@ -63,6 +63,31 @@ impl RefreshFencePrepareReceipt {
     pub fn wire_digest(&self) -> &[u8; 32] {
         &self.wire_digest
     }
+    /// Canonical witness intent for this exact authenticated refresh plan.
+    /// This commits to the planned source transition, not a committed result.
+    pub fn refresh_witness_mutation_digest(&self) -> Result<[u8; 32], UnifiedLoginError> {
+        if self.signed_plan.material.kind() != SessionFenceKind::Refresh {
+            return Err(UnifiedLoginError::InvalidInput);
+        }
+        let admission = self
+            .signed_admission
+            .material
+            .signature_message(&self.signed_plan.material)
+            .map_err(|_| UnifiedLoginError::InvalidInput)?;
+        let mut hash = Sha256::new();
+        hash.update(b"astrallight/unified-session-refresh/witness-mutation/1\0");
+        hash.update(
+            self.signed_plan
+                .material
+                .digest()
+                .map_err(|_| UnifiedLoginError::InvalidInput)?,
+        );
+        hash.update(self.signed_plan.signature);
+        hash.update(admission);
+        hash.update(self.signed_admission.signature);
+        hash.update(self.wire_digest);
+        Ok(hash.finalize().into())
+    }
     pub fn created_at(&self) -> i64 {
         self.created_at
     }

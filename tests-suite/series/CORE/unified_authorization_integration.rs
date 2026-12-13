@@ -62,10 +62,6 @@ const CAPTURE_DEADLINE: Duration = Duration::from_secs(25);
 const MIGRATION_SQL: &str =
     include_str!("../../../astral-db/unified-migrations/20261207000001_unified_authorization.sql");
 
-#[cfg(unix)]
-#[path = "unified_authorization_integration/credential_operation_fixture.rs"]
-mod credential_operation_fixture;
-
 // Structurally valid fixture material is not evidence of policy admission.
 fn synthetic_governance_change(
     actor: CandidateIdentity,
@@ -134,10 +130,8 @@ mod governance_fence_rabbit;
 mod governance_reconcile;
 #[path = "unified_authorization_integration/policy_deny_audit.rs"]
 mod policy_deny_audit;
-#[path = "unified_authorization_integration/publication_chain.rs"]
-mod publication_chain;
-#[path = "unified_authorization_integration/publication_lease.rs"]
-mod publication_lease;
+#[path = "unified_authorization_integration/rollback_witness.rs"]
+mod rollback_witness;
 #[path = "unified_authorization_integration/session_barrier.rs"]
 mod session_barrier;
 #[path = "unified_authorization_integration/session_rotation.rs"]

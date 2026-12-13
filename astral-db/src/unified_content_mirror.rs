@@ -14,12 +14,13 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use sha2::{Digest, Sha256};
 
 mod binding_capture;
 mod capture_util;
+mod commitment;
 mod comparison;
 mod core_relations;
+mod delta;
 mod full_capture;
 mod identity_capture;
 mod policy_index;
@@ -43,12 +44,15 @@ pub use binding_capture::{
     capture_binding_content_in_transaction, BindingContentCapture, BindingContentCaptureError,
 };
 pub use comparison::{
-    compare_publication_checked_content, ContentComparisonError, ContentMatchObservation,
+    compare_publication_checked_content, compare_verified_publication_scopes,
+    observe_current_publication_checked_content, ContentComparisonError, ContentMatchObservation,
+    VerifiedPublicationScopeCheck,
 };
 pub use core_relations::{
     compare_policy_identity, compare_policy_registry, compare_policy_rules, compare_policy_session,
     validate_core_content_relations, CoreContentRelationError, LocalIdentityCandidate,
 };
+pub use delta::{GovernanceDelta, GovernanceDeltaRequest};
 pub use full_capture::{
     capture_content_snapshot, capture_content_snapshot_with_publications,
     capture_content_snapshot_with_signed_dynamic_publications, CapturedContentSnapshot,
@@ -78,9 +82,13 @@ pub use sdk_mapping_capture::{
     SdkMappingContentCaptureError,
 };
 pub use session_capture::{
-    capture_session_content_in_transaction, SessionContentCapture, SessionContentCaptureError,
+    capture_session_cache_miss, capture_session_content_in_transaction,
+    capture_session_plan_content_in_transaction, SessionCacheMissCapture, SessionContentCapture,
+    SessionContentCaptureError,
 };
-pub use session_content::compare_session_plan_content;
+pub use session_content::{
+    capture_session_plan_content, SessionPlanContentError, SessionPlanContentObservation,
+};
 
 /// Stable wire-family tags, not a claim that every owner or input is covered.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -202,12 +210,15 @@ pub struct CandidateContentRow {
     pub key: Vec<u8>,
     pub value: Vec<u8>,
 }
-type Rows = BTreeMap<ContentFamily, BTreeMap<Vec<u8>, Arc<[u8]>>>;
+type Rows = BTreeMap<ContentFamily, im::OrdMap<Vec<u8>, Arc<[u8]>>>;
 
 /// All listed families must be supplied exactly once, even when empty.
 /// The representation retains exact values so comparison does not trust a hash
 /// alone. Domain-specific completeness and row encoders are separate owners.
+#[derive(Clone)]
 pub struct CandidateContentImage {
+    commitment: commitment::Commitment,
+    checked: Option<delta::CheckedBase>,
     rows: Rows,
     row_count: usize,
     byte_count: usize,
@@ -246,7 +257,7 @@ impl CandidateContentImage {
             if !seen.insert(family) {
                 return Err(ContentMirrorError::Invalid);
             }
-            let mut family_rows: BTreeMap<Vec<u8>, Arc<[u8]>> = BTreeMap::new();
+            let mut family_rows: im::OrdMap<Vec<u8>, Arc<[u8]>> = im::OrdMap::new();
             for item in items {
                 check_deadline()?;
                 if item.key.is_empty()
@@ -275,18 +286,11 @@ impl CandidateContentImage {
         if seen.len() != FAMILIES.len() || FAMILIES.iter().any(|family| !seen.contains(family)) {
             return Err(ContentMirrorError::Invalid);
         }
-        let mut hash = Sha256::new();
-        hash.update(b"astrallight/distributed-content-mirror/candidate/1\0");
-        hash.update((row_count as u64).to_be_bytes());
+        let mut commitment = commitment::Commitment::default();
         for (family, family_rows) in &rows {
-            hash.update([*family as u8]);
-            hash.update((family_rows.len() as u64).to_be_bytes());
             for (key, value) in family_rows {
                 check_deadline()?;
-                hash.update((key.len() as u64).to_be_bytes());
-                hash.update(key);
-                hash.update((value.len() as u64).to_be_bytes());
-                hash.update(value.as_ref());
+                commitment.put(*family, key, value, false)?;
             }
         }
         check_deadline()?;
@@ -294,7 +298,9 @@ impl CandidateContentImage {
             rows,
             row_count,
             byte_count: bytes,
-            digest: hash.finalize().into(),
+            digest: commitment.digest(),
+            commitment,
+            checked: None,
             ttl: limits.ttl,
             source_deadline: None,
             policy_index: None,
@@ -429,6 +435,28 @@ impl ContentMirror {
             &candidate,
             tracking_deadline,
         )?;
+        self.install(
+            expected,
+            candidate,
+            revisions,
+            generation,
+            expires_at,
+            tracking_deadline,
+        )
+    }
+
+    fn install(
+        &self,
+        expected: &ContentObservation,
+        candidate: CandidateContentImage,
+        revisions: revisions::Revisions,
+        generation: u64,
+        expires_at: Instant,
+        tracking_deadline: Instant,
+    ) -> Result<ContentObservation, ContentMirrorError> {
+        if !self.is_current(expected) {
+            return Err(ContentMirrorError::Changed);
+        }
         if Instant::now() >= tracking_deadline {
             return Err(ContentMirrorError::Timeout);
         }

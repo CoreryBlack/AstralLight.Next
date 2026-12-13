@@ -7,7 +7,14 @@ use std::{future::IntoFuture, sync::Arc, time::Duration};
 
 use astral_common::config::{AppConfig, JwtValidationRole, MessageTransport};
 use astral_mq::config::NodeIdentity;
-use axum::{http::StatusCode, Router};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Router,
+};
 use lapin::Connection;
 
 use super::{
@@ -49,7 +56,7 @@ where
     loop {
         match *observation.borrow_and_update() {
             SessionBarrierRelayState::Blocked => {
-                return "session barrier relay requires reconciliation".to_owned()
+                return "session barrier relay requires reconciliation".to_owned();
             }
             SessionBarrierRelayState::Failed => return "session barrier relay failed".to_owned(),
             _ => {}
@@ -62,6 +69,23 @@ where
 
 async fn unavailable() -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
+}
+
+async fn rollback_guard_middleware(
+    State(guard): State<
+        Arc<astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard>,
+    >,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if guard.check().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let response = next.run(request).await;
+    if guard.check().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    response
 }
 
 /// Explicit self-service credential revocation on the unified distributed
@@ -127,6 +151,14 @@ where
     let creation = unified_identity_authority::startup::from_env(&config, true)
         .await?
         .ok_or_else(|| anyhow::anyhow!("unified identity creation is required"))?;
+    let rollback_guard = Arc::new(
+        astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard::from_env(
+            login.pool.clone(),
+            login.authority.clone(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?,
+    );
     // Reserve the listener before the relay preflight can publish; a bound
     // socket alone is not readiness and handlers do not run until assembly.
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -241,6 +273,10 @@ where
             |request: &axum::http::Request<axum::body::Body>| {
                 tracing::info_span!("http_request", method = %request.method(), path = %request.uri().path())
             },
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            rollback_guard,
+            rollback_guard_middleware,
         ));
     let (stop, stop_rx) = tokio::sync::oneshot::channel();
     let (drain_started, mut drain_rx) = tokio::sync::oneshot::channel();

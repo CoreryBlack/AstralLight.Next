@@ -19,6 +19,7 @@ astral-common = { path = "../astral-common" }
 astral-sdk-contracts = { path = "../astral-sdk-contracts" }
 ed25519-dalek = { workspace = true }
 arc-swap = { workspace = true }
+im.workspace = true
 
 sqlx = { workspace = true }
 serde = { workspace = true }

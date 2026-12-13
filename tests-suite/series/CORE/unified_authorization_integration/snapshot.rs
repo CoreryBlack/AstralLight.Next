@@ -61,8 +61,6 @@ mod governance_version;
 mod identity_content_capture;
 #[path = "identity_creation_migration.rs"]
 mod identity_creation_migration;
-#[path = "publication_writer.rs"]
-mod publication_writer;
 #[path = "sdk_business_operation.rs"]
 mod sdk_business_operation;
 #[cfg(feature = "sdk-mapping-test-support")]
@@ -130,15 +128,11 @@ async fn install_anchor(pool: &MySqlPool, anchor: &PublicationBootstrapAnchor) {
     };
     let boundary = anchor.boundary();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_publication_bootstrap (bootstrap_id,tenant_id,event_kind,aggregate_id,initial_source_generation,artifact_hash,approval_digest,evidence_reference,created_at) VALUES (?,?,?,?,1,?,?,?,?)")
+    sqlx::query("INSERT INTO unified_auth_publication_bootstrap (bootstrap_id,tenant_id,event_kind,aggregate_id,initial_source_generation,artifact_hash,initial_commitment,approval_digest,evidence_reference,created_at) VALUES (?,?,?,?,1,?,?,?,?,?)")
         .bind(anchor.bootstrap_id().as_bytes().as_slice()).bind(scope.tenant_id.as_bytes().as_slice()).bind(kind)
         .bind(scope.aggregate_id.as_bytes().as_slice()).bind(boundary.artifact_hash.as_slice())
-        .bind(anchor.approval_digest().as_slice()).bind(anchor.evidence_reference()).bind(anchor.created_at()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_publication_record (tenant_id,event_kind,aggregate_id,publication_revision,previous_source_generation,source_generation,event_count,previous_commitment_hash,artifact_hash,events_hash,commitment_hash,bootstrap_id,committed_at) VALUES (?,?,?,1,0,1,0,?,?,?,?,?,?)")
-        .bind(scope.tenant_id.as_bytes().as_slice()).bind(kind).bind(scope.aggregate_id.as_bytes().as_slice())
-        .bind([0u8;32].as_slice()).bind(boundary.artifact_hash.as_slice()).bind([0u8;32].as_slice())
-        .bind(boundary.commitment_hash.as_slice()).bind(anchor.bootstrap_id().as_bytes().as_slice()).bind(anchor.created_at()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_publication_head (tenant_id,event_kind,aggregate_id,publication_revision,source_generation,artifact_hash,commitment_hash) VALUES (?,?,?,1,1,?,?)")
+        .bind(boundary.commitment_hash.as_slice()).bind(anchor.approval_digest().as_slice()).bind(anchor.evidence_reference()).bind(anchor.created_at()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO unified_auth_atomic_scope_head (tenant_id,event_kind,aggregate_id,publication_revision,source_generation,artifact_hash,commitment_hash) VALUES (?,?,?,1,1,?,?)")
         .bind(scope.tenant_id.as_bytes().as_slice()).bind(kind).bind(scope.aggregate_id.as_bytes().as_slice())
         .bind(boundary.artifact_hash.as_slice()).bind(boundary.commitment_hash.as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
@@ -577,12 +571,12 @@ async fn actor_policy_scope_locks_source_confirmations_and_publication_heads() {
     let tenant = f.identity.tenant_id;
     let card = f.identity.user_card_id;
     let head = tokio::spawn(async move {
-        sqlx::query_scalar::<_, u64>("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=? FOR UPDATE")
+        sqlx::query_scalar::<_, u64>("SELECT source_generation FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=? FOR UPDATE")
             .bind(tenant.as_bytes().as_slice()).bind(card.as_bytes().as_slice()).fetch_one(&pool4).await
     });
     let waited = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT' AND (trx_query LIKE 'UPDATE unified_auth_%' OR trx_query LIKE 'SELECT source_generation FROM unified_auth_publication_head%')")
+            let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT' AND (trx_query LIKE 'UPDATE unified_auth_%' OR trx_query LIKE 'SELECT source_generation FROM unified_auth_atomic_scope_head%')")
                 .fetch_one(&pool).await.unwrap();
             if waiting >= 4 { break; }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -674,10 +668,22 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
     let pool = isolated_pool().await;
     let f = fixture(&pool).await;
     for (statement, target) in [
-        ("UPDATE unified_auth_card_rule_set_binding SET removed_at=0,removed_by=? WHERE binding_id=?", f.binding),
-        ("UPDATE unified_auth_card_rule_set_binding SET removed_at=NULL,removed_by=? WHERE binding_id=?", f.binding),
-        ("UPDATE unified_auth_binding_confirmation SET revoked_at=0,revoked_by=? WHERE binding_id=?", f.binding),
-        ("UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=0,revoked_by=? WHERE rule_set_id=?", f.rule_set),
+        (
+            "UPDATE unified_auth_card_rule_set_binding SET removed_at=0,removed_by=? WHERE binding_id=?",
+            f.binding,
+        ),
+        (
+            "UPDATE unified_auth_card_rule_set_binding SET removed_at=NULL,removed_by=? WHERE binding_id=?",
+            f.binding,
+        ),
+        (
+            "UPDATE unified_auth_binding_confirmation SET revoked_at=0,revoked_by=? WHERE binding_id=?",
+            f.binding,
+        ),
+        (
+            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=0,revoked_by=? WHERE rule_set_id=?",
+            f.rule_set,
+        ),
     ] {
         let error = sqlx::query(statement)
             .bind(f.confirmer.as_bytes().as_slice())
@@ -694,9 +700,18 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
     }
     let mut tx = pool.begin().await.unwrap();
     for (statement, target) in [
-        ("UPDATE unified_auth_card_rule_set_binding SET removed_at=100,removed_by=? WHERE binding_id=?", f.binding),
-        ("UPDATE unified_auth_binding_confirmation SET revoked_at=100,revoked_by=? WHERE binding_id=?", f.binding),
-        ("UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=100,revoked_by=? WHERE rule_set_id=?", f.rule_set),
+        (
+            "UPDATE unified_auth_card_rule_set_binding SET removed_at=100,removed_by=? WHERE binding_id=?",
+            f.binding,
+        ),
+        (
+            "UPDATE unified_auth_binding_confirmation SET revoked_at=100,revoked_by=? WHERE binding_id=?",
+            f.binding,
+        ),
+        (
+            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=100,revoked_by=? WHERE rule_set_id=?",
+            f.rule_set,
+        ),
     ] {
         assert_eq!(
             sqlx::query(statement)
@@ -760,28 +775,77 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
     sqlx::query("UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE rule_set_id=?")
         .bind(f.rule_set.as_bytes().as_slice()).execute(&pool).await.unwrap();
     for (statement, target) in [
-        ("UPDATE unified_auth_binding_confirmation SET confirmed_at_bytes=? WHERE binding_id=?", f.binding),
-        ("UPDATE unified_auth_rule_set_change_confirmation SET confirmed_at_bytes=? WHERE rule_set_id=?", f.rule_set),
+        (
+            "UPDATE unified_auth_binding_confirmation SET confirmed_at_bytes=? WHERE binding_id=?",
+            f.binding,
+        ),
+        (
+            "UPDATE unified_auth_rule_set_change_confirmation SET confirmed_at_bytes=? WHERE rule_set_id=?",
+            f.rule_set,
+        ),
     ] {
         for invalid in [b"201".as_slice(), b"01".as_slice()] {
-            sqlx::query(statement).bind(invalid).bind(target.as_bytes().as_slice()).execute(&pool).await.unwrap();
+            sqlx::query(statement)
+                .bind(invalid)
+                .bind(target.as_bytes().as_slice())
+                .execute(&pool)
+                .await
+                .unwrap();
             assert!(matches!(
-                capture_unified_snapshot_candidate(&pool, &authority(), &f.gateway, &f.anchors, 200, limits()).await,
+                capture_unified_snapshot_candidate(
+                    &pool,
+                    &authority(),
+                    &f.gateway,
+                    &f.anchors,
+                    200,
+                    limits()
+                )
+                .await,
                 Err(UnifiedSnapshotError::Incomplete)
             ));
         }
-        sqlx::query(statement).bind(b"100".as_slice()).bind(target.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query(statement)
+            .bind(b"100".as_slice())
+            .bind(target.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     for (statement, reset, target) in [
-        ("UPDATE unified_auth_binding_confirmation SET revoked_at=99,revoked_by=? WHERE binding_id=?", "UPDATE unified_auth_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?", f.binding),
-        ("UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=99,revoked_by=? WHERE rule_set_id=?", "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE rule_set_id=?", f.rule_set),
+        (
+            "UPDATE unified_auth_binding_confirmation SET revoked_at=99,revoked_by=? WHERE binding_id=?",
+            "UPDATE unified_auth_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?",
+            f.binding,
+        ),
+        (
+            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=99,revoked_by=? WHERE rule_set_id=?",
+            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE rule_set_id=?",
+            f.rule_set,
+        ),
     ] {
-        sqlx::query(statement).bind(f.confirmer.as_bytes().as_slice()).bind(target.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query(statement)
+            .bind(f.confirmer.as_bytes().as_slice())
+            .bind(target.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(matches!(
-            capture_unified_snapshot_candidate(&pool, &authority(), &f.gateway, &f.anchors, 200, limits()).await,
+            capture_unified_snapshot_candidate(
+                &pool,
+                &authority(),
+                &f.gateway,
+                &f.anchors,
+                200,
+                limits()
+            )
+            .await,
             Err(UnifiedSnapshotError::Incomplete)
         ));
-        sqlx::query(reset).bind(target.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query(reset)
+            .bind(target.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }
 

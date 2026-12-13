@@ -1,0 +1,164 @@
+//! Fail-closed request-boundary check for the source marker and independent
+//! MySQL witness. A successful observation is not a permit by itself; callers
+//! must check both before and after servicing a request and keep reads on the
+//! same authoritative source.
+
+use std::{io::Read, str::FromStr, time::Duration};
+
+use sqlx::{
+    mysql::{MySqlConnectOptions, MySqlPoolOptions},
+    MySqlPool,
+};
+
+use crate::{
+    unified_rollback_roots::{RootKeySchedule, MAX_ENCODED_ROOT_SCHEDULE_BYTES},
+    unified_rollback_source::{compare_rollback_observations, RollbackSourceWriter},
+    unified_rollback_witness::{IndependentRollbackWitness, WitnessError},
+    UnifiedDatabaseAuthority,
+};
+
+const ENV_WITNESS_SERVER_ID: &str = "ASTRAL_UNIFIED_WITNESS_SERVER_ID";
+const ENV_WITNESS_DATABASE_NAME: &str = "ASTRAL_UNIFIED_WITNESS_DATABASE_NAME";
+const ENV_WITNESS_DATABASE_URL: &str = "ASTRAL_UNIFIED_WITNESS_DATABASE_URL";
+const ENV_GENESIS_ROOT: &str = "ASTRAL_UNIFIED_ROLLBACK_GENESIS_ROOT";
+const ENV_ROOT_SCHEDULE_FILE: &str = "ASTRAL_UNIFIED_ROLLBACK_SCHEDULE_FILE";
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A reusable request-boundary observer for a fixed source/witness pair.
+pub struct UnifiedRollbackRequestGuard {
+    source_pool: MySqlPool,
+    source: RollbackSourceWriter,
+    witness: IndependentRollbackWitness,
+}
+
+impl UnifiedRollbackRequestGuard {
+    pub fn new(
+        source_pool: MySqlPool,
+        source_authority: UnifiedDatabaseAuthority,
+        witness_pool: MySqlPool,
+        witness_authority: UnifiedDatabaseAuthority,
+        roots: RootKeySchedule,
+        timeout: Duration,
+    ) -> Result<Self, WitnessError> {
+        let source = RollbackSourceWriter::new_with_root_schedule(
+            source_authority.clone(),
+            roots.clone(),
+            timeout,
+        )?;
+        let witness = IndependentRollbackWitness::new_with_root_schedule(
+            witness_pool,
+            witness_authority,
+            &source_authority,
+            roots,
+            timeout,
+        )?;
+        Ok(Self {
+            source_pool,
+            source,
+            witness,
+        })
+    }
+
+    /// Load the external witness and root schedule from deployment-fixed env.
+    /// The genesis public key and chain file are trust inputs, never derived
+    /// from the source database being protected.
+    pub async fn from_env(
+        source_pool: MySqlPool,
+        source_authority: UnifiedDatabaseAuthority,
+    ) -> Result<Self, WitnessError> {
+        let witness_server = std::env::var(ENV_WITNESS_SERVER_ID)
+            .map_err(|_| WitnessError::Conflict)?
+            .parse()
+            .map_err(|_| WitnessError::Conflict)?;
+        let witness_database =
+            std::env::var(ENV_WITNESS_DATABASE_NAME).map_err(|_| WitnessError::Conflict)?;
+        let witness_url =
+            std::env::var(ENV_WITNESS_DATABASE_URL).map_err(|_| WitnessError::Conflict)?;
+        let genesis_root =
+            decode_hex_key(&std::env::var(ENV_GENESIS_ROOT).map_err(|_| WitnessError::Conflict)?)?;
+        let schedule_path =
+            std::env::var_os(ENV_ROOT_SCHEDULE_FILE).ok_or(WitnessError::Conflict)?;
+        let mut schedule_bytes = Vec::new();
+        std::fs::File::open(schedule_path)
+            .map_err(|_| WitnessError::Conflict)?
+            .take((MAX_ENCODED_ROOT_SCHEDULE_BYTES + 1) as u64)
+            .read_to_end(&mut schedule_bytes)
+            .map_err(|_| WitnessError::Conflict)?;
+        if schedule_bytes.is_empty() || schedule_bytes.len() > MAX_ENCODED_ROOT_SCHEDULE_BYTES {
+            return Err(WitnessError::Conflict);
+        }
+
+        let options =
+            MySqlConnectOptions::from_str(&witness_url).map_err(|_| WitnessError::Conflict)?;
+        if options.get_database() != Some(witness_database.as_str()) {
+            return Err(WitnessError::Conflict);
+        }
+        let witness_authority = UnifiedDatabaseAuthority::new(witness_server, witness_database)
+            .map_err(|_| WitnessError::Conflict)?;
+        let roots = RootKeySchedule::decode(
+            source_authority.fingerprint(),
+            witness_authority.fingerprint(),
+            genesis_root,
+            &schedule_bytes,
+        )?;
+        let witness_pool = MySqlPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(DEFAULT_TIMEOUT)
+            .connect_with(options)
+            .await
+            .map_err(|_| WitnessError::Unknown)?;
+        let guard = Self::new(
+            source_pool,
+            source_authority,
+            witness_pool,
+            witness_authority,
+            roots,
+            DEFAULT_TIMEOUT,
+        )?;
+        guard.check().await?;
+        Ok(guard)
+    }
+
+    pub fn matches_pins(
+        &self,
+        source_authority: &UnifiedDatabaseAuthority,
+        witness_authority: &[u8; 32],
+        genesis_root: &[u8; 32],
+    ) -> bool {
+        self.source.matches_authority(source_authority)
+            && self
+                .source
+                .matches_witness(&source_authority.fingerprint(), genesis_root)
+            && self.witness.matches_pins(
+                &source_authority.fingerprint(),
+                witness_authority,
+                genesis_root,
+            )
+    }
+
+    /// Compare one repeatable-read source snapshot with the current independent
+    /// head. This is an observation; request handlers must recheck after work.
+    pub async fn check(&self) -> Result<(), WitnessError> {
+        let mut tx = self
+            .source_pool
+            .begin()
+            .await
+            .map_err(|_| WitnessError::Unknown)?;
+        let source = self.source.observe_in_transaction(&mut tx).await;
+        let rolled_back = tx.rollback().await;
+        let source = source?;
+        rolled_back.map_err(|_| WitnessError::Unknown)?;
+        let witness = self.witness.observe_head().await?;
+        compare_rollback_observations(&source, &witness)
+    }
+}
+
+fn decode_hex_key(value: &str) -> Result<[u8; 32], WitnessError> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(WitnessError::Conflict);
+    }
+    hex::decode(value)
+        .map_err(|_| WitnessError::Conflict)?
+        .try_into()
+        .map_err(|_| WitnessError::Conflict)
+}

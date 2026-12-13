@@ -477,7 +477,10 @@ async fn finish_owned_event(
                 tx.rollback().await?;
                 return Ok(false);
             }
-            ("next_attempt_at = TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)), last_error = ?, execution_failures = execution_failures + 1, failure_recorded_token_hash = ?", "FAIL")
+            (
+                "next_attempt_at = TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)), last_error = ?, execution_failures = execution_failures + 1, failure_recorded_token_hash = ?",
+                "FAIL",
+            )
         }
         OwnedReleaseKind::Fail { .. } => (
             "next_attempt_at = TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)), last_error = ?",

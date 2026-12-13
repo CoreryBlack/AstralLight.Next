@@ -5,12 +5,16 @@
 
 use std::{
     sync::atomic::{AtomicBool, Ordering},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use astral_common::unified_gateway::UNIFIED_GOVERNANCE_BATCH_PATH;
 use astral_db::{
+    unified_atomic_commit::AtomicGovernanceObservation,
     unified_governance_fence::CommittedFenceReceipt,
+    unified_rollback_source::RollbackSourceWriter,
+    unified_rollback_witness::{IndependentRollbackWitness, ReservedWitnessIntent},
     unified_session_candidate::lock_access_session_candidate,
 };
 use astral_types::unified_authorization::{AuthorizationId, FencePlan};
@@ -18,8 +22,8 @@ use policy_engine::unified_request_fence::LocalFenceEvaluationPermit;
 use sqlx::Connection;
 
 use super::{
-    governance_commit::session_error, FencedCommitStageError, TrustedUnifiedGovernanceRequest,
-    UnifiedBootstrapSelfAuthority, UnifiedGovernanceCommitError,
+    governance_commit::session_error, AtomicFencedCommitReceipt, FencedCommitStageError,
+    TrustedUnifiedGovernanceRequest, UnifiedBootstrapSelfAuthority, UnifiedGovernanceCommitError,
 };
 
 /// One in-process dispatch for the original stable operation. Retain the
@@ -33,6 +37,37 @@ pub struct PreparedFencedCommit {
     plan_digest: [u8; 32],
     request_digest: [u8; 32],
     started: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum SourceMode<'a> {
+    Atomic,
+    Witnessed {
+        source: &'a RollbackSourceWriter,
+        witness: &'a IndependentRollbackWitness,
+        reservation: &'a Arc<ReservedWitnessIntent>,
+    },
+}
+
+/// Pending independent witness completion; never a node or service permit.
+#[must_use]
+pub struct WitnessedFencedSourceReceipt {
+    receipt: AtomicFencedCommitReceipt,
+}
+impl WitnessedFencedSourceReceipt {
+    pub fn fence(&self) -> &CommittedFenceReceipt {
+        self.receipt.fence()
+    }
+    pub fn atomic(&self) -> &AtomicGovernanceObservation {
+        self.receipt.atomic()
+    }
+}
+
+pub struct WitnessedFencedCommitOptions<'a> {
+    pub source: &'a RollbackSourceWriter,
+    pub witness: &'a IndependentRollbackWitness,
+    pub reservation: &'a Arc<ReservedWitnessIntent>,
+    pub timeout: Duration,
 }
 
 impl UnifiedBootstrapSelfAuthority {
@@ -82,7 +117,98 @@ impl UnifiedBootstrapSelfAuthority {
         permit: &LocalFenceEvaluationPermit,
         timeout: Duration,
     ) -> Result<CommittedFenceReceipt, UnifiedGovernanceCommitError> {
+        self.commit_fenced_inner(intent, trusted, plan, permit, timeout, SourceMode::Atomic)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Parallel atomic path. An exact fenced ledger and atomic source/version
+    /// must be independently observed together after COMMIT. This does not
+    /// publish to nodes, release fences, or establish deployment coverage.
+    pub async fn commit_atomic_prepared_fenced_governance(
+        &self,
+        intent: &PreparedFencedCommit,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        plan: &FencePlan,
+        permit: &LocalFenceEvaluationPermit,
+        timeout: Duration,
+    ) -> Result<AtomicFencedCommitReceipt, UnifiedGovernanceCommitError> {
+        let (fence, atomic) = self
+            .commit_fenced_inner(intent, trusted, plan, permit, timeout, SourceMode::Atomic)
+            .await?;
+        Ok(AtomicFencedCommitReceipt {
+            fence,
+            atomic: atomic.ok_or(UnifiedGovernanceCommitError::Unknown)?,
+        })
+    }
+
+    /// Commit the exact already-reserved source transaction at most once.
+    /// A success is only a source receipt: the witness is still pending and
+    /// this method isolates the local node before returning. The caller must
+    /// reconcile/finalize the witness and separately recover all node fences.
+    pub async fn commit_witnessed_prepared_fenced_governance(
+        &self,
+        intent: &PreparedFencedCommit,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        plan: &FencePlan,
+        permit: &LocalFenceEvaluationPermit,
+        options: WitnessedFencedCommitOptions<'_>,
+    ) -> Result<WitnessedFencedSourceReceipt, UnifiedGovernanceCommitError> {
+        let (fence, atomic) = self
+            .commit_fenced_inner(
+                intent,
+                trusted,
+                plan,
+                permit,
+                options.timeout,
+                SourceMode::Witnessed {
+                    source: options.source,
+                    witness: options.witness,
+                    reservation: options.reservation,
+                },
+            )
+            .await?;
+        Ok(WitnessedFencedSourceReceipt {
+            receipt: AtomicFencedCommitReceipt {
+                fence,
+                atomic: atomic.ok_or(UnifiedGovernanceCommitError::Unknown)?,
+            },
+        })
+    }
+
+    async fn commit_fenced_inner(
+        &self,
+        intent: &PreparedFencedCommit,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        plan: &FencePlan,
+        permit: &LocalFenceEvaluationPermit,
+        timeout: Duration,
+        mode: SourceMode<'_>,
+    ) -> Result<
+        (CommittedFenceReceipt, Option<AtomicGovernanceObservation>),
+        UnifiedGovernanceCommitError,
+    > {
         use UnifiedGovernanceCommitError as Error;
+        let witnessed = matches!(mode, SourceMode::Witnessed { .. });
+        let mut witness_pending = super::commit_uncertainty::PendingCommitIsolation::new(
+            self.local_request_fence.as_ref(),
+        );
+        if let SourceMode::Witnessed {
+            source,
+            reservation,
+            ..
+        } = mode
+        {
+            if self.rollback_witness_pin
+                != Some((*reservation.witness_fingerprint(), *reservation.root_key()))
+                || !source.matches_witness(&self.database.fingerprint(), reservation.root_key())
+            {
+                return Err(Error::Conflict);
+            }
+            // A pinned reservation may already be durable. Every subsequent
+            // error, including invalid/expired input, must isolate this node.
+            witness_pending.arm();
+        }
         if timeout.is_zero()
             || timeout > self.limits.timeout
             || timeout > Duration::from_secs(30)
@@ -116,6 +242,37 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Unknown);
         }
+        // A still-live local observation can nevertheless already be
+        // finalized remotely. Re-read the exact pending intent before opening
+        // the source transaction; never renew its original deadline.
+        let refreshed = if let SourceMode::Witnessed {
+            witness,
+            reservation,
+            ..
+        } = mode
+        {
+            Some(Arc::new(
+                tokio::time::timeout_at(deadline.into(), witness.reobserve_reserved(reservation))
+                    .await
+                    .map_err(|_| Error::Unknown)?
+                    .map_err(|_| Error::Unknown)?,
+            ))
+        } else {
+            None
+        };
+        let mode = match (mode, &refreshed) {
+            (
+                SourceMode::Witnessed {
+                    source, witness, ..
+                },
+                Some(reservation),
+            ) => SourceMode::Witnessed {
+                source,
+                witness,
+                reservation,
+            },
+            (other, _) => other,
+        };
         let result = tokio::time::timeout_at(deadline.into(), async {
             let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
             connection.close_on_drop();
@@ -142,13 +299,31 @@ impl UnifiedBootstrapSelfAuthority {
                     .lock_governance_scope(&self.database, trusted.request(), self.limits.timeout)
                     .await
                     .map_err(|_| Error::Unknown)?;
-                let staged = self
-                    .stage_fenced_governance_with_permit(&mut scope, trusted, plan, permit)
-                    .await
-                    .map_err(|error| match error {
-                        FencedCommitStageError::Conflict => Error::Conflict,
-                        FencedCommitStageError::Unknown => Error::Unknown,
-                    })?;
+                let stage = match mode {
+                    SourceMode::Atomic => {
+                        self.stage_fenced_governance_with_permit(&mut scope, trusted, plan, permit)
+                            .await
+                    }
+                    SourceMode::Witnessed {
+                        source,
+                        reservation,
+                        ..
+                    } => {
+                        self.stage_witnessed_fenced_governance_with_permit(
+                            &mut scope,
+                            trusted,
+                            plan,
+                            permit,
+                            source,
+                            reservation,
+                        )
+                        .await
+                    }
+                };
+                let staged = stage.map_err(|error| match error {
+                    FencedCommitStageError::Conflict => Error::Conflict,
+                    FencedCommitStageError::Unknown => Error::Unknown,
+                })?;
                 self.recheck_fenced_governance_before_commit(&mut scope, &staged, trusted, plan)
                     .await
                     .map_err(|_| Error::Unknown)?;
@@ -169,20 +344,43 @@ impl UnifiedBootstrapSelfAuthority {
                 tx.rollback().await.map_err(|_| Error::Unknown)?;
                 return Err(Error::Unknown);
             }
-            // `pending_commit` is declared after `staged`, so cancellation or
-            // an unreconciled result isolates before the retained preflight is
-            // dropped. A reconciled original result resolves even a lost reply.
-            let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
+            // The commit guard is declared after `staged`: on cancellation it
+            // isolates before the retained preflight and permit are dropped.
+            let mut commit_guard = super::commit_uncertainty::PendingCommitIsolation::new(
                 self.local_request_fence.as_ref(),
             );
-            pending_commit.arm();
+            commit_guard.arm();
             let committed = tx.commit().await;
             drop(connection);
-            let receipt = self
-                .reconcile_fenced_submission(trusted, plan)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            pending_commit.resolved();
+            let (receipt, atomic_observation) = if let SourceMode::Witnessed {
+                source,
+                reservation,
+                ..
+            } = mode
+            {
+                let receipt = self
+                    .reconcile_pending_witnessed_fenced_submission(
+                        trusted,
+                        plan,
+                        source,
+                        reservation,
+                    )
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+                if staged.atomic_plan() != receipt.atomic.plan() {
+                    return Err(Error::Unknown);
+                }
+                (receipt.fence, Some(receipt.atomic))
+            } else {
+                let receipt = self
+                    .reconcile_atomic_fenced_submission(trusted, plan)
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+                if staged.atomic_plan() != receipt.atomic.plan() {
+                    return Err(Error::Unknown);
+                }
+                (receipt.fence, Some(receipt.atomic))
+            };
             if committed.is_err() {
                 metrics::counter!("astral_unified_fenced_commit_ambiguous_reconciled_total")
                     .increment(1);
@@ -190,8 +388,15 @@ impl UnifiedBootstrapSelfAuthority {
             if Instant::now() >= deadline || !staged.is_locally_current(plan) {
                 return Err(Error::Unknown);
             }
+            if witnessed {
+                // The witness remains pending; isolate before preflight drops.
+                commit_guard.isolate_now().map_err(|_| Error::Unknown)?;
+                witness_pending.resolved();
+            } else {
+                commit_guard.resolved();
+            }
             drop(staged);
-            Ok(receipt)
+            Ok((receipt, atomic_observation))
         })
         .await
         .unwrap_or(Err(Error::Unknown));

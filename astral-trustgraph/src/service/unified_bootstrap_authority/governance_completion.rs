@@ -111,14 +111,6 @@ impl UnifiedBootstrapSelfAuthority {
         .map_err(|_| Error::Unknown)?;
         let created_at = applied.ledger().created_at();
         let published_at = applied.ledger().published_at();
-        let events: Vec<_> = applied
-            .ledger()
-            .ledger()
-            .capture()
-            .items
-            .iter()
-            .map(|item| item.event.clone())
-            .collect();
         let result = tokio::time::timeout_at(deadline.into(), async {
             let tx = applied.transaction();
             let context = recover_prepare_context_in_transaction(tx, plan, created_at)
@@ -134,8 +126,7 @@ impl UnifiedBootstrapSelfAuthority {
             )
             .await
             .map_err(|_| Error::Unknown)?;
-            let references: Vec<_> = events.iter().collect();
-            self.verify_governance_publication_events(tx, &references, &governance)
+            self.verify_atomic_governance_plan(tx, plan, &governance)
                 .await
                 .map_err(|_| Error::Unknown)?;
             self.database
@@ -158,5 +149,23 @@ impl UnifiedBootstrapSelfAuthority {
             request_digest: *request_digest,
             message_id: result?,
         })
+    }
+}
+
+impl UnifiedBootstrapSelfAuthority {
+    pub(crate) async fn all_applied(&self, plan: &FencePlan, request_digest: &[u8; 32]) -> bool {
+        let Ok(mut tx) = self.pool.begin().await else {
+            return false;
+        };
+        let observed = self
+            .lock_published_all_applied(
+                &mut tx,
+                plan,
+                request_digest,
+                self.limits.timeout.min(Duration::from_secs(30)),
+            )
+            .await
+            .is_ok();
+        tx.rollback().await.is_ok() && observed
     }
 }

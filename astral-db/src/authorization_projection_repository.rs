@@ -1184,9 +1184,11 @@ pub fn validate_publish_fence_continuity(
     new_revoke_fence: u64,
 ) -> Result<(), AuthorizationProjectionError> {
     if new_revoke_fence < previous_revoke_fence {
-        return Err(AuthorizationProjectionError::ManifestPublishConflict(format!(
-            "code=authorization_projection.fence_regression;previous={previous_revoke_fence};new={new_revoke_fence}"
-        )));
+        return Err(AuthorizationProjectionError::ManifestPublishConflict(
+            format!(
+                "code=authorization_projection.fence_regression;previous={previous_revoke_fence};new={new_revoke_fence}"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1221,9 +1223,11 @@ pub fn validate_publish_previous_fence_authority(
 ) -> Result<(), AuthorizationProjectionError> {
     let authoritative = locked_pointer_previous_revoke_fence.unwrap_or(0);
     if authoritative != evidence_previous_revoke_fence {
-        return Err(AuthorizationProjectionError::CurrentPointerCasConflict(format!(
-            "code=authorization_projection.previous_fence_not_authoritative;durable={authoritative};evidence={evidence_previous_revoke_fence}"
-        )));
+        return Err(AuthorizationProjectionError::CurrentPointerCasConflict(
+            format!(
+                "code=authorization_projection.previous_fence_not_authoritative;durable={authoritative};evidence={evidence_previous_revoke_fence}"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1241,11 +1245,9 @@ pub fn validate_pointer_proof_state(
     revoke_fence_proven: bool,
 ) -> Result<(), AuthorizationProjectionError> {
     if !revoke_fence_proven {
-        return Err(AuthorizationProjectionError::NotReady(
-            format!(
-                "code=authorization_projection.backfill_or_rehearsal_required;pointer_proof_unproven;pointer_fence={revoke_fence}"
-            ),
-        ));
+        return Err(AuthorizationProjectionError::NotReady(format!(
+            "code=authorization_projection.backfill_or_rehearsal_required;pointer_proof_unproven;pointer_fence={revoke_fence}"
+        )));
     }
     Ok(())
 }
@@ -1273,9 +1275,11 @@ pub fn validate_zero_sentinel_fence_history(
     };
     validate_pointer_proof_state(pointer_fence, pointer_fence_proven)?;
     if claimed_delta_revoke_fence < pointer_fence {
-        return Err(AuthorizationProjectionError::ManifestPublishConflict(format!(
-            "code=authorization_projection.fence_regression;previous={pointer_fence};new={claimed_delta_revoke_fence}"
-        )));
+        return Err(AuthorizationProjectionError::ManifestPublishConflict(
+            format!(
+                "code=authorization_projection.fence_regression;previous={pointer_fence};new={claimed_delta_revoke_fence}"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1353,10 +1357,12 @@ pub fn validate_manifest_publish(
                 mapping_error("code=authorization_projection.generation_overflow".to_owned())
             })?;
             if expected_next != target.generation {
-                return Err(AuthorizationProjectionError::ManifestPublishConflict(format!(
-                    "code=authorization_projection.publish_generation_gap;expected={expected_next};actual={}",
-                    target.generation
-                )));
+                return Err(AuthorizationProjectionError::ManifestPublishConflict(
+                    format!(
+                        "code=authorization_projection.publish_generation_gap;expected={expected_next};actual={}",
+                        target.generation
+                    ),
+                ));
             }
             if pointer.manifest_id == target.manifest_id {
                 return Err(AuthorizationProjectionError::ManifestPublishConflict(
@@ -1364,10 +1370,12 @@ pub fn validate_manifest_publish(
                 ));
             }
             if target.parent_manifest_id != Some(pointer.manifest_id) {
-                return Err(AuthorizationProjectionError::ManifestPublishConflict(format!(
-                    "code=authorization_projection.publish_parent_manifest_mismatch;expected={};actual={:?}",
-                    pointer.manifest_id, target.parent_manifest_id
-                )));
+                return Err(AuthorizationProjectionError::ManifestPublishConflict(
+                    format!(
+                        "code=authorization_projection.publish_parent_manifest_mismatch;expected={};actual={:?}",
+                        pointer.manifest_id, target.parent_manifest_id
+                    ),
+                ));
             }
         }
         None => {
@@ -1377,10 +1385,12 @@ pub fn validate_manifest_publish(
                 ));
             }
             if target.generation != 1 {
-                return Err(AuthorizationProjectionError::ManifestPublishConflict(format!(
-                    "code=authorization_projection.first_publication_requires_generation_one;actual={}",
-                    target.generation
-                )));
+                return Err(AuthorizationProjectionError::ManifestPublishConflict(
+                    format!(
+                        "code=authorization_projection.first_publication_requires_generation_one;actual={}",
+                        target.generation
+                    ),
+                ));
             }
         }
     }
@@ -1965,7 +1975,7 @@ impl PointerRawSqlRow {
                     return Err(AuthorizationProjectionError::Corrupt(
                         "code=authorization_projection.pointer.revoke_fence_proven_invalid"
                             .to_owned(),
-                    ))
+                    ));
                 }
             },
             cas_version: self.cas_version,
@@ -3456,10 +3466,12 @@ async fn publish_current_pointer_core_in_tx(
                 .execute(&mut **tx)
                 .await?;
             if cas_update.rows_affected() != 1 {
-                return Err(AuthorizationProjectionError::CurrentPointerCasConflict(format!(
-                    "code=authorization_projection.pointer_cas_zero_rows;expected_manifest={};expected_generation={};expected_cas={}",
-                    previous.manifest_id, previous.current_generation, previous.cas_version
-                )));
+                return Err(AuthorizationProjectionError::CurrentPointerCasConflict(
+                    format!(
+                        "code=authorization_projection.pointer_cas_zero_rows;expected_manifest={};expected_generation={};expected_cas={}",
+                        previous.manifest_id, previous.current_generation, previous.cas_version
+                    ),
+                ));
             }
             (Some(previous.manifest_id), false)
         }
@@ -4492,10 +4504,12 @@ pub async fn rehearse_legacy_fence_proof_in_tx(
         .execute(&mut **tx)
         .await?;
     if latch_update.rows_affected() != 1 {
-        return Err(AuthorizationProjectionError::CurrentPointerCasConflict(format!(
-            "code=authorization_projection.fence_proof_latch_cas_zero_rows;expected_manifest={};expected_generation={};expected_cas={}",
-            pointer.manifest_id, pointer.current_generation, pointer.cas_version
-        )));
+        return Err(AuthorizationProjectionError::CurrentPointerCasConflict(
+            format!(
+                "code=authorization_projection.fence_proof_latch_cas_zero_rows;expected_manifest={};expected_generation={};expected_cas={}",
+                pointer.manifest_id, pointer.current_generation, pointer.cas_version
+            ),
+        ));
     }
 
     // Read the authoritative post-state back within the same transaction and
@@ -6251,12 +6265,12 @@ async fn ensure_authorization_impact_plan_in_tx(
                         )
                         .await?;
                         return Err(match winner_by_generation {
-                            Some(foreign) => AuthorizationProjectionError::ImmutableConflict(
-                                format!(
+                            Some(foreign) => {
+                                AuthorizationProjectionError::ImmutableConflict(format!(
                                     "code=authorization_projection.impact_plan_generation_occupied;event={}",
                                     foreign.event_id
-                                ),
-                            ),
+                                ))
+                            }
                             None => AuthorizationProjectionError::DuplicateRow(
                                 "code=authorization_projection.impact_plan_race_unknown_winner"
                                     .to_owned(),
@@ -6493,7 +6507,7 @@ pub fn impact_plan_request_from_compiler_plan(
             (None, None) => {
                 return Err(mapping_error(
                     "code=authorization_projection.impact_item_without_content_evidence".to_owned(),
-                ))
+                ));
             }
         };
         items.push(AuthorizationImpactItemInput {
@@ -7172,9 +7186,9 @@ pub fn assemble_published_aggregate_frontier(
     if manifest.revoke_fence < latest.revoke_fence {
         return Err(AuthorizationProjectionError::ManifestPublishConflict(
             format!(
-            "code=authorization_projection.frontier_fence_below_claimed_delta;manifest={};delta={}",
-            manifest.revoke_fence, latest.revoke_fence
-        ),
+                "code=authorization_projection.frontier_fence_below_claimed_delta;manifest={};delta={}",
+                manifest.revoke_fence, latest.revoke_fence
+            ),
         ));
     }
     if manifest.source_generation != latest.source_generation {
@@ -8391,12 +8405,12 @@ async fn ensure_authorization_archive_intent_in_tx(
                         )
                         .await?;
                         return Err(match winner_by_generation {
-                            Some(foreign) => AuthorizationProjectionError::ImmutableConflict(
-                                format!(
+                            Some(foreign) => {
+                                AuthorizationProjectionError::ImmutableConflict(format!(
                                     "code=authorization_projection.archive_generation_occupied;event={}",
                                     foreign.event_id
-                                ),
-                            ),
+                                ))
+                            }
                             None => AuthorizationProjectionError::DuplicateRow(
                                 "code=authorization_projection.archive_intent_race_unknown_winner"
                                     .to_owned(),

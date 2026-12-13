@@ -4657,12 +4657,12 @@ fn archive_intent_parent_proof_rejects_unpublished_and_quarantined_parents() {
         MANIFEST_STATUS_QUARANTINED,
     ] {
         assert_parent_rejection(
-                prove_request(&request, &archive_parent_row(status)).unwrap_err(),
-                "NotReady",
-                &format!(
-                    "code=authorization_projection.archive_intent_parent_not_archivable;status={status}"
-                ),
-            );
+            prove_request(&request, &archive_parent_row(status)).unwrap_err(),
+            "NotReady",
+            &format!(
+                "code=authorization_projection.archive_intent_parent_not_archivable;status={status}"
+            ),
+        );
     }
 }
 
@@ -4717,12 +4717,12 @@ fn archive_intent_parent_proof_rejects_every_dimension_mismatch_fail_closed() {
         let mut request = archive_intent_request();
         mutate(&mut request);
         assert_parent_rejection(
-                prove_request(&request, &parent).unwrap_err(),
-                "ImmutableConflict",
-                &format!(
-                    "code=authorization_projection.archive_intent_parent_mismatch;dimension={dimension}"
-                ),
-            );
+            prove_request(&request, &parent).unwrap_err(),
+            "ImmutableConflict",
+            &format!(
+                "code=authorization_projection.archive_intent_parent_mismatch;dimension={dimension}"
+            ),
+        );
     }
 }
 
@@ -4880,12 +4880,12 @@ fn archive_intent_pointer_proof_rejects_every_dimension_mismatch_fail_closed() {
         let mut request = archive_intent_request();
         mutate(&mut request);
         assert_parent_rejection(
-                prove_request_against_pointer(&request, Some(&pointer)).unwrap_err(),
-                "ImmutableConflict",
-                &format!(
-                    "code=authorization_projection.archive_intent_pointer_mismatch;dimension={dimension}"
-                ),
-            );
+            prove_request_against_pointer(&request, Some(&pointer)).unwrap_err(),
+            "ImmutableConflict",
+            &format!(
+                "code=authorization_projection.archive_intent_pointer_mismatch;dimension={dimension}"
+            ),
+        );
     }
 }
 
@@ -5566,13 +5566,13 @@ fn reference_card_scope_must_match_manifest_scope() {
         [(Some(31), Some(32)), (Some(31), None), (None, Some(31))]
     {
         assert!(
-                matches!(
-                    verify_reference_card_scope(record_card_id, manifest_card_id).unwrap_err(),
-                    AuthorizationProjectionError::IdentityMismatch(ref message)
-                        if message.contains("code=authorization_projection.reference_card_scope_mismatch")
-                ),
-                "reference scope {record_card_id:?} vs manifest scope {manifest_card_id:?} must be refused"
-            );
+            matches!(
+                verify_reference_card_scope(record_card_id, manifest_card_id).unwrap_err(),
+                AuthorizationProjectionError::IdentityMismatch(ref message)
+                    if message.contains("code=authorization_projection.reference_card_scope_mismatch")
+            ),
+            "reference scope {record_card_id:?} vs manifest scope {manifest_card_id:?} must be refused"
+        );
     }
 }
 
@@ -5868,12 +5868,12 @@ fn fence_proof_rehearsal_refuses_every_stale_expectation_dimension() {
             let mut request = rehearsal_request();
             mutate(&mut request);
             assert_rehearsal_rejection_prefix(
-                    decide_fence_proof_rehearsal(&request, &pointer).unwrap_err(),
-                    "CurrentPointerCasConflict",
-                    &format!(
-                        "code=authorization_projection.fence_proof_expectation_mismatch;dimension={dimension}"
-                    ),
-                );
+                decide_fence_proof_rehearsal(&request, &pointer).unwrap_err(),
+                "CurrentPointerCasConflict",
+                &format!(
+                    "code=authorization_projection.fence_proof_expectation_mismatch;dimension={dimension}"
+                ),
+            );
         }
     }
 }
@@ -5907,10 +5907,10 @@ fn fence_proof_rehearsal_refuses_unproven_nonzero_fence_and_multi_generation() {
     let mut fresh = rehearsal_request();
     fresh.expectation.generation = 2;
     assert_parent_rejection(
-            decide_fence_proof_rehearsal(&fresh, &pointer).unwrap_err(),
-            "NotReady",
-            "code=authorization_projection.fence_proof_requires_generation_one_chain;pointer_generation=2",
-        );
+        decide_fence_proof_rehearsal(&fresh, &pointer).unwrap_err(),
+        "NotReady",
+        "code=authorization_projection.fence_proof_requires_generation_one_chain;pointer_generation=2",
+    );
 }
 
 #[test]
@@ -6035,10 +6035,11 @@ fn fence_proof_rehearsal_statements_are_minimal_guards_only() {
     // with fixed literals for resource/decision/event_type.
     assert!(FENCE_PROOF_AUDIT_INSERT_SQL.starts_with("INSERT INTO audit_log"));
     assert!(
-            FENCE_PROOF_AUDIT_INSERT_SQL
-                .contains("(user_id, card_id, action, resource, decision, reason, event_type, request_id, detail)"),
-            "{FENCE_PROOF_AUDIT_INSERT_SQL}"
-        );
+        FENCE_PROOF_AUDIT_INSERT_SQL.contains(
+            "(user_id, card_id, action, resource, decision, reason, event_type, request_id, detail)"
+        ),
+        "{FENCE_PROOF_AUDIT_INSERT_SQL}"
+    );
     assert!(FENCE_PROOF_AUDIT_INSERT_SQL.contains("'authorization_projection_current'"));
     assert!(FENCE_PROOF_AUDIT_INSERT_SQL.contains("'ALLOW'"));
     assert!(FENCE_PROOF_AUDIT_INSERT_SQL.contains("'AUTHZ_FENCE_PROOF_LATCH'"));

@@ -200,7 +200,7 @@ pub async fn reconcile_member_transition(
             if locked.cluster_revision().get() <= material.expected_revision.get()
                 || node.state() != to_state(material.kind) || node.generation() != next
                 || node.incarnation_id() != Some(material.next_incarnation)
-                || node.reconciled_digest().map(Some) != Some(reconciled_digest) {
+                || node.reconciled_digest() != reconciled_digest {
                 return Err(Error::Unknown);
             }
             let tx = locked.transaction();

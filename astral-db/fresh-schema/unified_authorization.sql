@@ -112,6 +112,7 @@ CREATE TABLE unified_auth_session (
     expires_at BIGINT NOT NULL,
     PRIMARY KEY (session_id),
     UNIQUE KEY uq_unified_session_family (session_id, family_id),
+    KEY ix_unified_session_family_lookup (family_id, session_id),
     CONSTRAINT ck_unified_session_version CHECK (session_version > 0 AND session_version < 18446744073709551615),
     CONSTRAINT ck_unified_session_credential_generation CHECK (credential_generation > 0 AND credential_generation < 18446744073709551615),
     CONSTRAINT ck_unified_session_epoch CHECK (session_epoch > 0 AND session_epoch < 18446744073709551615),
@@ -640,7 +641,81 @@ CREATE TABLE unified_auth_mutation_outbox (
         REFERENCES unified_auth_operation (operation_id, message_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
+-- Source-side rollback marker. Its advance must occur in the same transaction
+-- as the protected mutation; the independent witness is in another instance.
+CREATE TABLE unified_auth_rollback_head (
+    source_authority BINARY(32) NOT NULL,
+    generation BIGINT UNSIGNED NOT NULL,
+    source_commitment BINARY(32) NOT NULL,
+    keyset_commitment BINARY(32) NOT NULL,
+    root_schedule_commitment BINARY(32) NOT NULL,
+    operation_id BINARY(16) NULL,
+    PRIMARY KEY (source_authority),
+    CONSTRAINT ck_rollback_head_generation CHECK (generation > 0 AND generation < 18446744073709551615),
+    CONSTRAINT ck_rollback_head_hashes CHECK (source_authority <> X'0000000000000000000000000000000000000000000000000000000000000000'
+        AND source_commitment <> X'0000000000000000000000000000000000000000000000000000000000000000'
+        AND keyset_commitment <> X'0000000000000000000000000000000000000000000000000000000000000000'
+        AND root_schedule_commitment <> X'0000000000000000000000000000000000000000000000000000000000000000')
+) ENGINE=InnoDB;
+
+-- Candidate atomic publication path. Heads must be installed from independently
+-- verified initial state; a missing head must never be auto-created on writes.
+CREATE TABLE unified_auth_atomic_scope_head (
+    publication_revision BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    tenant_id BINARY(16) NOT NULL,
+    event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    aggregate_id BINARY(16) NOT NULL,
+    source_generation BIGINT UNSIGNED NOT NULL,
+    artifact_hash BINARY(32) NOT NULL,
+    commitment_hash BINARY(32) NOT NULL,
+    PRIMARY KEY (tenant_id, event_kind, aggregate_id),
+    CONSTRAINT ck_atomic_head_kind CHECK (event_kind IN ('CARD_BINDING_CHANGED', 'RULE_SET_VERSION_CHANGED')),
+    CONSTRAINT ck_atomic_head_generation CHECK (source_generation > 0 AND source_generation < 18446744073709551615),
+    CONSTRAINT ck_atomic_head_hashes CHECK (artifact_hash <> X'0000000000000000000000000000000000000000000000000000000000000000'
+        AND commitment_hash <> X'0000000000000000000000000000000000000000000000000000000000000000')
+) ENGINE=InnoDB;
+
+CREATE TABLE unified_auth_atomic_scope_commit (
+    publication_revision BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    batch_id BINARY(16) NOT NULL,
+    tenant_id BINARY(16) NOT NULL,
+    event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    aggregate_id BINARY(16) NOT NULL,
+    previous_generation BIGINT UNSIGNED NOT NULL,
+    source_generation BIGINT UNSIGNED NOT NULL,
+    previous_artifact_hash BINARY(32) NOT NULL,
+    previous_commitment_hash BINARY(32) NOT NULL,
+    artifact_hash BINARY(32) NOT NULL,
+    commitment_hash BINARY(32) NOT NULL,
+    commitment_signature BINARY(64) NOT NULL,
+    event_count SMALLINT UNSIGNED NOT NULL,
+    recorded_at BIGINT NOT NULL,
+    PRIMARY KEY (batch_id, tenant_id, event_kind, aggregate_id),
+    UNIQUE KEY uq_atomic_scope_revision (tenant_id,event_kind,aggregate_id,publication_revision),
+    UNIQUE KEY uq_atomic_scope_generation (tenant_id, event_kind, aggregate_id, source_generation),
+    CONSTRAINT ck_atomic_commit_kind CHECK (event_kind IN ('CARD_BINDING_CHANGED', 'RULE_SET_VERSION_CHANGED')),
+    CONSTRAINT ck_atomic_commit_generation CHECK (previous_generation > 0 AND source_generation < 18446744073709551615
+        AND event_count BETWEEN 1 AND 64 AND source_generation = previous_generation + event_count),
+    CONSTRAINT ck_atomic_commit_time CHECK (recorded_at > 0),
+    CONSTRAINT fk_atomic_commit_batch FOREIGN KEY (batch_id) REFERENCES unified_auth_governance_batch (batch_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+-- Batch-level key identity and witness epoch for the new signed path.
+CREATE TABLE unified_auth_witnessed_governance (
+    batch_id BINARY(16) NOT NULL,
+    witness_generation BIGINT UNSIGNED NOT NULL,
+    key_id BINARY(32) NOT NULL,
+    payload_digest BINARY(32) NOT NULL,
+    signature BINARY(64) NOT NULL,
+    PRIMARY KEY (batch_id),
+    CONSTRAINT fk_witnessed_governance_batch FOREIGN KEY (batch_id)
+        REFERENCES unified_auth_governance_batch (batch_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT ck_witnessed_governance_generation CHECK (witness_generation > 1 AND witness_generation < 18446744073709551615)
+) ENGINE=InnoDB;
+
 CREATE TABLE unified_auth_publication_bootstrap (
+    initial_commitment BINARY(32) NOT NULL,
     bootstrap_id BINARY(16) NOT NULL,
     tenant_id BINARY(16) NOT NULL,
     event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -657,120 +732,6 @@ CREATE TABLE unified_auth_publication_bootstrap (
     CONSTRAINT ck_unified_bootstrap_generation CHECK (initial_source_generation = 1),
     CONSTRAINT ck_unified_bootstrap_evidence CHECK (OCTET_LENGTH(evidence_reference) > 0),
     CONSTRAINT ck_unified_bootstrap_time CHECK (created_at > 0)
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_publication_record (
-    tenant_id BINARY(16) NOT NULL,
-    event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    aggregate_id BINARY(16) NOT NULL,
-    publication_revision BIGINT UNSIGNED NOT NULL,
-    previous_source_generation BIGINT UNSIGNED NOT NULL,
-    source_generation BIGINT UNSIGNED NOT NULL,
-    event_count SMALLINT UNSIGNED NOT NULL,
-    previous_commitment_hash BINARY(32) NOT NULL,
-    artifact_hash BINARY(32) NOT NULL,
-    events_hash BINARY(32) NOT NULL,
-    commitment_hash BINARY(32) NOT NULL,
-    bootstrap_id BINARY(16) NULL,
-    last_operation_id BINARY(16) NULL,
-    last_message_id BINARY(16) NULL,
-    committed_at BIGINT NOT NULL,
-    PRIMARY KEY (tenant_id, event_kind, aggregate_id, publication_revision),
-    UNIQUE KEY uq_unified_publication_source (tenant_id, event_kind, aggregate_id, source_generation),
-    UNIQUE KEY uq_unified_publication_exact (tenant_id, event_kind, aggregate_id, publication_revision, source_generation, artifact_hash, commitment_hash),
-    CONSTRAINT ck_unified_publication_kind CHECK (event_kind IN ('CARD_BINDING_CHANGED', 'RULE_SET_VERSION_CHANGED')),
-    CONSTRAINT ck_unified_publication_revision CHECK (publication_revision > 0 AND publication_revision < 18446744073709551615),
-    CONSTRAINT ck_unified_publication_source CHECK (source_generation > 0 AND source_generation < 18446744073709551615),
-    CONSTRAINT ck_unified_publication_time CHECK (committed_at > 0),
-    CONSTRAINT ck_unified_publication_shape CHECK (
-        (publication_revision = 1 AND previous_source_generation = 0 AND source_generation = 1
-         AND event_count = 0 AND bootstrap_id IS NOT NULL AND last_operation_id IS NULL AND last_message_id IS NULL)
-        OR
-        (publication_revision > 1 AND previous_source_generation > 0 AND source_generation > previous_source_generation
-         AND source_generation = previous_source_generation + event_count
-         AND event_count BETWEEN 1 AND 4096 AND bootstrap_id IS NULL AND last_operation_id IS NOT NULL AND last_message_id IS NOT NULL)
-    ),
-    CONSTRAINT fk_unified_publication_bootstrap FOREIGN KEY (bootstrap_id, tenant_id, event_kind, aggregate_id, source_generation, artifact_hash)
-        REFERENCES unified_auth_publication_bootstrap (bootstrap_id, tenant_id, event_kind, aggregate_id, initial_source_generation, artifact_hash) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_publication_last_event FOREIGN KEY (last_operation_id, last_message_id, tenant_id, event_kind, aggregate_id, source_generation)
-        REFERENCES unified_auth_operation (operation_id, message_id, target_tenant_id, event_kind, aggregate_id, next_generation) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_publication_event (
-    tenant_id BINARY(16) NOT NULL,
-    event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    aggregate_id BINARY(16) NOT NULL,
-    publication_revision BIGINT UNSIGNED NOT NULL,
-    event_ordinal SMALLINT UNSIGNED NOT NULL,
-    operation_id BINARY(16) NOT NULL,
-    message_id BINARY(16) NOT NULL,
-    previous_generation BIGINT UNSIGNED NOT NULL,
-    next_generation BIGINT UNSIGNED NOT NULL,
-    change_digest BINARY(32) NOT NULL,
-    PRIMARY KEY (tenant_id, event_kind, aggregate_id, publication_revision, event_ordinal),
-    UNIQUE KEY uq_unified_publication_event_message (message_id),
-    CONSTRAINT ck_unified_publication_event_ordinal CHECK (event_ordinal < 4096),
-    CONSTRAINT fk_unified_publication_event_record FOREIGN KEY (tenant_id, event_kind, aggregate_id, publication_revision)
-        REFERENCES unified_auth_publication_record (tenant_id, event_kind, aggregate_id, publication_revision) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_publication_event_source FOREIGN KEY (operation_id, message_id, tenant_id, event_kind, aggregate_id, previous_generation, next_generation, change_digest)
-        REFERENCES unified_auth_operation (operation_id, message_id, target_tenant_id, event_kind, aggregate_id, previous_generation, next_generation, change_digest) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_publication_head (
-    tenant_id BINARY(16) NOT NULL,
-    event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    aggregate_id BINARY(16) NOT NULL,
-    publication_revision BIGINT UNSIGNED NOT NULL,
-    source_generation BIGINT UNSIGNED NOT NULL,
-    artifact_hash BINARY(32) NOT NULL,
-    commitment_hash BINARY(32) NOT NULL,
-    PRIMARY KEY (tenant_id, event_kind, aggregate_id),
-    CONSTRAINT fk_unified_head_record FOREIGN KEY (tenant_id, event_kind, aggregate_id, publication_revision, source_generation, artifact_hash, commitment_hash)
-        REFERENCES unified_auth_publication_record (tenant_id, event_kind, aggregate_id, publication_revision, source_generation, artifact_hash, commitment_hash) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_publication_lease (
-    tenant_id BINARY(16) NOT NULL,
-    event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    aggregate_id BINARY(16) NOT NULL,
-    lease_generation BIGINT UNSIGNED NOT NULL,
-    lease_owner VARBINARY(255) NULL,
-    lease_token BINARY(16) NULL,
-    lease_until BIGINT NULL,
-    PRIMARY KEY (tenant_id, event_kind, aggregate_id),
-    CONSTRAINT ck_unified_publication_lease_kind CHECK (event_kind IN ('CARD_BINDING_CHANGED', 'RULE_SET_VERSION_CHANGED')),
-    CONSTRAINT ck_unified_publication_lease_generation CHECK (lease_generation > 0 AND lease_generation < 18446744073709551615),
-    CONSTRAINT ck_unified_publication_lease_owner CHECK (
-        (lease_owner IS NULL AND lease_token IS NULL AND lease_until IS NULL)
-        OR (lease_owner IS NOT NULL AND OCTET_LENGTH(lease_owner) > 0 AND lease_token IS NOT NULL AND lease_until IS NOT NULL)
-    ),
-    CONSTRAINT fk_unified_publication_lease_head FOREIGN KEY (tenant_id, event_kind, aggregate_id)
-        REFERENCES unified_auth_publication_head (tenant_id, event_kind, aggregate_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_publication_lease_claim (
-    lease_token BINARY(16) NOT NULL,
-    authority_id BINARY(16) NOT NULL,
-    authority_database VARBINARY(256) NOT NULL,
-    tenant_id BINARY(16) NOT NULL,
-    event_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    aggregate_id BINARY(16) NOT NULL,
-    lease_owner VARBINARY(255) NOT NULL,
-    lease_generation BIGINT UNSIGNED NOT NULL,
-    lease_seconds SMALLINT UNSIGNED NOT NULL,
-    claimed_at BIGINT NOT NULL,
-    lease_until BIGINT NOT NULL,
-    released_at BIGINT NULL,
-    PRIMARY KEY (lease_token),
-    UNIQUE KEY uq_unified_lease_claim_generation (tenant_id, event_kind, aggregate_id, lease_generation),
-    CONSTRAINT ck_unified_lease_claim_database CHECK (OCTET_LENGTH(authority_database) BETWEEN 1 AND 256),
-    CONSTRAINT ck_unified_lease_claim_owner CHECK (OCTET_LENGTH(lease_owner) BETWEEN 1 AND 255),
-    CONSTRAINT ck_unified_lease_claim_generation CHECK (lease_generation > 0 AND lease_generation < 18446744073709551615),
-    CONSTRAINT ck_unified_lease_claim_seconds CHECK (lease_seconds BETWEEN 1 AND 60),
-    CONSTRAINT ck_unified_lease_claim_time CHECK (claimed_at > 0 AND lease_until = claimed_at + lease_seconds),
-    CONSTRAINT ck_unified_lease_claim_release CHECK (released_at IS NULL OR released_at >= claimed_at),
-    CONSTRAINT fk_unified_lease_claim_head FOREIGN KEY (tenant_id, event_kind, aggregate_id)
-        REFERENCES unified_auth_publication_head (tenant_id, event_kind, aggregate_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 CREATE TABLE unified_auth_identity_creation (

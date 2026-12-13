@@ -35,3 +35,15 @@ impl CaptureBudget {
         Ok(CandidateContentRow { key, value })
     }
 }
+
+// Keep cold and incremental row encoders identical, but give MySQL an
+// equality predicate without a nullable OR or a correlated subquery.
+macro_rules! target_query {
+    ($target:expr, $select:literal, $all:literal, $one:literal $(, $param:expr)*) => {
+        match $target {
+            Some(id) => sqlx::query(concat!($select,$one," LIMIT ?"))$(.bind($param))*.bind(id),
+            None => sqlx::query(concat!($select,$all," LIMIT ?"))$(.bind($param))*,
+        }
+    };
+}
+pub(super) use target_query;

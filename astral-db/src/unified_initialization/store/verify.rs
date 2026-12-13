@@ -101,6 +101,28 @@ pub(super) async fn reconcile(
         if chain.head() != &anchor.boundary() {
             return Err(Error::Unknown);
         }
+        let initial = anchor.boundary();
+        let kind = match initial.scope.kind {
+            astral_types::unified_authorization::PublicationScopeKind::CardBindings => {
+                "CARD_BINDING_CHANGED"
+            }
+            astral_types::unified_authorization::PublicationScopeKind::SharedRuleSet => {
+                "RULE_SET_VERSION_CHANGED"
+            }
+        };
+        let row: Option<(u64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT source_generation,artifact_hash,commitment_hash FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind=? AND aggregate_id=?",
+        )
+        .bind(initial.scope.tenant_id.as_bytes().as_slice()).bind(kind)
+        .bind(initial.scope.aggregate_id.as_bytes().as_slice())
+        .fetch_optional(&mut *tx).await.map_err(|_| Error::Unknown)?;
+        if !row.is_some_and(|(generation, artifact, commitment)| {
+            generation == initial.source_generation.get()
+                && artifact == initial.artifact_hash
+                && commitment == initial.commitment_hash
+        }) {
+            return Err(Error::Unknown);
+        }
     }
     let later = checked_time(&mut tx).await?;
     if later < now {

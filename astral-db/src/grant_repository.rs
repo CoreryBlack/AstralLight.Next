@@ -327,7 +327,7 @@ fn verify_owned_stable_event_request_binding(
         _ => {
             return Err(GrantRepositoryError::ScopeViolation(
                 "code=grant_repository.before_image_digest_pairing".to_owned(),
-            ))
+            ));
         }
     }
     let requested_delta: serde_json::Value =
@@ -1546,7 +1546,7 @@ where
         _ => {
             return Err(GrantRepositoryError::ScopeViolation(
                 "code=grant_repository.before_image_digest_pairing".to_owned(),
-            ))
+            ));
         }
     };
     validate_delta_payload_pairing(&request.delta_json, request.event_type, request.grant_id)?;
@@ -2232,7 +2232,7 @@ pub async fn acquire_partition_lease(
         Ok(_) => {
             return Err(GrantRepositoryError::Mapping(
                 "code=grant_repository.partition_lease_insert_no_row".to_owned(),
-            ))
+            ));
         }
     }
 
@@ -2981,7 +2981,7 @@ impl ClaimedDeltaRawRow {
             _ => {
                 return Err(GrantRepositoryError::LeaseCasFailed(
                     "code=grant_repository.claimed_token_mismatch".to_owned(),
-                ))
+                ));
             }
         }
 
@@ -3050,7 +3050,7 @@ impl ClaimedDeltaRawRow {
             _ => {
                 return Err(GrantRepositoryError::Mapping(
                     "code=grant_repository.before_image_digest_pairing".to_owned(),
-                ))
+                ));
             }
         }
         let event_type = DeltaEventType::from_sql(&self.event_type)?;

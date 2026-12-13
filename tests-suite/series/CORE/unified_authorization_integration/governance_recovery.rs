@@ -4,10 +4,6 @@ use std::sync::Arc;
 
 use super::*;
 use astral_db::{
-    unified_content_mirror::{
-        capture_content_snapshot_with_publications, ContentMirror, ContentMirrorLimits,
-        ContentPublicationBudget,
-    },
     unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
     unified_governance_fence::{
         lock_active_fence_snapshot, lock_preparing_fence_snapshot, GovernanceFenceVerifier,
@@ -25,7 +21,7 @@ use policy_engine::unified_request_fence::{LocalFenceError, LocalFenceScope, Loc
 
 #[tokio::test]
 #[ignore = "requires fresh run-owned MySQL schema with governance fence migration"]
-async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() {
+async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
     let pool = isolated_pool().await;
     let f = fixture_with_rule(&pool, false, "ALLOW", "binding".into(), "create").await;
     let owner = authority();
@@ -87,27 +83,6 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
     )
     .unwrap();
-    let content_limits =
-        ContentMirrorLimits::new(100_000, 64 * 1024 * 1024, Duration::from_secs(60)).unwrap();
-    let publication_budget = ContentPublicationBudget::new(8, 32, 32, 16, 64, 1024 * 1024).unwrap();
-    let seed = capture_content_snapshot_with_publications(
-        &pool,
-        &owner,
-        content_limits,
-        CAPTURE_DEADLINE,
-        &f.anchors,
-        &governance,
-        publication_budget,
-    )
-    .await
-    .unwrap();
-    let mirror = Arc::new(ContentMirror::new());
-    mirror
-        .publish(
-            &mirror.observe(),
-            seed.into_snapshot().into_image().unwrap(),
-        )
-        .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let first = lock_preparing_fence_snapshot(
         &mut tx,
@@ -119,35 +94,21 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
     )
     .await
     .unwrap();
-    // A recovery boundary must never refer to a detached or absent mirror.
     assert!(service
-        .begin_fenced_content_recovery(&first, member.node_id(), incarnation, CAPTURE_DEADLINE)
-        .is_err());
-    let service = service
-        .with_candidate_content_mirror(Arc::clone(&mirror))
-        .unwrap();
-    assert!(service
-        .begin_fenced_content_recovery(&first, member.node_id(), id(), CAPTURE_DEADLINE)
+        .begin_fenced_recovery(&first, member.node_id(), id(), CAPTURE_DEADLINE)
         .is_err());
     let boundary = service
-        .begin_fenced_content_recovery(&first, member.node_id(), incarnation, CAPTURE_DEADLINE)
+        .begin_fenced_recovery(&first, member.node_id(), incarnation, CAPTURE_DEADLINE)
         .unwrap();
     drop(first);
     tx.rollback().await.unwrap();
     let comparison = service
-        .compare_fenced_recovery_content(boundary, &mirror, content_limits, publication_budget)
+        .capture_fenced_recovery_proof(boundary)
         .await
         .unwrap();
-    let detached = ContentMirror::new();
-    let mut tx = pool.begin().await.unwrap();
-    assert!(service
-        .lock_unchanged_fenced_recovery(&mut tx, &detached, &comparison)
-        .await
-        .is_err());
-    tx.rollback().await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     let locked = service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &comparison)
+        .lock_unchanged_fenced_recovery(&mut tx, &comparison)
         .await
         .unwrap();
     assert!(locked.is_current());
@@ -174,14 +135,14 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         .await
         .unwrap();
     assert!(service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &comparison)
+        .lock_unchanged_fenced_recovery(&mut tx, &comparison)
         .await
         .is_err());
     tx.rollback().await.unwrap();
     fence.isolate().unwrap();
     let mut tx = pool.begin().await.unwrap();
     assert!(service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &comparison)
+        .lock_unchanged_fenced_recovery(&mut tx, &comparison)
         .await
         .is_err());
     tx.rollback().await.unwrap();
@@ -227,12 +188,7 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         .observe_recovered_fences(&active, id(), CAPTURE_DEADLINE)
         .is_err());
     let boundary = service
-        .begin_active_fenced_content_recovery(
-            &active,
-            member.node_id(),
-            incarnation,
-            CAPTURE_DEADLINE,
-        )
+        .begin_active_fenced_recovery(&active, member.node_id(), incarnation, CAPTURE_DEADLINE)
         .unwrap();
     let node = GovernanceFenceNode::new(GovernanceFenceNodeConfig {
         pool: pool.clone(),
@@ -260,79 +216,8 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
     node.persist_recovered_fences(&observed, CAPTURE_DEADLINE)
         .await
         .unwrap();
-    assert!(service
-        .load_active_recovery_content(&boundary, &detached, content_limits, publication_budget)
-        .await
-        .is_err());
-    let loaded = service
-        .load_active_recovery_content(&boundary, &mirror, content_limits, publication_budget)
-        .await
-        .unwrap();
-    assert!(loaded.image().is_some());
-    let mut candidate = capture_card_candidates(
-        &pool,
-        f.identity,
-        100,
-        CaptureBudget::new(8, CAPTURE_DEADLINE).unwrap(),
-    )
-    .await
-    .unwrap();
-    let image = loaded.image().unwrap();
-    astral_db::unified_content_mirror::compare_policy_identity(image, &candidate).unwrap();
-    let original_state = candidate.user_card.as_ref().unwrap().state;
-    candidate.user_card.as_mut().unwrap().state =
-        astral_types::unified_authorization::UserCardState::Revoked;
-    assert!(astral_db::unified_content_mirror::compare_policy_identity(image, &candidate).is_err());
-    candidate.user_card.as_mut().unwrap().state = original_state;
-    candidate.generations.identity =
-        NonZeroU64::new(candidate.generations.identity.unwrap().get() + 1);
-    assert!(astral_db::unified_content_mirror::compare_policy_identity(image, &candidate).is_err());
-    let mut policy = capture_card_candidates(
-        &pool,
-        f.identity,
-        100,
-        CaptureBudget::new(8, CAPTURE_DEADLINE).unwrap(),
-    )
-    .await
-    .unwrap();
-    let deadline = std::time::Instant::now() + CAPTURE_DEADLINE;
-    astral_db::unified_content_mirror::compare_policy_registry(
-        image,
-        &policy,
-        &f.resource,
-        "create",
-    )
-    .unwrap();
-    let tree_generation = policy.generations.tenant_tree;
-    policy.generations.tenant_tree = NonZeroU64::new(tree_generation.unwrap().get() + 1);
-    assert!(astral_db::unified_content_mirror::compare_policy_registry(
-        image,
-        &policy,
-        &f.resource,
-        "create"
-    )
-    .is_err());
-    policy.generations.tenant_tree = tree_generation;
-    astral_db::unified_content_mirror::compare_policy_rules(image, &policy, deadline).unwrap();
-    policy.bindings.clear();
-    assert!(
-        astral_db::unified_content_mirror::compare_policy_rules(image, &policy, deadline).is_err()
-    );
-    let mut policy = capture_card_candidates(
-        &pool,
-        f.identity,
-        100,
-        CaptureBudget::new(8, CAPTURE_DEADLINE).unwrap(),
-    )
-    .await
-    .unwrap();
-    let rule = policy.rules.rule_sets.values_mut().next().unwrap();
-    rule.current_version.as_mut().unwrap().content.push(b' ');
-    assert!(
-        astral_db::unified_content_mirror::compare_policy_rules(image, &policy, deadline).is_err()
-    );
     let checked = service
-        .compare_fenced_recovery_content(boundary, &mirror, content_limits, publication_budget)
+        .capture_fenced_recovery_proof(boundary)
         .await
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
@@ -343,7 +228,7 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         .await
         .unwrap();
     let mut corrupted = service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &checked)
+        .lock_unchanged_fenced_recovery(&mut tx, &checked)
         .await
         .unwrap();
     assert!(corrupted
@@ -354,7 +239,7 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
     tx.rollback().await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     let mut locked = service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &checked)
+        .lock_unchanged_fenced_recovery(&mut tx, &checked)
         .await
         .unwrap();
     assert!(locked.is_current());
@@ -476,12 +361,7 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
     .await
     .unwrap();
     let boundary = service
-        .begin_active_fenced_content_recovery(
-            &active,
-            member.node_id(),
-            incarnation,
-            CAPTURE_DEADLINE,
-        )
+        .begin_active_fenced_recovery(&active, member.node_id(), incarnation, CAPTURE_DEADLINE)
         .unwrap();
     let preparing_observed = node
         .observe_recovered_fences(&active, id(), CAPTURE_DEADLINE)
@@ -492,17 +372,13 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
     node.persist_recovered_fences(&preparing_observed, CAPTURE_DEADLINE)
         .await
         .unwrap();
-    service
-        .load_active_recovery_content(&boundary, &mirror, content_limits, publication_budget)
-        .await
-        .unwrap();
     let comparison = service
-        .compare_fenced_recovery_content(boundary, &mirror, content_limits, publication_budget)
+        .capture_fenced_recovery_proof(boundary)
         .await
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let mut locked = service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &comparison)
+        .lock_unchanged_fenced_recovery(&mut tx, &comparison)
         .await
         .unwrap();
     assert!(locked
@@ -516,7 +392,7 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let mut locked = service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &comparison)
+        .lock_unchanged_fenced_recovery(&mut tx, &comparison)
         .await
         .unwrap();
     let verified = locked
@@ -534,7 +410,7 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         .bind([99u8; 64].as_slice()).bind(plan.batch_id().as_bytes().as_slice())
         .bind(member.node_id().as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     let mut locked = service
-        .lock_unchanged_fenced_recovery(&mut tx, &mirror, &comparison)
+        .lock_unchanged_fenced_recovery(&mut tx, &comparison)
         .await
         .unwrap();
     assert!(locked
@@ -569,12 +445,7 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         .await
         .unwrap();
         let boundary = service
-            .begin_active_fenced_content_recovery(
-                &active,
-                member.node_id(),
-                incarnation,
-                CAPTURE_DEADLINE,
-            )
+            .begin_active_fenced_recovery(&active, member.node_id(), incarnation, CAPTURE_DEADLINE)
             .unwrap();
         let advanced_observed = node
             .observe_recovered_fences(&active, id(), CAPTURE_DEADLINE)
@@ -585,24 +456,9 @@ async fn recovery_content_match_stays_isolated_and_detects_changed_boundaries() 
         node.persist_recovered_fences(&advanced_observed, CAPTURE_DEADLINE)
             .await
             .unwrap();
-        service
-            .load_active_recovery_content(&boundary, &mirror, content_limits, publication_budget)
-            .await
-            .unwrap();
-        let comparison = service
-            .compare_fenced_recovery_content(boundary, &mirror, content_limits, publication_budget)
-            .await
-            .unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        let mut locked = service
-            .lock_unchanged_fenced_recovery(&mut tx, &mirror, &comparison)
-            .await
-            .unwrap();
-        assert!(locked
-            .verify_candidate_node_recovery(&node, &advanced_observed, CAPTURE_DEADLINE)
+        assert!(service
+            .capture_fenced_recovery_proof(boundary)
             .await
             .is_err());
-        drop(locked);
-        tx.rollback().await.unwrap();
     }
 }

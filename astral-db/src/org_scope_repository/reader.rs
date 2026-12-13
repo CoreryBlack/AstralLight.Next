@@ -87,7 +87,7 @@ pub(crate) async fn load_admission_evidence_in_pool(
             return Ok(pending(
                 OrgPendingCode::RootMismatch,
                 format!("node state is not a provable typed node: {error}"),
-            ))
+            ));
         }
     };
     if !node.active {
@@ -222,7 +222,7 @@ pub(crate) async fn load_admission_evidence_in_pool(
                 return Ok(pending(
                     OrgPendingCode::MembershipMissing,
                     format!("membership row is not provable: {error}"),
-                ))
+                ));
             }
         };
         if !typed.is_valid_at(query.now_unix_seconds) {
@@ -261,7 +261,7 @@ pub(crate) async fn load_admission_evidence_in_pool(
             return Ok(pending(
                 OrgPendingCode::MembershipMissing,
                 format!("membership row is not provable: {error}"),
-            ))
+            ));
         }
     };
     if !physical_membership_binding_is_current(pool, &membership_row).await? {

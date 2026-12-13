@@ -89,6 +89,10 @@ pub struct CredentialRevokeFenceCommitRequest<'a> {
     pub node_receipts: &'a [SessionFencedAckReceipt],
 }
 
+fn lifecycle_times_valid(observed_at: i64, checked_at: i64, valid_until: i64) -> bool {
+    observed_at > 0 && checked_at >= observed_at && checked_at < valid_until
+}
+
 impl UnifiedLoginService {
     pub(super) async fn stage_lifecycle_fence_prepare(
         &self,
@@ -104,9 +108,7 @@ impl UnifiedLoginService {
             || !authorities
                 .verifier
                 .matches_identity_key(&authorities.signer.verification_key())
-            || request.checked_at <= 0
-            || request.observed_at < request.checked_at
-            || request.valid_until <= request.observed_at
+            || !lifecycle_times_valid(request.observed_at, request.checked_at, request.valid_until)
         {
             return Err(UnifiedLoginError::InvalidInput.into());
         }
@@ -1222,6 +1224,20 @@ impl UnifiedLoginService {
             if all.plan() != plan || all.admission() != prepare.signed_admission() {
                 return Err(Error::Conflict);
             }
+            // A login may have added another family while remote nodes were draining.
+            // Pin the credential and its complete dependency set before revocation.
+            let credential = plan.material.credential_id().ok_or(Error::Conflict)?;
+            let generation: u64 = sqlx::query_scalar(
+                "SELECT generation FROM unified_auth_credential WHERE credential_id=? AND user_id=? AND credential_state='ACTIVE' FOR UPDATE",
+            ).bind(credential.as_bytes().as_slice()).bind(plan.material.user_id().as_bytes().as_slice())
+                .fetch_one(&mut **all.transaction()).await.map_err(|_| Error::Unknown)?;
+            let families: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT family_id FROM unified_auth_session WHERE credential_id=? ORDER BY family_id LIMIT 1025 FOR UPDATE",
+            ).bind(credential.as_bytes().as_slice()).fetch_all(&mut **all.transaction()).await.map_err(|_| Error::Unknown)?;
+            if generation != plan.material.previous_credential_generation().ok_or(Error::Conflict)?.get()
+                || !families.iter().map(Vec::as_slice).eq(plan.material.affected_families().iter().map(|id| id.as_bytes().as_slice())) {
+                return Err(Error::Conflict);
+            }
             let mutated = self
                 .stage_credential_revocation(
                     all.transaction(),
@@ -1717,5 +1733,19 @@ impl UnifiedLoginService {
             staged,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_time_tests {
+    use super::lifecycle_times_valid;
+
+    #[test]
+    fn later_check_is_valid_only_before_expiry_and_without_clock_reversal() {
+        assert!(lifecycle_times_valid(100, 101, 102));
+        assert!(lifecycle_times_valid(100, 100, 101));
+        assert!(!lifecycle_times_valid(101, 100, 102));
+        assert!(!lifecycle_times_valid(100, 102, 102));
+        assert!(!lifecycle_times_valid(0, 1, 2));
     }
 }

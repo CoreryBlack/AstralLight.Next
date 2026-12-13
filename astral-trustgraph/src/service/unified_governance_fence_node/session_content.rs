@@ -7,7 +7,7 @@ use ed25519_dalek::Signer;
 use std::{sync::Arc, time::Duration};
 
 use astral_db::{
-    unified_content_mirror::ContentMatchObservation,
+    unified_content_mirror::SessionPlanContentObservation,
     unified_governance_fence::SessionFenceVerifier,
     unified_session_barrier::{
         reconcile_session_applied_ack, stage_session_applied_ack, SessionAppliedAckError,
@@ -31,24 +31,18 @@ use super::{
 
 pub struct SessionPublishedNodeContent {
     observed: SessionPublishedNodeObservation,
-    content: ContentMatchObservation,
+    content: SessionPlanContentObservation,
 }
 
 impl SessionPublishedNodeContent {
     pub fn observed(&self) -> &SessionPublishedNodeObservation {
         &self.observed
     }
-    pub fn is_locally_current(&self, authority: &UnifiedBootstrapSelfAuthority) -> bool {
-        authority.candidate_mirror_matches(&self.content)
+    pub fn is_locally_current(&self) -> bool {
+        self.content.is_current(&self.observed.plan().material)
     }
-    pub(crate) fn content_commitment(
-        &self,
-        authority: &UnifiedBootstrapSelfAuthority,
-    ) -> Option<[u8; 32]> {
-        let commitment = self
-            .content
-            .commitment(authority.candidate_content_mirror()?)?;
-        self.is_locally_current(authority).then_some(commitment)
+    pub(crate) fn content_commitment(&self) -> Option<[u8; 32]> {
+        self.content.commitment(&self.observed.plan().material)
     }
 }
 
@@ -96,10 +90,8 @@ impl GovernanceFenceNode {
                 FenceContentApplyError::Conflict => Error::Invalid,
                 FenceContentApplyError::Unknown => Error::Unknown,
             })?;
-        let mirror = authority
-            .candidate_content_mirror()
-            .ok_or(GovernanceFenceNodeError::Unknown)?;
-        if !self.session_published_observation_is_current(&observed) || !content.is_current(mirror)
+        if !self.session_published_observation_is_current(&observed)
+            || !content.is_current(&observed.plan().material)
         {
             return Err(Error::Unknown);
         }
@@ -118,13 +110,11 @@ impl GovernanceFenceNode {
         let observed = content.observed();
         if !self.matches_content_owner(authority)
             || !self.session_published_observation_is_current(observed)
-            || !content.is_locally_current(authority)
+            || !content.is_locally_current()
         {
             return Err(Error::Invalid);
         }
-        let commitment = content
-            .content_commitment(authority)
-            .ok_or(Error::Unknown)?;
+        let commitment = content.content_commitment().ok_or(Error::Unknown)?;
         let plan_digest = observed
             .plan()
             .material
@@ -212,7 +202,7 @@ impl GovernanceFenceNode {
             || receipt.applied_revision() != observed.cluster_revision()
             || receipt.evidence_digest() != &evidence
             || !self.session_published_observation_is_current(observed)
-            || !content.is_locally_current(authority)
+            || !content.is_locally_current()
         {
             return Err(Error::Unknown);
         }
@@ -229,9 +219,10 @@ impl GovernanceFenceNode {
     ) -> Result<(), GovernanceFenceNodeError> {
         use GovernanceFenceNodeError as Error;
         let observed = content.observed();
-        if receipt.operation_id() != observed.plan().material.operation_id()
+        if !self.matches_content_owner(authority)
+            || receipt.operation_id() != observed.plan().material.operation_id()
             || receipt.node_id() != self.node
-            || !content.is_locally_current(authority)
+            || !content.is_locally_current()
             || !self.session_published_observation_is_current(observed)
         {
             return Err(Error::Unknown);
@@ -275,6 +266,10 @@ impl GovernanceFenceNode {
             acknowledged: false,
         };
         validate_timeout(timeout)?;
+        authority
+            .check_rollback_witness()
+            .await
+            .map_err(|_| Error::Unknown)?;
         let result = tokio::time::timeout(timeout, async {
             let observed = self
                 .observe_session_published_message(
@@ -290,11 +285,19 @@ impl GovernanceFenceNode {
             let receipt = self
                 .persist_session_published_content(&authority, verifier, &content, timeout)
                 .await?;
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| Error::Unknown)?;
             self.release_session_published_content(&authority, content, &receipt)
         })
         .await
         .unwrap_or(Err(Error::Unknown));
         result?;
+        authority
+            .check_rollback_witness()
+            .await
+            .map_err(|_| Error::Unknown)?;
         tokio::time::timeout(timeout, delivery.ack())
             .await
             .map_err(|_| Error::Unknown)?

@@ -8,21 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use astral_db::{
-    unified_content_mirror::{
-        capture_content_snapshot_with_signed_dynamic_publications,
-        compare_publication_checked_content, ContentMatchObservation, ContentMirror,
-        ContentMirrorLimits, ContentObservation, ContentPublicationBudget,
-    },
-    unified_governance_fence::{
-        lock_active_fence_snapshot, recover_committed_fence_ledger_in_transaction,
-        recover_published_fence_ledger_in_transaction, relock_unchanged_active_fence_snapshot,
-        relock_unchanged_preparing_fence_snapshot, ActiveFencePhase, ActiveFenceSnapshotStamp,
-        FenceNodeState, LockedActiveFenceSnapshot, LockedPreparingFenceSnapshot,
-        PreparingFenceSnapshotStamp,
-    },
+use astral_db::unified_governance_fence::{
+    lock_active_fence_snapshot, recover_committed_fence_ledger_in_transaction,
+    recover_published_fence_ledger_in_transaction, relock_unchanged_active_fence_snapshot,
+    relock_unchanged_preparing_fence_snapshot, ActiveFencePhase, ActiveFenceSnapshotStamp,
+    FenceNodeState, LockedActiveFenceSnapshot, LockedPreparingFenceSnapshot,
+    PreparingFenceSnapshotStamp,
 };
-use astral_types::unified_authorization::AuthorizationId;
+use astral_types::unified_authorization::{AuthorizationId, FenceMembership, FencePlan};
 use policy_engine::unified_request_fence::{LocalRecoveryCheckpoint, LocalRequestFence};
 use sqlx::{MySql, Transaction};
 
@@ -31,12 +24,12 @@ use super::governance_published::{
 };
 use super::{UnifiedBootstrapSelfAuthority, UnifiedGovernanceReconcileError as Error};
 use crate::service::unified_governance_fence_node::{
-    GovernanceFenceNode, GovernanceFenceNodeError, GovernanceFenceNodeOwnership,
-    GovernanceFenceNodeWorker, GovernanceFenceOwnershipObservation, NodeSubscriptionObservation,
-    RecoveredNodeFenceSet,
+    GovernanceFenceNode, GovernanceFenceNodeOwnership, GovernanceFenceNodeWorker,
+    GovernanceFenceOwnershipObservation, NodeSubscriptionObservation, RecoveredNodeFenceSet,
 };
 use astral_db::unified_governance_fence::{RecoveredPreparingAcksReceipt, RecoveryFenceSetReceipt};
 use astral_mq::unified_governance_fence::GovernanceFenceNoticePhase;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Captured while the first verified barrier transaction remains locked.
@@ -48,6 +41,7 @@ pub struct FencedRecoveryBoundary {
     incarnation_id: AuthorizationId,
     node_generation: u64,
     deadline: Instant,
+    membership: Option<FenceMembership>,
 }
 
 enum RecoveryStamp {
@@ -55,10 +49,10 @@ enum RecoveryStamp {
     Active(ActiveFenceSnapshotStamp),
 }
 
-/// Created only by capturing and comparing content after a boundary exists.
+/// A bounded proof over signed active scopes captured after a boundary exists.
 pub struct FencedRecoveryComparison {
     boundary: FencedRecoveryBoundary,
-    content: ContentMatchObservation,
+    content_commitment: [u8; 32],
     capture_started_at: Instant,
 }
 
@@ -68,10 +62,8 @@ pub struct FencedRecoveryComparison {
 pub struct LockedRecoveryComparison<'a, 'db> {
     snapshot: RecoverySnapshot<'a, 'db>,
     comparison: &'a FencedRecoveryComparison,
-    mirror: &'a ContentMirror,
     fence: &'a LocalRequestFence,
     authority: &'a UnifiedBootstrapSelfAuthority,
-    relock_started_at: Instant,
 }
 
 /// Both observations held under the same writer locks. This is still only a
@@ -85,6 +77,7 @@ pub struct LockedCandidateNodeRecovery<'c, 'a, 'db> {
     preparing_receipt: Option<RecoveredPreparingAcksReceipt>,
     content_commitment: [u8; 32],
     advanced_count: usize,
+    completed: Vec<(AuthorizationId, [u8; 32])>,
 }
 
 impl LockedCandidateNodeRecovery<'_, '_, '_> {
@@ -136,15 +129,13 @@ impl LockedCandidateNodeRecovery<'_, '_, '_> {
     /// current. It does not set READY or clear isolation.
     #[cfg(any(test, feature = "test-support"))]
     pub fn install_candidate_service_lease(&self, valid_for: Duration) -> Result<(), Error> {
-        self.install_candidate_service_lease_inner(valid_for)
-    }
-
-    fn install_candidate_service_lease_inner(&self, valid_for: Duration) -> Result<(), Error> {
         if !self.is_current() {
             return Err(Error::Unknown);
         }
-        self.comparison
-            .install_candidate_service_lease_inner(valid_for)?;
+        self.comparison.install_candidate_service_lease_inner(
+            self.comparison.comparison.capture_started_at,
+            valid_for,
+        )?;
         if !self.is_current() {
             let _ = self.comparison.fence.isolate();
             return Err(Error::Unknown);
@@ -152,25 +143,39 @@ impl LockedCandidateNodeRecovery<'_, '_, '_> {
         Ok(())
     }
 
-    /// Bind the candidate deadline to a prior session-ownership observation.
-    /// The observation is acquired before the recovery transaction locks, and
-    /// the capture started before that observation, so a successor's full
-    /// previous-owner wait also covers this deadline. This does not mark READY
-    /// or prove complete content, writers, in-flight effects or failover.
+    /// Bind the candidate deadline to a fresh session-ownership observation
+    /// after content and barrier verification. The capture started before the
+    /// observation, so a successor's full previous-owner wait also covers this
+    /// deadline. This does not mark READY or prove complete writer, ingress,
+    /// in-flight-effect or failover coverage.
     pub fn install_owned_candidate_service_lease(
         &self,
         ownership: &GovernanceFenceOwnershipObservation,
         valid_for: Duration,
     ) -> Result<(), Error> {
-        if self.comparison.comparison.capture_started_at > ownership.observed_at()
-            || ownership.completed_at() > self.comparison.relock_started_at
-            || !ownership.is_current_for(self.node)
-            || !self.is_current()
-        {
+        let capture_precedes_ownership =
+            self.comparison.comparison.capture_started_at <= ownership.observed_at();
+        let ownership_is_current = ownership.is_current_for(self.node);
+        let recovery_is_current = self.is_current();
+        if !capture_precedes_ownership || !ownership_is_current || !recovery_is_current {
+            tracing::error!(
+                capture_precedes_ownership,
+                ownership_is_current,
+                recovery_is_current,
+                "candidate recovery rejected before service lease installation"
+            );
             return Err(Error::Unknown);
         }
-        self.install_candidate_service_lease_inner(valid_for)?;
-        if !ownership.is_current_for(self.node) || !self.is_current() {
+        self.comparison
+            .install_candidate_service_lease_inner(ownership.observed_at(), valid_for)?;
+        let ownership_is_current = ownership.is_current_for(self.node);
+        let recovery_is_current = self.is_current();
+        if !ownership_is_current || !recovery_is_current {
+            tracing::error!(
+                ownership_is_current,
+                recovery_is_current,
+                "candidate recovery lost its verified owner after service lease installation"
+            );
             let _ = self.comparison.fence.isolate();
             return Err(Error::Unknown);
         }
@@ -229,13 +234,94 @@ impl RecoverySnapshot<'_, '_> {
     }
 }
 
+struct AdvancedRecovery {
+    count: usize,
+    completed: Vec<(AuthorizationId, [u8; 32])>,
+    content_commitment: [u8; 32],
+}
+
+pub(super) async fn verify_notice_history(
+    tx: &mut Transaction<'_, MySql>,
+    plan: &astral_types::unified_authorization::FencePlan,
+    created_at: i64,
+    published_at: i64,
+) -> Result<(), Error> {
+    let context = recover_prepare_context_in_transaction(tx, plan, created_at)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    verify_notice_in_transaction(
+        tx,
+        plan,
+        GovernanceFenceNoticePhase::Published,
+        3,
+        &context,
+        published_at,
+    )
+    .await
+    .map_err(|_| Error::Unknown)?;
+
+    Ok(())
+}
+
+pub(super) async fn verify_anchored_current(
+    authority: &UnifiedBootstrapSelfAuthority,
+    tx: &mut Transaction<'_, MySql>,
+    governance: &astral_db::unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
+    scopes: impl IntoIterator<Item = astral_types::unified_authorization::PublicationScope>,
+    deadline: Instant,
+) -> Result<Vec<astral_db::unified_atomic_commit::AtomicScopeCurrentObservation>, Error> {
+    // Verify the current signed batch and source once per affected scope. The
+    // high-level caller must hold distributed fences and bracket this read
+    // with the independent rollback-witness check.
+    let mut verified = Vec::new();
+    for scope in scopes {
+        use astral_types::unified_authorization::PublicationScopeKind;
+        let key = super::scope_key(scope);
+        let anchor = match authority.anchors.get(&key) {
+            Some(pin) => pin.clone(),
+            None if scope.kind == PublicationScopeKind::CardBindings => {
+                astral_db::unified_publication::resolve_dynamic_card_bootstrap_in_transaction(
+                    tx,
+                    &authority.database,
+                    scope,
+                    governance.pinned_key(),
+                )
+                .await
+                .map_err(|_| Error::Unknown)?
+            }
+            None => authority
+                .resolve_rule_set_anchor_in_transaction(tx, scope)
+                .await
+                .map_err(|_| Error::Unknown)?,
+        };
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Error::Unknown)?;
+        let observation =
+            astral_db::unified_atomic_commit::verify_atomic_scope_current_in_transaction(
+                tx,
+                &authority.database,
+                governance,
+                &anchor,
+                64,
+                authority.limits.max_bindings,
+                remaining,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+        verified.push(observation);
+    }
+
+    Ok(verified)
+}
+
 /// Reconstruct historical committed facts while retaining the exact active
 /// snapshot locks. A valid ledger or publication is not a node admission.
 async fn verify_advanced_recovery(
     authority: &UnifiedBootstrapSelfAuthority,
     snapshot: &mut LockedActiveFenceSnapshot<'_, '_>,
     deadline: Instant,
-) -> Result<usize, Error> {
+) -> Result<AdvancedRecovery, Error> {
     let verifier = authority
         .governance_fence_verifier
         .as_ref()
@@ -254,6 +340,8 @@ async fn verify_advanced_recovery(
         .filter(|item| item.phase() != ActiveFencePhase::Preparing)
         .map(|item| (item.phase(), item.plan().clone(), *item.request_digest()))
         .collect();
+    let mut completed = Vec::new();
+    let mut scope_proofs = Vec::new();
     for (phase, plan, request_digest) in &plans {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -263,7 +351,7 @@ async fn verify_advanced_recovery(
         match phase {
             ActiveFencePhase::Committed => {
                 let ledger = recover_committed_fence_ledger_in_transaction(
-                    tx,
+                    &mut *tx,
                     &authority.database,
                     plan,
                     request_digest,
@@ -272,14 +360,52 @@ async fn verify_advanced_recovery(
                     remaining,
                 )
                 .await
-                .map_err(|_| Error::Unknown)?;
-                recover_prepare_context_in_transaction(tx, plan, ledger.created_at())
+                .map_err(|error| {
+                    tracing::error!(batch_id = %plan.batch_id(), ?error, "committed recovery ledger verification failed");
+                    Error::Unknown
+                })?;
+                recover_prepare_context_in_transaction(&mut *tx, plan, ledger.created_at())
                     .await
-                    .map_err(|_| Error::Unknown)?;
+                    .map_err(|error| {
+                        tracing::error!(batch_id = %plan.batch_id(), ?error, "committed recovery context verification failed");
+                        Error::Unknown
+                    })?;
+                let scopes = ledger
+                    .signed_scopes_in_transaction(&mut *tx, &governance)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(batch_id = %plan.batch_id(), ?error, "committed recovery signed-scope verification failed");
+                        Error::Unknown
+                    })?;
+                check_recovery_scope_coverage(plan, &scopes).map_err(|error| {
+                    tracing::error!(batch_id = %plan.batch_id(), ?error, "committed recovery scope coverage failed");
+                    error
+                })?;
+                let checked = verify_anchored_current(
+                    authority,
+                    &mut *tx,
+                    &governance,
+                    scopes.iter().copied(),
+                    deadline,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::error!(batch_id = %plan.batch_id(), ?error, "committed recovery current-scope verification failed");
+                    error
+                })?;
+                let commitment =
+                    super::governance_published_content::current_scope_commitment(
+                        plan, &checked, None,
+                    )
+                        .map_err(|error| {
+                            tracing::error!(batch_id = %plan.batch_id(), ?error, "committed recovery current-scope commitment failed");
+                            Error::Unknown
+                        })?;
+                scope_proofs.push((plan.batch_id(), commitment));
             }
             ActiveFencePhase::Published => {
                 let ledger = recover_published_fence_ledger_in_transaction(
-                    tx,
+                    &mut *tx,
                     &authority.database,
                     plan,
                     request_digest,
@@ -288,37 +414,79 @@ async fn verify_advanced_recovery(
                     remaining,
                 )
                 .await
-                .map_err(|_| Error::Unknown)?;
-                let context = recover_prepare_context_in_transaction(tx, plan, ledger.created_at())
+                .map_err(|error| {
+                    tracing::error!(batch_id = %plan.batch_id(), ?error, "published recovery ledger verification failed");
+                    Error::Unknown
+                })?;
+                verify_notice_history(&mut *tx, plan, ledger.created_at(), ledger.published_at())
+                    .await?;
+                let scopes = ledger
+                    .signed_scopes_in_transaction(&mut *tx, &governance)
                     .await
-                    .map_err(|_| Error::Unknown)?;
-                verify_notice_in_transaction(
-                    tx,
-                    plan,
-                    GovernanceFenceNoticePhase::Published,
-                    3,
-                    &context,
-                    ledger.published_at(),
+                    .map_err(|error| {
+                        tracing::error!(batch_id = %plan.batch_id(), ?error, "published recovery signed-scope verification failed");
+                        Error::Unknown
+                    })?;
+                check_recovery_scope_coverage(plan, &scopes).map_err(|error| {
+                    tracing::error!(batch_id = %plan.batch_id(), ?error, "published recovery scope coverage failed");
+                    error
+                })?;
+                let checked = verify_anchored_current(
+                    authority,
+                    &mut *tx,
+                    &governance,
+                    scopes.iter().copied(),
+                    deadline,
                 )
                 .await
-                .map_err(|_| Error::Unknown)?;
-                let events: Vec<_> = ledger
-                    .ledger()
-                    .capture()
-                    .items
-                    .iter()
-                    .map(|item| &item.event)
-                    .collect();
-                authority
-                    .verify_governance_publication_events(tx, &events, &governance)
-                    .await
-                    .map_err(|_| Error::Unknown)?;
+                .map_err(|error| {
+                    tracing::error!(batch_id = %plan.batch_id(), ?error, "published recovery current-scope verification failed");
+                    error
+                })?;
+                let commitment =
+                    super::governance_published_content::current_scope_commitment(
+                        plan, &checked, None,
+                    )
+                        .map_err(|error| {
+                            tracing::error!(batch_id = %plan.batch_id(), ?error, "published recovery current-scope commitment failed");
+                            Error::Unknown
+                        })?;
+                scope_proofs.push((plan.batch_id(), commitment));
+                if ledger.all_historically_applied() {
+                    completed.push((plan.batch_id(), *plan.batch_digest()));
+                }
             }
             ActiveFencePhase::Preparing => return Err(Error::Unknown),
         }
         if Instant::now() >= deadline {
             return Err(Error::Unknown);
         }
+    }
+    scope_proofs.sort_by_key(|(batch_id, _)| *batch_id);
+    let mut commitment = Sha256::new();
+    commitment.update(b"astrallight/unified-active-recovery-current-scopes/1\0");
+    commitment.update(authority.database.fingerprint());
+    commitment.update(snapshot.membership().cluster_id().as_bytes());
+    commitment.update(snapshot.membership().generation().get().to_be_bytes());
+    commitment.update(snapshot.membership().digest());
+    commitment.update(snapshot.revision().get().to_be_bytes());
+    commitment.update(governance.pinned_key());
+    commitment.update((snapshot.plans().len() as u32).to_be_bytes());
+    for item in snapshot.plans() {
+        commitment.update(item.plan().batch_id().as_bytes());
+        commitment.update(item.plan().batch_digest());
+        commitment.update(item.plan().digest());
+        commitment.update(item.request_digest());
+        commitment.update([match item.phase() {
+            ActiveFencePhase::Preparing => 1,
+            ActiveFencePhase::Committed => 2,
+            ActiveFencePhase::Published => 3,
+        }]);
+    }
+    commitment.update((scope_proofs.len() as u32).to_be_bytes());
+    for (batch_id, proof) in scope_proofs {
+        commitment.update(batch_id.as_bytes());
+        commitment.update(proof);
     }
     snapshot
         .recheck_writer(&authority.database)
@@ -327,7 +495,32 @@ async fn verify_advanced_recovery(
     if Instant::now() >= deadline {
         return Err(Error::Unknown);
     }
-    Ok(plans.len())
+    Ok(AdvancedRecovery {
+        count: plans.len(),
+        completed,
+        content_commitment: commitment.finalize().into(),
+    })
+}
+
+fn check_recovery_scope_coverage(
+    plan: &FencePlan,
+    scopes: &[astral_types::unified_authorization::PublicationScope],
+) -> Result<(), Error> {
+    use astral_types::unified_authorization::{FenceScope, FenceScopes, PublicationScopeKind};
+    let recovered = FenceScopes::recover(scopes.iter().copied().map(|scope| match scope.kind {
+        PublicationScopeKind::CardBindings => FenceScope::Card {
+            tenant: scope.tenant_id,
+            card: scope.aggregate_id,
+        },
+        PublicationScopeKind::SharedRuleSet => FenceScope::SharedRuleSet {
+            rule_set: scope.aggregate_id,
+        },
+    }))
+    .map_err(|_| Error::Unknown)?;
+    if recovered != *plan.scopes() {
+        return Err(Error::Unknown);
+    }
+    Ok(())
 }
 
 impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
@@ -339,7 +532,8 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
     }
 
     fn content_commitment(&self) -> Option<[u8; 32]> {
-        self.comparison.content.commitment(self.mirror)
+        self.is_current()
+            .then_some(self.comparison.content_commitment)
     }
 
     /// Bind a verified durable recovery set and a content comparison to the
@@ -382,7 +576,7 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
             .checked_add(timeout)
             .ok_or(Error::Conflict)?
             .min(self.comparison.boundary.deadline);
-        let advanced_count = match &mut self.snapshot {
+        let advanced = match &mut self.snapshot {
             RecoverySnapshot::Active(snapshot) => tokio::time::timeout_at(
                 tokio::time::Instant::from_std(advanced_deadline),
                 verify_advanced_recovery(self.authority, snapshot, advanced_deadline),
@@ -391,7 +585,10 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
             .map_err(|_| Error::Unknown)??,
             RecoverySnapshot::Preparing(_) => return Err(Error::Conflict),
         };
-        if !self.is_current() || self.content_commitment() != Some(content_commitment) {
+        if !self.is_current()
+            || self.content_commitment() != Some(content_commitment)
+            || advanced.content_commitment != content_commitment
+        {
             return Err(Error::Unknown);
         }
         metrics::histogram!("astral_unified_candidate_node_recovery_verify_seconds")
@@ -404,7 +601,8 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
             receipt,
             preparing_receipt,
             content_commitment,
-            advanced_count,
+            advanced_count: advanced.count,
+            completed: advanced.completed,
         })
     }
     pub fn is_current(&self) -> bool {
@@ -416,41 +614,64 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
                 .fence
                 .recovery_requests_drained(&self.comparison.boundary.checkpoint)
                 .unwrap_or(false)
-            && self.comparison.content.is_current(self.mirror)
             && self.snapshot.matches(&self.comparison.boundary.stamp)
             && Instant::now() < self.comparison.boundary.deadline
-            && self
-                .fence
-                .recovery_checkpoint_is_current(&self.comparison.boundary.checkpoint)
-            && self
-                .fence
-                .recovery_requests_drained(&self.comparison.boundary.checkpoint)
-                .unwrap_or(false)
-            && self.comparison.content.is_current(self.mirror)
     }
 
     /// Test-only unowned candidate deadline. It never changes durable
     /// membership or clears isolation and is not an admission capability.
     #[cfg(any(test, feature = "test-support"))]
     pub fn install_candidate_service_lease(&self, valid_for: Duration) -> Result<(), Error> {
-        self.install_candidate_service_lease_inner(valid_for)
+        self.install_candidate_service_lease_inner(self.comparison.capture_started_at, valid_for)
     }
 
-    fn install_candidate_service_lease_inner(&self, valid_for: Duration) -> Result<(), Error> {
+    fn install_candidate_service_lease_inner(
+        &self,
+        observed_at: Instant,
+        valid_for: Duration,
+    ) -> Result<(), Error> {
         let started = Instant::now();
         if !self.is_current() {
+            tracing::error!(
+                boundary_current = Instant::now() < self.comparison.boundary.deadline,
+                checkpoint_current = self
+                    .fence
+                    .recovery_checkpoint_is_current(&self.comparison.boundary.checkpoint),
+                requests_drained = self
+                    .fence
+                    .recovery_requests_drained(&self.comparison.boundary.checkpoint)
+                    .unwrap_or(false),
+                barrier_current = self.snapshot.matches(&self.comparison.boundary.stamp),
+                "candidate recovery preconditions changed before service lease installation"
+            );
             return Err(Error::Unknown);
         }
-        self.fence
-            .install_recovery_service_lease(
-                &self.comparison.boundary.checkpoint,
-                self.comparison.capture_started_at,
-                valid_for,
-            )
-            .map_err(|_| Error::Unknown)?;
+        if let Err(error) = self.fence.install_recovery_service_lease(
+            &self.comparison.boundary.checkpoint,
+            observed_at,
+            valid_for,
+        ) {
+            tracing::error!(
+                ?error,
+                "candidate recovery service lease installation was rejected"
+            );
+            return Err(Error::Unknown);
+        }
         if !self.is_current() {
+            tracing::error!(
+                boundary_current = Instant::now() < self.comparison.boundary.deadline,
+                checkpoint_current = self
+                    .fence
+                    .recovery_checkpoint_is_current(&self.comparison.boundary.checkpoint),
+                requests_drained = self
+                    .fence
+                    .recovery_requests_drained(&self.comparison.boundary.checkpoint)
+                    .unwrap_or(false),
+                barrier_current = self.snapshot.matches(&self.comparison.boundary.stamp),
+                "candidate recovery changed while installing its service lease"
+            );
             // The candidate was installed, so invalidate its checkpoint even
-            // if content or the lock boundary changed concurrently.
+            // if the lock boundary changed concurrently.
             let _ = self.fence.isolate();
             return Err(Error::Unknown);
         }
@@ -462,25 +683,16 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
 }
 
 impl UnifiedBootstrapSelfAuthority {
-    fn recovery_mirror_matches(&self, mirror: &ContentMirror) -> bool {
-        self.candidate_content_mirror
-            .as_ref()
-            .is_some_and(|configured| std::ptr::eq(configured.as_ref(), mirror))
-    }
-
     /// Restore the observed deny-only plans and bind the exact recovering node
-    /// incarnation. `node_id` and `incarnation_id` must come from deployment
-    /// ownership, not from an unauthenticated request. The caller must end the
-    /// first transaction before starting the independent content capture.
-    pub fn begin_fenced_content_recovery(
+    /// incarnation. Node identity comes from deployment ownership, not a request.
+    pub fn begin_fenced_recovery(
         &self,
         snapshot: &LockedPreparingFenceSnapshot<'_, '_>,
         node_id: AuthorizationId,
         incarnation_id: AuthorizationId,
         timeout: Duration,
     ) -> Result<FencedRecoveryBoundary, Error> {
-        if self.candidate_content_mirror.is_none()
-            || timeout.is_zero()
+        if timeout.is_zero()
             || timeout > Duration::from_secs(30)
             || node_id.as_bytes() == &[0; 16]
             || incarnation_id.as_bytes() == &[0; 16]
@@ -516,21 +728,20 @@ impl UnifiedBootstrapSelfAuthority {
             incarnation_id,
             node_generation: node.generation(),
             deadline,
+            membership: None,
         })
     }
 
-    /// Restore all known active plans under the first locked recovery boundary.
-    /// Advanced phases remain deny-only until their outcomes and local content
-    /// are independently verified; this operation does not release isolation.
-    pub fn begin_active_fenced_content_recovery(
+    /// Restore every active plan under the first locked recovery boundary.
+    /// Advanced source state is verified by bounded current-scope reads later.
+    pub fn begin_active_fenced_recovery(
         &self,
         snapshot: &LockedActiveFenceSnapshot<'_, '_>,
         node_id: AuthorizationId,
         incarnation_id: AuthorizationId,
         timeout: Duration,
     ) -> Result<FencedRecoveryBoundary, Error> {
-        if self.candidate_content_mirror.is_none()
-            || timeout.is_zero()
+        if timeout.is_zero()
             || timeout > Duration::from_secs(30)
             || node_id.as_bytes() == &[0; 16]
             || incarnation_id.as_bytes() == &[0; 16]
@@ -566,161 +777,120 @@ impl UnifiedBootstrapSelfAuthority {
             incarnation_id,
             node_generation: node.generation(),
             deadline,
+            membership: Some(snapshot.membership().clone()),
         })
     }
 
-    /// Load a bounded database image into the local candidate root while the
-    /// node is isolated. This is only a first capture: callers must perform a
-    /// separate content comparison and re-lock the original barrier boundary.
-    /// The candidate root is not yet the policy engine's authority.
-    pub async fn load_active_recovery_content(
-        &self,
-        boundary: &FencedRecoveryBoundary,
-        mirror: &ContentMirror,
-        limits: ContentMirrorLimits,
-        publication_budget: ContentPublicationBudget,
-    ) -> Result<ContentObservation, Error> {
-        if !self.recovery_mirror_matches(mirror)
-            || boundary.authority_instance != self.instance_id
-            || !matches!(&boundary.stamp, RecoveryStamp::Active(_))
-        {
-            return Err(Error::Conflict);
-        }
-        let fence = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
-        if !fence.recovery_checkpoint_is_current(&boundary.checkpoint) {
-            return Err(Error::Unknown);
-        }
-        let remaining = boundary
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|v| !v.is_zero())
-            .ok_or(Error::Unknown)?;
-        let expected = mirror.observe();
-        let verifier = self
-            .governance_admission_verifier()
-            .map_err(|_| Error::Unknown)?;
-        let anchors: Vec<_> = self.anchors.values().cloned().collect();
-        let candidate = capture_content_snapshot_with_signed_dynamic_publications(
-            &self.pool,
-            &self.database,
-            limits,
-            remaining,
-            &anchors,
-            &verifier,
-            publication_budget,
-        )
-        .await
-        .map_err(|_| Error::Unknown)?;
-        if Instant::now() >= boundary.deadline
-            || !fence.recovery_checkpoint_is_current(&boundary.checkpoint)
-            || !mirror.is_current(&expected)
-        {
-            return Err(Error::Unknown);
-        }
-        let image = candidate
-            .into_snapshot()
-            .into_image()
-            .map_err(|_| Error::Unknown)?;
-        let published = mirror
-            .publish(&expected, image)
-            .map_err(|_| Error::Unknown)?;
-        if Instant::now() >= boundary.deadline
-            || !fence.recovery_checkpoint_is_current(&boundary.checkpoint)
-            || !mirror.is_current(&published)
-        {
-            // A race or timeout after CAS must never be interpreted as a
-            // successful recovery; invalidate any competing local release.
-            let _ = fence.isolate();
-            return Err(Error::Unknown);
-        }
-        Ok(published)
-    }
-
-    /// Capture from the configured writer and compare every represented byte.
-    /// Static anchors come from configuration; additional dynamic anchors must
-    /// verify against the configured authority key within the same snapshot.
-    pub async fn compare_fenced_recovery_content(
+    /// Verify only the signed scopes selected by the active barrier. This
+    /// replaces the former database-wide startup capture with bounded reads
+    /// whose work follows the active plans and their current scope contents.
+    pub async fn capture_fenced_recovery_proof(
         &self,
         boundary: FencedRecoveryBoundary,
-        mirror: &ContentMirror,
-        limits: ContentMirrorLimits,
-        publication_budget: ContentPublicationBudget,
     ) -> Result<FencedRecoveryComparison, Error> {
         let fence = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
-        if !self.recovery_mirror_matches(mirror)
-            || boundary.authority_instance != self.instance_id
+        if boundary.authority_instance != self.instance_id
             || !fence.recovery_checkpoint_is_current(&boundary.checkpoint)
+            || !fence
+                .recovery_requests_drained(&boundary.checkpoint)
+                .map_err(|_| Error::Unknown)?
         {
             return Err(Error::Conflict);
         }
-        if !fence
-            .recovery_requests_drained(&boundary.checkpoint)
-            .map_err(|_| Error::Unknown)?
-        {
-            return Err(Error::Unknown);
-        }
-        let remaining = boundary
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|v| !v.is_zero())
-            .ok_or(Error::Unknown)?;
-        let verifier = self
-            .governance_admission_verifier()
+        self.check_rollback_witness()
+            .await
             .map_err(|_| Error::Unknown)?;
-        let anchors: Vec<_> = self.anchors.values().cloned().collect();
         let capture_started_at = Instant::now();
-        let snapshot = capture_content_snapshot_with_signed_dynamic_publications(
-            &self.pool,
-            &self.database,
-            limits,
-            remaining,
-            &anchors,
-            &verifier,
-            publication_budget,
-        )
-        .await
-        .map_err(|_| Error::Unknown)?;
-        let remaining = boundary
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|v| !v.is_zero())
-            .ok_or(Error::Unknown)?;
-        let content = compare_publication_checked_content(mirror, &snapshot, remaining)
-            .map_err(|_| Error::Unknown)?;
-        if !fence.recovery_checkpoint_is_current(&boundary.checkpoint)
+        let content_commitment = match &boundary.stamp {
+            RecoveryStamp::Preparing(_) => {
+                let mut hash = Sha256::new();
+                hash.update(b"astrallight/unified-preparing-recovery-boundary/1\0");
+                hash.update(self.database.fingerprint());
+                hash.update(boundary.node_id.as_bytes());
+                hash.update(boundary.incarnation_id.as_bytes());
+                hash.update(boundary.node_generation.to_be_bytes());
+                hash.update(
+                    boundary
+                        .checkpoint
+                        .next_local_generation()
+                        .map_err(|_| Error::Unknown)?
+                        .to_be_bytes(),
+                );
+                hash.finalize().into()
+            }
+            RecoveryStamp::Active(expected) => {
+                let membership = boundary.membership.as_ref().ok_or(Error::Conflict)?;
+                let verifier = self
+                    .governance_fence_verifier
+                    .as_ref()
+                    .ok_or(Error::Conflict)?;
+                let governance = self
+                    .governance_admission_verifier()
+                    .map_err(|_| Error::Unknown)?;
+                if !verifier.matches_membership(membership) {
+                    return Err(Error::Conflict);
+                }
+                let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
+                let result = async {
+                    let remaining = boundary
+                        .deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|value| !value.is_zero())
+                        .ok_or(Error::Unknown)?;
+                    let mut snapshot = lock_active_fence_snapshot(
+                        &mut tx,
+                        &self.database,
+                        membership,
+                        verifier,
+                        &governance,
+                        remaining,
+                    )
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+                    if snapshot.stamp() != *expected {
+                        return Err(Error::Unknown);
+                    }
+                    let proof =
+                        verify_advanced_recovery(self, &mut snapshot, boundary.deadline).await?;
+                    Ok(proof.content_commitment)
+                }
+                .await;
+                tx.rollback().await.map_err(|_| Error::Unknown)?;
+                result?
+            }
+        };
+        if Instant::now() >= boundary.deadline
+            || !fence.recovery_checkpoint_is_current(&boundary.checkpoint)
             || !fence
                 .recovery_requests_drained(&boundary.checkpoint)
                 .unwrap_or(false)
-            || !content.is_current(mirror)
         {
             return Err(Error::Unknown);
         }
+        self.check_rollback_witness()
+            .await
+            .map_err(|_| Error::Unknown)?;
         Ok(FencedRecoveryComparison {
             boundary,
-            content,
+            content_commitment,
             capture_started_at,
         })
     }
 
-    /// Reacquire and retain all barrier locks around the final local check.
-    /// On failure or cancellation, the caller must roll back and discard the
-    /// transaction connection. No node state is modified by this method.
+    /// Reacquire and retain the exact original barrier locks. The final
+    /// candidate verification rereads current signed scopes under these locks.
     pub async fn lock_unchanged_fenced_recovery<'a, 'db>(
         &'a self,
         tx: &'a mut Transaction<'db, MySql>,
-        mirror: &'a ContentMirror,
         comparison: &'a FencedRecoveryComparison,
     ) -> Result<LockedRecoveryComparison<'a, 'db>, Error> {
-        let relock_started_at = Instant::now();
         let fence = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
         let verifier = self
             .governance_fence_verifier
             .as_ref()
             .ok_or(Error::Conflict)?;
-        if !self.recovery_mirror_matches(mirror)
-            || comparison.boundary.authority_instance != self.instance_id
+        if comparison.boundary.authority_instance != self.instance_id
             || !fence.recovery_checkpoint_is_current(&comparison.boundary.checkpoint)
-            || !comparison.content.is_current(mirror)
         {
             return Err(Error::Conflict);
         }
@@ -762,10 +932,8 @@ impl UnifiedBootstrapSelfAuthority {
         let result = LockedRecoveryComparison {
             snapshot,
             comparison,
-            mirror,
             fence,
             authority: self,
-            relock_started_at,
         };
         if !result.is_current() {
             return Err(Error::Unknown);
@@ -774,47 +942,32 @@ impl UnifiedBootstrapSelfAuthority {
     }
 }
 
-fn recovery_content_limits() -> ContentMirrorLimits {
-    ContentMirrorLimits::new(100_000, 256 * 1024 * 1024, Duration::from_secs(5))
-        .expect("recovery content limits are valid")
-}
-
-fn recovery_publication_budget() -> ContentPublicationBudget {
-    ContentPublicationBudget::new(4096, 100_000, 100_000, 65_536, 1_000_000, 64 * 1024 * 1024)
-        .expect("recovery publication budget is valid")
-}
-
-fn recovery_error(value: GovernanceFenceNodeError) -> Error {
-    let _ = value;
-    Error::Unknown
-}
-
 impl UnifiedBootstrapSelfAuthority {
-    /// Own this node, prove its full active-set/content recovery, transition
+    /// Own this node, prove its active-set/current-scope recovery, transition
     /// the pinned member to READY, and release only this verified local fence.
     /// A failure or cancellation leaves the fence isolated; an uncertain commit
     /// is never replayed by the next startup.
-    pub async fn recover_owned_session_fence_node(
+    pub(crate) async fn recover_owned_session_fence_node(
         &self,
         node: &Arc<GovernanceFenceNode>,
         worker: &GovernanceFenceNodeWorker,
-    ) -> Result<Arc<GovernanceFenceNodeOwnership>, Error> {
+    ) -> anyhow::Result<Arc<GovernanceFenceNodeOwnership>> {
+        use anyhow::Context;
+        self.check_rollback_witness()
+            .await
+            .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?;
         let started = Instant::now();
         let deadline = started
             .checked_add(Duration::from_secs(90))
             .ok_or(Error::Unknown)?;
         if *worker.observation().borrow() != NodeSubscriptionObservation::WaitingRecovery {
-            return Err(Error::Conflict);
+            return Err(Error::Conflict.into());
         }
         let ownership = Arc::new(
             GovernanceFenceNodeOwnership::acquire(node, Duration::from_secs(10))
                 .await
-                .map_err(recovery_error)?,
+                .context("ownership")?,
         );
-        let ownership_observation = ownership
-            .observe(node, Duration::from_secs(1))
-            .await
-            .map_err(recovery_error)?;
         let operation_id = AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes());
         let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
         let active = lock_active_fence_snapshot(
@@ -830,75 +983,83 @@ impl UnifiedBootstrapSelfAuthority {
             Duration::from_secs(30),
         )
         .await
-        .map_err(|_| Error::Unknown)?;
+        .context("active_snapshot")?;
         let boundary = self
-            .begin_active_fenced_content_recovery(
+            .begin_active_fenced_recovery(
                 &active,
                 node.node_id(),
                 node.incarnation(),
                 Duration::from_secs(30),
             )
-            .map_err(|_| Error::Unknown)?;
+            .context("recovery_boundary")?;
         let observed = node
             .observe_recovered_fences(&active, operation_id, Duration::from_secs(30))
-            .map_err(recovery_error)?;
+            .context("observe_fences")?;
         drop(active);
         tx.rollback().await.map_err(|_| Error::Unknown)?;
         node.persist_recovered_fences(&observed, Duration::from_secs(30))
             .await
-            .map_err(recovery_error)?;
+            .context("persist_fences")?;
         if observed.preparing_acknowledgements().next().is_some() {
             node.persist_recovered_preparing_acks(&observed, Duration::from_secs(30))
                 .await
-                .map_err(recovery_error)?;
+                .context("preparing_ack")?;
         }
-        self.load_active_recovery_content(
-            &boundary,
-            self.candidate_content_mirror
-                .as_ref()
-                .ok_or(Error::Conflict)?,
-            recovery_content_limits(),
-            recovery_publication_budget(),
-        )
-        .await?;
         let comparison = self
-            .compare_fenced_recovery_content(
-                boundary,
-                self.candidate_content_mirror
-                    .as_ref()
-                    .ok_or(Error::Conflict)?,
-                recovery_content_limits(),
-                recovery_publication_budget(),
-            )
-            .await?;
+            .capture_fenced_recovery_proof(boundary)
+            .await
+            .context("verify_current_scopes")?;
         let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
         let mut locked = self
-            .lock_unchanged_fenced_recovery(
-                &mut tx,
-                self.candidate_content_mirror
-                    .as_ref()
-                    .ok_or(Error::Conflict)?,
-                &comparison,
-            )
-            .await?;
+            .lock_unchanged_fenced_recovery(&mut tx, &comparison)
+            .await
+            .context("relock")?;
         let mut verified = locked
             .verify_candidate_node_recovery(node, &observed, Duration::from_secs(30))
-            .await?;
-        verified.install_owned_candidate_service_lease(
-            &ownership_observation,
-            Duration::from_secs(2),
-        )?;
+            .await
+            .context("verify_candidate")?;
+        // This bounded lease must be anchored after current-scope verification.
+        // It also has to cover the durable READY
+        // transition and the first mixed-state renewal on a remote writer.
+        let ownership_observation = ownership
+            .observe(node, Duration::from_secs(1))
+            .await
+            .context("ownership_recheck")?;
+        verified
+            .install_owned_candidate_service_lease(&ownership_observation, Duration::from_secs(4))
+            .context("install_lease")?;
         let completion = verified.prepare_recovery_completion(&observed)?;
+        let completed = verified.completed;
         drop(locked);
         tx.rollback().await.map_err(|_| Error::Unknown)?;
+        self.check_rollback_witness()
+            .await
+            .map_err(|_| Error::Unknown)?;
         node.persist_member_transition(&completion, Duration::from_secs(30))
             .await
-            .map_err(recovery_error)?;
+            .context("ready_transition")?;
+        if self.check_rollback_witness().await.is_err() {
+            let _ = node.fence_isolate();
+            return Err(Error::Unknown.into());
+        }
         node.release_recovered_fences(&observed, &completion)
-            .map_err(recovery_error)?;
+            .context("release_recovered")?;
+        // Only after READY and the new incarnation's verified snapshot, retire
+        // the local overlays whose original participants all signed APPLIED.
+        // Missing proofs retain their scopes. Never mint an ack on restart.
+        let local = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
+        for (operation, digest) in completed {
+            if local
+                .finish_after_external_reconciliation(operation, digest)
+                .is_err()
+            {
+                let _ = node.fence_isolate();
+                return Err(Error::Unknown.into());
+            }
+        }
         if Instant::now() >= deadline || !node.fence_requires_service_lease() {
             let _ = node.fence_isolate();
-            return Err(Error::Unknown);
+            return Err(Error::Unknown.into());
         }
         metrics::histogram!("astral_unified_session_fence_recovery_seconds")
             .record(started.elapsed().as_secs_f64());

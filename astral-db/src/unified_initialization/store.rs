@@ -10,7 +10,7 @@ use astral_types::unified_authorization::AuthorizationId;
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
 use crate::unified_publication::{
-    stage_unified_bootstrap_in_tx, PublicationReadBudget, PublicationWriteBudget,
+    stage_scope_bootstrap_in_tx, PublicationReadBudget, ScopeBootstrapBudget,
 };
 
 use super::{UnifiedInitialError as Error, UnifiedInitialPlan, MAX_TIMEOUT};
@@ -48,7 +48,13 @@ const TABLES: &[&str] = &[
     "unified_auth_governance_audit",
     "unified_auth_deny_audit",
     "unified_auth_mutation_outbox",
+    "unified_auth_rollback_head",
+    "unified_auth_atomic_scope_head",
+    "unified_auth_atomic_scope_commit",
+    "unified_auth_witnessed_governance",
     "unified_auth_publication_bootstrap",
+];
+const RETIRED_PROJECTION_TABLES: &[&str] = &[
     "unified_auth_publication_record",
     "unified_auth_publication_event",
     "unified_auth_publication_head",
@@ -71,10 +77,10 @@ impl UnifiedInitialReceipt {
     }
 }
 
-fn budget(timeout: Duration) -> Result<PublicationWriteBudget, Error> {
+fn budget(timeout: Duration) -> Result<ScopeBootstrapBudget, Error> {
     let timeout = timeout.min(Duration::from_secs(30));
     let read = PublicationReadBudget::new(8, 8, 8, 16, timeout).map_err(|_| Error::Invalid)?;
-    PublicationWriteBudget::new(read, 64, timeout).map_err(|_| Error::Invalid)
+    ScopeBootstrapBudget::new(read, 64, timeout).map_err(|_| Error::Invalid)
 }
 
 fn valid_timeout(timeout: Duration) -> Result<(), Error> {
@@ -166,8 +172,8 @@ async fn apply_inner(
         if plan.spec.confirmed_at > now { return Err(Error::Conflict); }
         source::insert(&mut tx, plan).await.map_err(|error| phase_error("source", error))?;
         let write_budget = budget(timeout)?;
-        stage_unified_bootstrap_in_tx(&mut tx, &plan.authority, &plan.card_anchor, write_budget).await.map_err(|_| phase_error("card_publication", Error::Unknown))?;
-        stage_unified_bootstrap_in_tx(&mut tx, &plan.authority, &plan.rule_anchor, write_budget).await.map_err(|_| phase_error("rule_set_publication", Error::Unknown))?;
+        stage_scope_bootstrap_in_tx(&mut tx, &plan.authority, &plan.card_anchor, write_budget).await.map_err(|_| phase_error("card_scope_bootstrap", Error::Unknown))?;
+        stage_scope_bootstrap_in_tx(&mut tx, &plan.authority, &plan.rule_anchor, write_budget).await.map_err(|_| phase_error("ruleset_scope_bootstrap", Error::Unknown))?;
         let later = checked_time(&mut tx).await?;
         if later < now { return Err(Error::Unknown); }
         plan.authority.verify_in_tx(&mut tx).await.map_err(|_| Error::Unknown)?;
@@ -180,7 +186,7 @@ async fn apply_inner(
             return match tx.rollback().await {
                 Ok(()) => Err(error),
                 Err(_) => Err(Error::Unknown),
-            }
+            };
         }
     }
     drop(connection);
@@ -239,7 +245,11 @@ async fn check_schema(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
         }
     }
     let expected: BTreeSet<Vec<u8>> = TABLES.iter().map(|name| name.as_bytes().to_vec()).collect();
-    if !expected.is_subset(&actual) {
+    if !expected.is_subset(&actual)
+        || RETIRED_PROJECTION_TABLES
+            .iter()
+            .any(|name| actual.contains(name.as_bytes()))
+    {
         return Err(Error::Conflict);
     }
     Ok(())

@@ -5,6 +5,7 @@
 //! durable publication, freshness or authorization. The formal engine and its
 //! authoritative repository must establish those facts independently.
 
+mod atomic_commit;
 mod binding;
 mod confirmation;
 mod confirmation_revocation;
@@ -19,7 +20,12 @@ mod publication;
 mod registry;
 mod rule;
 mod session_fence;
+mod witness;
 
+pub use atomic_commit::{
+    witness_governance_identity_digest, witness_governance_mutation_digest, AtomicCommitPlan,
+    AtomicCommitPlanError, AtomicScopeChange, AtomicScopeCommitment,
+};
 pub use binding::{
     validate_card_binding_rows, BindingLayer, BindingRecord, BindingRowsError, Removal,
 };
@@ -59,8 +65,8 @@ pub use governance_material::{
 };
 pub use id::{AuthorizationId, CandidateIdentity, ParseAuthorizationIdError};
 pub use publication::{
-    plan_publication, PublicationBootstrapAnchor, PublicationBootstrapError, PublicationBoundary,
-    PublicationPlan, PublicationPlanError, PublicationScope, PublicationScopeKind,
+    PublicationBootstrapAnchor, PublicationBootstrapError, PublicationBoundary, PublicationScope,
+    PublicationScopeKind,
 };
 pub use registry::{
     valid_resource_action_identifiers, RegistrationState, RegistryEntry, RegistryLookup,
@@ -75,4 +81,7 @@ pub use session_fence::{
     SessionFenceAdmissionMaterial, SessionFenceError, SessionFenceKind, SessionFenceMaterial,
     SessionFenceScope, SessionFenceScopeKind, SignedSessionFenceAck, SignedSessionFenceAdmission,
     SignedSessionFencePlan, MAX_CREDENTIAL_FENCE_FAMILIES,
+};
+pub use witness::{
+    RollbackCheckpoint, RollbackTransition, RollbackWitnessError, SignedRollbackTransition,
 };

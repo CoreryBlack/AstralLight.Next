@@ -106,7 +106,7 @@ pub async fn capture_binding_content_in_transaction(
         return Err(Error::Invalid);
     }
     let started = Instant::now();
-    let result = tokio::time::timeout(timeout, capture(tx, authority, limits))
+    let result = tokio::time::timeout(timeout, capture(tx, authority, limits, None))
         .await
         .unwrap_or(Err(Error::Unknown));
     metrics::histogram!("astral_unified_binding_content_capture_seconds")
@@ -115,10 +115,11 @@ pub async fn capture_binding_content_in_transaction(
     result
 }
 
-async fn capture(
+pub(super) async fn capture(
     tx: &mut Transaction<'_, MySql>,
     authority: &UnifiedDatabaseAuthority,
     limits: ContentMirrorLimits,
+    scope: Option<astral_types::unified_authorization::PublicationScope>,
 ) -> Result<BindingContentCapture, BindingContentCaptureError> {
     use BindingContentCaptureError as Error;
     authority
@@ -126,10 +127,13 @@ async fn capture(
         .await
         .map_err(|_| Error::Unknown)?;
     let mut budget = CaptureBudget::new(limits);
+    use astral_types::unified_authorization::PublicationScopeKind;
+    let target = scope.as_ref().map(|s| s.aggregate_id.as_bytes().as_slice());
+    let include_cards = scope.is_none_or(|s| s.kind == PublicationScopeKind::CardBindings);
+    let include_rules = scope.is_none_or(|s| s.kind == PublicationScopeKind::SharedRuleSet);
     let mut bindings = Vec::new();
-    {
-        let mut rows = sqlx::query("SELECT LEFT(binding_id,17) AS binding_id,LEFT(user_card_id,17) AS user_card_id,LEFT(rule_set_id,17) AS rule_set_id,CAST(binding_layer AS CHAR) AS binding_layer,valid_from,valid_until,CAST(owner_scope AS CHAR) AS owner_scope,CAST(tenant_scope AS CHAR) AS tenant_scope,removed_at,LEFT(removed_by,17) AS removed_by FROM unified_auth_card_rule_set_binding ORDER BY binding_id LIMIT ?")
-            .bind(budget.sql_limit()).fetch(&mut **tx);
+    if include_cards {
+        let mut rows = super::capture_util::target_query!(target,"SELECT LEFT(binding_id,17) AS binding_id,LEFT(user_card_id,17) AS user_card_id,LEFT(rule_set_id,17) AS rule_set_id,CAST(binding_layer AS CHAR) AS binding_layer,valid_from,valid_until,CAST(owner_scope AS CHAR) AS owner_scope,CAST(tenant_scope AS CHAR) AS tenant_scope,removed_at,LEFT(removed_by,17) AS removed_by FROM unified_auth_card_rule_set_binding", " ORDER BY binding_id", " FORCE INDEX (ix_unified_binding_card) WHERE user_card_id=?").bind(budget.sql_limit()).fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
             let key = id(row.try_get("binding_id").map_err(|_| Error::Unknown)?)?;
             let card = id(row.try_get("user_card_id").map_err(|_| Error::Unknown)?)?;
@@ -175,24 +179,30 @@ async fn capture(
             );
         }
     }
-    const BINDING_SQL: &str = "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(binding_id,17) AS binding_id,LEFT(rule_set_id,17) AS rule_set_id,LEFT(observed_version,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by FROM unified_auth_binding_confirmation ORDER BY confirmation_id LIMIT ?";
-    const RULE_SQL: &str = "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(rule_set_id,17) AS rule_set_id,LEFT(version_bytes,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(affected_scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by FROM unified_auth_rule_set_change_confirmation ORDER BY confirmation_id LIMIT ?";
-    let binding_confirmations = confirmations(
-        tx,
-        &mut budget,
-        limits,
-        ContentFamily::BindingConfirmations,
-        BINDING_SQL,
-    )
-    .await?;
-    let rule_confirmations = confirmations(
-        tx,
-        &mut budget,
-        limits,
-        ContentFamily::RuleSetConfirmations,
-        RULE_SQL,
-    )
-    .await?;
+    let binding_confirmations = if include_cards {
+        confirmations(
+            tx,
+            &mut budget,
+            limits,
+            ContentFamily::BindingConfirmations,
+            target,
+        )
+        .await?
+    } else {
+        vec![]
+    };
+    let rule_confirmations = if include_rules {
+        confirmations(
+            tx,
+            &mut budget,
+            limits,
+            ContentFamily::RuleSetConfirmations,
+            target,
+        )
+        .await?
+    } else {
+        vec![]
+    };
     authority
         .verify_in_tx(tx)
         .await
@@ -214,15 +224,29 @@ async fn confirmations(
     budget: &mut CaptureBudget,
     limits: ContentMirrorLimits,
     family: ContentFamily,
-    sql: &'static str,
+    target: Option<&[u8]>,
 ) -> Result<Vec<CandidateContentRow>, BindingContentCaptureError> {
     use BindingContentCaptureError as Error;
     let mut result = Vec::new();
     let scope_limit = limits.max_bytes.min(MAX_SCOPE) + 1;
-    let mut rows = sqlx::query(sql)
-        .bind(scope_limit as u64)
-        .bind(budget.sql_limit())
-        .fetch(&mut **tx);
+    let query = match family {
+        ContentFamily::BindingConfirmations => super::capture_util::target_query!(
+            target,
+            "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(c.binding_id,17) AS binding_id,LEFT(c.rule_set_id,17) AS rule_set_id,LEFT(observed_version,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by",
+            " FROM unified_auth_binding_confirmation c ORDER BY confirmation_id",
+            " FROM unified_auth_card_rule_set_binding b FORCE INDEX (ix_unified_binding_card) STRAIGHT_JOIN unified_auth_binding_confirmation c FORCE INDEX (ix_unified_binding_confirmation_binding) ON c.binding_id=b.binding_id AND c.rule_set_id=b.rule_set_id WHERE b.user_card_id=?",
+            scope_limit as u64
+        ),
+        ContentFamily::RuleSetConfirmations => super::capture_util::target_query!(
+            target,
+            "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(rule_set_id,17) AS rule_set_id,LEFT(version_bytes,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(affected_scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by FROM unified_auth_rule_set_change_confirmation",
+            " ORDER BY confirmation_id",
+            " FORCE INDEX (ix_unified_change_confirmation_version) WHERE rule_set_id=?",
+            scope_limit as u64
+        ),
+        _ => return Err(Error::Invalid),
+    };
+    let mut rows = query.bind(budget.sql_limit()).fetch(&mut **tx);
     while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
         let key = id(row.try_get("confirmation_id").map_err(|_| Error::Unknown)?)?;
         let rule = id(row.try_get("rule_set_id").map_err(|_| Error::Unknown)?)?;

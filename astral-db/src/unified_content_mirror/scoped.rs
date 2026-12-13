@@ -60,11 +60,6 @@ impl ScopedPolicyGuard {
         self.mirror.scoped_content_is_current(&self.stamp)
     }
 }
-impl policy_engine::UnifiedSnapshotGuard for ScopedPolicyGuard {
-    fn is_current(&self) -> bool {
-        ScopedPolicyGuard::is_current(self)
-    }
-}
 impl ScopedContentStamp {
     pub(super) fn limit_deadline(&mut self, deadline: Instant) {
         self.deadline = Some(

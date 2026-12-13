@@ -202,7 +202,7 @@ impl UnifiedBootstrapSelfAuthority {
             let candidate = match engine.evaluate(&probe, &repository).await {
                 UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
                 UnifiedMutationProbeDecision::Rejected(decision) => {
-                    return Err(Error::Policy(Box::new(decision)))
+                    return Err(Error::Policy(Box::new(decision)));
                 }
             };
             drop(repository);

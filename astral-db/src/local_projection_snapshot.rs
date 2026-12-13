@@ -618,7 +618,9 @@ pub enum RebuildCause {
     /// stale or foreign identity, a tenant-isolation hazard), stale (generation
     /// behind), ahead (generation beyond anything the durable ledger can account
     /// for), or a complete-stamp mismatch all rebuild/reconcile; none ever serves.
-    #[error("snapshot scope diverges at '{aggregate_key}' ({kind:?}): snapshot generation {snapshot_generation:?} vs durable {durable_generation:?}")]
+    #[error(
+        "snapshot scope diverges at '{aggregate_key}' ({kind:?}): snapshot generation {snapshot_generation:?} vs durable {durable_generation:?}"
+    )]
     ScopeDivergence {
         aggregate_key: String,
         kind: ScopeDivergenceKind,

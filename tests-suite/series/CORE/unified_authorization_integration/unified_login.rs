@@ -1462,9 +1462,11 @@ async fn refresh_and_logout_of_same_session_cannot_both_succeed() {
             )
             .await
             .unwrap();
-            assert!(current
-                .dependency_candidate(jsonwebtoken::get_current_timestamp() as i64)
-                .is_ok());
+            assert!(
+                current
+                    .dependency_candidate(jsonwebtoken::get_current_timestamp() as i64)
+                    .is_ok()
+            );
         }
         (Err(UnifiedLoginError::InvalidCredentials), Ok(())) => {
             let current = capture_session_candidate(
@@ -1475,11 +1477,15 @@ async fn refresh_and_logout_of_same_session_cannot_both_succeed() {
             )
             .await
             .unwrap();
-            assert!(current
-                .dependency_candidate(jsonwebtoken::get_current_timestamp() as i64)
-                .is_err());
+            assert!(
+                current
+                    .dependency_candidate(jsonwebtoken::get_current_timestamp() as i64)
+                    .is_err()
+            );
         }
-        _ => panic!("exactly one session operation must commit: refresh={refresh_outcome} logout={logout_outcome} refresh_rows={refresh_count} logout_rows={logout_count}"),
+        _ => panic!(
+            "exactly one session operation must commit: refresh={refresh_outcome} logout={logout_outcome} refresh_rows={refresh_count} logout_rows={logout_count}"
+        ),
     }
     assert_eq!(refresh_count + logout_count, 1);
 }

@@ -439,3 +439,160 @@ fn publication_events_are_contiguous_and_no_orphans_are_accepted() {
         Err(Error::Inconsistent)
     );
 }
+
+#[test]
+fn incremental_publication_validation_checks_only_the_signed_suffix() {
+    use astral_types::unified_authorization::{
+        AuthorizationId, PublicationScope, PublicationScopeKind,
+    };
+    use ContentFamily as F;
+    let (mut merged_rows, scope_key, prior_commitment) = publication_data();
+    let (old_rows, _, _) = publication_data();
+    let old = image(old_rows);
+    let scope = PublicationScope {
+        tenant_id: AuthorizationId::from_bytes([3; 16]),
+        aggregate_id: AuthorizationId::from_bytes([4; 16]),
+        kind: PublicationScopeKind::CardBindings,
+    };
+    let artifact = [62; 32];
+    let commitment = [72; 32];
+    let mut record_key = scope_key.clone();
+    record_key.extend(2u64.to_be_bytes());
+    let mut record = vec![1, F::PublicationRecords as u8];
+    record.extend(1u64.to_be_bytes());
+    record.extend(2u64.to_be_bytes());
+    record.extend(1u16.to_be_bytes());
+    record.extend(prior_commitment);
+    record.extend(artifact);
+    record.extend([71; 32]);
+    record.extend(commitment);
+    record.extend([0, 1]);
+    record.extend(id(21));
+    record.push(1);
+    record.extend(id(22));
+    record.extend(101i64.to_be_bytes());
+    let mut event_key = record_key.clone();
+    event_key.extend(0u16.to_be_bytes());
+    let mut event = vec![1, F::PublicationEvents as u8];
+    event.extend(id(21));
+    event.extend(id(22));
+    event.extend(1u64.to_be_bytes());
+    event.extend(2u64.to_be_bytes());
+    event.extend([70; 32]);
+    let mut head = vec![1, F::PublicationHeads as u8];
+    head.extend(2u64.to_be_bytes());
+    head.extend(2u64.to_be_bytes());
+    head.extend(artifact);
+    head.extend(commitment);
+
+    let mut changes_rows: Vec<_> = CandidateContentImage::families()
+        .iter()
+        .copied()
+        .map(|family| (family, vec![]))
+        .collect();
+    put(
+        &mut changes_rows,
+        F::PublicationHeads,
+        scope_key.clone(),
+        head.clone(),
+    );
+    put(
+        &mut changes_rows,
+        F::PublicationRecords,
+        record_key.clone(),
+        record.clone(),
+    );
+    put(
+        &mut changes_rows,
+        F::PublicationEvents,
+        event_key.clone(),
+        event.clone(),
+    );
+    let changes = image(changes_rows);
+
+    put(
+        &mut merged_rows,
+        F::PublicationRecords,
+        record_key.clone(),
+        record,
+    );
+    put(
+        &mut merged_rows,
+        F::PublicationEvents,
+        event_key.clone(),
+        event.clone(),
+    );
+    let prior_head = merged_rows
+        .iter_mut()
+        .find(|(family, _)| *family == F::PublicationHeads)
+        .unwrap()
+        .1
+        .first_mut()
+        .unwrap();
+    prior_head.value = head;
+    let merged = image(merged_rows);
+    assert_eq!(
+        publication::validate_incremental(&old, &changes, &merged, &[scope], deadline()),
+        Ok(())
+    );
+
+    let mut bad_rows: Vec<_> = CandidateContentImage::families()
+        .iter()
+        .copied()
+        .map(|family| (family, vec![]))
+        .collect();
+    let mut bad_event_key = scope_key;
+    bad_event_key.extend(2u64.to_be_bytes());
+    bad_event_key.extend(0u16.to_be_bytes());
+    let mut bad_event = event;
+    bad_event[34] ^= 1;
+    put(
+        &mut bad_rows,
+        F::PublicationHeads,
+        {
+            let mut key = id(3);
+            key.push(1);
+            key.extend(id(4));
+            key
+        },
+        {
+            let mut value = vec![1, F::PublicationHeads as u8];
+            value.extend(2u64.to_be_bytes());
+            value.extend(2u64.to_be_bytes());
+            value.extend(artifact);
+            value.extend(commitment);
+            value
+        },
+    );
+    let mut bad_record_key = id(3);
+    bad_record_key.push(1);
+    bad_record_key.extend(id(4));
+    bad_record_key.extend(2u64.to_be_bytes());
+    put(&mut bad_rows, F::PublicationRecords, bad_record_key, {
+        let mut value = vec![1, F::PublicationRecords as u8];
+        value.extend(1u64.to_be_bytes());
+        value.extend(2u64.to_be_bytes());
+        value.extend(1u16.to_be_bytes());
+        value.extend(prior_commitment);
+        value.extend(artifact);
+        value.extend([71; 32]);
+        value.extend(commitment);
+        value.extend([0, 1]);
+        value.extend(id(21));
+        value.push(1);
+        value.extend(id(22));
+        value.extend(101i64.to_be_bytes());
+        value
+    });
+    put(
+        &mut bad_rows,
+        F::PublicationEvents,
+        bad_event_key,
+        bad_event,
+    );
+    let bad = image(bad_rows);
+    assert_eq!(
+        publication::validate_incremental(&old, &bad, &merged, &[scope], deadline()),
+        Err(Error::Inconsistent)
+    );
+}

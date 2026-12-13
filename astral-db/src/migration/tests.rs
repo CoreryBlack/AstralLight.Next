@@ -8,10 +8,8 @@ const SWITCH_OPERATION_RECOVERY_CONTRACT_MIGRATION_SQL: &str =
     include_str!("../../migrations/20261029000001_switch_operation_recovery_contract.sql");
 const SWITCH_OPERATION_RECOVERY_DEADLINE_MIGRATION_SQL: &str =
     include_str!("../../migrations/20261029000002_switch_operation_recovery_deadline.sql");
-const SWITCH_OPERATION_RECOVERY_CONTRACT_SQL_SHA384: &str =
-    "124805aff0fae52ce077b2ac02d0765a9839470ff2f1b526cf85c2c71f36c4cec90d60895e28282be58336113b11b3e6";
-const SWITCH_OPERATION_RECOVERY_DEADLINE_SQL_SHA384: &str =
-    "9652243c3634055309a253505722d701b21fdea0af4f333331c727ca8470c57e93fd0068a3f94a694a4f7af497c09688";
+const SWITCH_OPERATION_RECOVERY_CONTRACT_SQL_SHA384: &str = "124805aff0fae52ce077b2ac02d0765a9839470ff2f1b526cf85c2c71f36c4cec90d60895e28282be58336113b11b3e6";
+const SWITCH_OPERATION_RECOVERY_DEADLINE_SQL_SHA384: &str = "9652243c3634055309a253505722d701b21fdea0af4f333331c727ca8470c57e93fd0068a3f94a694a4f7af497c09688";
 
 fn normalize_schema_source_default_contracts() -> bool {
     [
@@ -4262,17 +4260,17 @@ fn replay_lease_generation_contract_rejects_schema_drift() {
 
     for (column_type, nullable, default, charset, collation) in cases {
         assert!(
-                !schema_column_contract_matches(
-                    "replay_lease_generation",
-                    column_type,
-                    nullable,
-                    default,
-                    charset,
-                    collation,
-                    &contract,
-                ),
-                "schema drift must be rejected for type={column_type}, nullable={nullable}, default={default:?}, charset={charset:?}, collation={collation:?}"
-            );
+            !schema_column_contract_matches(
+                "replay_lease_generation",
+                column_type,
+                nullable,
+                default,
+                charset,
+                collation,
+                &contract,
+            ),
+            "schema drift must be rejected for type={column_type}, nullable={nullable}, default={default:?}, charset={charset:?}, collation={collation:?}"
+        );
     }
     assert!(!schema_column_contract_matches(
         "wrong_name",
@@ -4629,17 +4627,17 @@ fn rule_set_projection_generation_contract_rejects_schema_drift() {
         ("BIGINT", "NO", Some("0"), None, Some("utf8mb4_general_ci")),
     ] {
         assert!(
-                !schema_column_contract_matches(
-                    "projection_generation",
-                    column_type,
-                    nullable,
-                    default,
-                    charset,
-                    collation,
-                    contract,
-                ),
-                "schema drift must be rejected for type={column_type}, nullable={nullable}, default={default:?}, charset={charset:?}, collation={collation:?}"
-            );
+            !schema_column_contract_matches(
+                "projection_generation",
+                column_type,
+                nullable,
+                default,
+                charset,
+                collation,
+                contract,
+            ),
+            "schema drift must be rejected for type={column_type}, nullable={nullable}, default={default:?}, charset={charset:?}, collation={collation:?}"
+        );
     }
 }
 

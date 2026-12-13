@@ -1,12 +1,11 @@
 //! Strict deployment pins for one session fence node.
 //!
 //! Membership is owner-approved before startup and never inferred from mutable
-//! database rows. Installing the local fence/mirror makes the node deny-only;
+//! database rows. Installing the local fence makes the node deny-only;
 //! a separate recovery owner must still make it READY before serving.
 use std::{num::NonZeroU64, str::FromStr, sync::Arc};
 
 use astral_db::{
-    unified_content_mirror::ContentMirror,
     unified_governance_fence::{GovernanceFenceVerifier, SessionFenceVerifier},
     UnifiedDatabaseAuthority,
 };
@@ -72,7 +71,6 @@ pub struct SessionFenceNodePins {
     pub governance_key: [u8; 32],
     pub session: SessionFenceVerifier,
     pub fence: Arc<LocalRequestFence>,
-    pub mirror: Arc<ContentMirror>,
 }
 
 #[derive(Clone)]
@@ -98,7 +96,7 @@ pub(super) async fn bootstrap_membership(
         .begin()
         .await
         .map_err(|_| anyhow::anyhow!("fence membership bootstrap is unavailable"))?;
-    sqlx::query("INSERT INTO unified_auth_gf_cluster (cluster_id,database_fingerprint,membership_generation,membership_digest,member_count,barrier_count,revision) VALUES (?,?,?,?,0,1) ON DUPLICATE KEY UPDATE cluster_id=cluster_id")
+    sqlx::query("INSERT INTO unified_auth_gf_cluster (cluster_id,database_fingerprint,membership_generation,membership_digest,member_count,barrier_count,revision) VALUES (?,?,?,?,?,0,1) ON DUPLICATE KEY UPDATE cluster_id=cluster_id")
         .bind(membership.cluster_id().as_bytes().as_slice())
         .bind(database.fingerprint().as_slice())
         .bind(membership.generation().get())
@@ -176,8 +174,8 @@ pub(super) async fn bootstrap_membership(
     Ok(())
 }
 
-/// Load and prebuild fail-closed local components. The fence starts isolated
-/// and the mirror starts empty; this function performs no database or MQ I/O.
+/// Load and prebuild fail-closed local components. The fence starts isolated;
+/// this function performs no database or MQ I/O.
 pub(super) fn pins(database_fingerprint: [u8; 32]) -> anyhow::Result<Option<SessionFenceNodePins>> {
     if !enabled()? {
         return Ok(None);
@@ -257,7 +255,6 @@ pub(super) fn pins(database_fingerprint: [u8; 32]) -> anyhow::Result<Option<Sess
     let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(
         1024, 256,
     )?);
-    let mirror = Arc::new(ContentMirror::new());
     Ok(Some(SessionFenceNodePins {
         membership,
         node,
@@ -267,11 +264,10 @@ pub(super) fn pins(database_fingerprint: [u8; 32]) -> anyhow::Result<Option<Sess
         governance_key,
         session,
         fence,
-        mirror,
     }))
 }
 
-/// Attach the local fence and mirror to the authority, preserving the exact
+/// Attach the local fence to the authority, preserving the exact
 /// Arcs for node construction. This must happen before the authority is shared.
 pub(super) fn attach(
     authority: super::UnifiedBootstrapSelfAuthority,
@@ -291,9 +287,7 @@ pub(super) fn attach(
     let authority = authority
         .with_local_request_fence(Arc::clone(&pins.fence))
         .with_governance_fence_verifier(governance)
-        .map_err(|_| anyhow::anyhow!("session fence governance pin mismatch"))?
-        .with_candidate_content_mirror(Arc::clone(&pins.mirror))
-        .map_err(|_| anyhow::anyhow!("session fence content components are invalid"))?;
+        .map_err(|_| anyhow::anyhow!("session fence governance pin mismatch"))?;
     Ok(SessionFenceNodeComponents {
         authority: Arc::new(authority),
         pins: Some(Arc::new(pins)),

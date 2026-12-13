@@ -339,10 +339,10 @@ impl UnifiedBootstrapSelfAuthority {
                     return Err(CardIssuanceError::Denied(
                         Box::new(decision),
                         trusted.gateway_deadline,
-                    ))
+                    ));
                 }
                 UnifiedMutationProbeDecision::Rejected(_) => {
-                    return Err(CardIssuanceError::Unknown)
+                    return Err(CardIssuanceError::Unknown);
                 }
             };
             drop(repository);
@@ -453,7 +453,7 @@ impl UnifiedBootstrapSelfAuthority {
                 return match tx.rollback().await {
                     Ok(()) => Err(error),
                     Err(_) => Err(CardIssuanceError::Unknown),
-                }
+                };
             }
         };
         if Instant::now() >= trusted.gateway_deadline || candidate.remaining().is_none() {

@@ -281,7 +281,7 @@ fn scoped_versions_ignore_unrelated_rows_but_detect_deletion_and_aba() {
 
 fn group_image(first: &[[u8; 16]], second: &[[u8; 16]]) -> CandidateContentImage {
     let mut image = scoped_image(&[]);
-    let mut bindings = BTreeMap::new();
+    let mut bindings = im::OrdMap::new();
     if !first.is_empty() {
         bindings.insert([1; 16], first.to_vec());
     }
@@ -289,9 +289,10 @@ fn group_image(first: &[[u8; 16]], second: &[[u8; 16]]) -> CandidateContentImage
         bindings.insert([2; 16], second.to_vec());
     }
     image.policy_index = Some(policy_index::PolicyIndex {
+        bytes: 0,
         bindings,
-        binding_confirmations: BTreeMap::new(),
-        rule_confirmations: BTreeMap::new(),
+        binding_confirmations: im::OrdMap::new(),
+        rule_confirmations: im::OrdMap::new(),
         registry: None,
         tenant_tree_generation: None,
     });
@@ -358,9 +359,10 @@ fn publication_image(first: u8, second: u8) -> CandidateContentImage {
     )
     .unwrap();
     image.policy_index = Some(policy_index::PolicyIndex {
-        bindings: BTreeMap::new(),
-        binding_confirmations: BTreeMap::new(),
-        rule_confirmations: BTreeMap::new(),
+        bytes: 0,
+        bindings: im::OrdMap::new(),
+        binding_confirmations: im::OrdMap::new(),
+        rule_confirmations: im::OrdMap::new(),
         registry: None,
         tenant_tree_generation: None,
     });
@@ -423,12 +425,13 @@ fn binding_content_change_invalidates_collection_even_if_id_set_is_unchanged() {
         value.extend_from_slice(&[1; 16]);
         value.push(flag);
         let mut image = scoped_image(&[(&[3; 16], &value)]);
-        let mut bindings = BTreeMap::new();
+        let mut bindings = im::OrdMap::new();
         bindings.insert([1; 16], vec![[3; 16]]);
         image.policy_index = Some(policy_index::PolicyIndex {
+            bytes: 0,
             bindings,
-            binding_confirmations: BTreeMap::new(),
-            rule_confirmations: BTreeMap::new(),
+            binding_confirmations: im::OrdMap::new(),
+            rule_confirmations: im::OrdMap::new(),
             registry: None,
             tenant_tree_generation: None,
         });

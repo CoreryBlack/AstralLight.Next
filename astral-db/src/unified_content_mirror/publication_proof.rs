@@ -91,6 +91,7 @@ pub(super) async fn verify(
         verifier,
         budget,
         resolve_signed_dynamic,
+        base_image,
     } = *checks;
     let heads = image
         .rows
@@ -176,12 +177,26 @@ pub(super) async fn verify(
         .map_err(|_| Error::Invalid)?
         .with_max_audit_change_bytes(remaining_audit)
         .map_err(|_| Error::Invalid)?;
-        let chain = read_committed_publication_chain_in_tx(tx, &anchor, read_budget)
+        let chain = if let Some(base) = base_image {
+            let (checkpoint, _) = super::core_relations::read_publication_head(base, scope)
+                .map_err(|_| Error::Unknown)?;
+            let checkpoint_time = super::core_relations::publication_checkpoint_time(base, scope)
+                .map_err(|_| Error::Unknown)?;
+            crate::unified_publication::read_committed_publication_suffix_in_tx(
+                tx,
+                &anchor,
+                &checkpoint,
+                checkpoint_time,
+                read_budget,
+            )
             .await
-            .map_err(|error| match error {
-                PublicationReadError::BudgetExceeded => Error::Capacity,
-                _ => Error::Unknown,
-            })?;
+        } else {
+            read_committed_publication_chain_in_tx(tx, &anchor, read_budget).await
+        }
+        .map_err(|error| match error {
+            PublicationReadError::BudgetExceeded => Error::Capacity,
+            _ => Error::Unknown,
+        })?;
         chain
             .verify_governance_admissions(verifier)
             .map_err(|_| Error::Unknown)?;
@@ -312,7 +327,7 @@ fn require_all_source_scopes(
     Ok(())
 }
 
-fn scope_key(scope: PublicationScope) -> Vec<u8> {
+pub(super) fn scope_key(scope: PublicationScope) -> Vec<u8> {
     let mut key = scope.tenant_id.as_bytes().to_vec();
     key.push(match scope.kind {
         PublicationScopeKind::CardBindings => 1,

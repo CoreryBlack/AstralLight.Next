@@ -36,7 +36,6 @@ pub struct PolicyEngine {
     /// Exact local governance attempt allowed to re-evaluate through its own fence.
     unified_owned_fence: Option<Arc<crate::unified_request_fence::LocalFenceLease>>,
     unified_owned_request_digests: Option<Arc<BTreeSet<[u8; 32]>>>,
-    unified_snapshot_guard_domain: Option<unified::UnifiedSnapshotGuardDomain>,
     #[cfg(feature = "performance-attribution")]
     breaker_attribution: AtomicBreakerAttribution,
     /// per-resource 断路器（对齐 Java Resilience4j per-endpoint 隔离），
@@ -58,7 +57,6 @@ impl PolicyEngine {
             unified_local_fence: None,
             unified_owned_fence: None,
             unified_owned_request_digests: None,
-            unified_snapshot_guard_domain: None,
             #[cfg(feature = "performance-attribution")]
             breaker_attribution: AtomicBreakerAttribution::default(),
             circuit_breakers: std::sync::RwLock::new(breakers),
@@ -90,16 +88,6 @@ impl PolicyEngine {
         self.unified_local_fence = Some(fence);
         self.unified_owned_fence = None;
         self.unified_owned_request_digests = None;
-        self
-    }
-
-    /// Require a deny-only request guard from this process-local owner domain.
-    /// This does not replace signed authority facts or transaction checks.
-    pub fn with_unified_snapshot_guard_domain(
-        mut self,
-        domain: unified::UnifiedSnapshotGuardDomain,
-    ) -> Self {
-        self.unified_snapshot_guard_domain = Some(domain);
         self
     }
 

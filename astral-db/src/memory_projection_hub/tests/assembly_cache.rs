@@ -168,6 +168,9 @@ fn assembly_cache_performance_probe() {
             black_box(evidence);
         }
         let cached_ns = start.elapsed().as_nanos();
-        eprintln!("evidence_assembly size={size} reads=40 cold_ns={cold_ns} cached_ns={cached_ns} hits={}", hub.assemblies.hits());
+        eprintln!(
+            "evidence_assembly size={size} reads=40 cold_ns={cold_ns} cached_ns={cached_ns} hits={}",
+            hub.assemblies.hits()
+        );
     }
 }

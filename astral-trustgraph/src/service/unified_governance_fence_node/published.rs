@@ -96,7 +96,7 @@ impl GovernanceFenceNode {
     }
 
     /// Join the node's exact, locally drained PUBLISHED observation with an
-    /// independently reconciled writer publication and compared local mirror.
+    /// independently verified current source proof for its signed scopes.
     /// A failure never acknowledges the broker or closes the local fence.
     pub async fn apply_observed_published_content(
         &self,
@@ -181,7 +181,7 @@ impl GovernanceFenceNode {
         })
     }
 
-    /// Recheck the same node, fence and mirror locally; this does not reread DB.
+    /// Recheck the same node and local fence; this does not reread the writer.
     pub fn published_content_is_locally_current(
         &self,
         authority: &UnifiedBootstrapSelfAuthority,
@@ -357,13 +357,23 @@ impl GovernanceFenceNode {
             acknowledged: false,
         };
         validate_timeout(timeout)?;
+        authority
+            .check_rollback_witness()
+            .await
+            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
         let result = tokio::time::timeout(timeout, async {
             let observed = self
                 .observe_published_message(delivery.bytes(), delivery.message_id(), timeout)
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(?error, "governance publication observation failed")
+                })?;
             let content = self
                 .apply_recovered_published_content(&authority, observed, bounds, timeout)
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(?error, "governance publication content failed")
+                })?;
             let commitment = content
                 .candidate
                 .content_commitment(&authority)
@@ -389,13 +399,15 @@ impl GovernanceFenceNode {
                 .map_err(|_| GovernanceFenceNodeError::Unknown)?;
             let pair = SignedFenceAckPair::new(content.fenced(), &applied);
             let checks = GovernanceFenceVerifiers::new(&self.verifier, &self.governance);
-            let map_store_error =
-                |error: astral_db::unified_governance_fence::AppliedAckError| match error {
+            let map_store_error = |error: astral_db::unified_governance_fence::AppliedAckError| {
+                tracing::error!(?error, "governance APPLIED persistence failed");
+                match error {
                     astral_db::unified_governance_fence::AppliedAckError::Conflict => {
                         GovernanceFenceNodeError::Invalid
                     }
                     _ => GovernanceFenceNodeError::Unknown,
-                };
+                }
+            };
             let receipt = match reconcile_applied_ack(
                 &self.pool,
                 &self.database,
@@ -449,20 +461,50 @@ impl GovernanceFenceNode {
                         )
                         .increment(1);
                     }
-                    reconcile_applied_ack(
-                        &self.pool,
-                        &self.database,
-                        content.observed.plan(),
-                        content.observed.request_digest(),
-                        pair,
-                        checks,
-                        timeout,
-                    )
-                    .await
-                    .map_err(map_store_error)?
+                    // COMMIT may have reached MySQL even if the connection was
+                    // lost. Retry only an independent read of the exact signed
+                    // pair, within the delivery deadline and outside any tx.
+                    let mut retries = 2;
+                    loop {
+                        match reconcile_applied_ack(
+                            &self.pool,
+                            &self.database,
+                            content.observed.plan(),
+                            content.observed.request_digest(),
+                            pair,
+                            checks,
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok(receipt) => break receipt,
+                            Err(AppliedAckError::Unknown)
+                                if retries > 0
+                                    && self.published_content_is_locally_current(
+                                        &authority, &content,
+                                    ) =>
+                            {
+                                retries -= 1;
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            Err(error) => return Err(map_store_error(error)),
+                        }
+                    }
                 }
                 Err(error) => return Err(map_store_error(error)),
             };
+            // The enclosing timeout isolates this node on missing or invalid proofs.
+            // Never sleep while retaining a transaction or connection.
+            while !authority
+                .all_applied(content.observed.plan(), content.observed.request_digest())
+                .await
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
             if receipt.batch_id() != content.observed.plan().batch_id()
                 || receipt.node_id() != self.node
                 || receipt.incarnation_id() != self.incarnation
@@ -476,7 +518,9 @@ impl GovernanceFenceNode {
             self.fence
                 .finish_after_external_reconciliation(
                     content.observed.plan().batch_id(),
-                    *content.observed.local.digest(),
+                    // begin() keys governance operations by the batch digest.
+                    // Local drain evidence is specific to an attempt and node.
+                    *content.observed.plan().batch_digest(),
                 )
                 .map_err(|_| GovernanceFenceNodeError::Unknown)?;
             Ok(())
@@ -484,6 +528,10 @@ impl GovernanceFenceNode {
         .await
         .unwrap_or(Err(GovernanceFenceNodeError::Unknown));
         result?;
+        authority
+            .check_rollback_witness()
+            .await
+            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
         tokio::time::timeout(timeout, delivery.ack())
             .await
             .map_err(|_| GovernanceFenceNodeError::Unknown)?

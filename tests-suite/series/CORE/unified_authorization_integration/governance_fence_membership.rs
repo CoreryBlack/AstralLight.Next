@@ -1867,6 +1867,9 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
 
     let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(8, 8).unwrap());
     let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence
+        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(4))
+        .unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
     let old = GovernanceFenceNode::new(GovernanceFenceNodeConfig {
         pool: pool.clone(),

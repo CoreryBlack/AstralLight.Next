@@ -556,7 +556,9 @@ async fn completion_lane_lock_order(
     .await
     .unwrap();
     assert_eq!(state, ("LEASED".to_owned(), 1, 1, 0));
-    eprintln!("[OWNED_COMPLETION_LANE] real lane wait; active delta and pointer remain available to owner; active completion refused; historical proof and frontier retained; no accounting mutation");
+    eprintln!(
+        "[OWNED_COMPLETION_LANE] real lane wait; active delta and pointer remain available to owner; active completion refused; historical proof and frontier retained; no accounting mutation"
+    );
 }
 
 async fn run_integrity_contract() {
@@ -714,20 +716,51 @@ async fn run_integrity_contract() {
         manifest_chain_digest_hex: archive_manifest.decode_hashes().unwrap().2.as_hex(),
     };
     for (label, mutation, accepted) in [
-        ("terminal archive proof", "UPDATE authorization_archive_outbox SET status = 'SUCCEEDED', archived_at = UTC_TIMESTAMP() WHERE tenant_id = ? AND generation = 1", true),
-        ("succeeded archive with staged proof", "UPDATE authorization_archive_manifest SET status = 'STAGED', archived_at = NULL WHERE tenant_id = ? AND generation = 1", false),
-        ("corrupt archive digest", "UPDATE authorization_archive_manifest SET archive_digest = UNHEX(REPEAT('00', 32)) WHERE tenant_id = ? AND generation = 1", false),
+        (
+            "terminal archive proof",
+            "UPDATE authorization_archive_outbox SET status = 'SUCCEEDED', archived_at = UTC_TIMESTAMP() WHERE tenant_id = ? AND generation = 1",
+            true,
+        ),
+        (
+            "succeeded archive with staged proof",
+            "UPDATE authorization_archive_manifest SET status = 'STAGED', archived_at = NULL WHERE tenant_id = ? AND generation = 1",
+            false,
+        ),
+        (
+            "corrupt archive digest",
+            "UPDATE authorization_archive_manifest SET archive_digest = UNHEX(REPEAT('00', 32)) WHERE tenant_id = ? AND generation = 1",
+            false,
+        ),
     ] {
         let mut tx = pool.begin().await.unwrap();
-        record_authorization_archive_proof_in_tx(&mut tx, &archive_request).await.unwrap();
+        record_authorization_archive_proof_in_tx(&mut tx, &archive_request)
+            .await
+            .unwrap();
         sqlx::query("UPDATE authorization_archive_outbox SET status = 'SUCCEEDED', archived_at = UTC_TIMESTAMP() WHERE tenant_id = ? AND generation = 1")
             .bind(target.tenant_id).execute(&mut *tx).await.unwrap();
-        let changed = sqlx::query(mutation).bind(target.tenant_id).execute(&mut *tx).await.unwrap();
-        if !accepted { assert_eq!(changed.rows_affected(), 1); }
+        let changed = sqlx::query(mutation)
+            .bind(target.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        if !accepted {
+            assert_eq!(changed.rows_affected(), 1);
+        }
         let actual = load_in_tx(&mut tx, target).await;
-        tx.rollback().await.expect("archive proof probe must rollback before its successor");
-        assert_eq!(matches!(actual, Ok(Some(_))), accepted, "archive proof control: {label}");
-        assert!(crate::load_owned_delta_completion(&pool, target).await.unwrap().is_some());
+        tx.rollback()
+            .await
+            .expect("archive proof probe must rollback before its successor");
+        assert_eq!(
+            matches!(actual, Ok(Some(_))),
+            accepted,
+            "archive proof control: {label}"
+        );
+        assert!(
+            crate::load_owned_delta_completion(&pool, target)
+                .await
+                .unwrap()
+                .is_some()
+        );
         eprintln!("[OWNED_COMPLETION_ARCHIVE] {label}: accepted={accepted}; rollback verified");
     }
 
@@ -833,7 +866,9 @@ async fn run_integrity_contract() {
         .commit()
         .await
         .expect("only this proven successful UUID-owned fixture is cleaned");
-    eprintln!("[OWNED_COMPLETION] exact historical proof, 15 corruption controls, late failure rollback and successful fixture cleanup verified");
+    eprintln!(
+        "[OWNED_COMPLETION] exact historical proof, 15 corruption controls, late failure rollback and successful fixture cleanup verified"
+    );
     pool.close().await;
 }
 

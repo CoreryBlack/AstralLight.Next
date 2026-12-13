@@ -24,7 +24,7 @@ use crate::{
         CardCandidateCapture, CardProjectionCandidate,
     },
     unified_publication::{
-        read_committed_publication_chain_in_tx, DurablePublicationChain, PublicationReadAuthority,
+        read_current_atomic_scope_in_tx, CurrentAtomicScopeProof, PublicationReadAuthority,
         PublicationReadBudget, PublicationReadError,
     },
     unified_session_candidate::{
@@ -91,13 +91,15 @@ pub enum UnifiedSnapshotError {
     Unknown,
 }
 
-/// The contained facts and checked chains all came from one database snapshot.
-/// Their coverage stays Unknown, and none of the fields conveys permission.
+/// The contained facts and current signed scope proofs all came from one
+/// database snapshot. Historical continuity is supplied by the independent
+/// rollback witness at the request boundary. Coverage remains Unknown, and
+/// none of these fields conveys permission.
 pub struct UnifiedSnapshotCandidate {
     source: CardCandidateCapture,
     session: SessionDependencyCandidate,
     projection: CardProjectionCandidate,
-    publications: Vec<DurablePublicationChain>,
+    publications: Vec<CurrentAtomicScopeProof>,
     coverage: CaptureCoverage,
     authority: PublicationReadAuthority,
     capture_started_at: Instant,
@@ -121,7 +123,7 @@ impl UnifiedSnapshotCandidate {
     pub fn projection(&self) -> &CardProjectionCandidate {
         &self.projection
     }
-    pub fn publications(&self) -> &[DurablePublicationChain] {
+    pub fn publications(&self) -> &[CurrentAtomicScopeProof] {
         &self.publications
     }
     pub fn coverage(&self) -> CaptureCoverage {
@@ -557,30 +559,30 @@ async fn capture_in_transaction(
         )
         .map_err(publication_error)?
         .limit_audit_change_bytes(remaining_audit_bytes);
-        let chain = read_committed_publication_chain_in_tx(transaction, anchor, budget)
+        let current = read_current_atomic_scope_in_tx(transaction, anchor, budget)
             .await
             .map_err(publication_error)?;
-        if chain.head().source_generation != *generation
-            || chain.head().artifact_hash != *artifact_hash
+        if current.head().source_generation != *generation
+            || current.head().artifact_hash != *artifact_hash
         {
             return Err(UnifiedSnapshotError::Conflict);
         }
         remaining_revisions = remaining_revisions
-            .checked_sub(chain.revision_count())
+            .checked_sub(current.revision_count())
             .ok_or(UnifiedSnapshotError::BudgetExceeded)?;
         remaining_events = remaining_events
-            .checked_sub(chain.event_count())
-            .ok_or(UnifiedSnapshotError::BudgetExceeded)?;
-        remaining_batches = remaining_batches
-            .checked_sub(chain.batch_count())
+            .checked_sub(current.event_count())
             .ok_or(UnifiedSnapshotError::BudgetExceeded)?;
         remaining_items = remaining_items
-            .checked_sub(chain.batch_item_count())
+            .checked_sub(current.batch_item_count())
             .ok_or(UnifiedSnapshotError::BudgetExceeded)?;
         remaining_audit_bytes = remaining_audit_bytes
-            .checked_sub(chain.audit_change_bytes())
+            .checked_sub(current.audit_change_bytes())
             .ok_or(UnifiedSnapshotError::BudgetExceeded)?;
-        publications.push(chain);
+        remaining_batches = remaining_batches
+            .checked_sub(current.batch_count())
+            .ok_or(UnifiedSnapshotError::BudgetExceeded)?;
+        publications.push(current);
     }
     let mut database_time_read_started = None;
     if matches!(clock, ObservationClock::Database) {

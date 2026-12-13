@@ -5,7 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use astral_common::unified_gateway::{
     bind_unified_governance_request, verify_unified_gateway_headers, BoundUnifiedGovernanceRequest,
     ObservedGatewayRequest, MAX_UNIFIED_GOVERNANCE_BODY_BYTES, UNIFIED_GOVERNANCE_BATCH_PATH,
-    UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH, UNIFIED_GOVERNANCE_RECONCILE_PATH,
+    UNIFIED_GOVERNANCE_RECONCILE_PATH,
 };
 use astral_db::unified_governance_admission::UnifiedGovernanceAdmissionVerifier;
 use astral_types::unified_authorization::AuthorizationId;
@@ -57,19 +57,6 @@ impl UnifiedBootstrapSelfAuthority {
         actual: &ObservedGatewayRequest<'_>,
     ) -> Result<TrustedUnifiedGovernanceRequest, UnifiedBootstrapAuthorityError> {
         self.bind_governance_path(headers, actual, UNIFIED_GOVERNANCE_RECONCILE_PATH)
-    }
-
-    /// Bind an exact owner-only publication observation of the original batch.
-    pub fn bind_governance_publication_reconcile(
-        &self,
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<TrustedUnifiedGovernanceRequest, UnifiedBootstrapAuthorityError> {
-        self.bind_governance_path(
-            headers,
-            actual,
-            UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
-        )
     }
 
     fn bind_governance_path(

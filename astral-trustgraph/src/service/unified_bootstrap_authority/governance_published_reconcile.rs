@@ -200,14 +200,7 @@ impl UnifiedBootstrapSelfAuthority {
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
-                let events: Vec<_> = ledger
-                    .ledger()
-                    .capture()
-                    .items
-                    .iter()
-                    .map(|item| &item.event)
-                    .collect();
-                self.verify_governance_publication_events(&mut tx, &events, &governance)
+                self.verify_atomic_governance_plan(&mut tx, plan, &governance)
                     .await
                     .map_err(|_| Error::Unknown)?;
                 let wire_digest =
@@ -337,7 +330,7 @@ impl UnifiedBootstrapSelfAuthority {
         )
         .await
         .map_err(|_| Error::Unknown)?;
-        self.verify_governance_publications(tx, batch, &governance)
+        self.verify_atomic_governance_commit(tx, batch, &governance)
             .await
             .map_err(|_| Error::Unknown)?;
         let wire_digest: [u8; 32] =

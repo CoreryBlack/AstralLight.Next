@@ -8,10 +8,14 @@ use super::{
     Error, Id, Reader,
 };
 
-pub(super) fn validate(image: &CandidateContentImage, deadline: Instant) -> Result<(), Error> {
+pub(super) fn validate(
+    image: &CandidateContentImage,
+    changes: &CandidateContentImage,
+    deadline: Instant,
+) -> Result<(), Error> {
     let mut live_bindings = BTreeSet::<Id>::new();
     for kind in [F::BindingConfirmations, F::RuleSetConfirmations] {
-        for (key, value) in family(image, kind)? {
+        for (key, value) in family(changes, kind)? {
             tick(deadline)?;
             parse_id(key)?;
             let mut r = Reader::new(value, kind)?;

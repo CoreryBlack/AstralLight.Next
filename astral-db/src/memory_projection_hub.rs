@@ -75,6 +75,7 @@ pub fn memory_mirror_is_installed() -> bool {
 ///
 /// 锁随连接存活：进程退出/连接断开自动释放，因此崩溃的写者不会永久阻塞
 /// 后续启动；租约连接由调用方持有至进程结束。
+pub const SINGLE_NODE_WRITER_LEASE_NAME: &str = "astral_single_node_writer";
 pub const SINGLE_NODE_WRITER_LEASE_SQL: &str = "SELECT GET_LOCK('astral_single_node_writer', 0)";
 
 /// 单机单写者门禁：组合进程是唯一授权写者，启动期获取会话级咨询锁并持有
@@ -3570,14 +3571,29 @@ mod tests {
         let conc_max = concurrent_nanos[concurrent_nanos.len() - 1];
 
         // 实测数字（写入变更报告；机器相关，仅本机相对比较有效）。
-        println!("memory evidence read benchmark ({} cards x 2 aggregates x {GRANTS_PER_AGGREGATE} grants)", CARDS);
+        println!(
+            "memory evidence read benchmark ({} cards x 2 aggregates x {GRANTS_PER_AGGREGATE} grants)",
+            CARDS
+        );
         println!(
             "sequential: {} reads, wall {:?}, throughput {:.0} reads/s, p50 {}ns, p99 {}ns, p99.9 {}ns, max {}ns",
-            SEQUENTIAL_READS, sequential_wall, sequential_throughput, seq_p50, seq_p99, seq_p999, seq_max
+            SEQUENTIAL_READS,
+            sequential_wall,
+            sequential_throughput,
+            seq_p50,
+            seq_p99,
+            seq_p999,
+            seq_max
         );
         println!(
             "concurrent({CONCURRENT_THREADS} threads): {} reads, wall {:?}, throughput {:.0} reads/s, p50 {}ns, p99 {}ns, p99.9 {}ns, max {}ns",
-            concurrent_reads, concurrent_wall, concurrent_throughput, conc_p50, conc_p99, conc_p999, conc_max
+            concurrent_reads,
+            concurrent_wall,
+            concurrent_throughput,
+            conc_p50,
+            conc_p99,
+            conc_p999,
+            conc_max
         );
 
         // 回归下限（刻意宽松，只防数量级退化；不以具体机器数字为准）。

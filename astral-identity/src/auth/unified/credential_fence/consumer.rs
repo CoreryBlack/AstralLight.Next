@@ -280,7 +280,7 @@ async fn handle(
             return delivery
                 .nack(false)
                 .await
-                .map_err(|e| format!("invalid credential fence settlement failed: {e}"))
+                .map_err(|e| format!("invalid credential fence settlement failed: {e}"));
         }
     };
     let message = event

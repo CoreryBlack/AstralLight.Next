@@ -1,18 +1,14 @@
-//! Deterministic publication plans for the distributed unified model.
+//! Stable scope identities and independently approved genesis anchors.
 //!
-//! A plan is not a durable publication, source admission, lease or coverage
-//! proof. The projector must read the complete ordered event range and source
-//! facts from the authoritative database, verify admission/audit and ownership,
-//! then commit the exact head under lease and generation fences. Readers must
-//! independently prove that commitment and compare it with current authority.
+//! Governance changes use `AtomicCommitPlan` and write source facts and signed
+//! scope versions in one transaction. A genesis anchor is an external trust
+//! root; its database row alone does not establish authorization or coverage.
 
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::num::NonZeroU64;
 
 use sha2::{Digest, Sha256};
 
-use super::{AuthorizationId, GovernanceEvent, GovernanceEventKind};
-
-const MAX_EVENTS: usize = 4096;
+use super::AuthorizationId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublicationScopeKind {
@@ -27,7 +23,8 @@ pub struct PublicationScope {
     pub kind: PublicationScopeKind,
 }
 
-/// The previous committed-head *observation*. Provenance is an external gate.
+/// The last observed scope version. Its authority and current source are
+/// verified by the database owner under a consistent transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicationBoundary {
     pub scope: PublicationScope,
@@ -35,17 +32,6 @@ pub struct PublicationBoundary {
     pub source_generation: NonZeroU64,
     pub artifact_hash: [u8; 32],
     pub commitment_hash: [u8; 32],
-}
-
-/// Complete requested transition to be persisted atomically by a projector.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublicationPlan {
-    pub previous: PublicationBoundary,
-    pub next: PublicationBoundary,
-    pub event_count: usize,
-    pub events_hash: [u8; 32],
-    pub last_operation_id: AuthorizationId,
-    pub last_message_id: AuthorizationId,
 }
 
 /// Candidate bootstrap anchor for one publication scope.
@@ -142,28 +128,6 @@ impl PublicationBootstrapAnchor {
     }
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
-pub enum PublicationPlanError {
-    #[error("publication scope or version is invalid")]
-    InvalidBoundary,
-    #[error("source generation and digest disagree at the same version")]
-    SourceDigestConflict,
-    #[error("source is already covered")]
-    NoChanges,
-    #[error("event set is empty, incomplete or non-contiguous")]
-    IncompleteCoverage,
-    #[error("event does not belong to the requested publication scope")]
-    ScopeMismatch,
-    #[error("event identifiers or generations are duplicated")]
-    DuplicateEvent,
-    #[error("event encoding or fields are invalid")]
-    InvalidEvent,
-    #[error("publication event budget is exceeded")]
-    TooManyEvents,
-    #[error("publication revision is exhausted")]
-    ExhaustedRevision,
-}
-
 fn nonzero(id: AuthorizationId) -> bool {
     id.as_bytes() != &[0; 16]
 }
@@ -173,136 +137,6 @@ fn scope_kind_byte(kind: PublicationScopeKind) -> u8 {
         PublicationScopeKind::CardBindings => 1,
         PublicationScopeKind::SharedRuleSet => 2,
     }
-}
-
-fn expected_event_kind(kind: PublicationScopeKind) -> GovernanceEventKind {
-    match kind {
-        PublicationScopeKind::CardBindings => GovernanceEventKind::CardBindingChanged,
-        PublicationScopeKind::SharedRuleSet => GovernanceEventKind::RuleSetVersionChanged,
-    }
-}
-
-fn next_revision(revision: NonZeroU64) -> Result<NonZeroU64, PublicationPlanError> {
-    revision
-        .get()
-        .checked_add(1)
-        .filter(|next| *next < u64::MAX)
-        .and_then(NonZeroU64::new)
-        .ok_or(PublicationPlanError::ExhaustedRevision)
-}
-
-/// Assemble a bounded, gap-free range of source events, independent of their
-/// delivery order. A changed source version must have exactly one event for
-/// every generation; no duplicate, truncated or cross-scope range is accepted.
-///
-/// Callers must still prove that the previous boundary is committed, that the
-/// database returned *all* relevant admitted events and complete source facts,
-/// and that every source writer advances its generation in the same transaction.
-pub fn plan_publication(
-    previous: &PublicationBoundary,
-    current_source_generation: NonZeroU64,
-    current_artifact_hash: [u8; 32],
-    events: &[GovernanceEvent],
-) -> Result<PublicationPlan, PublicationPlanError> {
-    if !nonzero(previous.scope.tenant_id)
-        || !nonzero(previous.scope.aggregate_id)
-        || previous.source_generation.get() == u64::MAX
-        || current_source_generation.get() == u64::MAX
-        || previous.publication_revision.get() == u64::MAX
-        || current_source_generation < previous.source_generation
-    {
-        return Err(PublicationPlanError::InvalidBoundary);
-    }
-    if events.len() > MAX_EVENTS {
-        return Err(PublicationPlanError::TooManyEvents);
-    }
-    if current_source_generation == previous.source_generation {
-        if current_artifact_hash != previous.artifact_hash {
-            return Err(PublicationPlanError::SourceDigestConflict);
-        }
-        return if events.is_empty() {
-            Err(PublicationPlanError::NoChanges)
-        } else {
-            Err(PublicationPlanError::IncompleteCoverage)
-        };
-    }
-    if events.is_empty() {
-        return Err(PublicationPlanError::IncompleteCoverage);
-    }
-
-    let mut ordered: Vec<_> = events.iter().collect();
-    ordered.sort_unstable_by_key(|event| event.previous_generation);
-    let mut operation_ids = BTreeSet::new();
-    let mut message_ids = BTreeSet::new();
-    let mut generations = BTreeSet::new();
-    let mut source_generation = previous.source_generation;
-    let mut hash = Sha256::new();
-    hash.update(b"astrallight/unified-authorization/publication-events/1\0");
-    hash.update([scope_kind_byte(previous.scope.kind)]);
-    hash.update(previous.scope.tenant_id.as_bytes());
-    hash.update(previous.scope.aggregate_id.as_bytes());
-    hash.update((events.len() as u64).to_be_bytes());
-    for event in &ordered {
-        event
-            .encode_json()
-            .map_err(|_| PublicationPlanError::InvalidEvent)?;
-        if event.kind != expected_event_kind(previous.scope.kind)
-            || event.tenant_id != previous.scope.tenant_id
-            || event.aggregate_id != previous.scope.aggregate_id
-        {
-            return Err(PublicationPlanError::ScopeMismatch);
-        }
-        if !operation_ids.insert(event.operation_id)
-            || !message_ids.insert(event.message_id)
-            || !generations.insert(event.previous_generation)
-        {
-            return Err(PublicationPlanError::DuplicateEvent);
-        }
-        if event.previous_generation != source_generation {
-            return Err(PublicationPlanError::IncompleteCoverage);
-        }
-        source_generation = event.next_generation;
-        hash.update(event.operation_id.as_bytes());
-        hash.update(event.message_id.as_bytes());
-        hash.update(event.previous_generation.get().to_be_bytes());
-        hash.update(event.next_generation.get().to_be_bytes());
-        hash.update(event.change_digest);
-    }
-    if source_generation != current_source_generation {
-        return Err(PublicationPlanError::IncompleteCoverage);
-    }
-    let events_hash: [u8; 32] = hash.finalize().into();
-    let publication_revision = next_revision(previous.publication_revision)?;
-    let mut commitment = Sha256::new();
-    commitment.update(b"astrallight/unified-authorization/publication-head/1\0");
-    commitment.update([scope_kind_byte(previous.scope.kind)]);
-    commitment.update(previous.scope.tenant_id.as_bytes());
-    commitment.update(previous.scope.aggregate_id.as_bytes());
-    commitment.update(previous.commitment_hash);
-    commitment.update(previous.publication_revision.get().to_be_bytes());
-    commitment.update(previous.source_generation.get().to_be_bytes());
-    commitment.update(previous.artifact_hash);
-    commitment.update(publication_revision.get().to_be_bytes());
-    commitment.update(current_source_generation.get().to_be_bytes());
-    commitment.update(current_artifact_hash);
-    commitment.update(events_hash);
-    let last = ordered
-        .last()
-        .ok_or(PublicationPlanError::IncompleteCoverage)?;
-    Ok(PublicationPlan {
-        previous: previous.clone(),
-        next: PublicationBoundary {
-            scope: previous.scope,
-            publication_revision,
-            source_generation: current_source_generation,
-            artifact_hash: current_artifact_hash,
-            commitment_hash: commitment.finalize().into(),
-        },
-        event_count: events.len(),
-        events_hash,
-        last_operation_id: last.operation_id,
-        last_message_id: last.message_id,
-    })
 }
 
 #[cfg(test)]

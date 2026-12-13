@@ -238,7 +238,7 @@ async fn lock_head(
     aggregate: AuthorizationId,
     expected: NonZeroU64,
 ) -> Result<(), GovernanceBindingLockError> {
-    let actual: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind=? AND aggregate_id=? FOR SHARE")
+    let actual: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind=? AND aggregate_id=? FOR SHARE")
         .bind(tenant.as_bytes().as_slice()).bind(kind).bind(aggregate.as_bytes().as_slice())
         .fetch_optional(&mut **tx).await.map_err(unknown)?.ok_or(GovernanceBindingLockError::Conflict)?;
     if generation(actual).map_err(conflict)? != expected {

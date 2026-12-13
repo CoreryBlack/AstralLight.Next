@@ -7,7 +7,9 @@ const FENCE_SQL: &str = include_str!(
 const CREDENTIAL_SQL: &[u8] = include_bytes!(
     "../../../../../astral-db/unified-migrations/20261209000009_unified_credential_revocation.sql"
 );
-const OPERATION_SQL: &[u8] = include_bytes!("../../../../../astral-db/unified-migrations/20261209000010_unified_credential_operation_identity.sql");
+const OPERATION_SQL: &[u8] = include_bytes!(
+    "../../../../../astral-db/unified-migrations/20261209000010_unified_credential_operation_identity.sql"
+);
 
 #[tokio::test]
 #[ignore = "requires a fresh guarded MySQL 8 schema with base+03+09+10 and no migration 11"]

@@ -191,10 +191,22 @@ async fn verify_checks(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
         }
     }
     let checks = [
-        ("ck_unified_credential_rev_kind", "(kind = 'CREDENTIAL_REVOKE')"),
-        ("ck_unified_credential_rev_ids", "((operation_id <> 0x00000000000000000000000000000000) and (user_id <> 0x00000000000000000000000000000000) and (credential_id <> 0x00000000000000000000000000000000) and (actor_session_id <> 0x00000000000000000000000000000000) and (previous_refresh_token_id <> 0x00000000000000000000000000000000))"),
-        ("ck_unified_credential_rev_generation", "((previous_generation > 0) and (new_generation = (previous_generation + 1)) and (new_generation < 18446744073709551615))"),
-        ("ck_unified_credential_rev_counts", "((revoked_sessions between 1 and 1024) and (revoked_families between 1 and 1024) and (revoked_access_tokens <= 262144) and (revoked_refresh_tokens <= 262144))"),
+        (
+            "ck_unified_credential_rev_kind",
+            "(kind = 'CREDENTIAL_REVOKE')",
+        ),
+        (
+            "ck_unified_credential_rev_ids",
+            "((operation_id <> 0x00000000000000000000000000000000) and (user_id <> 0x00000000000000000000000000000000) and (credential_id <> 0x00000000000000000000000000000000) and (actor_session_id <> 0x00000000000000000000000000000000) and (previous_refresh_token_id <> 0x00000000000000000000000000000000))",
+        ),
+        (
+            "ck_unified_credential_rev_generation",
+            "((previous_generation > 0) and (new_generation = (previous_generation + 1)) and (new_generation < 18446744073709551615))",
+        ),
+        (
+            "ck_unified_credential_rev_counts",
+            "((revoked_sessions between 1 and 1024) and (revoked_families between 1 and 1024) and (revoked_access_tokens <= 262144) and (revoked_refresh_tokens <= 262144))",
+        ),
         ("ck_unified_credential_rev_time", "(committed_at > 0)"),
     ];
     let mut expected = BTreeMap::new();

@@ -60,6 +60,13 @@ pub mod local_projection_snapshot;
 pub mod memory_projection_hub;
 mod migration;
 mod mq_idempotency_repository;
+pub mod unified_atomic_commit;
+pub mod unified_governance_keys;
+pub mod unified_rollback_request_guard;
+pub mod unified_rollback_roots;
+pub mod unified_rollback_source;
+pub mod unified_rollback_transaction;
+pub mod unified_rollback_witness;
 
 /// 测试支撑门控出口：契约级内存租约存储仅在 test 或 test-support 下可见。
 #[cfg(any(test, feature = "test-support"))]
@@ -93,8 +100,6 @@ pub mod unified_identity_security_schema;
 pub mod unified_initialization;
 pub mod unified_policy_snapshot;
 pub mod unified_publication;
-pub mod unified_publication_lease;
-pub mod unified_publication_pending;
 mod unified_schema_check;
 pub mod unified_sdk_business_operation;
 pub mod unified_sdk_mapping;

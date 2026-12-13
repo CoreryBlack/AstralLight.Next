@@ -136,7 +136,9 @@ pub(super) async fn verify_source(
     // The checks below are conservative observations; they do not replace the
     // authority read on a subsequent request or authorize a cache hit.
     for table in ["unified_auth_access_token", "unified_auth_refresh_token"] {
-        let query = format!("SELECT t.token_id FROM {table} t JOIN unified_auth_session s ON s.session_id=t.session_id AND s.family_id=t.family_id WHERE s.credential_id=? AND t.token_state<>'REVOKED' LIMIT 1 FOR UPDATE");
+        let query = format!(
+            "SELECT t.token_id FROM {table} t JOIN unified_auth_session s ON s.session_id=t.session_id AND s.family_id=t.family_id WHERE s.credential_id=? AND t.token_state<>'REVOKED' LIMIT 1 FOR UPDATE"
+        );
         if sqlx::query(&query)
             .bind(payload.credential_id.as_bytes().as_slice())
             .fetch_optional(&mut **tx)

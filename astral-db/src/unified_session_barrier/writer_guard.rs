@@ -110,8 +110,8 @@ impl<'db> LockedUnaffectedSessionWriter<'_, 'db> {
     }
 }
 
-/// Terminal rows are also blocking until their completion/abort history has
-/// been independently proven and safely retired. This guard cannot be used
+/// Overlapping publications block until every signed predecessor and applied
+/// receipt has been independently verified. This guard cannot be used
 /// to exclude the owning operation; source commit needs an exact FENCED proof.
 pub async fn lock_unaffected_session_writer<'a, 'db>(
     mut state: LockedActiveSessionBarriers<'a, 'db>,
@@ -135,13 +135,15 @@ pub async fn lock_unaffected_session_writer<'a, 'db>(
     }
     tokio::time::timeout(timeout, async {
         let dependencies: BTreeSet<_> = scopes.0.iter().copied().collect();
-        for plan in state.plans() {
+        for index in 0..state.plans().len() {
+            let plan = &state.plans()[index];
             let material = &plan.signed_plan().material;
             if material
                 .credential_id()
                 .is_some_and(|id| dependencies.contains(&WriterScope::Credential(id)))
             {
-                return Err(Error::Blocked);
+                verify_completed(&mut state, index).await?;
+                continue;
             }
             for scope in material.scopes().map_err(|_| Error::Unknown)? {
                 let blocked = match scope.kind() {
@@ -157,7 +159,8 @@ pub async fn lock_unaffected_session_writer<'a, 'db>(
                     SessionFenceScopeKind::PrincipalSessions => return Err(Error::Unknown),
                 };
                 if blocked {
-                    return Err(Error::Blocked);
+                    verify_completed(&mut state, index).await?;
+                    break;
                 }
             }
         }
@@ -170,4 +173,143 @@ pub async fn lock_unaffected_session_writer<'a, 'db>(
     .await
     .unwrap_or(Err(Error::Unknown))?;
     Ok(LockedUnaffectedSessionWriter { state })
+}
+
+// The historical pair only closes the old operation for a subsequent writer.
+// It never substitutes for the new operation's current-incarnation FENCED set.
+async fn verify_completed(
+    state: &mut LockedActiveSessionBarriers<'_, '_>,
+    index: usize,
+) -> Result<(), SessionWriterGuardError> {
+    use crate::unified_governance_fence::{ExpectedSessionFenceAck, FenceNodeState};
+    use astral_types::unified_authorization::{
+        SessionFenceAckMaterial, SessionFenceAckPhase, SignedSessionFenceAck,
+    };
+    use sqlx::Row;
+    use std::num::NonZeroU64;
+    use SessionWriterGuardError as Error;
+
+    let item = &state.plans()[index];
+    if item.phase() != super::ActiveSessionBarrierPhase::Published
+        || item.transition_generation().get() != 3
+    {
+        return Err(Error::Blocked);
+    }
+    let plan = item.signed_plan().clone();
+    let first_revision = item.cluster_revision();
+    let operation = plan.material.operation_id();
+    let plan_digest = plan.material.digest().map_err(|_| Error::Unknown)?;
+    let membership = state.state().membership().membership().clone();
+    let now = crate::unified_authority::database_time(state.transaction())
+        .await
+        .map_err(|_| Error::Unknown)?;
+    let rows = sqlx::query(
+        "SELECT p.node_id,p.incarnation_id,p.node_generation,p.fenced_revision,p.applied_revision,
+                p.fenced_evidence,p.fenced_signature,p.applied_evidence,p.applied_signature
+         FROM unified_auth_sf_participant p
+         JOIN unified_auth_sf_barrier b ON b.operation_id=p.operation_id AND b.cluster_id=p.cluster_id
+         JOIN unified_auth_sf_ack_history f ON f.operation_id=p.operation_id AND f.node_id=p.node_id
+           AND f.node_generation=p.node_generation AND f.incarnation_id=p.incarnation_id
+           AND f.ack_phase='FENCED' AND f.cluster_revision=p.fenced_revision
+           AND f.evidence_digest=p.fenced_evidence AND f.signature=p.fenced_signature
+         JOIN unified_auth_sf_ack_history a ON a.operation_id=p.operation_id AND a.node_id=p.node_id
+           AND a.node_generation=p.node_generation AND a.incarnation_id=p.incarnation_id
+           AND a.ack_phase='APPLIED' AND a.cluster_revision=p.applied_revision
+           AND a.evidence_digest=p.applied_evidence AND a.signature=p.applied_signature
+         WHERE p.cluster_id=? AND p.operation_id=? AND p.participant_state='APPLIED'
+           AND b.created_at<=f.recorded_at AND f.recorded_at<=b.updated_at
+           AND b.updated_at<=a.recorded_at AND a.recorded_at=p.updated_at AND p.updated_at<=?
+           AND p.row_generation=3 AND p.fenced_revision<=p.applied_revision
+         ORDER BY p.node_id LIMIT ? FOR UPDATE")
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .bind(operation.as_bytes().as_slice()).bind(now)
+        .bind((membership.members().len()+1) as u64)
+        .fetch_all(&mut **state.transaction()).await.map_err(|_| Error::Unknown)?;
+    let locked = state.state().membership();
+    if rows.len() != membership.members().len() || rows.len() != locked.nodes().len() {
+        return Err(Error::Blocked);
+    }
+    for (row, member) in rows.iter().zip(locked.nodes()) {
+        let id = |name: &str| -> Result<AuthorizationId, Error> {
+            Ok(AuthorizationId::from_bytes(
+                row.try_get::<Vec<u8>, _>(name)
+                    .map_err(|_| Error::Unknown)?
+                    .try_into()
+                    .map_err(|_| Error::Unknown)?,
+            ))
+        };
+        let number = |name: &str| {
+            NonZeroU64::new(row.try_get::<u64, _>(name).map_err(|_| Error::Unknown)?)
+                .ok_or(Error::Unknown)
+        };
+        let node_id = id("node_id")?;
+        let incarnation_id = id("incarnation_id")?;
+        let node_generation = number("node_generation")?;
+        if member.node_id() != node_id
+            || member.state() != FenceNodeState::Ready
+            || node_generation.get() > member.generation()
+            || (node_generation.get() == member.generation()
+                && member.incarnation_id() != Some(incarnation_id))
+        {
+            return Err(Error::Blocked);
+        }
+        for (phase, revision, evidence, signature) in [
+            (
+                SessionFenceAckPhase::Fenced,
+                "fenced_revision",
+                "fenced_evidence",
+                "fenced_signature",
+            ),
+            (
+                SessionFenceAckPhase::Applied,
+                "applied_revision",
+                "applied_evidence",
+                "applied_signature",
+            ),
+        ] {
+            let cluster_revision = number(revision)?;
+            if cluster_revision < first_revision || cluster_revision > locked.cluster_revision() {
+                return Err(Error::Unknown);
+            }
+            let ack = SignedSessionFenceAck {
+                material: SessionFenceAckMaterial {
+                    cluster_id: membership.cluster_id(),
+                    membership_generation: membership.generation(),
+                    membership_digest: *membership.digest(),
+                    cluster_revision,
+                    node_id,
+                    incarnation_id,
+                    node_generation,
+                    operation_id: operation,
+                    plan_digest,
+                    phase,
+                    evidence_digest: row
+                        .try_get::<Vec<u8>, _>(evidence)
+                        .map_err(|_| Error::Unknown)?
+                        .try_into()
+                        .map_err(|_| Error::Unknown)?,
+                },
+                signature: row
+                    .try_get::<Vec<u8>, _>(signature)
+                    .map_err(|_| Error::Unknown)?
+                    .try_into()
+                    .map_err(|_| Error::Unknown)?,
+            };
+            state
+                .verifier
+                .verify_ack(
+                    &plan,
+                    &ack,
+                    &ExpectedSessionFenceAck {
+                        cluster_revision,
+                        node_id,
+                        incarnation_id,
+                        node_generation,
+                        phase,
+                    },
+                )
+                .map_err(|_| Error::Unknown)?;
+        }
+    }
+    Ok(())
 }

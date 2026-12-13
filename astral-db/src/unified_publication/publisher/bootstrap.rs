@@ -6,8 +6,8 @@ use astral_types::unified_authorization::{PublicationBootstrapAnchor, Publicatio
 use sqlx::{Connection, MySql, MySqlPool, Transaction};
 
 use super::{
-    kind_text, lock_source, prepare::database_time, read_error, source_error, CommittedPublication,
-    PublicationBootstrapCandidate, PublicationWriteBudget, PublicationWriteError as Error,
+    database_time, kind_text, lock_source, read_error, source_error, CommittedScopeBootstrap,
+    ScopeBootstrapBudget, ScopeBootstrapCandidate, ScopeBootstrapError as Error,
 };
 use crate::{
     unified_candidate::capture_publication_source_in_tx,
@@ -18,8 +18,8 @@ async fn verify_initial_source(
     tx: &mut Transaction<'_, MySql>,
     scope: PublicationScope,
     now: i64,
-    budget: PublicationWriteBudget,
-) -> Result<PublicationBootstrapCandidate, Error> {
+    budget: ScopeBootstrapBudget,
+) -> Result<ScopeBootstrapCandidate, Error> {
     let source =
         capture_publication_source_in_tx(tx, scope, now, budget.max_bindings, budget.timeout)
             .await
@@ -40,7 +40,7 @@ async fn verify_initial_source(
     if existing_event.is_some() {
         return Err(Error::Conflict);
     }
-    Ok(PublicationBootstrapCandidate {
+    Ok(ScopeBootstrapCandidate {
         scope,
         generation: source.generation,
         artifact_hash: source.artifact_hash,
@@ -51,8 +51,8 @@ pub(super) async fn inspect(
     pool: &MySqlPool,
     authority: &UnifiedDatabaseAuthority,
     scope: PublicationScope,
-    budget: PublicationWriteBudget,
-) -> Result<PublicationBootstrapCandidate, Error> {
+    budget: ScopeBootstrapBudget,
+) -> Result<ScopeBootstrapCandidate, Error> {
     let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
     connection.close_on_drop();
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -83,21 +83,19 @@ pub(crate) async fn stage(
     tx: &mut Transaction<'_, MySql>,
     authority: &UnifiedDatabaseAuthority,
     anchor: &PublicationBootstrapAnchor,
-    budget: PublicationWriteBudget,
+    budget: ScopeBootstrapBudget,
 ) -> Result<(), Error> {
     authority
         .verify_in_tx(tx)
         .await
         .map_err(|_| Error::Unknown)?;
     let scope = anchor.scope();
-    // Before a head exists no publication worker can claim it. Serialize
-    // competing bootstrap attempts on the source owner, then install all
-    // three initial rows in one transaction.
+    // Serialize initial anchor and head installation on the source owner.
     if lock_source(tx, scope).await? != Some(1) {
         return Err(Error::Conflict);
     }
     let existing: Option<u64> = sqlx::query_scalar(
-        "SELECT publication_revision FROM unified_auth_publication_head \
+        "SELECT publication_revision FROM unified_auth_atomic_scope_head \
              WHERE tenant_id=? AND event_kind=? AND aggregate_id=?",
     )
     .bind(scope.tenant_id.as_bytes().as_slice())
@@ -121,7 +119,7 @@ pub(crate) async fn stage(
     sqlx::query(
             "INSERT INTO unified_auth_publication_bootstrap \
              (bootstrap_id,tenant_id,event_kind,aggregate_id,initial_source_generation,artifact_hash,\
-             approval_digest,evidence_reference,created_at) VALUES (?,?,?,?,1,?,?,?,?)",
+             approval_digest,evidence_reference,created_at,initial_commitment) VALUES (?,?,?,?,1,?,?,?,?,?)",
         )
         .bind(anchor.bootstrap_id().as_bytes().as_slice())
         .bind(scope.tenant_id.as_bytes().as_slice())
@@ -131,38 +129,11 @@ pub(crate) async fn stage(
         .bind(anchor.approval_digest().as_slice())
         .bind(anchor.evidence_reference())
         .bind(anchor.created_at())
+        .bind(boundary.commitment_hash.as_slice())
         .execute(&mut **tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    sqlx::query(
-        "INSERT INTO unified_auth_publication_record \
-             (tenant_id,event_kind,aggregate_id,publication_revision,previous_source_generation,\
-             source_generation,event_count,previous_commitment_hash,artifact_hash,events_hash,\
-             commitment_hash,bootstrap_id,committed_at) VALUES (?,?,?,1,0,1,0,?,?,?,?,?,?)",
-    )
-    .bind(scope.tenant_id.as_bytes().as_slice())
-    .bind(kind_text(scope.kind))
-    .bind(scope.aggregate_id.as_bytes().as_slice())
-    .bind([0u8; 32].as_slice())
-    .bind(boundary.artifact_hash.as_slice())
-    .bind([0u8; 32].as_slice())
-    .bind(boundary.commitment_hash.as_slice())
-    .bind(anchor.bootstrap_id().as_bytes().as_slice())
-    .bind(anchor.created_at())
-    .execute(&mut **tx)
-    .await
-    .map_err(|_| Error::Unknown)?;
-    sqlx::query(
-            "INSERT INTO unified_auth_publication_head \
-             (tenant_id,event_kind,aggregate_id,publication_revision,source_generation,artifact_hash,commitment_hash) \
-             VALUES (?,?,?,1,1,?,?)",
-        )
-        .bind(scope.tenant_id.as_bytes().as_slice())
-        .bind(kind_text(scope.kind))
-        .bind(scope.aggregate_id.as_bytes().as_slice())
-        .bind(boundary.artifact_hash.as_slice())
-        .bind(boundary.commitment_hash.as_slice())
-        .execute(&mut **tx)
+    crate::unified_atomic_commit::stage_initial_head(tx, anchor)
         .await
         .map_err(|_| Error::Unknown)?;
     let later = database_time(tx).await?;
@@ -180,8 +151,8 @@ pub(super) async fn commit(
     pool: &MySqlPool,
     authority: &UnifiedDatabaseAuthority,
     anchor: &PublicationBootstrapAnchor,
-    budget: PublicationWriteBudget,
-) -> Result<CommittedPublication, Error> {
+    budget: ScopeBootstrapBudget,
+) -> Result<CommittedScopeBootstrap, Error> {
     let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
     connection.close_on_drop();
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -207,8 +178,8 @@ pub(super) async fn reconcile(
     pool: &MySqlPool,
     authority: &UnifiedDatabaseAuthority,
     anchor: &PublicationBootstrapAnchor,
-    budget: PublicationWriteBudget,
-) -> Result<CommittedPublication, Error> {
+    budget: ScopeBootstrapBudget,
+) -> Result<CommittedScopeBootstrap, Error> {
     let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
     connection.close_on_drop();
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -240,7 +211,7 @@ pub(super) async fn reconcile(
         .await
         .map_err(|_| Error::Unknown)?;
     tx.rollback().await.map_err(|_| Error::Unknown)?;
-    Ok(CommittedPublication {
+    Ok(CommittedScopeBootstrap {
         boundary: anchor.boundary(),
     })
 }

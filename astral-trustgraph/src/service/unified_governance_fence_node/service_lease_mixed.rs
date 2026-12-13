@@ -4,8 +4,8 @@
 //! external ingress or writer coverage. Failure or cancellation isolates.
 
 use astral_db::{
-    unified_governance_fence::{FenceNodeState, SessionFenceVerifier},
-    unified_session_barrier::lock_combined_recovery_fences,
+    unified_governance_fence::{ActiveFencePhase, FenceNodeState, SessionFenceVerifier},
+    unified_session_barrier::{lock_combined_recovery_fences, ActiveSessionBarrierPhase},
 };
 use policy_engine::unified_request_fence::{LocalServiceLeaseEpoch, MAX_LOCAL_SERVICE_LEASE};
 use sqlx::Connection;
@@ -50,15 +50,18 @@ impl GovernanceFenceNode {
         }
         let started = Instant::now();
         let deadline = started.checked_add(timeout).ok_or(Error::Invalid)?;
+        let mut stage = "owner_check";
         let mut guard = IsolateUnlessComplete {
             node: self,
             complete: false,
         };
         let result = tokio::time::timeout_at(deadline.into(), async {
             ownership.check(self).await?;
+            stage = "pool_acquire";
             let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
             connection.close_on_drop();
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
+            stage = "lock_combined_recovery_fences";
             let mut combined = lock_combined_recovery_fences(
                 &mut tx,
                 &self.database,
@@ -70,6 +73,7 @@ impl GovernanceFenceNode {
             )
             .await
             .map_err(|_| Error::Unknown)?;
+            stage = "verify_member_state";
             let member = combined
                 .sessions()
                 .state()
@@ -78,13 +82,22 @@ impl GovernanceFenceNode {
                 .iter()
                 .find(|member| member.node_id() == self.node)
                 .ok_or(Error::Unknown)?;
-            if member.state() != FenceNodeState::Ready
-                || member.incarnation_id() != Some(self.incarnation)
-                || member.generation() != self.runtime_generation().get()
-                || !self.fence.service_lease_epoch_is_current(epoch)
+            let member_ready = member.state() == FenceNodeState::Ready;
+            let incarnation_current = member.incarnation_id() == Some(self.incarnation);
+            let generation_current = member.generation() == self.runtime_generation().get();
+            let lease_epoch_current = self.fence.service_lease_epoch_is_current(epoch);
+            if !member_ready || !incarnation_current || !generation_current || !lease_epoch_current
             {
+                tracing::error!(
+                    member_ready,
+                    incarnation_current,
+                    generation_current,
+                    lease_epoch_current,
+                    "mixed recovery lease member check failed"
+                );
                 return Err(Error::Unknown);
             }
+            stage = "verify_database_authority";
             self.database
                 .verify_in_tx(combined.transaction())
                 .await
@@ -103,17 +116,36 @@ impl GovernanceFenceNode {
                 .iter()
                 .map(|item| &item.signed_plan().material)
                 .collect();
-            self.fence
-                .renew_service_lease_for_mixed_plans(
-                    epoch,
-                    started,
-                    valid_for,
-                    &governance,
-                    &sessions,
+            let published = combined
+                .governance()
+                .iter()
+                .filter(|item| item.phase() == ActiveFencePhase::Published)
+                .map(|item| item.plan().batch_id())
+                .chain(
+                    combined
+                        .sessions()
+                        .plans()
+                        .iter()
+                        .filter(|item| item.phase() == ActiveSessionBarrierPhase::Published)
+                        .map(|item| item.signed_plan().material.operation_id()),
                 )
-                .map_err(|_| Error::Unknown)?;
+                .collect();
+            stage = "renew_local_lease";
+            if let Err(error) = self.fence.renew_service_lease_for_mixed_plans(
+                epoch,
+                started,
+                valid_for,
+                &governance,
+                &sessions,
+                &published,
+            ) {
+                tracing::error!(?error, "mixed local service lease update rejected");
+                return Err(Error::Unknown);
+            }
             drop(combined);
+            stage = "rollback_observation_transaction";
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            stage = "recheck_local_lease";
             if Instant::now() >= deadline || !self.fence.service_lease_epoch_is_current(epoch) {
                 return Err(Error::Unknown);
             }
@@ -123,6 +155,13 @@ impl GovernanceFenceNode {
         .unwrap_or(Err(Error::Unknown));
         if result.is_ok() {
             guard.complete = true;
+        } else {
+            tracing::error!(
+                stage,
+                elapsed_ms = started.elapsed().as_millis(),
+                timeout_ms = timeout.as_millis(),
+                "owned mixed candidate service lease renewal failed"
+            );
         }
         result
     }

@@ -831,7 +831,7 @@ impl UnifiedSdkMappingGovernance {
                 return match tx.rollback().await {
                     Ok(()) => Err(error),
                     Err(_) => Err(Error::Unknown),
-                }
+                };
             }
         };
         // Declared after the candidates so cancellation isolates the node

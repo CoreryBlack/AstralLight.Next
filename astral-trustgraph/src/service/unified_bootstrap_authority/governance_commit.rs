@@ -3,8 +3,11 @@
 use std::time::Instant;
 
 use astral_db::{
+    unified_atomic_commit::{
+        stage_atomic_governance, AtomicGovernanceStageError as GovernanceWriteError,
+        AtomicGovernanceWriteOptions,
+    },
     unified_governance_reconcile::{reconcile_signed_governance, SignedGovernanceLedgerReceipt},
-    unified_governance_write::{stage_verified_governance, GovernanceWriteError},
     unified_session_candidate::{lock_access_session_candidate, SessionCandidateError},
 };
 use policy_engine::UnifiedPolicyDecision;
@@ -218,13 +221,17 @@ impl UnifiedBootstrapSelfAuthority {
             let verifier = self
                 .governance_admission_verifier()
                 .map_err(|_| UnifiedGovernanceCommitError::Unknown)?;
-            stage_verified_governance(
+            stage_atomic_governance(
                 &mut scope,
                 &self.database,
                 &verifier,
                 trusted.request(),
                 &signed,
-                self.limits.timeout,
+                &AtomicGovernanceWriteOptions::new(
+                    &self.signer,
+                    self.limits.max_bindings,
+                    self.limits.timeout,
+                ),
             )
             .await
             .map_err(|error| match error {
@@ -253,7 +260,7 @@ impl UnifiedBootstrapSelfAuthority {
                         Err(error)
                     }
                     Err(_) => Err(UnifiedGovernanceCommitError::Unknown),
-                }
+                };
             }
         };
         if Instant::now() >= trusted.gateway_deadline {

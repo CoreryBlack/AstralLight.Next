@@ -535,7 +535,7 @@ pub(crate) fn typed_node(row: &OrgNodeRow) -> Result<OrgNode, AstralError> {
             _ => {
                 return Err(AstralError::Database(
                     "code=org_scope.root_activation_missing".into(),
-                ))
+                ));
             }
         }
     } else {

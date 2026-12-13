@@ -87,8 +87,8 @@ struct ClaimedNotice {
 }
 
 impl UnifiedLoginService {
-    /// Dispatch at most one bounded page of exact canonical notices. Any
-    /// SENDING, IN_DOUBT or QUARANTINED row blocks all newer dispatches.
+    /// Dispatch at most one bounded page of exact canonical notices. A live
+    /// sender owns the cluster until settlement. Ambiguous sends block dispatch.
     pub async fn run_session_barrier_relay_once<T: SessionBarrierTransport + ?Sized>(
         &self,
         authorities: &SessionBarrierRelayAuthorities,
@@ -179,16 +179,6 @@ impl UnifiedLoginService {
             .verify_in_tx(&mut *tx)
             .await
             .map_err(|_| Error::Unknown)?;
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM unified_auth_sf_outbox \
-             WHERE delivery_state IN ('SENDING','IN_DOUBT','QUARANTINED')",
-        )
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-        if blocked > 0 {
-            return Err(Error::Blocked);
-        }
         let mut combined = lock_combined_recovery_fences(
             tx,
             &self.authority,
@@ -200,27 +190,20 @@ impl UnifiedLoginService {
         )
         .await
         .map_err(|_| Error::Unknown)?;
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM unified_auth_sf_outbox \
-             WHERE delivery_state IN ('SENDING','IN_DOUBT','QUARANTINED')",
-        )
-        .fetch_one({
-            let tx = combined.transaction();
-            &mut **tx
-        })
-        .await
-        .map_err(|_| Error::Unknown)?;
-        if blocked > 0 {
-            return Err(Error::Blocked);
+        if session_barrier_relay_has_active_owner(combined.transaction(), &authorities.membership)
+            .await?
+        {
+            return Ok(None);
         }
         let row = sqlx::query(
             "SELECT o.message_id,o.operation_id,o.transition_generation,CAST(o.notice_kind AS CHAR) AS notice_kind, \
-             LEFT(o.wire_bytes,20001) AS wire_bytes,o.wire_sha256,o.delivery_state,o.lease_generation,o.attempt_count, \
+             LEFT(o.wire_bytes,20001) AS wire_bytes,o.wire_sha256,CAST(o.delivery_state AS CHAR) AS delivery_state,o.lease_generation,o.attempt_count, \
              o.lease_owner,o.lease_token,o.lease_until,o.delivered_at,o.created_at \
              FROM unified_auth_sf_outbox o JOIN unified_auth_sf_barrier b ON b.operation_id=o.operation_id \
-             WHERE o.delivery_state='PENDING' \
+             WHERE b.cluster_id=? AND o.delivery_state='PENDING' \
              ORDER BY o.created_at,o.message_id LIMIT 1 FOR UPDATE",
         )
+        .bind(authorities.membership.cluster_id().as_bytes().as_slice())
         .fetch_optional({
             let tx = combined.transaction();
             &mut **tx
@@ -417,7 +400,7 @@ impl UnifiedLoginService {
             return Err(Error::Unknown);
         }
         let row = sqlx::query(
-            "SELECT delivery_state,lease_generation,attempt_count,lease_owner,lease_token,lease_until,delivered_at \
+            "SELECT CAST(delivery_state AS CHAR) AS delivery_state,lease_generation,attempt_count,lease_owner,lease_token,lease_until,delivered_at \
              FROM unified_auth_sf_outbox WHERE message_id=? AND operation_id=? FOR UPDATE",
         )
         .bind(pending.message_id.as_bytes().as_slice())
@@ -647,6 +630,62 @@ impl UnifiedLoginService {
             _ => UnifiedLoginError::Unknown,
         })
     }
+}
+
+/// Returns true only when exactly one valid, unexpired sender currently owns
+/// a notice for this cluster. Another replica waits; expired or ambiguous
+/// delivery stays blocked for explicit reconciliation.
+async fn session_barrier_relay_has_active_owner(
+    tx: &mut sqlx::MySqlConnection,
+    membership: &FenceMembership,
+) -> Result<bool, SessionBarrierRelayError> {
+    use SessionBarrierRelayError as Error;
+    let rows = sqlx::query(
+        "SELECT CAST(o.delivery_state AS CHAR) AS delivery_state, \
+         CAST(o.lease_until>UNIX_TIMESTAMP() AS SIGNED) AS lease_live,o.lease_owner,o.lease_token, \
+         o.lease_generation,o.attempt_count,o.delivered_at \
+         FROM unified_auth_sf_outbox o \
+         JOIN unified_auth_sf_barrier b ON b.operation_id=o.operation_id \
+         WHERE b.cluster_id=? AND o.delivery_state IN ('SENDING','IN_DOUBT','QUARANTINED') \
+         ORDER BY CASE WHEN o.delivery_state='SENDING' AND o.lease_until>UNIX_TIMESTAMP() \
+           THEN 1 ELSE 0 END,o.created_at,o.message_id LIMIT 2 FOR UPDATE",
+    )
+    .bind(membership.cluster_id().as_bytes().as_slice())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| Error::Unknown)?;
+    if rows.len() > 1 {
+        return Err(Error::Blocked);
+    }
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let state: String = row.try_get("delivery_state").map_err(|_| Error::Unknown)?;
+    if state != "SENDING" {
+        return Err(Error::Blocked);
+    }
+    let lease_live: i64 = row.try_get("lease_live").map_err(|_| Error::Unknown)?;
+    if lease_live != 1 {
+        return Err(Error::Blocked);
+    }
+    let owner: Option<Vec<u8>> = row.try_get("lease_owner").map_err(|_| Error::Unknown)?;
+    let token: Option<Vec<u8>> = row.try_get("lease_token").map_err(|_| Error::Unknown)?;
+    let generation: u64 = row
+        .try_get("lease_generation")
+        .map_err(|_| Error::Unknown)?;
+    let attempts: u32 = row.try_get("attempt_count").map_err(|_| Error::Unknown)?;
+    let delivered_at: Option<i64> = row.try_get("delivered_at").map_err(|_| Error::Unknown)?;
+    let owner = decode_id(owner.ok_or(Error::Unknown)?)?;
+    let token = decode_id(token.ok_or(Error::Unknown)?)?;
+    if owner == token
+        || generation == 0
+        || generation > MAX_ATTEMPTS
+        || attempts as u64 != generation
+        || delivered_at.is_some()
+    {
+        return Err(Error::Unknown);
+    }
+    Ok(true)
 }
 
 fn decode_id(value: Vec<u8>) -> Result<AuthorizationId, SessionBarrierRelayError> {

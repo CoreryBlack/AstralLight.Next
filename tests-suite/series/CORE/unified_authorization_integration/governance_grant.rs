@@ -1,4 +1,4 @@
-//! Signed governance grants become effective only after worker publication.
+//! Signed grants and their versions commit together.
 
 use std::{env, sync::Arc};
 
@@ -8,14 +8,14 @@ use astral_common::unified_gateway::{
 };
 use astral_db::{
     unified_publication::{
-        bootstrap_unified_publication, inspect_unified_bootstrap_source,
-        DynamicCardBootstrapMaterial, PublicationReadBudget, PublicationWriteBudget,
+        bootstrap_unified_scope, inspect_uninitialized_scope, DynamicCardBootstrapMaterial,
+        PublicationReadBudget, ScopeBootstrapBudget,
     },
     unified_snapshot::UnifiedSnapshotLimits,
 };
 use astral_trustgraph::service::unified_bootstrap_authority::{
     FenceDeliveryLease, FenceNoticeContext, UnifiedBootstrapAuthorityConfig,
-    UnifiedBootstrapSelfAuthority, UnifiedBootstrapSelfRoute, UnifiedPublicationWorker,
+    UnifiedBootstrapSelfAuthority, UnifiedBootstrapSelfRoute,
 };
 use astral_trustgraph::service::unified_governance_fence_node::GovernanceFenceNodeConfig;
 use ed25519_dalek::{Signer, SigningKey};
@@ -41,7 +41,7 @@ fn signed_grant_is_published_and_allows_the_beneficiary() {
 
 #[test]
 #[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
-fn signed_grant_survives_lost_publication_commit_response() {
+fn signed_grant_recovers_version_from_operation_id() {
     run_grant(
         true,
         GrantMode::Base,
@@ -194,7 +194,7 @@ fn distributed_commit_cancel_isolates_before_preflight_release() {
 }
 
 #[test]
-#[ignore = "requires explicitly guarded run-owned MySQL schema with governance fence migration"]
+#[ignore = "requires explicitly guarded empty run-owned MySQL schema for distributed governance"]
 fn signed_prepare_stages_complete_membership_and_outbox_atomically() {
     run_grant(
         false,
@@ -208,7 +208,7 @@ fn signed_prepare_stages_complete_membership_and_outbox_atomically() {
 }
 
 #[test]
-#[ignore = "requires explicitly guarded run-owned MySQL schema with governance fence migration"]
+#[ignore = "requires explicitly guarded empty run-owned MySQL schema for distributed governance"]
 fn fenced_source_write_and_barrier_transition_commit_atomically() {
     run_grant(
         false,
@@ -222,8 +222,8 @@ fn fenced_source_write_and_barrier_transition_commit_atomically() {
 }
 
 #[test]
-#[ignore = "requires explicitly guarded run-owned MySQL schema with governance fence migration"]
-fn committed_fence_can_publish_after_restart_without_the_request_body() {
+#[ignore = "requires explicitly guarded empty run-owned MySQL schema for distributed governance"]
+fn published_fence_recovers_after_restart_without_the_request_body() {
     run_grant(
         false,
         GrantMode::Base,
@@ -306,6 +306,20 @@ async fn exercise_grant(
 ) {
     let local_fencing = local_mode != LocalFenceMode::Off;
     let pool = isolated_pool().await;
+    if distributed_prepare {
+        let count: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.tables WHERE table_schema=DATABASE()").fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            count, 0,
+            "distributed grant fixture requires its own empty schema"
+        );
+        sqlx::raw_sql(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../astral-db/fresh-schema/unified_authorization.sql"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     let mut f = fixture_with_rules(
         &pool,
         false,
@@ -378,7 +392,7 @@ async fn exercise_grant(
     tx.commit().await.unwrap();
 
     let read_budget = PublicationReadBudget::new(8, 8, 8, 16, CAPTURE_DEADLINE).unwrap();
-    let write_budget = PublicationWriteBudget::new(read_budget, 8, CAPTURE_DEADLINE).unwrap();
+    let bootstrap_budget = ScopeBootstrapBudget::new(read_budget, 8, CAPTURE_DEADLINE).unwrap();
     let mut scopes = vec![
         PublicationScope {
             tenant_id: target.tenant_id,
@@ -400,7 +414,7 @@ async fn exercise_grant(
     }
     let mut dynamic_anchor = None;
     for scope in scopes {
-        let candidate = inspect_unified_bootstrap_source(&pool, &owner, scope, write_budget)
+        let candidate = inspect_uninitialized_scope(&pool, &owner, scope, bootstrap_budget)
             .await
             .unwrap();
         let anchor = if dynamic_card && scope.kind == PublicationScopeKind::CardBindings {
@@ -435,7 +449,7 @@ async fn exercise_grant(
             )
             .unwrap()
         };
-        bootstrap_unified_publication(&pool, &owner, &anchor, write_budget)
+        bootstrap_unified_scope(&pool, &owner, &anchor, bootstrap_budget)
             .await
             .unwrap();
         if dynamic_card && scope.kind == PublicationScopeKind::CardBindings {
@@ -492,25 +506,6 @@ async fn exercise_grant(
     .unwrap();
     let membership = if distributed_prepare {
         use astral_types::unified_authorization::{FenceMember, FenceMembership};
-        let run_id =
-            env::var("ASTRAL_UNIFIED_TEST_FENCE_RUN_ID").expect("fence migration run ID required");
-        let expected_hash = env::var("ASTRAL_UNIFIED_TEST_FENCE_SHA256")
-            .expect("fence migration checksum required");
-        let marker = sqlx::query(
-            "SELECT artifact_sha256,run_state FROM unified_auth_gf_schema_run WHERE run_id=?",
-        )
-        .bind(run_id.as_bytes())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            hex::encode(marker.try_get::<Vec<u8>, _>("artifact_sha256").unwrap()),
-            expected_hash
-        );
-        assert_eq!(
-            marker.try_get::<Vec<u8>, _>("run_state").unwrap(),
-            b"APPLIED"
-        );
         let members = [
             FenceMember::new(
                 id(),
@@ -799,41 +794,37 @@ async fn exercise_grant(
             assert_eq!(count, 0);
         }
         let apply_service = if distributed_commit {
-            let mirror = Arc::new(astral_db::unified_content_mirror::ContentMirror::new());
-            Some(
-                UnifiedBootstrapSelfAuthority::new(
-                    pool.clone(),
-                    UnifiedBootstrapAuthorityConfig {
-                        database: owner.clone(),
-                        gateway_secret: vec![42; 32],
-                        signing_seed: [43; 32],
-                        route: UnifiedBootstrapSelfRoute::new(
-                            "trustgraph".into(),
-                            "/main/api/v1/test".into(),
-                            "binding".into(),
-                            "create".into(),
-                        )
-                        .unwrap(),
-                        registry_generation: registry.generation(),
-                        registry_hash: *registry.content_hash(),
-                        anchors: f.anchors.clone(),
-                        limits: budget,
-                        max_gateway_skew_ms: 60_000,
-                    },
-                )
-                .unwrap()
-                .with_local_request_fence(Arc::clone(fence.as_ref().unwrap()))
-                .with_governance_fence_verifier(Arc::new(
-                    astral_db::unified_governance_fence::GovernanceFenceVerifier::new(
-                        owner.fingerprint(),
-                        membership.clone(),
+            let apply = UnifiedBootstrapSelfAuthority::new(
+                pool.clone(),
+                UnifiedBootstrapAuthorityConfig {
+                    database: owner.clone(),
+                    gateway_secret: vec![42; 32],
+                    signing_seed: [43; 32],
+                    route: UnifiedBootstrapSelfRoute::new(
+                        "trustgraph".into(),
+                        "/main/api/v1/test".into(),
+                        "binding".into(),
+                        "create".into(),
                     )
                     .unwrap(),
-                ))
-                .unwrap()
-                .with_candidate_content_mirror(mirror)
-                .unwrap(),
+                    registry_generation: registry.generation(),
+                    registry_hash: *registry.content_hash(),
+                    anchors: f.anchors.clone(),
+                    limits: budget,
+                    max_gateway_skew_ms: 60_000,
+                },
             )
+            .unwrap()
+            .with_local_request_fence(Arc::clone(fence.as_ref().unwrap()))
+            .with_governance_fence_verifier(Arc::new(
+                astral_db::unified_governance_fence::GovernanceFenceVerifier::new(
+                    owner.fingerprint(),
+                    membership.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+            Some(apply)
         } else {
             None
         };
@@ -1044,87 +1035,15 @@ async fn exercise_grant(
     let receipt = result.unwrap();
     assert_eq!(receipt.ledger().batch_id(), batch_id);
     if lose_commit_response {
-        use astral_db::{
-            unified_publication::{
-                commit_unified_publication, prepare_authorized_unified_publication,
-                reconcile_unified_publication, reconcile_unified_publication_event,
-                PublicationWriteError,
-            },
-            unified_publication_lease::{claim_publication_lease, PublicationLeaseRequest},
-        };
-        use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
-        let anchor = f
-            .anchors
-            .iter()
-            .find(|anchor| anchor.scope().aggregate_id == target.user_card_id)
-            .unwrap();
-        let verifier = service.governance_admission_verifier().unwrap();
-        let prepared =
-            prepare_authorized_unified_publication(&pool, &owner, anchor, write_budget, &verifier)
-                .await
-                .unwrap();
-        let request = PublicationLeaseRequest::new(
-            anchor.scope(),
-            owner.server_id(),
-            owner.database_name().into(),
-            b"isolated-fault-worker".to_vec(),
-            id(),
-            Duration::from_secs(60),
-        )
-        .unwrap();
-        let grant = claim_publication_lease(&pool, &request, CAPTURE_DEADLINE)
-            .await
-            .unwrap();
-        let options = (*pool.connect_options()).clone();
-        let upstream = format!("127.0.0.1:{}", options.get_port()).parse().unwrap();
-        let (address, proxy) = super::super::commit_fault_proxy::start(upstream, false)
-            .await
-            .unwrap();
-        let proxy_pool = MySqlPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(CAPTURE_DEADLINE)
-            .connect_with(
-                options
-                    .host("127.0.0.1")
-                    .port(address.port())
-                    .ssl_mode(MySqlSslMode::Disabled),
-            )
-            .await
-            .unwrap();
-        let result =
-            commit_unified_publication(&proxy_pool, &grant, &prepared, CAPTURE_DEADLINE).await;
-        assert!(tokio::time::timeout(CAPTURE_DEADLINE, proxy)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap());
-        assert!(matches!(result, Err(PublicationWriteError::Unknown)));
-        let reconciled = reconcile_unified_publication(&pool, &prepared, CAPTURE_DEADLINE)
-            .await
-            .unwrap();
-        assert_eq!(reconciled.boundary(), &prepared.plan().next);
-        let event = trusted.request().batch().changes()[0].event().clone();
-        drop(prepared);
-        let after_restart =
-            reconcile_unified_publication_event(&pool, &owner, anchor, &event, write_budget)
-                .await
-                .unwrap();
-        assert_eq!(after_restart.boundary().source_generation.get(), 2);
+        let after_restart = service.reconcile_governance(&trusted).await.unwrap();
+        assert_eq!(after_restart.ledger().batch_id(), batch_id);
     }
-    let worker = UnifiedPublicationWorker::start(service.clone());
-    tokio::time::timeout(Duration::from_secs(55), async {
-        loop {
-            let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=?")
+    let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=?")
                 .bind(target.tenant_id.as_bytes().as_slice()).bind(target.user_card_id.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-            if generation == 2 && worker.is_ready() { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.unwrap();
-    worker.shutdown(Duration::from_secs(35)).await.unwrap();
+    assert_eq!(generation, 2);
     if let Some(fence) = &fence {
-        use astral_common::unified_gateway::UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH;
         use policy_engine::unified_request_fence::LocalFenceOperation;
-        actor_context.path_and_query = UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH.into();
+        actor_context.path_and_query = UNIFIED_GOVERNANCE_RECONCILE_PATH.into();
         actor_context.issued_at_ms =
             sqlx::query_scalar::<_, i64>("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
                 .fetch_one(&pool)
@@ -1135,17 +1054,14 @@ async fn exercise_grant(
         let observed = ObservedGatewayRequest {
             audience: "trustgraph",
             method: "POST",
-            path_and_query: UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
+            path_and_query: UNIFIED_GOVERNANCE_RECONCILE_PATH,
             body: &body,
             operation_id: Some(batch_id),
         };
         let trusted = service
-            .bind_governance_publication_reconcile(&headers, &observed)
+            .bind_governance_reconcile(&headers, &observed)
             .unwrap();
-        service
-            .reconcile_governance_publication(&trusted)
-            .await
-            .unwrap();
+        service.reconcile_governance(&trusted).await.unwrap();
         assert_eq!(
             fence.operation_status(batch_id, *trusted.request().batch().digest()),
             Ok(LocalFenceOperation::Completed)
@@ -1153,10 +1069,7 @@ async fn exercise_grant(
         use astral_common::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH;
         use policy_engine::unified_request_fence::LocalFenceScope;
         use tower::ServiceExt;
-        for path in [
-            UNIFIED_GOVERNANCE_RECONCILE_PATH,
-            UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
-        ] {
+        for path in [UNIFIED_GOVERNANCE_RECONCILE_PATH] {
             actor_context.path_and_query = path.into();
             actor_context.issued_at_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1257,7 +1170,7 @@ async fn exercise_grant(
             .unwrap()
             .with_local_request_fence(Arc::clone(&self_fence)),
         );
-        actor_context.path_and_query = UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH.into();
+        actor_context.path_and_query = UNIFIED_GOVERNANCE_RECONCILE_PATH.into();
         actor_context.issued_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1267,7 +1180,7 @@ async fn exercise_grant(
         let headers = encode_unified_gateway_headers(&[42; 32], &actor_context).unwrap();
         let mut request = axum::http::Request::builder()
             .method("POST")
-            .uri(UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH)
+            .uri(UNIFIED_GOVERNANCE_RECONCILE_PATH)
             .body(axum::body::Body::from(body.clone()))
             .unwrap();
         *request.headers_mut() = headers;
@@ -1293,7 +1206,7 @@ async fn exercise_grant(
             .unwrap();
         assert_eq!(self_fence.operation_drained(pending, [88; 32]), Ok(true));
     }
-    let publication_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_publication_record WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=? AND publication_revision=2")
+    let publication_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_atomic_scope_commit WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=? AND publication_revision=2")
         .bind(target.tenant_id.as_bytes().as_slice()).bind(target.user_card_id.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
     assert_eq!(publication_count, 1);
     if mode == GrantMode::Base && !dynamic_card && !lose_commit_response && !local_fencing {
@@ -1793,7 +1706,6 @@ async fn exercise_distributed_prepare(fixture: DistributedPrepareFixture<'_>) {
     }
     let mut cleanup = pool.begin().await.unwrap();
     for query in [
-        "DELETE FROM unified_auth_gf_candidate WHERE batch_id=?",
         "DELETE FROM unified_auth_gf_outbox WHERE batch_id=?",
         "DELETE FROM unified_auth_gf_ack_history WHERE batch_id=?",
         "DELETE FROM unified_auth_gf_participant WHERE batch_id=?",
@@ -2527,7 +2439,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(state, b"COMMITTED");
+        assert_eq!(state, b"PUBLISHED");
         proxy_pool.close().await;
         return;
     }
@@ -2612,7 +2524,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
             .await
             .unwrap();
                 assert_eq!(staged_generation, 2);
-                assert_eq!(state, "COMMITTED");
+                assert_eq!(state, "PUBLISHED");
                 let wrong_route = bind_fenced_reconcile(service, trusted, body);
                 assert!(service
                     .recheck_fenced_governance_before_commit(
@@ -2647,7 +2559,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
         .await
         .unwrap();
         assert_eq!(durable_generation, if commit { 2 } else { 1 });
-        assert_eq!(state, if commit { "COMMITTED" } else { "PREPARING" });
+        assert_eq!(state, if commit { "PUBLISHED" } else { "PREPARING" });
         let ledger: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM unified_auth_governance_batch WHERE batch_id=?",
         )
@@ -2752,7 +2664,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
         .unwrap();
     assert_eq!(
         advanced.phase(),
-        astral_db::unified_governance_fence::AdvancedFencePhase::Committed
+        astral_db::unified_governance_fence::AdvancedFencePhase::Published
     );
     assert!(live_node.advanced_prepare_is_current(&advanced));
     let mut altered_wire = prepare_wire.clone();
@@ -2938,294 +2850,97 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
     use astral_mq::unified_governance_fence::{
         GovernanceFenceNoticePhase, GovernanceFencePublishOutcome, UnifiedGovernanceFenceNotice,
     };
-    use astral_trustgraph::service::unified_bootstrap_authority::{
-        FenceDeliveryState, FencePublicationAdvanceOutcome, FencePublicationDeliveryOutcome,
-        FenceReadinessBudget, PublishedNoticeDispatch,
-    };
+    use astral_trustgraph::service::unified_bootstrap_authority::FenceDeliveryState;
     let batch = trusted.request().batch();
     let request_digest = trusted.request().gateway().context().body_digest;
-    let recovered_committed = service
-        .recover_committed_fence_after_restart(plan, &request_digest, CAPTURE_DEADLINE)
-        .await
-        .unwrap();
-    assert_eq!(recovered_committed.plan_digest(), plan.digest());
-    assert_eq!(
-        recovered_committed.ledger().capture().items.len(),
-        batch.changes().len()
-    );
+    assert_eq!(committed.plan_digest(), plan.digest());
     assert!(service
-        .recover_committed_fence_after_restart(plan, &[99; 32], CAPTURE_DEADLINE)
+        .recover_fence_published_after_restart(plan, &[99; 32])
         .await
         .is_err());
-    let recovered_intent = service
-        .prepare_recovered_fence_publication(&recovered_committed, plan, &request_digest)
-        .unwrap();
+    let recovered = if recover_publication {
+        service
+            .recover_fence_published_after_restart(plan, &request_digest)
+            .await
+            .unwrap()
+    } else {
+        service
+            .recover_fence_published(plan, &request_digest, context)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        recovered.ledger().ledger().capture().items.len(),
+        batch.changes().len()
+    );
     let content_limits = astral_db::unified_content_mirror::ContentMirrorLimits::new(
         100_000,
         64 * 1024 * 1024,
         Duration::from_secs(60),
     )
     .unwrap();
-    let content_budget = astral_db::unified_content_mirror::ContentPublicationBudget::new(
-        16,
-        128,
-        128,
-        32,
-        256,
-        1024 * 1024,
-    )
-    .unwrap();
-    assert!(apply_service
-        .apply_fence_publication_content(
-            plan,
-            batch,
-            &request_digest,
-            context,
-            astral_trustgraph::service::unified_bootstrap_authority::FenceContentBounds::new(
-                content_limits,
-                content_budget
-            ),
-            CAPTURE_DEADLINE,
-        )
-        .await
-        .is_err());
-    let mut tx = pool.begin().await.unwrap();
-    assert!(service
-        .stage_fence_published(&mut tx, plan, batch, &request_digest, context)
-        .await
-        .is_err());
-    tx.rollback().await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    assert!(service
-        .stage_recovered_fence_published(&mut tx, plan, &request_digest)
-        .await
-        .is_err());
-    tx.rollback().await.unwrap();
-    assert!(service
-        .commit_fence_publication(plan, batch, &request_digest, context)
-        .await
-        .is_err());
-    let intent = service
-        .prepare_fence_publication_advance(committed, plan, batch, &request_digest, context)
-        .unwrap();
-    let publication_budget =
-        FenceReadinessBudget::new(1, Duration::from_millis(25), CAPTURE_DEADLINE).unwrap();
-    assert!(matches!(
-        service
-            .advance_fence_publication(
-                &intent,
-                plan,
-                batch,
-                &request_digest,
-                context,
-                publication_budget
-            )
-            .await,
-        Ok(FencePublicationAdvanceOutcome::Pending { checks: 1 })
-    ));
-    let worker = UnifiedPublicationWorker::start(Arc::clone(service));
-    tokio::time::timeout(Duration::from_secs(55), async {
-        loop {
-            let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_publication_head WHERE tenant_id=? AND event_kind='CARD_BINDING_CHANGED' AND aggregate_id=?")
-                .bind(batch.target_tenant_id().as_bytes().as_slice()).bind(target_card.as_bytes().as_slice()).fetch_one(pool).await.unwrap();
-            if generation == 2 && worker.is_ready() { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.unwrap();
-    worker.shutdown(Duration::from_secs(35)).await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    let recovered_stage = service
-        .stage_recovered_fence_published(&mut tx, plan, &request_digest)
-        .await
-        .unwrap();
-    assert_eq!(recovered_stage.context(), context);
-    assert_eq!(recovered_stage.staged().plan_digest(), plan.digest());
-    tx.rollback().await.unwrap();
     let wrong = astral_mq::unified_session_fence::SessionFenceContext::new(
         "test-region".into(),
         "other-trace".into(),
     )
     .unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    assert!(service
-        .stage_fence_published(&mut tx, plan, batch, &request_digest, &wrong)
-        .await
-        .is_err());
-    tx.rollback().await.unwrap();
-    assert!(service
-        .commit_fence_publication(plan, batch, &request_digest, &wrong)
-        .await
-        .is_err());
-    assert!(service
-        .advance_fence_publication(
-            &intent,
-            plan,
-            batch,
-            &request_digest,
-            &wrong,
-            publication_budget
-        )
-        .await
-        .is_err());
     let unroutable = FakeGovernanceTransport {
         outcome: GovernanceFencePublishOutcome::Unroutable,
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let mut first_delivery = None;
-    for commit in [false, true] {
-        if commit {
-            let receipt = if recover_publication {
-                let recovered = service
-                    .commit_recovered_fence_publication(
-                        &recovered_intent,
-                        plan,
-                        &request_digest,
-                        CAPTURE_DEADLINE,
-                    )
-                    .await
-                    .unwrap();
-                assert!(service
-                    .commit_recovered_fence_publication(
-                        &recovered_intent,
-                        plan,
-                        &request_digest,
-                        CAPTURE_DEADLINE
-                    )
-                    .await
-                    .is_err());
-                let receipt = service
-                    .reconcile_fence_published(plan, batch, &request_digest, context)
-                    .await
-                    .unwrap();
-                assert_eq!(receipt.message_id(), recovered.message_id());
-                assert_eq!(receipt.wire_digest(), recovered.wire_digest());
-                let attempt = service
-                    .published_notice_delivery(
-                        FenceNoticeContext::new(plan, batch, context),
-                        &receipt,
-                        0,
-                        FenceDeliveryLease::new(id(), id(), Duration::from_secs(60)),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    service
-                        .dispatch_fence_notice(&attempt, &unroutable, CAPTURE_DEADLINE)
-                        .await
-                        .unwrap(),
-                    FenceDeliveryState::RetryScheduled
-                );
-                first_delivery = Some(attempt);
-                receipt
-            } else {
-                match service
-                    .advance_and_dispatch_fence_publication(
-                        &intent,
-                        FenceNoticeContext::new(plan, batch, context),
-                        &request_digest,
-                        publication_budget,
-                        FenceDeliveryLease::new(id(), id(), Duration::from_secs(60)),
-                        &unroutable,
-                    )
-                    .await
-                    .unwrap()
-                {
-                    FencePublicationDeliveryOutcome::Published {
-                        receipt,
-                        dispatch: PublishedNoticeDispatch::Attempted { attempt, outcome },
-                    } => {
-                        assert_eq!(outcome.unwrap(), FenceDeliveryState::RetryScheduled);
-                        first_delivery = Some(*attempt);
-                        *receipt
-                    }
-                    FencePublicationDeliveryOutcome::Pending { .. } => {
-                        panic!("publication should be ready")
-                    }
-                    _ => panic!("the initial delivery should be attempted once"),
-                }
-            };
-            if !recover_publication {
-                assert!(service
-                    .advance_fence_publication(
-                        &intent,
-                        plan,
-                        batch,
-                        &request_digest,
-                        context,
-                        publication_budget
-                    )
-                    .await
-                    .is_err());
-            }
-            let row = sqlx::query("SELECT wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=3")
-                .bind(batch.batch_id().as_bytes().as_slice()).fetch_one(pool).await.unwrap();
-            let wire: Vec<u8> = row.try_get("wire_bytes").unwrap();
-            let digest: Vec<u8> = row.try_get("wire_sha256").unwrap();
-            let notice = UnifiedGovernanceFenceNotice::decode(&wire).unwrap();
-            assert_eq!(
-                notice.payload().phase,
-                GovernanceFenceNoticePhase::Published
-            );
-            assert_eq!(notice.message_id(), receipt.message_id());
-            assert_eq!(digest.as_slice(), receipt.wire_digest().as_slice());
-            assert_eq!(
-                Sha256::digest(&wire).as_slice(),
-                receipt.wire_digest().as_slice()
-            );
-            let state: String = sqlx::query_scalar(
-                "SELECT CAST(barrier_state AS CHAR) FROM unified_auth_gf_barrier WHERE batch_id=?",
-            )
-            .bind(batch.batch_id().as_bytes().as_slice())
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            assert_eq!(state, "PUBLISHED");
-            continue;
-        }
-        let mut tx = pool.begin().await.unwrap();
-        let staged = service
-            .stage_fence_published(&mut tx, plan, batch, &request_digest, context)
-            .await
-            .unwrap();
-        assert_eq!(staged.batch_id(), batch.batch_id());
-        assert_eq!(staged.plan_digest(), plan.digest());
-        let row = sqlx::query("SELECT wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=3")
-            .bind(batch.batch_id().as_bytes().as_slice()).fetch_one(&mut *tx).await.unwrap();
-        let wire: Vec<u8> = row.try_get("wire_bytes").unwrap();
-        let digest: Vec<u8> = row.try_get("wire_sha256").unwrap();
-        assert_eq!(digest.as_slice(), staged.wire_digest());
-        assert_eq!(Sha256::digest(&wire).as_slice(), staged.wire_digest());
-        let notice = UnifiedGovernanceFenceNotice::decode(&wire).unwrap();
-        assert_eq!(
-            notice.payload().phase,
-            GovernanceFenceNoticePhase::Published
-        );
-        assert_eq!(notice.message_id(), staged.message_id());
-        tx.rollback().await.unwrap();
-        let state: String = sqlx::query_scalar(
-            "SELECT CAST(barrier_state AS CHAR) FROM unified_auth_gf_barrier WHERE batch_id=?",
-        )
-        .bind(batch.batch_id().as_bytes().as_slice())
-        .fetch_one(pool)
+    let receipt = service
+        .reconcile_fence_published(plan, batch, &request_digest, context)
         .await
         .unwrap();
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=3")
-            .bind(batch.batch_id().as_bytes().as_slice()).fetch_one(pool).await.unwrap();
-        assert_eq!(state, "COMMITTED");
-        assert_eq!(count, 0);
-        let observed = service
-            .reconcile_fence_published(plan, batch, &request_digest, context)
-            .await;
-        assert!(observed.is_err());
-    }
+    assert_eq!(receipt.message_id(), recovered.message_id());
+    assert_eq!(receipt.wire_digest(), recovered.wire_digest());
+    let attempt = service
+        .published_notice_delivery(
+            FenceNoticeContext::new(plan, batch, context),
+            &receipt,
+            0,
+            FenceDeliveryLease::new(id(), id(), Duration::from_secs(60)),
+        )
+        .unwrap();
+    assert_eq!(
+        service
+            .dispatch_fence_notice(&attempt, &unroutable, CAPTURE_DEADLINE)
+            .await
+            .unwrap(),
+        FenceDeliveryState::RetryScheduled
+    );
+    let row = sqlx::query("SELECT wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=3")
+                .bind(batch.batch_id().as_bytes().as_slice()).fetch_one(pool).await.unwrap();
+    let wire: Vec<u8> = row.try_get("wire_bytes").unwrap();
+    let digest: Vec<u8> = row.try_get("wire_sha256").unwrap();
+    let notice = UnifiedGovernanceFenceNotice::decode(&wire).unwrap();
+    assert_eq!(
+        notice.payload().phase,
+        GovernanceFenceNoticePhase::Published
+    );
+    assert_eq!(notice.message_id(), receipt.message_id());
+    assert_eq!(digest.as_slice(), receipt.wire_digest().as_slice());
+    assert_eq!(
+        Sha256::digest(&wire).as_slice(),
+        receipt.wire_digest().as_slice()
+    );
+    let state: String = sqlx::query_scalar(
+        "SELECT CAST(barrier_state AS CHAR) FROM unified_auth_gf_barrier WHERE batch_id=?",
+    )
+    .bind(batch.batch_id().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "PUBLISHED");
     assert!(service
         .reconcile_fence_published(plan, batch, &request_digest, &wrong)
         .await
         .is_err());
-    // A legacy publication receipt is historical and cannot close a
+    // Reconciliation exposes the atomic source outcome but cannot close a
     // distributed fence before node application and recovery are proven.
     let mut reconcile_context = trusted.request().gateway().context().clone();
     reconcile_context.path_and_query =
-        astral_common::unified_gateway::UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH.into();
+        astral_common::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH.into();
     reconcile_context.issued_at_ms =
         sqlx::query_scalar::<_, i64>("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
             .fetch_one(pool)
@@ -3236,18 +2951,14 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
     let observed = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query:
-            astral_common::unified_gateway::UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH,
+        path_and_query: astral_common::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH,
         body,
         operation_id: Some(batch.batch_id()),
     };
     let reconcile = service
-        .bind_governance_publication_reconcile(&headers, &observed)
+        .bind_governance_reconcile(&headers, &observed)
         .unwrap();
-    service
-        .reconcile_governance_publication(&reconcile)
-        .await
-        .unwrap();
+    service.reconcile_governance(&reconcile).await.unwrap();
     assert!(matches!(
         local_fence.operation_status(batch.batch_id(), *batch.digest()),
         Ok(policy_engine::unified_request_fence::LocalFenceOperation::Active)
@@ -3294,8 +3005,7 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
             batch,
             context,
             astral_trustgraph::service::unified_bootstrap_authority::FenceContentBounds::new(
-                content_limits,
-                content_budget
+                content_limits
             ),
             CAPTURE_DEADLINE,
         )
@@ -3312,8 +3022,7 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
             batch,
             &wrong,
             astral_trustgraph::service::unified_bootstrap_authority::FenceContentBounds::new(
-                content_limits,
-                content_budget
+                content_limits
             ),
             CAPTURE_DEADLINE,
         )
@@ -3330,7 +3039,6 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
             observed,
             astral_trustgraph::service::unified_bootstrap_authority::FenceContentBounds::new(
                 content_limits,
-                content_budget,
             ),
             CAPTURE_DEADLINE,
         )
@@ -3664,7 +3372,7 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
         .reconcile_fence_published(plan, batch, &request_digest, context)
         .await
         .is_ok());
-    let attempt = first_delivery.expect("initial PUBLISHED delivery was retained");
+
     assert_eq!(
         unroutable.calls.load(std::sync::atomic::Ordering::SeqCst),
         1

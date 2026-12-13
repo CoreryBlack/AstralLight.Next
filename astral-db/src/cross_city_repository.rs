@@ -537,11 +537,9 @@ fn validate_vote_city_capacity(
     existing_city_evidence_count: usize,
 ) -> Result<(), CrossCityRepositoryError> {
     if existing_city_evidence_count >= CROSS_CITY_EVIDENCE_COUNT {
-        Err(CrossCityRepositoryError::ImmutableConflict(
-            format!(
-                "code=cross_city_repository.vote_city_evidence_cap_reached;city_count={existing_city_evidence_count};cap={CROSS_CITY_EVIDENCE_COUNT}"
-            ),
-        ))
+        Err(CrossCityRepositoryError::ImmutableConflict(format!(
+            "code=cross_city_repository.vote_city_evidence_cap_reached;city_count={existing_city_evidence_count};cap={CROSS_CITY_EVIDENCE_COUNT}"
+        )))
     } else {
         Ok(())
     }

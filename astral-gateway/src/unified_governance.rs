@@ -10,12 +10,12 @@ use astral_common::{
     unified_gateway::{
         encode_unified_gateway_headers, unified_gateway_body_digest, UnifiedAccessVerifier,
         UnifiedGatewayContext, MAX_UNIFIED_GOVERNANCE_BODY_BYTES, UNIFIED_GOVERNANCE_BATCH_PATH,
-        UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH, UNIFIED_GOVERNANCE_RECONCILE_PATH,
-        UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_CREATION_RECONCILE_PATH,
-        UNIFIED_SDK_MAPPING_CHANGE_MAX_BODY, UNIFIED_SDK_MAPPING_CHANGE_PATH,
-        UNIFIED_SDK_MAPPING_RECONCILE_PATH, UNIFIED_USER_CARD_ISSUANCE_PATH,
-        UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH, UNIFIED_USER_CREATION_MAX_BODY,
-        UNIFIED_USER_CREATION_PATH, UNIFIED_USER_CREATION_RECONCILE_PATH,
+        UNIFIED_GOVERNANCE_RECONCILE_PATH, UNIFIED_RULE_SET_CREATION_PATH,
+        UNIFIED_RULE_SET_CREATION_RECONCILE_PATH, UNIFIED_SDK_MAPPING_CHANGE_MAX_BODY,
+        UNIFIED_SDK_MAPPING_CHANGE_PATH, UNIFIED_SDK_MAPPING_RECONCILE_PATH,
+        UNIFIED_USER_CARD_ISSUANCE_PATH, UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
+        UNIFIED_USER_CREATION_MAX_BODY, UNIFIED_USER_CREATION_PATH,
+        UNIFIED_USER_CREATION_RECONCILE_PATH,
     },
 };
 use astral_types::unified_authorization::AuthorizationId;
@@ -136,7 +136,6 @@ impl UnifiedGovernanceGateway {
         Router::new()
             .route(UNIFIED_GOVERNANCE_BATCH_PATH, post(forward))
             .route(UNIFIED_GOVERNANCE_RECONCILE_PATH, post(forward))
-            .route(UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH, post(forward))
             .route(UNIFIED_USER_CARD_ISSUANCE_PATH, post(forward))
             .route(UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH, post(forward))
             .route(UNIFIED_RULE_SET_CREATION_PATH, post(forward))
@@ -174,7 +173,6 @@ async fn forward(
     let Some(
         path @ (UNIFIED_GOVERNANCE_BATCH_PATH
         | UNIFIED_GOVERNANCE_RECONCILE_PATH
-        | UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH
         | UNIFIED_USER_CARD_ISSUANCE_PATH
         | UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH
         | UNIFIED_RULE_SET_CREATION_PATH
@@ -219,7 +217,6 @@ async fn forward(
     };
     let body_limit = if path == UNIFIED_GOVERNANCE_BATCH_PATH
         || path == UNIFIED_GOVERNANCE_RECONCILE_PATH
-        || path == UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH
     {
         MAX_UNIFIED_GOVERNANCE_BODY_BYTES
     } else if path == UNIFIED_SDK_MAPPING_CHANGE_PATH || path == UNIFIED_SDK_MAPPING_RECONCILE_PATH
@@ -238,18 +235,16 @@ async fn forward(
         Ok(Ok(body)) if !body.is_empty() => body,
         _ => return status(StatusCode::BAD_REQUEST),
     };
-    let operation_id = if path == UNIFIED_GOVERNANCE_BATCH_PATH
-        || path == UNIFIED_GOVERNANCE_RECONCILE_PATH
-        || path == UNIFIED_GOVERNANCE_PUBLICATION_RECONCILE_PATH
-    {
-        serde_json::from_slice::<BatchIdentity>(&body)
-            .ok()
-            .map(|value| value.batch_id)
-    } else {
-        serde_json::from_slice::<CardIssuanceIdentity>(&body)
-            .ok()
-            .map(|value| value.operation_id)
-    };
+    let operation_id =
+        if path == UNIFIED_GOVERNANCE_BATCH_PATH || path == UNIFIED_GOVERNANCE_RECONCILE_PATH {
+            serde_json::from_slice::<BatchIdentity>(&body)
+                .ok()
+                .map(|value| value.batch_id)
+        } else {
+            serde_json::from_slice::<CardIssuanceIdentity>(&body)
+                .ok()
+                .map(|value| value.operation_id)
+        };
     let Some(operation_id) = operation_id.filter(|id| id.as_bytes() != &[0; 16]) else {
         return status(StatusCode::BAD_REQUEST);
     };

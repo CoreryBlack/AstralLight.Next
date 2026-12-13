@@ -14,13 +14,14 @@ use std::{
 use astral_common::unified_gateway::{BoundUnifiedRequest, VerifiedUnifiedGatewayContext};
 use astral_types::unified_authorization::{
     AuthorizationId, PublicationBootstrapAnchor, PublicationScope, PublicationScopeKind,
+    RuleVersionRead,
 };
 use policy_engine::unified_rules::{CandidateTarget, TenantRelation};
 use sqlx::{Connection, MySql, MySqlPool, Transaction};
 
 use crate::{
     unified_candidate::{
-        capture_card_candidates_in_tx, CaptureBudget, CaptureCoverage, CaptureError,
+        capture_card_for_observation, CaptureBudget, CaptureCoverage, CaptureError,
         CardCandidateCapture, CardProjectionCandidate,
     },
     unified_publication::{
@@ -143,7 +144,7 @@ impl UnifiedSnapshotCandidate {
 #[derive(Clone, Copy)]
 enum ObservationClock {
     Candidate(i64),
-    Database,
+    Database(RuleVersionRead),
 }
 
 struct CaptureInput<'a> {
@@ -269,6 +270,7 @@ pub async fn capture_bound_unified_snapshot_at_database_time(
     authority: &PublicationReadAuthority,
     request: &BoundUnifiedRequest,
     anchors: &[PublicationBootstrapAnchor],
+    read: RuleVersionRead,
     limits: UnifiedSnapshotLimits,
 ) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
     capture_snapshot(
@@ -277,7 +279,7 @@ pub async fn capture_bound_unified_snapshot_at_database_time(
         request.gateway(),
         Some(request),
         anchors,
-        ObservationClock::Database,
+        ObservationClock::Database(read),
         limits,
     )
     .await
@@ -292,6 +294,7 @@ pub async fn capture_bound_unified_snapshot_in_transaction(
     authority: &PublicationReadAuthority,
     request: &BoundUnifiedRequest,
     anchors: &[PublicationBootstrapAnchor],
+    read: RuleVersionRead,
     limits: UnifiedSnapshotLimits,
 ) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
     limits.validate()?;
@@ -304,7 +307,7 @@ pub async fn capture_bound_unified_snapshot_in_transaction(
         gateway: request.gateway(),
         bound: Some(request),
         anchors,
-        clock: ObservationClock::Database,
+        clock: ObservationClock::Database(read),
         limits,
         capture_started_at: started,
     };
@@ -425,7 +428,7 @@ async fn capture_in_transaction(
         .map_err(|_| UnifiedSnapshotError::Unknown)?;
     let mut observed_at = match clock {
         ObservationClock::Candidate(at) => at,
-        ObservationClock::Database => crate::unified_authority::database_time(transaction)
+        ObservationClock::Database(_) => crate::unified_authority::database_time(transaction)
             .await
             .map_err(|_| UnifiedSnapshotError::Unknown)?,
     };
@@ -437,7 +440,7 @@ async fn capture_in_transaction(
     let mut session = session_capture
         .dependency_candidate(observed_at)
         .map_err(session_error)?;
-    let mut source = capture_card_candidates_in_tx(
+    let mut source = capture_card_for_observation(
         transaction,
         identity,
         // Each live binding needs its own rule-set scope. Stop oversized scans
@@ -445,6 +448,10 @@ async fn capture_in_transaction(
         CaptureBudget::new(limits.max_bindings.min(limits.max_scopes), limits.timeout)
             .map_err(source_error)?,
         observed_at,
+        match clock {
+            ObservationClock::Database(read) => read,
+            ObservationClock::Candidate(_) => RuleVersionRead::Full,
+        },
     )
     .await
     .map_err(source_error)?;
@@ -585,7 +592,7 @@ async fn capture_in_transaction(
         publications.push(current);
     }
     let mut database_time_read_started = None;
-    if matches!(clock, ObservationClock::Database) {
+    if matches!(clock, ObservationClock::Database(_)) {
         let time_read_started = Instant::now();
         let completed_at = crate::unified_authority::database_time(transaction)
             .await

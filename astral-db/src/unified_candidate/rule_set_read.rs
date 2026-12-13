@@ -236,6 +236,7 @@ impl<'db> LockedRuleSetReadScope<'_, 'db> {
                 self.detail.tenant_id,
                 BTreeSet::from([self.detail.rule_set_id]),
                 &mut remaining,
+                astral_types::unified_authorization::RuleVersionRead::Full,
             )
             .await
             .map_err(|_| Error::Unknown)?;

@@ -1752,7 +1752,8 @@ async fn exercise_locked_governance_action(commit_atomic: bool, with_witness: bo
             scope
                 .delegation_candidate(trusted.request(), CAPTURE_DEADLINE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .outcome(),
             DelegationCoverageCandidate::NoExpansion
         );
         let plan = trusted.request().requirements();

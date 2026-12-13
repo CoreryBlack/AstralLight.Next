@@ -116,13 +116,14 @@ impl UnifiedBootstrapSelfAuthority {
             let context = recover_prepare_context_in_transaction(tx, plan, created_at)
                 .await
                 .map_err(|_| Error::Unknown)?;
-            let notice = verify_notice_in_transaction(
+            let (notice, _) = verify_notice_in_transaction(
                 tx,
                 plan,
                 GovernanceFenceNoticePhase::Published,
                 3,
                 &context,
                 published_at,
+                Some(governance.pinned_key()),
             )
             .await
             .map_err(|_| Error::Unknown)?;

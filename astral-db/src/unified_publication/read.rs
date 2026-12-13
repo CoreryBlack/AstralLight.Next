@@ -287,6 +287,7 @@ pub(super) async fn read_current_scope_in_tx(
             return Err(Error::Conflict);
         }
         return Ok(CurrentAtomicScopeProof {
+            change: None,
             head,
             batch_id: None,
             admission: None,
@@ -376,6 +377,7 @@ pub(super) async fn read_current_scope_in_tx(
     let audit_change_bytes = batch.audit_change_bytes();
 
     Ok(CurrentAtomicScopeProof {
+        change: Some(change.clone()),
         head,
         batch_id: Some(batch_id),
         admission: Some(PublicationAdmission {

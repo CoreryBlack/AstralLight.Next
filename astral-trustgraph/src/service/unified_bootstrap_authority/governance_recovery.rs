@@ -4,6 +4,7 @@
 //! isolation, and it cannot prove complete writer or deployment coverage.
 
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -51,6 +52,7 @@ enum RecoveryStamp {
 
 /// A bounded proof over signed active scopes captured after a boundary exists.
 pub struct FencedRecoveryComparison {
+    installed: Vec<super::shared_rules::Installed>,
     boundary: FencedRecoveryBoundary,
     content_commitment: [u8; 32],
     capture_started_at: Instant,
@@ -234,6 +236,46 @@ impl RecoverySnapshot<'_, '_> {
     }
 }
 
+#[derive(Default)]
+struct RecoveryRules {
+    items: BTreeMap<
+        (AuthorizationId, AuthorizationId),
+        astral_db::unified_atomic_commit::AtomicScopeCurrentObservation,
+    >,
+    rows: usize,
+}
+
+impl RecoveryRules {
+    fn add(
+        &mut self,
+        checked: Vec<astral_db::unified_atomic_commit::AtomicScopeCurrentObservation>,
+    ) -> Result<(), Error> {
+        for item in checked {
+            let scope = item.scope();
+            if scope.kind
+                != astral_types::unified_authorization::PublicationScopeKind::SharedRuleSet
+            {
+                continue;
+            }
+            let key = (scope.tenant_id, scope.aggregate_id);
+            if let Some(previous) = self.items.get(&key) {
+                if item.commitment_hash() != previous.commitment_hash()
+                    || item.publication_revision() != previous.publication_revision()
+                {
+                    return Err(Error::Unknown);
+                }
+                continue;
+            }
+            self.rows += item.rule_count();
+            if self.rows > 65_536 || self.items.len() >= super::shared_rules::MAX_SETS {
+                return Err(Error::Unknown);
+            }
+            self.items.insert(key, item);
+        }
+        Ok(())
+    }
+}
+
 struct AdvancedRecovery {
     count: usize,
     completed: Vec<(AuthorizationId, [u8; 32])>,
@@ -245,6 +287,7 @@ pub(super) async fn verify_notice_history(
     plan: &astral_types::unified_authorization::FencePlan,
     created_at: i64,
     published_at: i64,
+    key: [u8; 32],
 ) -> Result<(), Error> {
     let context = recover_prepare_context_in_transaction(tx, plan, created_at)
         .await
@@ -256,6 +299,7 @@ pub(super) async fn verify_notice_history(
         3,
         &context,
         published_at,
+        Some(key),
     )
     .await
     .map_err(|_| Error::Unknown)?;
@@ -268,6 +312,7 @@ pub(super) async fn verify_anchored_current(
     tx: &mut Transaction<'_, MySql>,
     governance: &astral_db::unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
     scopes: impl IntoIterator<Item = astral_types::unified_authorization::PublicationScope>,
+    incremental: bool,
     deadline: Instant,
 ) -> Result<Vec<astral_db::unified_atomic_commit::AtomicScopeCurrentObservation>, Error> {
     // Verify the current signed batch and source once per affected scope. The
@@ -297,7 +342,24 @@ pub(super) async fn verify_anchored_current(
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or(Error::Unknown)?;
-        let observation =
+        let observation = if incremental
+            && (scope.kind == PublicationScopeKind::CardBindings
+                || authority
+                    .shared_rules
+                    .has_base(scope)
+                    .map_err(|_| Error::Unknown)?)
+        {
+            astral_db::unified_atomic_commit::verify_atomic_scope_metadata_in_transaction(
+                tx,
+                &authority.database,
+                governance,
+                &anchor,
+                64,
+                authority.limits.max_bindings,
+                remaining,
+            )
+            .await
+        } else {
             astral_db::unified_atomic_commit::verify_atomic_scope_current_in_transaction(
                 tx,
                 &authority.database,
@@ -308,7 +370,8 @@ pub(super) async fn verify_anchored_current(
                 remaining,
             )
             .await
-            .map_err(|_| Error::Unknown)?;
+        }
+        .map_err(|_| Error::Unknown)?;
         verified.push(observation);
     }
 
@@ -320,6 +383,7 @@ pub(super) async fn verify_anchored_current(
 async fn verify_advanced_recovery(
     authority: &UnifiedBootstrapSelfAuthority,
     snapshot: &mut LockedActiveFenceSnapshot<'_, '_>,
+    mut rules: Option<&mut RecoveryRules>,
     deadline: Instant,
 ) -> Result<AdvancedRecovery, Error> {
     let verifier = authority
@@ -385,7 +449,7 @@ async fn verify_advanced_recovery(
                     authority,
                     &mut *tx,
                     &governance,
-                    scopes.iter().copied(),
+                    scopes.iter().copied(), false,
                     deadline,
                 )
                 .await
@@ -401,6 +465,9 @@ async fn verify_advanced_recovery(
                             tracing::error!(batch_id = %plan.batch_id(), ?error, "committed recovery current-scope commitment failed");
                             Error::Unknown
                         })?;
+                if let Some(rules) = rules.as_deref_mut() {
+                    rules.add(checked)?;
+                }
                 scope_proofs.push((plan.batch_id(), commitment));
             }
             ActiveFencePhase::Published => {
@@ -418,8 +485,14 @@ async fn verify_advanced_recovery(
                     tracing::error!(batch_id = %plan.batch_id(), ?error, "published recovery ledger verification failed");
                     Error::Unknown
                 })?;
-                verify_notice_history(&mut *tx, plan, ledger.created_at(), ledger.published_at())
-                    .await?;
+                verify_notice_history(
+                    &mut *tx,
+                    plan,
+                    ledger.created_at(),
+                    ledger.published_at(),
+                    governance.pinned_key(),
+                )
+                .await?;
                 let scopes = ledger
                     .signed_scopes_in_transaction(&mut *tx, &governance)
                     .await
@@ -435,7 +508,7 @@ async fn verify_advanced_recovery(
                     authority,
                     &mut *tx,
                     &governance,
-                    scopes.iter().copied(),
+                    scopes.iter().copied(), false,
                     deadline,
                 )
                 .await
@@ -451,6 +524,9 @@ async fn verify_advanced_recovery(
                             tracing::error!(batch_id = %plan.batch_id(), ?error, "published recovery current-scope commitment failed");
                             Error::Unknown
                         })?;
+                if let Some(rules) = rules.as_deref_mut() {
+                    rules.add(checked)?;
+                }
                 scope_proofs.push((plan.batch_id(), commitment));
                 if ledger.all_historically_applied() {
                     completed.push((plan.batch_id(), *plan.batch_digest()));
@@ -579,7 +655,7 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
         let advanced = match &mut self.snapshot {
             RecoverySnapshot::Active(snapshot) => tokio::time::timeout_at(
                 tokio::time::Instant::from_std(advanced_deadline),
-                verify_advanced_recovery(self.authority, snapshot, advanced_deadline),
+                verify_advanced_recovery(self.authority, snapshot, None, advanced_deadline),
             )
             .await
             .map_err(|_| Error::Unknown)??,
@@ -607,6 +683,11 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
     }
     pub fn is_current(&self) -> bool {
         Instant::now() < self.comparison.boundary.deadline
+            && self
+                .comparison
+                .installed
+                .iter()
+                .all(|entry| entry.current())
             && self
                 .fence
                 .recovery_checkpoint_is_current(&self.comparison.boundary.checkpoint)
@@ -801,6 +882,7 @@ impl UnifiedBootstrapSelfAuthority {
             .await
             .map_err(|_| Error::Unknown)?;
         let capture_started_at = Instant::now();
+        let mut rules = RecoveryRules::default();
         let content_commitment = match &boundary.stamp {
             RecoveryStamp::Preparing(_) => {
                 let mut hash = Sha256::new();
@@ -850,8 +932,13 @@ impl UnifiedBootstrapSelfAuthority {
                     if snapshot.stamp() != *expected {
                         return Err(Error::Unknown);
                     }
-                    let proof =
-                        verify_advanced_recovery(self, &mut snapshot, boundary.deadline).await?;
+                    let proof = verify_advanced_recovery(
+                        self,
+                        &mut snapshot,
+                        Some(&mut rules),
+                        boundary.deadline,
+                    )
+                    .await?;
                     Ok(proof.content_commitment)
                 }
                 .await;
@@ -870,7 +957,26 @@ impl UnifiedBootstrapSelfAuthority {
         self.check_rollback_witness()
             .await
             .map_err(|_| Error::Unknown)?;
+        // No database locks while waiting for local IDs. Only the later
+        // re-locked verification and matching local roots can lead to READY.
+        let installed = self
+            .shared_rules
+            .install(
+                rules.items.into_values().collect(),
+                Vec::new(),
+                super::shared_rules::InstallMode::IsolatedRecovery,
+                boundary.deadline,
+                || {
+                    fence.recovery_checkpoint_is_current(&boundary.checkpoint)
+                        && fence
+                            .recovery_requests_drained(&boundary.checkpoint)
+                            .unwrap_or(false)
+                },
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
         Ok(FencedRecoveryComparison {
+            installed,
             boundary,
             content_commitment,
             capture_started_at,

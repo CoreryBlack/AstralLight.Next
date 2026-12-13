@@ -5,9 +5,9 @@ use std::num::NonZeroU64;
 use astral_types::unified_authorization::{
     classify_binding_confirmations, classify_rule_set_change_confirmations,
     confirmation_timeline_valid_at, validate_card_binding_rows, validate_card_references,
-    AuthorizationId, BindingConfirmationState, IdentityCardRecord, IntegrityCheckedRuleSetVersion,
-    LifecycleState, RegistryLookup, RegistrySnapshot, RuleSetChangeConfirmationState, RuleSetState,
-    TenantRecord, UserCardRecord, UserRecord,
+    AuthorizationId, BindingConfirmationState, IdentityCardRecord, LifecycleState, RegistryLookup,
+    RegistrySnapshot, RuleSetChangeConfirmationState, RuleSetState, TenantRecord, UserCardRecord,
+    UserRecord,
 };
 use policy_engine::unified_rules::{
     CandidateDependencyError, CandidateDependencyInput, CandidateDependencySnapshot,
@@ -50,28 +50,55 @@ pub(super) struct ValidatedSources<'a> {
 }
 
 impl CardCandidateCapture {
+    /// Build a comparable candidate, without proving source or session authority.
+    ///
+    /// The caller supplies the exact request digest, session revisions, trusted
+    /// target revision and time. This method does not authenticate them or prove
+    /// that source writers atomically advance generations. A matching comparison
+    /// still cannot authorize a request while coverage is Unknown.
+    pub fn dependency_candidate(
+        &self,
+        request_digest: [u8; 32],
+        session: &SessionDependencyCandidate,
+        target: TargetDependency,
+        tenant_path_hash: Option<[u8; 32]>,
+        observed_at: i64,
+    ) -> Result<CapturedDependencyCandidate, CandidateDependencyBuildError> {
+        self.captured_rules().dependency_candidate(
+            request_digest,
+            session,
+            target,
+            tenant_path_hash,
+            observed_at,
+        )
+    }
+}
+
+impl<'a> super::CapturedRules<'a> {
     pub(super) fn validate_sources(
         &self,
         observed_at: i64,
-    ) -> Result<ValidatedSources<'_>, CandidateDependencyBuildError> {
-        if self.observed_at <= 0 || self.observed_at != observed_at {
+    ) -> Result<ValidatedSources<'a>, CandidateDependencyBuildError> {
+        let capture = self.source();
+        if capture.observed_at <= 0 || capture.observed_at != observed_at {
             return Err(CandidateDependencyBuildError::Invalid);
         }
         let (Some(user), Some(identity), Some(card), Some(tenant)) = (
-            &self.user,
-            &self.identity_card,
-            &self.user_card,
-            &self.tenant,
+            &capture.user,
+            &capture.identity_card,
+            &capture.user_card,
+            &capture.tenant,
         ) else {
             return Err(CandidateDependencyBuildError::Missing);
         };
-        if user.user_id != self.requested.user_id
+        if user.user_id != capture.requested.user_id
             || user.state != LifecycleState::Active
-            || tenant.tenant_id != self.requested.tenant_id
+            || tenant.tenant_id != capture.requested.tenant_id
             || tenant.state != LifecycleState::Active
-            || validate_card_references(self.requested, identity, card, observed_at).is_err()
-            || validate_card_binding_rows(self.requested.user_card_id, &self.bindings).is_err()
-            || self.bindings.iter().any(|binding| {
+            || validate_card_references(capture.requested, identity, card, observed_at).is_err()
+            || validate_card_binding_rows(capture.requested.user_card_id, &capture.bindings)
+                .is_err()
+            || capture.bindings.iter().any(|binding| {
                 binding
                     .removal
                     .is_some_and(|removal| !removal.is_effective_at(observed_at))
@@ -85,15 +112,15 @@ impl CardCandidateCapture {
             Some(registry_generation),
             Some(tenant_tree_generation),
         ) = (
-            self.generations.identity,
-            self.generations.binding_set,
-            self.generations.registry,
-            self.generations.tenant_tree,
+            capture.generations.identity,
+            capture.generations.binding_set,
+            capture.generations.registry,
+            capture.generations.tenant_tree,
         )
         else {
             return Err(CandidateDependencyBuildError::Missing);
         };
-        let registry = self
+        let registry = capture
             .registry
             .as_ref()
             .ok_or(CandidateDependencyBuildError::Missing)?;
@@ -102,12 +129,12 @@ impl CardCandidateCapture {
         }
 
         let mut dependencies = Vec::new();
-        for binding in self
+        for binding in capture
             .bindings
             .iter()
             .filter(|binding| binding.removal.is_none())
         {
-            let confirmations = self
+            let confirmations = capture
                 .rules
                 .binding_confirmations
                 .get(&binding.binding_id)
@@ -125,20 +152,18 @@ impl CardCandidateCapture {
                 confirmations,
                 binding.binding_id,
                 binding.rule_set_id,
-                self.requested.user_id,
+                capture.requested.user_id,
             );
             if binding_state == BindingConfirmationState::Invalid {
                 return Err(CandidateDependencyBuildError::Invalid);
             }
 
-            let source = self
+            let source = capture
                 .rules
                 .rule_sets
                 .get(&binding.rule_set_id)
                 .ok_or(CandidateDependencyBuildError::Missing)?;
-            let (Some(rule_set), Some(version), Some(generation)) =
-                (&source.rule_set, &source.current_version, source.generation)
-            else {
+            let (Some(rule_set), Some(generation)) = (&source.rule_set, source.generation) else {
                 return Err(CandidateDependencyBuildError::Missing);
             };
             if source.change_confirmations.iter().any(|confirmation| {
@@ -151,27 +176,40 @@ impl CardCandidateCapture {
                 return Err(CandidateDependencyBuildError::Invalid);
             }
             if rule_set.rule_set_id != binding.rule_set_id
-                || version.rule_set_id != binding.rule_set_id
-                || rule_set.owner_tenant_id != self.requested.tenant_id
+                || rule_set.owner_tenant_id != capture.requested.tenant_id
                 || rule_set.state != RuleSetState::Active
-                || rule_set.current_version != version.version
             {
                 return Err(CandidateDependencyBuildError::Invalid);
             }
-            let checked = IntegrityCheckedRuleSetVersion::verify(
-                &version.version,
-                &version.content,
-                &version.timestamp,
-                &version.hash_input,
-                &version.hash,
-            )
-            .map_err(|_| CandidateDependencyBuildError::Invalid)?;
-            if checked
-                .rules()
-                .rules()
-                .iter()
-                .any(|rule| registry.lookup(&rule.resource, &rule.action) != RegistryLookup::Active)
-            {
+            // A header is usable only to rebuild the signed dependency
+            // commitment. It never creates an IntegrityCheckedRuleSetVersion.
+            let (version, content_hash) = match (&source.current_version, &source.metadata) {
+                (Some(_), None) => {
+                    let checked = self
+                        .version(&binding.rule_set_id)
+                        .ok_or(CandidateDependencyBuildError::Invalid)?;
+                    if checked
+                        .rules()
+                        .resource_actions()
+                        .any(|(resource, action)| {
+                            registry.lookup(resource, action) != RegistryLookup::Active
+                        })
+                    {
+                        return Err(CandidateDependencyBuildError::Invalid);
+                    }
+                    (checked.version(), *checked.hash())
+                }
+                (None, Some(header))
+                    if header.rule_set_id == binding.rule_set_id
+                        && !header.version.is_empty()
+                        && !header.timestamp.is_empty() =>
+                {
+                    (header.version.as_slice(), header.hash)
+                }
+                (None, None) => return Err(CandidateDependencyBuildError::Missing),
+                _ => return Err(CandidateDependencyBuildError::Invalid),
+            };
+            if rule_set.current_version != version {
                 return Err(CandidateDependencyBuildError::Invalid);
             }
             if binding_state == BindingConfirmationState::Active
@@ -186,8 +224,8 @@ impl CardCandidateCapture {
             dependencies.push((
                 binding.rule_set_id,
                 RuleSetDependency {
-                    version: checked.version().to_vec(),
-                    content_hash: *checked.hash(),
+                    version: version.to_vec(),
+                    content_hash,
                     generation,
                 },
             ));
@@ -206,13 +244,7 @@ impl CardCandidateCapture {
         })
     }
 
-    /// Build a comparable candidate, without proving source or session authority.
-    ///
-    /// The caller supplies the exact request digest, session revisions, trusted
-    /// target revision and time. This method does not authenticate them or prove
-    /// that source writers atomically advance generations. A matching comparison
-    /// still cannot authorize a request while coverage is Unknown.
-    pub fn dependency_candidate(
+    pub(crate) fn dependency_candidate(
         &self,
         request_digest: [u8; 32],
         session: &SessionDependencyCandidate,
@@ -220,22 +252,24 @@ impl CardCandidateCapture {
         tenant_path_hash: Option<[u8; 32]>,
         observed_at: i64,
     ) -> Result<CapturedDependencyCandidate, CandidateDependencyBuildError> {
-        if session.identity != self.requested || observed_at >= session.dependency.valid_until {
+        if session.identity != self.source().requested
+            || observed_at >= session.dependency.valid_until
+        {
             return Err(CandidateDependencyBuildError::Invalid);
         }
-        let coverage = match (self.coverage, session.coverage) {
+        let coverage = match (self.source().coverage, session.coverage) {
             (CaptureCoverage::Unknown, CaptureCoverage::Unknown) => CaptureCoverage::Unknown,
         };
         let source = self.validate_sources(observed_at)?;
         let snapshot = CandidateDependencySnapshot::new(
             CandidateDependencyInput {
-                identity: self.requested,
+                identity: self.source().requested,
                 request_digest,
                 identity_generation: source.identity_generation,
                 session: session.dependency,
                 binding_set_generation: source.binding_set_generation,
                 source_facts_hash: super::dependency_digest::source_facts_hash(
-                    self,
+                    self.source(),
                     source.user,
                     source.identity,
                     source.card,

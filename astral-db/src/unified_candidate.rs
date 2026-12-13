@@ -52,8 +52,9 @@ pub use governance_lock::{
     LockedGovernanceBindingCandidates,
 };
 pub use governance_rule_set_lock::LockedGovernanceRuleSetCandidates;
-pub use governance_scope::LockedGovernanceScope;
+pub use governance_scope::{LockedDelegationObservation, LockedGovernanceScope};
 pub use identity_creation::{IdentityCreationTarget, LockedIdentityCreationScope};
+pub(crate) use plan::CapturedRules;
 pub use plan::CardCandidatePlan;
 pub use projection::{CardProjectionCandidate, SharedRuleSetReferenceCandidate};
 pub(crate) use publisher_source::capture_publication_source_in_tx;
@@ -364,6 +365,23 @@ pub(crate) async fn capture_card_candidates_in_tx(
     budget: CaptureBudget,
     observed_at: i64,
 ) -> Result<CardCandidateCapture, CaptureError> {
+    capture_card_for_observation(
+        tx,
+        requested,
+        budget,
+        observed_at,
+        astral_types::unified_authorization::RuleVersionRead::Full,
+    )
+    .await
+}
+
+pub(crate) async fn capture_card_for_observation(
+    tx: &mut Transaction<'_, MySql>,
+    requested: CandidateIdentity,
+    budget: CaptureBudget,
+    observed_at: i64,
+    read: astral_types::unified_authorization::RuleVersionRead,
+) -> Result<CardCandidateCapture, CaptureError> {
     if observed_at <= 0 {
         return Err(CaptureError::InvalidField);
     }
@@ -516,7 +534,7 @@ pub(crate) async fn capture_card_candidates_in_tx(
             removal,
         });
     }
-    let rules = rule_rows::capture(tx, requested.tenant_id, &bindings).await?;
+    let rules = rule_rows::capture(tx, requested.tenant_id, &bindings, read).await?;
     Ok(CardCandidateCapture {
         observed_at,
         requested,

@@ -11,7 +11,8 @@ use astral_common::unified_gateway::BoundUnifiedGovernanceRequest;
 use astral_types::unified_authorization::{
     witness_governance_mutation_digest, AtomicCommitPlan, AtomicScopeChange, AuthorizationId,
     GovernanceEventKind, PublicationBootstrapAnchor, PublicationScope, PublicationScopeKind,
-    SignedGovernanceAdmission, SignedRollbackTransition,
+    RuleDelta, RuleVersionRead, SignedGovernanceAdmission, SignedRollbackTransition,
+    SignedRuleDelta,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sqlx::{MySql, Row, Transaction};
@@ -30,7 +31,10 @@ use crate::{
 
 mod history;
 mod witnessed;
-pub use history::{verify_atomic_scope_current_in_transaction, AtomicScopeCurrentObservation};
+pub use history::{
+    verify_atomic_scope_current_in_transaction, verify_atomic_scope_metadata_in_transaction,
+    AtomicScopeCurrentObservation,
+};
 pub use witnessed::{
     observe_pending_witnessed_atomic_governance_in_transaction,
     observe_witnessed_atomic_governance_in_transaction,
@@ -48,6 +52,7 @@ pub enum AtomicGovernanceStageError {
 
 /// Facts staged in the caller's still-open transaction, not a durable receipt.
 pub struct UncommittedAtomicGovernance {
+    deltas: Vec<SignedRuleDelta>,
     plan: AtomicCommitPlan,
     recorded_at: i64,
 }
@@ -85,6 +90,9 @@ pub(crate) fn commitment_message(fingerprint: &[u8; 32], digest: &[u8; 32]) -> V
 }
 
 impl UncommittedAtomicGovernance {
+    pub fn take_rule_deltas(&mut self) -> Vec<SignedRuleDelta> {
+        std::mem::take(&mut self.deltas)
+    }
     pub fn plan(&self) -> &AtomicCommitPlan {
         &self.plan
     }
@@ -181,6 +189,50 @@ pub async fn observe_atomic_governance_in_transaction(
     max_bindings: usize,
     timeout: Duration,
 ) -> Result<AtomicGovernanceObservation, AtomicGovernanceStageError> {
+    observe_source(
+        tx,
+        authority,
+        verifier,
+        batch_id,
+        batch_digest,
+        (max_bindings, RuleVersionRead::Full),
+        timeout,
+    )
+    .await
+}
+
+/// Rebuild the source commitment from headers only. Callers must authenticate
+/// the signed transition and an already verified base before applying a delta.
+pub async fn observe_atomic_governance_metadata_in_transaction(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    verifier: &UnifiedGovernanceAdmissionVerifier,
+    batch_id: AuthorizationId,
+    batch_digest: &[u8; 32],
+    max_bindings: usize,
+    timeout: Duration,
+) -> Result<AtomicGovernanceObservation, AtomicGovernanceStageError> {
+    observe_source(
+        tx,
+        authority,
+        verifier,
+        batch_id,
+        batch_digest,
+        (max_bindings, RuleVersionRead::Metadata),
+        timeout,
+    )
+    .await
+}
+
+async fn observe_source(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    verifier: &UnifiedGovernanceAdmissionVerifier,
+    batch_id: AuthorizationId,
+    batch_digest: &[u8; 32],
+    (max_bindings, read): (usize, RuleVersionRead),
+    timeout: Duration,
+) -> Result<AtomicGovernanceObservation, AtomicGovernanceStageError> {
     use AtomicGovernanceStageError as Error;
     if timeout.is_zero() || timeout > Duration::from_secs(30) || max_bindings == 0 {
         return Err(Error::Conflict);
@@ -202,7 +254,7 @@ pub async fn observe_atomic_governance_in_transaction(
             let artifact = fixed_hash(head.try_get("artifact_hash").map_err(|_| Error::Unknown)?)?;
             let commitment = fixed_hash(head.try_get("commitment_hash").map_err(|_| Error::Unknown)?)?;
             if generation != change.after_generation.get() || artifact != change.after_hash || commitment != *committed.digest() { return Err(Error::Unknown); }
-            let current = capture_publication_source_in_tx(tx, change.scope, now, max_bindings, timeout).await.map_err(|_| Error::Unknown)?;
+            let current = capture_publication_source_in_tx(tx, change.scope, now, max_bindings, timeout, read).await.map_err(|_| Error::Unknown)?;
             if current.generation != change.after_generation || current.artifact_hash != change.after_hash { return Err(Error::Unknown); }
         }
         authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
@@ -454,6 +506,9 @@ pub async fn stage_atomic_governance(
         // Source locks were acquired by LockedGovernanceScope before these
         // canonical head locks. Missing or inconsistent heads fail closed.
         let mut before = BTreeMap::new();
+        let mut versions = BTreeMap::new();
+        let mut patches = BTreeMap::new();
+        let mut deltas = Vec::new();
         for (key, affected_scope) in &affected {
             let (_, event_kind) = kind(affected_scope.kind);
             let row = sqlx::query("SELECT publication_revision,source_generation,artifact_hash,commitment_hash FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind=? AND aggregate_id=? FOR UPDATE")
@@ -466,13 +521,14 @@ pub async fn stage_atomic_governance(
                 .ok_or(Error::Conflict)?;
             let artifact = fixed_hash(row.try_get("artifact_hash").map_err(|_| Error::Unknown)?)?;
             let commitment = fixed_hash(row.try_get("commitment_hash").map_err(|_| Error::Unknown)?)?;
-            let source = capture_publication_source_in_tx(scope.transaction(), *affected_scope, observed_at, max_bindings, timeout)
+            let source = capture_publication_source_in_tx(scope.transaction(), *affected_scope, observed_at, max_bindings, timeout, RuleVersionRead::Full)
                 .await.map_err(|_| Error::Unknown)?;
             if source.generation != generation || source.artifact_hash != artifact || commitment == [0; 32] {
                 return Err(Error::Conflict);
             }
             let revision: u64 = row.try_get("publication_revision").map_err(|_| Error::Unknown)?;
             if revision == 0 || revision >= u64::MAX - 1 {return Err(Error::Conflict);}
+            if let Some(content) = source.rules { versions.insert(*key, content); }
             before.insert(*key, (generation, artifact, commitment,revision));
         }
 
@@ -484,8 +540,13 @@ pub async fn stage_atomic_governance(
         let mut observations = Vec::with_capacity(affected.len());
         for (key, affected_scope) in &affected {
             let (before_generation, before_hash, before_commitment,_) = before.get(key).copied().ok_or(Error::Unknown)?;
-            let after = capture_publication_source_in_tx(scope.transaction(), *affected_scope, observed_at, max_bindings, timeout)
+            let after = capture_publication_source_in_tx(scope.transaction(), *affected_scope, observed_at, max_bindings, timeout, RuleVersionRead::Full)
                 .await.map_err(|_| Error::Unknown)?;
+            if affected_scope.kind == PublicationScopeKind::SharedRuleSet {
+                let prior = versions.remove(key).ok_or(Error::Unknown)?;
+                let next = after.rules.ok_or(Error::Unknown)?;
+                patches.insert(*key, RuleDelta::difference(&prior, &next));
+            }
             observations.push(AtomicScopeChange {
                 scope: *affected_scope,
                 before_generation,
@@ -499,6 +560,17 @@ pub async fn stage_atomic_governance(
         for committed in plan.scopes() {
             let change = committed.change();
             let (_, event_kind) = kind(change.scope.kind);
+            if change.scope.kind == PublicationScopeKind::SharedRuleSet {
+                let (upserts, removed) = patches.remove(&key(change.scope)).ok_or(Error::Unknown)?;
+                let patch = RuleDelta {
+                    tenant: change.scope.tenant_id, rule_set: change.scope.aggregate_id,
+                    revision: before.get(&key(change.scope)).ok_or(Error::Unknown)?.3 + 1,
+                    before_generation: change.before_generation.get(),
+                    generation: change.after_generation.get(), commitment: *committed.digest(), upserts, removed,
+                };
+                let digest = patch.signing_digest(&authority.fingerprint(), batch.batch_id(), batch.digest()).map_err(|_| Error::Conflict)?;
+                deltas.push(SignedRuleDelta {patch, signature: signer.sign(&digest).to_bytes().to_vec()});
+            }
             let signature = signer.sign(&commitment_message(&authority.fingerprint(), committed.digest())).to_bytes();
             sqlx::query("INSERT INTO unified_auth_atomic_scope_commit (publication_revision,batch_id,tenant_id,event_kind,aggregate_id,previous_generation,source_generation,previous_artifact_hash,previous_commitment_hash,artifact_hash,commitment_hash,commitment_signature,event_count,recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
                 .bind(before.get(&key(change.scope)).ok_or(Error::Unknown)?.3+1)
@@ -530,6 +602,6 @@ pub async fn stage_atomic_governance(
             if updated.rows_affected() != 1 { return Err(Error::Conflict); }
         }
         authority.verify_in_tx(scope.transaction()).await.map_err(|_| Error::Unknown)?;
-        Ok(UncommittedAtomicGovernance { plan, recorded_at: staged.recorded_at() })
+        Ok(UncommittedAtomicGovernance { plan, deltas, recorded_at: staged.recorded_at() })
     }).await.unwrap_or(Err(Error::Unknown))
 }

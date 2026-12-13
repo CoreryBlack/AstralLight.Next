@@ -5,9 +5,7 @@
 //! successful capture still yields Unknown coverage and therefore PENDING.
 
 use astral_common::unified_gateway::BoundUnifiedRequest;
-use astral_types::unified_authorization::{
-    IntegrityCheckedRuleSetVersion, PublicationBootstrapAnchor, PublicationBoundary,
-};
+use astral_types::unified_authorization::{PublicationBootstrapAnchor, PublicationBoundary};
 use policy_engine::{
     unified_rules::CandidateDependencySnapshot, UnifiedCaptureNonce, UnifiedDenyAuditIntent,
     UnifiedDenyAuditReceipt, UnifiedLoadedBinding, UnifiedLoadedRow, UnifiedPolicyEvidence,
@@ -17,7 +15,7 @@ use policy_engine::{
 use sqlx::MySqlPool;
 use std::time::Instant;
 
-use crate::unified_candidate::CardCandidateCapture;
+use crate::unified_candidate::CapturedRules;
 
 use super::{
     capture_bound_unified_snapshot_candidate, PublicationReadAuthority, UnifiedSnapshotCandidate,
@@ -66,6 +64,10 @@ impl UnifiedPolicyRepository for UnifiedCandidatePolicyRepository<'_> {
         request: &UnifiedPolicyRequest,
         _nonce: UnifiedCaptureNonce,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        if request.rule_version_read() != astral_types::unified_authorization::RuleVersionRead::Full
+        {
+            return Err(UnifiedPolicyRepositoryError);
+        }
         let candidate = self
             .request
             .candidate_request(self.observed_at)
@@ -117,12 +119,27 @@ impl UnifiedSnapshotCandidate {
         authority_digest: [u8; 32],
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         validate_bound_policy_request(bound, request, self.observed_at)?;
-        let evaluation = self
-            .evaluate_bound_candidate(bound, self.observed_at)
+        use astral_types::unified_authorization::RuleVersionRead;
+        if self
+            .source
+            .rules
+            .rule_sets
+            .values()
+            .any(|set| match request.rule_version_read() {
+                RuleVersionRead::Full => set.current_version.is_none() || set.metadata.is_some(),
+                RuleVersionRead::Metadata => {
+                    set.current_version.is_some() || set.metadata.is_none()
+                }
+            })
+        {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        let inputs = self
+            .bound_inputs(bound, self.observed_at)
             .map_err(|_| UnifiedPolicyRepositoryError)?;
         evidence_from_source(
-            &self.source,
-            evaluation.dependency_snapshot().clone(),
+            &inputs.rules,
+            inputs.dependencies.snapshot,
             self.publications
                 .iter()
                 .map(|chain| chain.head().clone())
@@ -160,31 +177,29 @@ pub(crate) fn validate_bound_policy_request(
 /// Shared source-to-engine conversion. This produces only Unknown coverage;
 /// all authority, publication and request-lifetime gates remain external.
 pub(crate) fn evidence_from_source(
-    source: &CardCandidateCapture,
+    captured: &CapturedRules<'_>,
     dependencies: CandidateDependencySnapshot,
     publication_heads: Vec<PublicationBoundary>,
     authority_digest: [u8; 32],
     observed_at: i64,
     capture_started_at: Instant,
 ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+    let source = captured.source();
     let mut bindings = Vec::with_capacity(source.bindings.len());
     for binding in &source.bindings {
         let rules = source.rules.rule_sets.get(&binding.rule_set_id);
         let version = rules.and_then(|rules| rules.current_version.as_ref());
-        let checked = version.and_then(|version| {
-            IntegrityCheckedRuleSetVersion::verify(
-                &version.version,
-                &version.content,
-                &version.timestamp,
-                &version.hash_input,
-                &version.hash,
-            )
-            .ok()
-        });
+        let metadata = rules.and_then(|rules| rules.metadata.clone());
+        let checked = version
+            .and_then(|_| captured.version(&binding.rule_set_id))
+            .cloned();
         bindings.push(UnifiedLoadedRow::Loaded(Box::new(UnifiedLoadedBinding {
             binding: binding.clone(),
             rule_set: rules.and_then(|rules| rules.rule_set.clone()),
-            version_rule_set_id: version.map(|version| version.rule_set_id),
+            version_rule_set_id: version
+                .map(|version| version.rule_set_id)
+                .or_else(|| metadata.as_ref().map(|header| header.rule_set_id)),
+            metadata,
             version: checked,
             binding_confirmations: source
                 .rules

@@ -19,6 +19,8 @@ mod id;
 mod publication;
 mod registry;
 mod rule;
+mod rule_delta;
+pub use rule_delta::{RuleDelta, SignedRuleDelta};
 mod session_fence;
 mod witness;
 
@@ -41,7 +43,8 @@ pub use confirmation_revocation::{
 pub use facts::{
     validate_card_references, BindingConfirmationRecord, CardReferenceError, IdentityCardRecord,
     LifecycleState, RuleSetChangeConfirmationRecord, RuleSetRecord, RuleSetState,
-    RuleSetVersionRecord, TenantRecord, UserCardRecord, UserCardState, UserRecord,
+    RuleSetVersionMetadata, RuleSetVersionRecord, RuleVersionRead, TenantRecord, UserCardRecord,
+    UserCardState, UserRecord,
 };
 pub use governance::{
     binding_confirmation_set_digest, ExpectedBindingSet, ExpectedRuleSet, GovernanceAction,

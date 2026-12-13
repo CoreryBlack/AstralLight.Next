@@ -11,7 +11,6 @@ use astral_mq::{
     unified_session_fence::SessionFenceContext,
 };
 use astral_types::unified_authorization::{AuthorizationId, FencePlan, GovernanceBatch};
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, Row, Transaction};
 
 use super::{
@@ -32,6 +31,7 @@ pub struct FencePublishedReceipt {
     committed: CommittedFenceReceipt,
     message_id: AuthorizationId,
     wire_digest: [u8; 32],
+    pub(super) deltas: Vec<astral_types::unified_authorization::SignedRuleDelta>,
     recorded_at: i64,
     pub(super) authority_instance: AuthorizationId,
     pub(super) request_digest: [u8; 32],
@@ -43,6 +43,7 @@ pub struct RecoveredFencePublishedReceipt {
     ledger: RecoveredPublishedFenceLedger,
     message_id: AuthorizationId,
     wire_digest: [u8; 32],
+    pub(super) deltas: Vec<astral_types::unified_authorization::SignedRuleDelta>,
     pub(super) authority_instance: AuthorizationId,
     pub(super) request_digest: [u8; 32],
 }
@@ -187,27 +188,28 @@ impl UnifiedBootstrapSelfAuthority {
                     1,
                     context,
                     ledger.created_at(),
+                    None,
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
-                let published = verify_notice_in_transaction(
+                let (published, wire_digest) = verify_notice_in_transaction(
                     &mut tx,
                     plan,
                     GovernanceFenceNoticePhase::Published,
                     3,
                     context,
                     ledger.published_at(),
+                    Some(governance.pinned_key()),
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
                 self.verify_atomic_governance_plan(&mut tx, plan, &governance)
                     .await
                     .map_err(|_| Error::Unknown)?;
-                let wire_digest =
-                    Sha256::digest(published.encode().map_err(|_| Error::Unknown)?).into();
                 Ok(RecoveredFencePublishedReceipt {
                     ledger,
                     message_id: published.message_id(),
+                    deltas: published.into_rule_deltas(),
                     wire_digest,
                     authority_instance: self.instance_id,
                     request_digest: *request_digest,
@@ -317,27 +319,28 @@ impl UnifiedBootstrapSelfAuthority {
             1,
             context,
             created_at,
+            None,
         )
         .await
         .map_err(|_| Error::Unknown)?;
-        let published = verify_notice_in_transaction(
+        let (published, wire_digest) = verify_notice_in_transaction(
             tx,
             plan,
             GovernanceFenceNoticePhase::Published,
             3,
             context,
             published_at,
+            Some(governance.pinned_key()),
         )
         .await
         .map_err(|_| Error::Unknown)?;
         self.verify_atomic_governance_commit(tx, batch, &governance)
             .await
             .map_err(|_| Error::Unknown)?;
-        let wire_digest: [u8; 32] =
-            Sha256::digest(published.encode().map_err(|_| Error::Unknown)?).into();
         Ok(FencePublishedReceipt {
             committed,
             message_id: published.message_id(),
+            deltas: published.into_rule_deltas(),
             wire_digest,
             recorded_at: published_at,
             authority_instance: self.instance_id,

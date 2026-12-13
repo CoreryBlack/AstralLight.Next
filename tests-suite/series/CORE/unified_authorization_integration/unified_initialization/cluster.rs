@@ -31,6 +31,9 @@ pub(super) struct Probe<'a> {
 
 const BUDGET: Duration = Duration::from_secs(60);
 
+#[path = "cluster/incremental.rs"]
+mod incremental;
+
 impl Probe<'_> {
     async fn get(&self, index: usize) -> u16 {
         let result = self
@@ -104,7 +107,7 @@ impl Probe<'_> {
         }
     }
 
-    async fn distribution(&self) {
+    async fn distribution(&self, expected_id: &str) {
         use astral_mq::unified_governance_fence::{
             GovernanceFenceNoticePhase, UnifiedGovernanceFenceNotice,
         };
@@ -121,6 +124,35 @@ impl Probe<'_> {
             let notice = UnifiedGovernanceFenceNotice::decode(&wire).unwrap();
             assert_eq!(notice.payload().batch_id, self.batch);
             assert_eq!(notice.payload().phase, phase);
+            let deltas = &notice.payload().rule_deltas;
+            if phase == GovernanceFenceNoticePhase::Prepare {
+                assert!(deltas.is_empty());
+            } else {
+                assert_eq!(deltas.len(), 1);
+                let patch = &deltas[0].patch;
+                let previous = self.change["changes"][0]["expectedRuleSet"]["generation"]
+                    .as_u64()
+                    .unwrap();
+                assert_eq!(patch.rule_set, self.rule);
+                assert_eq!(patch.before_generation, previous);
+                assert_eq!(patch.generation, previous + 1);
+                assert_eq!(patch.revision, previous + 1);
+                assert!(patch.removed.is_empty());
+                assert_eq!(patch.upserts.len(), 1);
+                assert_eq!(patch.upserts[0].rule_id, expected_id);
+                assert_eq!(
+                    patch.upserts[0].effect,
+                    astral_types::unified_authorization::RuleEffect::Deny
+                );
+                let (revision,generation,commitment):(u64,u64,Vec<u8>)=sqlx::query_as("SELECT publication_revision,source_generation,commitment_hash FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND aggregate_id=? AND event_kind='RULE_SET_VERSION_CHANGED'")
+                    .bind(patch.tenant.as_bytes().as_slice()).bind(self.rule.as_bytes().as_slice()).fetch_one(self.pool).await.unwrap();
+                assert_eq!((revision, generation), (patch.revision, patch.generation));
+                assert_eq!(commitment, patch.commitment);
+                println!(
+                    "CLUSTER {}",
+                    json!({"event":"delta","revision":revision,"generation":generation,"upserts":[expected_id],"wire_bytes":wire.len(),"commitment":hex::encode(commitment)})
+                );
+            }
             assert_eq!(
                 row.get::<Vec<u8>, _>("message_id"),
                 notice.message_id().as_bytes()
@@ -152,7 +184,8 @@ impl Probe<'_> {
         if !pre {
             assert!(statuses.iter().all(|s| matches!(s, 403 | 503)));
         }
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        // Exercise a wait longer than the initial four-second drain evidence.
+        tokio::time::sleep(Duration::from_secs(if pre { 1 } else { 5 })).await;
         assert!(
             !self.receipt(1, phase).await,
             "partitioned node acknowledged {phase}"
@@ -257,7 +290,7 @@ impl Probe<'_> {
         let result = reconciled.json::<Value>().await.unwrap();
         assert_eq!(result["state"], "COMPLETED");
         assert_eq!(result["batchId"], self.batch.to_string());
-        self.distribution().await;
+        self.distribution("profile").await;
         for _ in 0..3 {
             assert_eq!(self.both().await, [403, 403]);
         }
@@ -286,6 +319,19 @@ impl Probe<'_> {
         tokio::time::timeout(BUDGET, self.revoke(&mode))
             .await
             .expect("revocation exceeded budget");
+        if mode == "published" {
+            let refreshed = std::fs::read_to_string(&nodes[0].log)
+                .unwrap()
+                .contains("reverified publication after peer wait");
+            println!(
+                "CLUSTER {}",
+                json!({"event":"drain_recheck","node":1,"refreshed":refreshed})
+            );
+            assert!(
+                refreshed,
+                "the first node must refresh expired evidence before release"
+            );
+        }
         let final_pair = self.checkpoint(spec, 2, "after_revoke").await;
         let witnessed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_witnessed_governance WHERE batch_id=? AND witness_generation=2")
             .bind(self.batch.as_bytes().as_slice()).fetch_one(self.pool).await.unwrap();

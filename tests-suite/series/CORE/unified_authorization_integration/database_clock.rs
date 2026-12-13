@@ -104,12 +104,30 @@ async fn writer_clock_is_used_and_pool_timestamp_override_is_cleared() {
         &owner,
         &request,
         &f.anchors,
+        astral_types::unified_authorization::RuleVersionRead::Full,
         limits(),
     )
     .await
     .unwrap();
     assert!(snapshot.observed_at() > 1_000_000_000);
     assert!(snapshot.observed_at() < expiry);
+    let recheck = capture_bound_unified_snapshot_at_database_time(
+        &single,
+        &owner,
+        &request,
+        &f.anchors,
+        astral_types::unified_authorization::RuleVersionRead::Metadata,
+        limits(),
+    )
+    .await
+    .unwrap();
+    let set = &recheck.source().rules.rule_sets[&f.rule_set];
+    assert!(set.current_version.is_none());
+    assert_eq!(set.metadata.as_ref().unwrap().rule_set_id, f.rule_set);
+    assert_eq!(
+        snapshot.projection().shared_rule_sets,
+        recheck.projection().shared_rule_sets
+    );
     let evaluation = snapshot
         .evaluate_bound_candidate(&request, snapshot.observed_at())
         .unwrap();
@@ -152,6 +170,7 @@ async fn governed_snapshot_observes_the_callers_transaction_without_committing_i
             &owner,
             &request,
             &f.anchors,
+            astral_types::unified_authorization::RuleVersionRead::Full,
             limits(),
         )
         .await
@@ -180,6 +199,7 @@ async fn governed_snapshot_observes_the_callers_transaction_without_committing_i
         &owner,
         &request,
         &f.anchors,
+        astral_types::unified_authorization::RuleVersionRead::Full,
         limits(),
     )
     .await
@@ -190,6 +210,7 @@ async fn governed_snapshot_observes_the_callers_transaction_without_committing_i
         &owner,
         &request,
         &f.anchors,
+        astral_types::unified_authorization::RuleVersionRead::Full,
         limits(),
     )
     .await;
@@ -235,6 +256,7 @@ async fn expiry_during_a_blocked_snapshot_is_rechecked_before_return() {
             &owner,
             &request,
             &anchors,
+            astral_types::unified_authorization::RuleVersionRead::Full,
             limits(),
         )
         .await
@@ -313,6 +335,7 @@ async fn identity_expiry_during_a_blocked_snapshot_is_rechecked() {
             &owner,
             &request,
             &anchors,
+            astral_types::unified_authorization::RuleVersionRead::Full,
             limits(),
         )
         .await

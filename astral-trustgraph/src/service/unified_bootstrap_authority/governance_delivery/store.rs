@@ -129,6 +129,7 @@ async fn verify_original(
         1,
         &attempt.context,
         created,
+        None,
     )
     .await
     .map_err(|_| Error::Unknown)?;
@@ -140,6 +141,7 @@ async fn verify_original(
             3,
             &attempt.context,
             updated,
+            Some(governance.pinned_key()),
         )
         .await
         .map_err(|_| Error::Unknown)?;
@@ -148,7 +150,7 @@ async fn verify_original(
 }
 
 async fn load(tx: &mut Transaction<'_, MySql>, attempt: &Attempt) -> Result<OutboxRow, Error> {
-    let row = sqlx::query("SELECT batch_id,transition_generation,CAST(notice_kind AS CHAR) AS notice_kind,CAST(delivery_state AS CHAR) AS delivery_state,lease_generation,attempt_count,lease_token,lease_owner,lease_until,available_at,LEFT(wire_bytes,8193) AS wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE message_id=? FOR UPDATE")
+    let row = sqlx::query("SELECT batch_id,transition_generation,CAST(notice_kind AS CHAR) AS notice_kind,CAST(delivery_state AS CHAR) AS delivery_state,lease_generation,attempt_count,lease_token,lease_owner,lease_until,available_at,LEFT(wire_bytes,8388609) AS wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE message_id=? FOR UPDATE")
         .bind(attempt.message_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
     let batch: Vec<u8> = row.try_get("batch_id").map_err(|_| Error::Unknown)?;
     let transition: u64 = row

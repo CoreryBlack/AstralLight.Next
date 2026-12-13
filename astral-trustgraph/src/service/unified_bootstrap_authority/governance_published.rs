@@ -4,14 +4,16 @@
 //! not publish to a broker, prove node application, or release any fence.
 
 use astral_db::{
-    unified_atomic_commit::observe_atomic_governance_in_transaction,
+    unified_atomic_commit::observe_atomic_governance_metadata_in_transaction,
     unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
 };
 use astral_mq::{
     unified_governance_fence::{GovernanceFenceNoticePhase, UnifiedGovernanceFenceNotice},
     unified_session_fence::SessionFenceContext,
 };
-use astral_types::unified_authorization::{AuthorizationId, FencePlan, GovernanceBatch};
+use astral_types::unified_authorization::{
+    AuthorizationId, FencePlan, FenceScope, GovernanceBatch, SignedRuleDelta,
+};
 use sha2::{Digest, Sha256};
 use sqlx::{MySql, Row, Transaction};
 
@@ -26,6 +28,69 @@ pub enum FencePublishedStageError {
 }
 
 impl UnifiedBootstrapSelfAuthority {
+    /// Historical settlement only. No installation, new APPLIED or requirement
+    /// that a superseded version still be the current head.
+    pub(in crate::service) async fn verify_completed_notice(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        plan: &FencePlan,
+        request_digest: &[u8; 32],
+        notice: &UnifiedGovernanceFenceNotice,
+    ) -> Result<(), FencePublishedStageError> {
+        use FencePublishedStageError as Error;
+        let governance = self
+            .governance_admission_verifier()
+            .map_err(|_| Error::Unknown)?;
+        let verifier = self
+            .governance_fence_verifier
+            .as_ref()
+            .ok_or(Error::Conflict)?;
+        let ledger =
+            astral_db::unified_governance_fence::recover_published_fence_ledger_in_transaction(
+                tx,
+                &self.database,
+                plan,
+                request_digest,
+                verifier,
+                &governance,
+                self.limits.timeout,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if !ledger.all_historically_applied() {
+            return Err(Error::Unknown);
+        }
+        let context = notice.context().map_err(|_| Error::Conflict)?;
+        let (prepare, _) = verify_notice_in_transaction(
+            tx,
+            plan,
+            GovernanceFenceNoticePhase::Prepare,
+            1,
+            &context,
+            ledger.created_at(),
+            None,
+        )
+        .await?;
+        let (published, _) = verify_notice_in_transaction(
+            tx,
+            plan,
+            GovernanceFenceNoticePhase::Published,
+            3,
+            &context,
+            ledger.published_at(),
+            Some(governance.pinned_key()),
+        )
+        .await?;
+        if notice != &prepare && notice != &published {
+            return Err(Error::Conflict);
+        }
+        self.database
+            .verify_in_tx(tx)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        Ok(())
+    }
+
     pub(super) async fn stage_published_notice(
         &self,
         tx: &mut Transaction<'_, MySql>,
@@ -33,6 +98,7 @@ impl UnifiedBootstrapSelfAuthority {
         revision: u64,
         recorded_at: i64,
         now: i64,
+        deltas: Vec<SignedRuleDelta>,
     ) -> Result<(), FencePublishedStageError> {
         use FencePublishedStageError as Error;
         let created_at: i64 = sqlx::query_scalar(
@@ -53,7 +119,13 @@ impl UnifiedBootstrapSelfAuthority {
             &context,
             now,
         )
+        .and_then(|notice| notice.with_rule_deltas(deltas))
         .map_err(|_| Error::Conflict)?;
+        verify_deltas(
+            plan,
+            notice.payload().rule_deltas.as_slice(),
+            self.signer.verifying_key().to_bytes(),
+        )?;
         let wire = notice.encode().map_err(|_| Error::Conflict)?;
         let wire_digest: [u8; 32] = Sha256::digest(&wire).into();
         let barrier = sqlx::query("UPDATE unified_auth_gf_barrier SET barrier_state='PUBLISHED',transition_generation=3,updated_at=? WHERE batch_id=? AND cluster_id=? AND batch_digest=? AND plan_digest=? AND barrier_state='PREPARING' AND transition_generation=1")
@@ -101,7 +173,7 @@ impl UnifiedBootstrapSelfAuthority {
         governance: &UnifiedGovernanceAdmissionVerifier,
     ) -> Result<(), FencePublishedStageError> {
         use FencePublishedStageError as Error;
-        let observed = observe_atomic_governance_in_transaction(
+        let observed = observe_atomic_governance_metadata_in_transaction(
             tx,
             &self.database,
             governance,
@@ -141,9 +213,50 @@ pub(super) async fn recover_prepare_context_in_transaction(
         1,
         &context,
         created_at,
+        None,
     )
     .await?;
     Ok(context)
+}
+
+fn verify_deltas(
+    plan: &FencePlan,
+    deltas: &[SignedRuleDelta],
+    key: [u8; 32],
+) -> Result<(), FencePublishedStageError> {
+    use std::collections::BTreeSet;
+    use FencePublishedStageError::Conflict;
+    let mut required: BTreeSet<_> = plan
+        .scopes()
+        .items()
+        .iter()
+        .filter_map(|scope| match scope {
+            FenceScope::SharedRuleSet { rule_set } => Some(*rule_set),
+            _ => None,
+        })
+        .collect();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| Conflict)?;
+    for signed in deltas {
+        if !required.remove(&signed.patch.rule_set) {
+            return Err(Conflict);
+        }
+        let digest = signed
+            .patch
+            .signing_digest(
+                plan.membership().database_fingerprint(),
+                plan.batch_id(),
+                plan.batch_digest(),
+            )
+            .map_err(|_| Conflict)?;
+        let signature =
+            ed25519_dalek::Signature::from_slice(&signed.signature).map_err(|_| Conflict)?;
+        key.verify_strict(&digest, &signature)
+            .map_err(|_| Conflict)?;
+    }
+    if !required.is_empty() {
+        return Err(Conflict);
+    }
+    Ok(())
 }
 
 pub(super) async fn verify_notice_in_transaction(
@@ -153,7 +266,8 @@ pub(super) async fn verify_notice_in_transaction(
     generation: u64,
     context: &SessionFenceContext,
     at: i64,
-) -> Result<UnifiedGovernanceFenceNotice, FencePublishedStageError> {
+    published_key: Option<[u8; 32]>,
+) -> Result<(UnifiedGovernanceFenceNotice, [u8; 32]), FencePublishedStageError> {
     use FencePublishedStageError as Error;
     let kind = match phase {
         GovernanceFenceNoticePhase::Prepare if generation == 1 => "PREPARE",
@@ -162,14 +276,25 @@ pub(super) async fn verify_notice_in_transaction(
     };
     let expected = UnifiedGovernanceFenceNotice::new(plan, phase, generation, context, at)
         .map_err(|_| Error::Conflict)?;
-    let expected_wire = expected.encode().map_err(|_| Error::Conflict)?;
-    let expected_digest: [u8; 32] = Sha256::digest(&expected_wire).into();
-    let stored = sqlx::query("SELECT message_id,CAST(notice_kind AS CHAR) AS notice_kind,LEFT(wire_bytes,8193) AS wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=? FOR UPDATE")
+    let stored = sqlx::query("SELECT message_id,CAST(notice_kind AS CHAR) AS notice_kind,LEFT(wire_bytes,8388609) AS wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=? FOR UPDATE")
         .bind(plan.batch_id().as_bytes().as_slice()).bind(generation).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
     let id: Vec<u8> = stored.try_get("message_id").map_err(|_| Error::Unknown)?;
     let actual_kind: String = stored.try_get("notice_kind").map_err(|_| Error::Unknown)?;
     let wire: Vec<u8> = stored.try_get("wire_bytes").map_err(|_| Error::Unknown)?;
     let digest: Vec<u8> = stored.try_get("wire_sha256").map_err(|_| Error::Unknown)?;
+    let expected = if phase == GovernanceFenceNoticePhase::Published {
+        let deltas = UnifiedGovernanceFenceNotice::decode(&wire)
+            .map_err(|_| Error::Conflict)?
+            .into_rule_deltas();
+        verify_deltas(plan, &deltas, published_key.ok_or(Error::Conflict)?)?;
+        expected
+            .with_rule_deltas(deltas)
+            .map_err(|_| Error::Conflict)?
+    } else {
+        expected
+    };
+    let expected_wire = expected.encode().map_err(|_| Error::Conflict)?;
+    let expected_digest: [u8; 32] = Sha256::digest(&expected_wire).into();
     if id.as_slice() != expected.message_id().as_bytes()
         || actual_kind != kind
         || wire != expected_wire
@@ -177,5 +302,99 @@ pub(super) async fn verify_notice_in_transaction(
     {
         return Err(Error::Conflict);
     }
-    Ok(expected)
+    Ok((expected, expected_digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astral_types::unified_authorization::{
+        FenceMember, FenceMembership, FenceScopes, RuleDelta,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn signed_changes_are_bound_to_the_exact_batch_scope_and_body() {
+        let id = |v| AuthorizationId::from_bytes([v; 16]);
+        let membership = FenceMembership::prepare(
+            id(1),
+            [2; 32],
+            NonZeroU64::MIN,
+            [FenceMember::new(id(3), [4; 32]).unwrap()],
+        )
+        .unwrap();
+        let scopes = FenceScopes::recover([FenceScope::SharedRuleSet { rule_set: id(5) }]).unwrap();
+        let plan = FencePlan::recover(id(6), [7; 32], membership.clone(), scopes.clone()).unwrap();
+        use astral_types::unified_authorization::{Rule, RuleEffect, RuleSetContent};
+        let mut rules: Vec<_> = (0..4096)
+            .map(|i| Rule {
+                rule_id: format!("entry-{i}"),
+                resource: "invoice".into(),
+                action: "read".into(),
+                effect: RuleEffect::Allow,
+                validity: None,
+                owner_scope: Default::default(),
+                tenant_scope: Default::default(),
+            })
+            .collect();
+        let before = RuleSetContent::from_rules(rules.clone()).unwrap();
+        rules[42].effect = RuleEffect::Deny;
+        rules.swap_remove(23);
+        rules.reverse();
+        let after = RuleSetContent::from_rules(rules).unwrap();
+        let (upserts, removed) = RuleDelta::difference(&before, &after);
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0].rule_id, "entry-42");
+        assert_eq!(removed, ["entry-23"]);
+        let patch = RuleDelta {
+            tenant: id(8),
+            rule_set: id(5),
+            revision: 2,
+            before_generation: 1,
+            generation: 2,
+            commitment: [9; 32],
+            upserts,
+            removed,
+        };
+        let signer = SigningKey::from_bytes(&[11; 32]);
+        let key = signer.verifying_key().to_bytes();
+        let digest = patch
+            .signing_digest(
+                plan.membership().database_fingerprint(),
+                plan.batch_id(),
+                plan.batch_digest(),
+            )
+            .unwrap();
+        let delta = SignedRuleDelta {
+            patch,
+            signature: signer.sign(&digest).to_bytes().to_vec(),
+        };
+        let context = SessionFenceContext::new("local".into(), "delta-test".into()).unwrap();
+        let wire = UnifiedGovernanceFenceNotice::new(
+            &plan,
+            GovernanceFenceNoticePhase::Published,
+            3,
+            &context,
+            1_700_000_000,
+        )
+        .unwrap()
+        .with_rule_deltas(vec![delta])
+        .unwrap()
+        .encode()
+        .unwrap();
+        assert!(wire.len() < 4096);
+        let [mut delta]: [SignedRuleDelta; 1] = UnifiedGovernanceFenceNotice::decode(&wire)
+            .unwrap()
+            .into_rule_deltas()
+            .try_into()
+            .unwrap();
+        verify_deltas(&plan, std::slice::from_ref(&delta), key).unwrap();
+        assert!(verify_deltas(&plan, &[], key).is_err());
+        assert!(verify_deltas(&plan, &[delta.clone(), delta.clone()], key).is_err());
+        let other = FencePlan::recover(id(10), [7; 32], membership, scopes).unwrap();
+        assert!(verify_deltas(&other, std::slice::from_ref(&delta), key).is_err());
+        delta.patch.removed.clear();
+        assert!(verify_deltas(&plan, &[delta], key).is_err());
+    }
 }

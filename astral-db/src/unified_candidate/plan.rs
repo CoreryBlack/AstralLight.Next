@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use astral_types::unified_authorization::{
-    validate_card_references, IntegrityCheckedRuleSetVersion, LifecycleState,
+    validate_card_references, AuthorizationId, IntegrityCheckedRuleSetVersion, LifecycleState,
 };
 use policy_engine::unified_rules::{
     analyze_loaded_candidates, CandidateAnalysis, CandidateOutcome, CandidateRequest,
@@ -31,41 +31,89 @@ fn incomplete(coverage: CaptureCoverage) -> CardCandidatePlan {
     }
 }
 
+/// Lifetime-bound to one immutable capture. No version, registry decision or
+/// permission survives into a later observation, even for the same rule-set ID.
+pub(crate) struct CapturedRules<'a> {
+    source: &'a CardCandidateCapture,
+    versions:
+        BTreeMap<AuthorizationId, std::sync::OnceLock<Option<IntegrityCheckedRuleSetVersion>>>,
+}
+
 impl CardCandidateCapture {
-    /// Share the checked version/loaded-row assembly with candidate planners.
-    /// The closure cannot outlive the local checked versions.
+    pub(crate) fn captured_rules(&self) -> CapturedRules<'_> {
+        CapturedRules {
+            source: self,
+            versions: self
+                .bindings
+                .iter()
+                .map(|b| (b.rule_set_id, std::sync::OnceLock::new()))
+                .collect(),
+        }
+    }
+
+    /// Analyze structurally captured facts without producing an authorization.
+    ///
+    /// The registry, observed time and every source row are still untrusted;
+    /// confirmation authority, durable publication, target ownership, coverage
+    /// and final freshness are not established here. The result must not be
+    /// translated to an `ALLOW` or a durable `DENY` by a caller. Its time
+    /// boundary covers captured card, binding and rule windows only; a caller
+    /// must also include session, target and other external validity boundaries.
+    pub fn analyze_untrusted_sources(&self, request: &CandidateRequest<'_>) -> CardCandidatePlan {
+        self.captured_rules().analyze(request)
+    }
+}
+
+impl<'a> CapturedRules<'a> {
+    pub(crate) fn source(&self) -> &'a CardCandidateCapture {
+        self.source
+    }
+
+    pub(crate) fn version(&self, id: &AuthorizationId) -> Option<&IntegrityCheckedRuleSetVersion> {
+        self.versions
+            .get(id)?
+            .get_or_init(|| {
+                let row = self
+                    .source
+                    .rules
+                    .rule_sets
+                    .get(id)?
+                    .current_version
+                    .as_ref()?;
+                if row.rule_set_id != *id {
+                    return None;
+                }
+                IntegrityCheckedRuleSetVersion::verify(
+                    &row.version,
+                    &row.content,
+                    &row.timestamp,
+                    &row.hash_input,
+                    &row.hash,
+                )
+                .ok()
+            })
+            .as_ref()
+    }
+
     pub(super) fn with_loaded_bindings<T>(
         &self,
         evaluate: impl FnOnce(&[LoadedBindingRow<'_>]) -> T,
     ) -> T {
-        let mut checked_versions = BTreeMap::new();
-        for (rule_set_id, source) in &self.rules.rule_sets {
-            let Some(version) = &source.current_version else {
-                continue;
-            };
-            if let Ok(checked) = IntegrityCheckedRuleSetVersion::verify(
-                &version.version,
-                &version.content,
-                &version.timestamp,
-                &version.hash_input,
-                &version.hash,
-            ) {
-                checked_versions.insert(*rule_set_id, checked);
-            }
-        }
         let rows: Vec<_> = self
+            .source
             .bindings
             .iter()
             .map(|binding| {
-                let source = self.rules.rule_sets.get(&binding.rule_set_id);
+                let source = self.source.rules.rule_sets.get(&binding.rule_set_id);
                 LoadedBindingRow::Loaded(LoadedBinding {
                     binding,
                     rule_set: source.and_then(|source| source.rule_set.as_ref()),
                     version_rule_set_id: source
                         .and_then(|source| source.current_version.as_ref())
                         .map(|version| version.rule_set_id),
-                    version: checked_versions.get(&binding.rule_set_id),
+                    version: self.version(&binding.rule_set_id),
                     binding_confirmations: self
+                        .source
                         .rules
                         .binding_confirmations
                         .get(&binding.binding_id)
@@ -79,44 +127,36 @@ impl CardCandidateCapture {
         evaluate(&rows)
     }
 
-    /// Analyze structurally captured facts without producing an authorization.
-    ///
-    /// The registry, observed time and every source row are still untrusted;
-    /// confirmation authority, durable publication, target ownership, coverage
-    /// and final freshness are not established here. The result must not be
-    /// translated to an `ALLOW` or a durable `DENY` by a caller. Its time
-    /// boundary covers captured card, binding and rule windows only; a caller
-    /// must also include session, target and other external validity boundaries.
-    pub fn analyze_untrusted_sources(&self, request: &CandidateRequest<'_>) -> CardCandidatePlan {
-        if self.observed_at <= 0 || self.observed_at != request.observed_at {
-            return incomplete(self.coverage);
+    pub(crate) fn analyze(&self, request: &CandidateRequest<'_>) -> CardCandidatePlan {
+        if self.source.observed_at <= 0 || self.source.observed_at != request.observed_at {
+            return incomplete(self.source.coverage);
         }
         let (Some(user), Some(identity), Some(card), Some(tenant)) = (
-            &self.user,
-            &self.identity_card,
-            &self.user_card,
-            &self.tenant,
+            &self.source.user,
+            &self.source.identity_card,
+            &self.source.user_card,
+            &self.source.tenant,
         ) else {
-            return incomplete(self.coverage);
+            return incomplete(self.source.coverage);
         };
-        let Some(registry) = self.registry.as_ref() else {
-            return incomplete(self.coverage);
+        let Some(registry) = self.source.registry.as_ref() else {
+            return incomplete(self.source.coverage);
         };
-        if self.generations.registry != Some(registry.generation()) {
-            return incomplete(self.coverage);
+        if self.source.generations.registry != Some(registry.generation()) {
+            return incomplete(self.source.coverage);
         }
-        if user.user_id != self.requested.user_id
+        if user.user_id != self.source.requested.user_id
             || user.state != LifecycleState::Active
-            || tenant.tenant_id != self.requested.tenant_id
+            || tenant.tenant_id != self.source.requested.tenant_id
             || tenant.state != LifecycleState::Active
-            || validate_card_references(self.requested, identity, card, request.observed_at)
+            || validate_card_references(self.source.requested, identity, card, request.observed_at)
                 .is_err()
         {
-            return incomplete(self.coverage);
+            return incomplete(self.source.coverage);
         }
 
         let mut analysis = self.with_loaded_bindings(|rows| {
-            analyze_loaded_candidates(request, self.requested, registry, rows)
+            analyze_loaded_candidates(request, self.source.requested, registry, rows)
         });
         for window in [card.validity, identity.validity].into_iter().flatten() {
             for boundary in [window.from, window.until].into_iter().flatten() {
@@ -131,7 +171,7 @@ impl CardCandidateCapture {
         }
         CardCandidatePlan {
             analysis,
-            coverage: self.coverage,
+            coverage: self.source.coverage,
         }
     }
 }
@@ -204,6 +244,7 @@ mod tests {
             revocation: None,
         };
         let rule_set = RuleSetCandidateCapture {
+            metadata: None,
             rule_set: Some(RuleSetRecord {
                 rule_set_id: id(6),
                 owner_tenant_id: id(2),
@@ -275,6 +316,139 @@ mod tests {
             },
             coverage: CaptureCoverage::Unknown,
         }
+    }
+
+    #[test]
+    fn metadata_preserves_signed_scope_but_cannot_match_rules() {
+        use astral_types::unified_authorization::RuleSetVersionMetadata;
+        let mut card = capture();
+        card.generations.identity = Some(NonZeroU64::MIN);
+        card.generations.binding_set = Some(NonZeroU64::MIN);
+        card.generations.tenant_tree = Some(NonZeroU64::MIN);
+        card.rules.rule_sets.get_mut(&id(6)).unwrap().generation = Some(NonZeroU64::MIN);
+        let first = card.projection_candidate(10).unwrap();
+        let digest = card.captured_rules().delegation_digest([1; 32]).unwrap();
+        let set = card.rules.rule_sets.get_mut(&id(6)).unwrap();
+        let version = set.current_version.take().unwrap();
+        set.metadata = Some(RuleSetVersionMetadata {
+            rule_set_id: version.rule_set_id,
+            version: version.version,
+            timestamp: version.timestamp,
+            hash: version.hash.try_into().unwrap(),
+        });
+        let second = card.projection_candidate(10).unwrap();
+        assert_eq!(
+            digest,
+            card.captured_rules().delegation_digest([1; 32]).unwrap()
+        );
+        assert_ne!(
+            digest,
+            card.captured_rules().delegation_digest([2; 32]).unwrap()
+        );
+        assert_eq!(first.shared_rule_sets, second.shared_rule_sets);
+        assert_eq!(first.relation_hash, second.relation_hash);
+        assert!(card.captured_rules().version(&id(6)).is_none());
+        assert_eq!(
+            card.analyze_untrusted_sources(&request()).analysis.outcome,
+            CandidateOutcome::Incomplete
+        );
+        card.rules
+            .rule_sets
+            .get_mut(&id(6))
+            .unwrap()
+            .metadata
+            .as_mut()
+            .unwrap()
+            .timestamp
+            .push(1);
+        assert_ne!(
+            card.projection_candidate(10).unwrap().shared_rule_sets,
+            first.shared_rule_sets
+        );
+        assert_ne!(
+            digest,
+            card.captured_rules().delegation_digest([1; 32]).unwrap()
+        );
+        card.rules.rule_sets.get_mut(&id(6)).unwrap().metadata = None;
+        assert!(card.projection_candidate(10).is_err());
+    }
+
+    #[test]
+    fn two_cards_follow_one_rule_set_without_rebinding_or_sharing_eligibility() {
+        let mut first = capture();
+        let mut second = capture();
+        second.requested.user_card_id = id(21);
+        second.user_card.as_mut().unwrap().user_card_id = id(21);
+        second.bindings[0].user_card_id = id(21);
+        second.bindings[0].binding_id = id(22);
+        let mut confirmation = second.rules.binding_confirmations.remove(&id(5)).unwrap();
+        confirmation[0].binding_id = id(22);
+        confirmation[0].confirmation_id = id(23);
+        confirmation[0].operation_id = b"other".to_vec();
+        second
+            .rules
+            .binding_confirmations
+            .insert(id(22), confirmation);
+        let outcome = |card: &CardCandidateCapture| {
+            card.analyze_untrusted_sources(&request()).analysis.outcome
+        };
+        assert_eq!(outcome(&first), CandidateOutcome::PossibleAllow);
+        assert_eq!(outcome(&second), CandidateOutcome::PossibleAllow);
+        let before = [first.bindings.clone(), second.bindings.clone()];
+        // A new observation of the same shared ID, with the original binding
+        // confirmations still referring to the historical version.
+        let content =
+            br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"DENY"}]}"#;
+        for (card, original) in [(&mut first, &before[0]), (&mut second, &before[1])] {
+            let set = card.rules.rule_sets.get_mut(&id(6)).unwrap();
+            set.generation = NonZeroU64::new(3);
+            set.rule_set.as_mut().unwrap().current_version = b"3".to_vec();
+            set.change_confirmations[0].version = b"3".to_vec();
+            set.current_version = Some(RuleSetVersionRecord {
+                rule_set_id: id(6),
+                version: b"3".to_vec(),
+                timestamp: b"next".to_vec(),
+                content: content.to_vec(),
+                hash_input: canonical_rule_set_version_bytes(b"3", content, b"next"),
+                hash: rule_set_version_digest(b"3", content, b"next").to_vec(),
+            });
+            assert_eq!(&card.bindings, original);
+            assert_eq!(outcome(card), CandidateOutcome::MatchingDeny);
+        }
+        second.rules.binding_confirmations.clear();
+        assert_eq!(outcome(&second), CandidateOutcome::Incomplete);
+        assert_eq!(outcome(&first), CandidateOutcome::MatchingDeny);
+    }
+
+    #[test]
+    fn checked_versions_are_lazy_and_do_not_cross_observations() {
+        let mut candidate = capture();
+        let rules = candidate.captured_rules();
+        assert!(rules.versions[&id(6)].get().is_none());
+        assert!(rules.version(&id(7)).is_none());
+        let first = rules.version(&id(6)).unwrap();
+        let next = rules.version(&id(6)).unwrap();
+        assert!(std::ptr::eq(first, next));
+        assert_eq!(
+            rules.analyze(&request()).analysis.outcome,
+            CandidateOutcome::PossibleAllow
+        );
+        drop(rules);
+        let row = candidate
+            .rules
+            .rule_sets
+            .get_mut(&id(6))
+            .unwrap()
+            .current_version
+            .as_mut()
+            .unwrap();
+        row.hash[0] ^= 1;
+        let changed = candidate.captured_rules();
+        assert!(changed.version(&id(6)).is_none());
+        assert_eq!(
+            changed.analyze(&request()).analysis.outcome,
+            CandidateOutcome::Incomplete
+        );
     }
 
     #[test]

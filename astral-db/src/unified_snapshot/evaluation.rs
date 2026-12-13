@@ -43,10 +43,12 @@ impl BoundCandidateEvaluation {
     pub fn coverage(&self) -> CaptureCoverage {
         self.coverage
     }
+}
 
-    pub(crate) fn dependency_snapshot(&self) -> &CandidateDependencySnapshot {
-        &self.dependencies
-    }
+pub(super) struct BoundInputs<'a> {
+    pub(super) rules: crate::unified_candidate::CapturedRules<'a>,
+    pub(super) dependencies: crate::unified_candidate::CapturedDependencyCandidate,
+    pub(super) publication_heads: BTreeMap<ScopeKey, PublicationBoundary>,
 }
 
 impl UnifiedSnapshotCandidate {
@@ -59,6 +61,39 @@ impl UnifiedSnapshotCandidate {
         request: &BoundUnifiedRequest,
         observed_at: i64,
     ) -> Result<BoundCandidateEvaluation, BoundCandidateError> {
+        let BoundInputs {
+            rules,
+            dependencies,
+            publication_heads,
+        } = self.bound_inputs(request, observed_at)?;
+        let candidate_request = request
+            .candidate_request(observed_at)
+            .map_err(|_| BoundCandidateError::InvalidTime)?;
+        let mut analysis = rules.analyze(&candidate_request).analysis;
+        if let Some(until) = request.target_valid_until() {
+            analysis.next_transition = Some(
+                analysis
+                    .next_transition
+                    .map_or(until, |current| current.min(until)),
+            );
+        }
+        Ok(BoundCandidateEvaluation {
+            analysis,
+            dependencies: dependencies.snapshot,
+            publication_heads,
+            observed_at,
+            coverage: dependencies.coverage,
+            authority: self.authority.clone(),
+            capture_started_at: self.capture_started_at,
+            evaluated_at: Instant::now(),
+        })
+    }
+
+    pub(super) fn bound_inputs(
+        &self,
+        request: &BoundUnifiedRequest,
+        observed_at: i64,
+    ) -> Result<BoundInputs<'_>, BoundCandidateError> {
         if observed_at != self.observed_at {
             return Err(BoundCandidateError::InvalidTime);
         }
@@ -89,19 +124,8 @@ impl UnifiedSnapshotCandidate {
                     .path_hash(),
             ),
         };
-        let mut analysis = self
-            .source
-            .analyze_untrusted_sources(&candidate_request)
-            .analysis;
-        if let Some(until) = request.target_valid_until() {
-            analysis.next_transition = Some(
-                analysis
-                    .next_transition
-                    .map_or(until, |current| current.min(until)),
-            );
-        }
-        let dependencies = self
-            .source
+        let rules = self.source.captured_rules();
+        let dependencies = rules
             .dependency_candidate(
                 *request.digest(),
                 &self.session,
@@ -119,15 +143,10 @@ impl UnifiedSnapshotCandidate {
                 return Err(BoundCandidateError::Incomplete);
             }
         }
-        Ok(BoundCandidateEvaluation {
-            analysis,
-            dependencies: dependencies.snapshot,
+        Ok(BoundInputs {
+            rules,
+            dependencies,
             publication_heads,
-            observed_at,
-            coverage: dependencies.coverage,
-            authority: self.authority.clone(),
-            capture_started_at: self.capture_started_at,
-            evaluated_at: Instant::now(),
         })
     }
 }

@@ -808,6 +808,21 @@ async fn exercise_distributed_self_ruleset(
     .await
     .unwrap();
     assert_eq!(published_notices, 1);
+    let wire:Vec<u8>=sqlx::query_scalar("SELECT wire_bytes FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=3")
+        .bind(plan.batch_id().as_bytes().as_slice()).fetch_one(pool).await.unwrap();
+    let deltas = astral_mq::unified_governance_fence::UnifiedGovernanceFenceNotice::decode(&wire)
+        .unwrap()
+        .into_rule_deltas();
+    assert_eq!(deltas.len(), 1);
+    let patch = &deltas[0].patch;
+    assert_eq!(patch.revision, 2);
+    assert_eq!(patch.removed, ["rule-0"]);
+    assert_eq!(patch.upserts.len(), 1);
+    assert_eq!(patch.upserts[0].rule_id, "read");
+    assert_eq!(
+        patch.upserts[0].effect,
+        astral_types::unified_authorization::RuleEffect::Deny
+    );
 
     let history_anchor = anchors
         .iter()
@@ -830,6 +845,25 @@ async fn exercise_distributed_self_ruleset(
     .unwrap();
     assert_eq!(history.batch_id(), Some(plan.batch_id()));
     assert_eq!(history.scope(), history_anchor.scope());
+    let metadata = astral_db::unified_atomic_commit::verify_atomic_scope_metadata_in_transaction(
+        &mut history_tx,
+        &authority(),
+        &service.governance_admission_verifier().unwrap(),
+        history_anchor,
+        8,
+        64,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata.artifact_hash(), history.artifact_hash());
+    assert_eq!(metadata.commitment_hash(), &patch.commitment);
+    assert_eq!(metadata.publication_revision(), patch.revision);
+    assert_eq!(metadata.generation(), patch.generation);
+    assert_eq!(metadata.scope().tenant_id, patch.tenant);
+    assert_eq!(metadata.scope().aggregate_id, patch.rule_set);
+    assert!(metadata.into_rule_content().is_none());
+    assert!(history.into_rule_content().is_some());
     history_tx.rollback().await.unwrap();
 }
 
@@ -962,7 +996,8 @@ async fn signed_version_change_denies_immediately_without_a_worker() {
             scope
                 .delegation_candidate(trusted.request(), CAPTURE_DEADLINE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .outcome(),
             DelegationCoverageCandidate::SelfConfirmation
         );
     }

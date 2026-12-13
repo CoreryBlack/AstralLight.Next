@@ -201,9 +201,17 @@ pub(crate) fn shared_rule_set_hash(
             part(&mut hash, &generation.get().to_be_bytes());
         }
     }
-    match &source.current_version {
-        None => part(&mut hash, &[0]),
-        Some(version) => {
+    match (&source.current_version, &source.metadata) {
+        (None, None) => part(&mut hash, &[0]),
+        (Some(_), Some(_)) => part(&mut hash, &[2]),
+        (None, Some(header)) => {
+            part(&mut hash, &[1]);
+            id(&mut hash, header.rule_set_id);
+            part(&mut hash, &header.version);
+            part(&mut hash, &header.timestamp);
+            part(&mut hash, &header.hash);
+        }
+        (Some(version), None) => {
             part(&mut hash, &[1]);
             id(&mut hash, version.rule_set_id);
             part(&mut hash, &version.version);

@@ -93,7 +93,7 @@ pub async fn reconcile_dynamic_rule_set_creation_in_transaction(
         if tenant != material.tenant_id.as_bytes() { return Err(Error::Conflict); }
         let now = crate::unified_authority::database_time(tx).await.map_err(|_| Error::Unknown)?;
         if now < material.issued_at { return Err(Error::Unknown); }
-        let source = capture_publication_source_in_tx(tx, scope, now, 64, timeout)
+        let source = capture_publication_source_in_tx(tx, scope, now, 64, timeout, astral_types::unified_authorization::RuleVersionRead::Full)
             .await.map_err(|_| Error::Unknown)?;
         if source.generation != chain.head().source_generation || source.artifact_hash != chain.head().artifact_hash {
             return Err(Error::Unknown);

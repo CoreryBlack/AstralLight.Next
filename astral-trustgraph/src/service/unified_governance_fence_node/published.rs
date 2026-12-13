@@ -505,6 +505,31 @@ impl GovernanceFenceNode {
                 .check_rollback_witness()
                 .await
                 .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+            // The peer wait can outlive the original drain observation even
+            // while this node continuously renews its service lease. Obtain
+            // new evidence once under the original delivery deadline. Never
+            // extend the old observation or re-stage a durable APPLIED.
+            let content = if self.published_content_is_locally_current(&authority,&content) {
+                content
+            } else {
+                let observed=self.observe_published_message(delivery.bytes(),delivery.message_id(),timeout).await?;
+                if observed.plan()!=content.observed.plan()
+                    || observed.request_digest()!=content.observed.request_digest()
+                    || observed.notice_digest()!=content.observed.notice_digest()
+                    || observed.fenced!=content.observed.fenced
+                {
+                    return Err(GovernanceFenceNodeError::Unknown);
+                }
+                let fresh=self.apply_recovered_published_content(&authority,observed,bounds,timeout).await?;
+                if fresh.candidate.content_commitment(&authority)!=Some(commitment)
+                    || !authority.all_applied(fresh.observed.plan(),fresh.observed.request_digest()).await {
+                    return Err(GovernanceFenceNodeError::Unknown);
+                }
+                authority.check_rollback_witness().await.map_err(|_|GovernanceFenceNodeError::Unknown)?;
+                metrics::counter!("astral_unified_governance_drain_reobserved_total").increment(1);
+                tracing::info!(batch_id=%fresh.observed.plan().batch_id(), "reverified publication after peer wait");
+                fresh
+            };
             if receipt.batch_id() != content.observed.plan().batch_id()
                 || receipt.node_id() != self.node
                 || receipt.incarnation_id() != self.incarnation

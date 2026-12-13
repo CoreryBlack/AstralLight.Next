@@ -291,6 +291,7 @@ impl UnifiedInitialPlan {
                 rule_sets: BTreeMap::from([(
                     spec.rule_set_id,
                     RuleSetCandidateCapture {
+                        metadata: None,
                         rule_set: Some(RuleSetRecord {
                             rule_set_id: spec.rule_set_id,
                             owner_tenant_id: spec.tenant_id,

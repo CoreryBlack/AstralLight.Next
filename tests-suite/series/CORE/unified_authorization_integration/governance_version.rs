@@ -92,27 +92,7 @@ async fn exercise_self_ruleset_governance(
     let checkpoint = fence.recovery_checkpoint().unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
     let membership = if distributed {
-        use astral_types::unified_authorization::{FenceMember, FenceMembership};
-        use ed25519_dalek::SigningKey;
-        let member = FenceMember::new(
-            id(),
-            SigningKey::from_bytes(&[51; 32]).verifying_key().to_bytes(),
-        )
-        .unwrap();
-        let membership =
-            FenceMembership::prepare(id(), authority().fingerprint(), NonZeroU64::MIN, [member])
-                .unwrap();
-        let incarnation = id();
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_gf_cluster (cluster_id,database_fingerprint,membership_generation,membership_digest,member_count,barrier_count,revision) VALUES (?,?,1,?,1,0,1)")
-            .bind(membership.cluster_id().as_bytes().as_slice()).bind(authority().fingerprint().as_slice())
-            .bind(membership.digest().as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_gf_member (cluster_id,node_id,verification_key,incarnation_id,node_generation,membership_generation,node_state,reconciled_digest) VALUES (?,?,?,?,1,1,'READY',?)")
-            .bind(membership.cluster_id().as_bytes().as_slice()).bind(member.node_id().as_bytes().as_slice())
-            .bind(member.verification_key().as_slice()).bind(incarnation.as_bytes().as_slice()).bind([53u8;32].as_slice())
-            .execute(&mut *tx).await.unwrap();
-        tx.commit().await.unwrap();
-        Some((membership, incarnation))
+        Some(ruleset_fixture::member(&pool, &authority()).await)
     } else {
         None
     };
@@ -214,22 +194,7 @@ async fn exercise_self_ruleset_governance(
         None
     };
     let service = Arc::new(service);
-    let version = "v2";
-    let timestamp = "200";
-    let content = r#"{"rules":[{"ruleId":"read","resource":"rule_set","action":"read","effect":"DENY","ownerScope":"all"},{"ruleId":"rule-1","resource":"rule_set","action":"version-publish","effect":"ALLOW","ownerScope":"all"},{"ruleId":"rule-2","resource":"rule_set","action":"confirm-change","effect":"ALLOW","ownerScope":"all"}]}"#;
-    let hash =
-        rule_set_version_digest(version.as_bytes(), content.as_bytes(), timestamp.as_bytes());
-    let batch_id = id();
-    let body = serde_json::to_vec(&json!({
-        "schemaVersion": 1, "batchId": batch_id, "targetTenantId": fixture.identity.tenant_id,
-        "changes": [{"operationId": id(), "messageId": id(),
-            "expectedRuleSet": {"ruleSetId": fixture.rule_set, "generation": 1, "currentVersion": "v1", "currentHash": hex::encode(&current.hash)},
-            "expectedBindingSet": null,
-            "action": {"kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": fixture.rule_set,
-                "version": version, "content": content, "timestamp": timestamp, "hash": hex::encode(hash),
-                "confirmation": {"confirmationId": id(), "affectedScope": "tenant", "confirmedAt": now.to_string()}}
-        }]
-    })).unwrap();
+    let (batch_id, body) = ruleset_fixture::restrictive_batch(&fixture, &current.hash, now);
     context.method = "POST".into();
     context.path_and_query = UNIFIED_GOVERNANCE_BATCH_PATH.into();
     context.operation_id = Some(batch_id);
@@ -327,26 +292,15 @@ async fn exercise_distributed_self_ruleset(
     mode: FencedTestMode,
     request: (&UnifiedGatewayContext, &[u8]),
 ) {
-    use astral_mq::{
-        unified_governance_fence::UnifiedGovernanceFenceNotice,
-        unified_session_fence::SessionFenceContext,
-    };
-    use astral_trustgraph::service::unified_governance_fence_node::{
-        GovernanceFenceNode, GovernanceFenceNodeConfig,
-    };
-    use astral_types::unified_authorization::FencePlan;
     use ed25519_dalek::Signer;
     use ed25519_dalek::SigningKey;
-    use policy_engine::unified_request_fence::{
-        LocalFenceBegin, LocalFenceError, LocalGovernanceFencePlan,
-    };
+    use policy_engine::unified_request_fence::LocalFenceError;
 
     let FencedSelfRulesetSetup {
         anchors,
         fence,
         node,
     } = setup;
-    let (membership, incarnation) = node;
     let FencedTestMode {
         commit_atomic,
         invalid_timeout,
@@ -355,47 +309,8 @@ async fn exercise_distributed_self_ruleset(
     } = mode;
     let with_witness = witness_config.is_some();
     let (gateway_context, body) = request;
-    let plan = FencePlan::prepare(trusted.request().batch(), membership.clone()).unwrap();
-    let context = SessionFenceContext::new("local".into(), "self-ruleset-test".into()).unwrap();
-    service
-        .prepare_distributed_governance(trusted, &plan, &context)
-        .await
-        .unwrap();
-    let local_plan = LocalGovernanceFencePlan::from_fence_plan(&plan).unwrap();
-    let LocalFenceBegin::Opened(_lease) = fence
-        .begin(
-            local_plan.operation(),
-            *local_plan.digest(),
-            local_plan.scopes(),
-        )
-        .unwrap()
-    else {
-        panic!("expected fresh local fence")
-    };
-    let node = GovernanceFenceNode::new(GovernanceFenceNodeConfig {
-        pool: pool.clone(),
-        database: authority(),
-        membership: membership.clone(),
-        node: membership.members()[0].node_id(),
-        incarnation,
-        generation: NonZeroU64::MIN,
-        signing_seed: [51; 32],
-        governance_key: SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
-        fence: Arc::clone(fence),
-    })
-    .unwrap();
-    let wire: Vec<u8> = sqlx::query_scalar("SELECT wire_bytes FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=1")
-        .bind(plan.batch_id().as_bytes().as_slice()).fetch_one(pool).await.unwrap();
-    let notice = UnifiedGovernanceFenceNotice::decode(&wire).unwrap();
-    let prepared = node
-        .prepare_message(
-            &wire,
-            Some(&notice.message_id().to_string()),
-            CAPTURE_DEADLINE,
-        )
-        .await
-        .unwrap();
-    node.persist_ack(&prepared, CAPTURE_DEADLINE).await.unwrap();
+    let (plan, _lease) =
+        ruleset_fixture::prepare(pool, authority(), service, trusted, fence, node).await;
     let permit = fence.evaluation_permit_for_plan(&plan).unwrap();
     let mut witnessed = if let Some((witness_pool, witness_authority)) = witness_config {
         use astral_db::unified_governance_keys::{

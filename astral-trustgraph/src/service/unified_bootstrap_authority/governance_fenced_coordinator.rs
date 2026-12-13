@@ -46,6 +46,7 @@ enum SourceMode<'a> {
         source: &'a RollbackSourceWriter,
         witness: &'a IndependentRollbackWitness,
         reservation: &'a Arc<ReservedWitnessIntent>,
+        governance: Option<&'a astral_db::unified_rollback_request_guard::GovernanceRollback>,
     },
 }
 
@@ -60,6 +61,11 @@ impl WitnessedFencedSourceReceipt {
     }
     pub fn atomic(&self) -> &AtomicGovernanceObservation {
         self.receipt.atomic()
+    }
+    /// The source receipt still holds the observed fence; consume it only
+    /// after the pending witness has been finalized.
+    pub(crate) fn take_fence(self) -> CommittedFenceReceipt {
+        self.receipt.take_fence()
     }
 }
 
@@ -165,6 +171,44 @@ impl UnifiedBootstrapSelfAuthority {
                     source: options.source,
                     witness: options.witness,
                     reservation: options.reservation,
+                    governance: None,
+                },
+            )
+            .await?;
+        Ok(WitnessedFencedSourceReceipt {
+            receipt: AtomicFencedCommitReceipt {
+                fence,
+                atomic: atomic.ok_or(UnifiedGovernanceCommitError::Unknown)?,
+            },
+        })
+    }
+
+    /// Same witnessed commit with this deployment's governance writer. After
+    /// the exact committed source receipt is verified, the writer signs and
+    /// finalizes the pending witness inside this call; only a failure or an
+    /// unknown outcome then isolates this node. The public witnessed options
+    /// above stay unchanged for fixture and recovery callers.
+    pub async fn commit_reconciled_witnessed_prepared_fenced_governance(
+        &self,
+        intent: &PreparedFencedCommit,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        plan: &FencePlan,
+        permit: &LocalFenceEvaluationPermit,
+        options: WitnessedFencedCommitOptions<'_>,
+        governance: &astral_db::unified_rollback_request_guard::GovernanceRollback,
+    ) -> Result<WitnessedFencedSourceReceipt, UnifiedGovernanceCommitError> {
+        let (fence, atomic) = self
+            .commit_fenced_inner(
+                intent,
+                trusted,
+                plan,
+                permit,
+                options.timeout,
+                SourceMode::Witnessed {
+                    source: options.source,
+                    witness: options.witness,
+                    reservation: options.reservation,
+                    governance: Some(governance),
                 },
             )
             .await?;
@@ -263,12 +307,16 @@ impl UnifiedBootstrapSelfAuthority {
         let mode = match (mode, &refreshed) {
             (
                 SourceMode::Witnessed {
-                    source, witness, ..
+                    source,
+                    witness,
+                    governance,
+                    ..
                 },
                 Some(reservation),
             ) => SourceMode::Witnessed {
                 source,
                 witness,
+                governance,
                 reservation,
             },
             (other, _) => other,
@@ -385,11 +433,38 @@ impl UnifiedBootstrapSelfAuthority {
                 metrics::counter!("astral_unified_fenced_commit_ambiguous_reconciled_total")
                     .increment(1);
             }
-            if Instant::now() >= deadline || !staged.is_locally_current(plan) {
+            if let SourceMode::Witnessed {
+                reservation,
+                governance: Some(governance),
+                ..
+            } = mode
+            {
+                // The exact committed source receipt is verified above. Only a
+                // timely in-budget completion that also proves the retained
+                // local fence is still current releases both uncertainty
+                // guards; every other path keeps this node isolated.
+                let completed = governance.complete(reservation).await;
+                if completed.is_ok() && Instant::now() < deadline && staged.is_locally_current(plan)
+                {
+                    commit_guard.resolved();
+                    witness_pending.resolved();
+                } else {
+                    commit_guard.isolate_now().map_err(|_| Error::Unknown)?;
+                    witness_pending.resolved();
+                    return Err(Error::Unknown);
+                }
+            } else if Instant::now() >= deadline || !staged.is_locally_current(plan) {
+                // The pinned witnessed reservation may now be durable while
+                // the exact outcome is unknown; the atomic path has no
+                // external writer. Either way, isolate before preflight drops.
+                commit_guard.isolate_now().map_err(|_| Error::Unknown)?;
+                if witnessed {
+                    witness_pending.resolved();
+                }
                 return Err(Error::Unknown);
-            }
-            if witnessed {
-                // The witness remains pending; isolate before preflight drops.
+            } else if witnessed {
+                // The witness remains pending with an external completion
+                // signer; isolate before preflight drops.
                 commit_guard.isolate_now().map_err(|_| Error::Unknown)?;
                 witness_pending.resolved();
             } else {

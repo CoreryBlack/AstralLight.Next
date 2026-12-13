@@ -276,6 +276,31 @@ async fn reconcile(authority: Arc<UnifiedBootstrapSelfAuthority>, request: Reque
         else {
             return status(StatusCode::CONFLICT);
         };
+        // The rollback writer must confirm this exact batch's witnessed
+        // operation before its signed history is reported as reconciled. A
+        // pending reservation from a lost post-COMMIT response is completed
+        // exactly once from the committed source; any other failure stays
+        // unavailable without replaying the batch.
+        if let Some(rollback) = authority.rollback_writer() {
+            let batch = trusted.request().batch();
+            let confirmed = async {
+                match rollback
+                    .require_confirmed(batch.batch_id(), batch.digest())
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        rollback.complete_pending(batch.batch_id()).await?;
+                        rollback
+                            .require_confirmed(batch.batch_id(), batch.digest())
+                            .await
+                    }
+                }
+            };
+            if confirmed.await.is_err() {
+                return unavailable(batch_id);
+            }
+        }
         let receipt = match authority.reconcile_fenced_governance(&trusted, &plan).await {
             Ok(receipt) => receipt,
             Err(super::FencedCommitReconcileError::Conflict) => {

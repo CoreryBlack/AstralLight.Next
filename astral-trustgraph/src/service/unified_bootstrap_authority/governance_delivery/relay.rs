@@ -18,6 +18,9 @@ pub(crate) struct GovernanceDelivery {
     pub(crate) region: String,
     pub(crate) owner: AuthorizationId,
     pub(crate) publisher: Arc<LapinGovernanceFencePublisher>,
+    /// Present in the distributed runtime: gates PUBLISHED relaying on the
+    /// witnessed operation's completion. Absent keeps the original behavior.
+    pub(crate) rollback: Option<Arc<astral_db::unified_rollback_request_guard::GovernanceRollback>>,
 }
 
 impl GovernanceDelivery {
@@ -78,6 +81,16 @@ impl GovernanceDelivery {
         let generation: u64 = row
             .try_get("lease_generation")
             .map_err(|_| Error::Unknown)?;
+        // A PUBLISHED notice leaves the writer only after its witnessed
+        // rollback reservation was finalized; never relay an unresolved one.
+        if phase == GovernanceFenceNoticePhase::Published {
+            if let Some(rollback) = self.rollback.as_ref() {
+                if rollback.require_relayable(batch).await.is_err() {
+                    metrics::counter!("astral_governance_relay_witness_pending_total").increment(1);
+                    return Ok(());
+                }
+            }
+        }
         let (plan, request_digest) = self.recover(authority, batch, phase).await?;
         let id = |name: &str| -> Result<AuthorizationId, Error> {
             Ok(AuthorizationId::from_bytes(

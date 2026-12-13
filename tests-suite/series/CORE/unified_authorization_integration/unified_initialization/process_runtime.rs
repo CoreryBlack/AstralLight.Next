@@ -46,6 +46,8 @@ impl Drop for TemporaryFiles {
     fn drop(&mut self) {
         for name in [
             "manifest.json",
+            "root-schedule",
+            "rollback-signer",
             "session-fence-node-one-restart.json",
             "session-fence-node-one.json",
             "session-fence-node-two.json",
@@ -246,14 +248,100 @@ async fn free_addresses() -> [std::net::SocketAddr; 7] {
     std::array::from_fn(|index| listeners[index].local_addr().unwrap())
 }
 
+#[path = "cluster.rs"]
+mod cluster;
+
+async fn deny_profile(
+    spec: &UnifiedInitialSpec,
+    mut rules: serde_json::Value,
+    now: i64,
+    pool: &MySqlPool,
+) -> (AuthorizationId, serde_json::Value, [u8; 32], String, String) {
+    let timestamp = now.to_string();
+    let original_hash = rule_set_version_digest(
+        spec.rule_version.as_bytes(),
+        spec.rule_content.as_bytes(),
+        timestamp.as_bytes(),
+    );
+    rules["rules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|rule| rule["ruleId"] == "profile")
+        .unwrap()["effect"] = "DENY".into();
+    let content = rules.to_string();
+    let version = "v2";
+    let next_hash =
+        rule_set_version_digest(version.as_bytes(), content.as_bytes(), timestamp.as_bytes());
+    let confirmed_at: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let batch_id = id();
+    let change = serde_json::json!({
+        "schemaVersion": 1, "batchId": batch_id, "targetTenantId": spec.tenant_id,
+        "changes": [{"operationId": id(), "messageId": id(),
+            "expectedRuleSet": {"ruleSetId": spec.rule_set_id, "generation": 1,
+                "currentVersion": spec.rule_version, "currentHash": hex::encode(original_hash)},
+            "expectedBindingSet": null,
+            "action": {"kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": spec.rule_set_id,
+                "version": version, "content": content, "timestamp": timestamp,
+                "hash": hex::encode(next_hash), "confirmation": {
+                    "confirmationId": id(), "affectedScope": "tenant", "confirmedAt": confirmed_at.to_string()
+                }}
+        }]
+    });
+    (batch_id, change, next_hash, content, timestamp)
+}
+
 #[tokio::test]
 #[ignore = "requires fresh guarded MySQL 8/RabbitMQ and built service binaries"]
 async fn real_services_start_with_only_unified_schema_and_enforce_session_state() {
-    let pool = isolated_pool().await;
-    let database = env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap();
-    let server = env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
-    let db_url = env::var("ASTRAL_UNIFIED_TEST_DATABASE_URL").unwrap();
-    let rabbit_url = env::var("ASTRAL_UNIFIED_TEST_AMQP_URL").unwrap();
+    run_services(None).await;
+}
+
+async fn run_services(experiment: Option<&cluster::Cluster>) {
+    let (
+        pool,
+        database,
+        server,
+        db_url,
+        rabbit_url,
+        witness_target,
+        witness_url,
+        witness_server,
+        witness_database,
+    ) = if let Some(c) = experiment {
+        let db = &c.source;
+        let w = &c.witness;
+        (
+            crate::isolated_pool_for(&db.name, &db.uuid, &db.url).await,
+            db.name.clone(),
+            db.uuid.clone(),
+            db.url.clone(),
+            c.broker.clone(),
+            (
+                w.pool.clone(),
+                UnifiedDatabaseAuthority::new(w.uuid.parse().unwrap(), w.name.clone()).unwrap(),
+            ),
+            w.url.clone(),
+            w.uuid.clone(),
+            w.name.clone(),
+        )
+    } else {
+        (
+            isolated_pool().await,
+            env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
+            env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap(),
+            env::var("ASTRAL_UNIFIED_TEST_DATABASE_URL").unwrap(),
+            env::var("ASTRAL_UNIFIED_TEST_AMQP_URL").unwrap(),
+            crate::rollback_witness::witness_pool().await,
+            env::var("ASTRAL_WITNESS_TEST_DATABASE_URL").unwrap(),
+            env::var("ASTRAL_WITNESS_TEST_SERVER_UUID").unwrap(),
+            env::var("ASTRAL_WITNESS_TEST_DATABASE").unwrap(),
+        )
+    };
+    let broker_url = rabbit_url.clone();
     sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
     let authority =
         UnifiedDatabaseAuthority::new(server.parse().unwrap(), database.clone()).unwrap();
@@ -311,15 +399,22 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
     );
     let (root_seed, root_key) = random_signing_seed(3);
     let schedule = crate::rollback_witness::provision_process_witness(
+        witness_target,
         &pool,
         &authority,
-        ed25519_dalek::SigningKey::from_bytes(&hex::decode(root_seed).unwrap().try_into().unwrap()),
+        ed25519_dalek::SigningKey::from_bytes(
+            &hex::decode(&root_seed).unwrap().try_into().unwrap(),
+        ),
         ed25519_dalek::SigningKey::from_bytes(&seed),
         plan.digest(),
     )
     .await;
     let schedule_file = temporary.write("root-schedule", &schedule);
-    let witness_url = env::var("ASTRAL_WITNESS_TEST_DATABASE_URL").unwrap();
+    // The governance rollback writer signs with the pinned witness root; the
+    // seed is only read from this deployment-fixed key file and is never sent
+    // to Identity, Gateway or any HTTP caller.
+    let signer_file = temporary.write("rollback-signer", root_seed.clone().as_bytes());
+
     let fence_cluster = Uuid::new_v4();
     let fence_node_one = Uuid::new_v4();
     let fence_node_two = Uuid::new_v4();
@@ -388,17 +483,20 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         gateway_secret.clone(),
         legacy_secret.clone(),
         signing_seed.clone(),
+        root_seed.clone(),
+        experiment.map(|c| c.via_gate.clone()).unwrap_or_default(),
+        experiment.map(|c| c.via_first.clone()).unwrap_or_default(),
     ]);
     let [trustgraph_addr, identity_addr, gateway_addr, invalid_addr, trustgraph_two_addr, gateway_two_addr, identity_two_addr] =
         free_addresses().await;
     let variables: Vec<(String, String)> = [
         (
             "ASTRAL_UNIFIED_WITNESS_SERVER_ID",
-            env::var("ASTRAL_WITNESS_TEST_SERVER_UUID").unwrap(),
+            witness_server,
         ),
         (
             "ASTRAL_UNIFIED_WITNESS_DATABASE_NAME",
-            env::var("ASTRAL_WITNESS_TEST_DATABASE").unwrap(),
+            witness_database,
         ),
         ("ASTRAL_UNIFIED_WITNESS_DATABASE_URL", witness_url),
         ("ASTRAL_UNIFIED_ROLLBACK_GENESIS_ROOT", root_key),
@@ -544,6 +642,12 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         .execute(&pool).await.unwrap();
 
     let mut trustgraph_variables = variables.clone();
+    // Only the TrustGraph processes receive the rollback writer's signing key
+    // file; Identity and Gateway never see it.
+    trustgraph_variables.push((
+        "ASTRAL_UNIFIED_ROLLBACK_SIGNER_FILE".into(),
+        signer_file.display().to_string(),
+    ));
     trustgraph_variables.extend([
         (
             "ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED".to_string(),
@@ -601,6 +705,9 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
     sqlx::query("ALTER TABLE unified_auth_credential_fence_inbox ADD CONSTRAINT ck_unified_cred_fence_inbox_state CHECK (receipt_state IN ('PENDING','PROCESSING','APPLIED','QUARANTINED'))")
         .execute(&pool).await.unwrap();
 
+    if let Some(c) = experiment {
+        trustgraph_variables.push(("RABBITMQ_URL".into(), c.via_first.clone()));
+    }
     let mut trustgraph = spawn(
         &temporary,
         "trustgraph",
@@ -637,12 +744,20 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
             fence_node_two_seed.clone(),
         ),
     ]);
+    let mut second_graph = second_variables.clone();
+    second_graph.push((
+        "ASTRAL_UNIFIED_ROLLBACK_SIGNER_FILE".into(),
+        signer_file.display().to_string(),
+    ));
+    if let Some(c) = experiment {
+        second_graph.push(("RABBITMQ_URL".into(), c.via_gate.clone()));
+    }
     let mut trustgraph_two = spawn(
         &temporary,
         "trustgraph-two",
         "astral-trustgraph",
         trustgraph_two_addr,
-        &second_variables,
+        &second_graph,
         redactions.clone(),
     );
     trustgraph_two.ready(trustgraph_two_addr).await;
@@ -650,7 +765,7 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
     // Leave a committed session fence pending before Identity starts. A
     // different already-bound node makes Rabbit confirm the publication even
     // if the starting node has failed to declare its own queue first.
-    let broker_url = env::var("ASTRAL_UNIFIED_TEST_AMQP_URL").unwrap();
+
     let broker_uri: AMQPUri = broker_url.parse().unwrap();
     assert!(
         broker_uri.authority.host == "localhost"
@@ -690,14 +805,7 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         expiry_seconds: 900,
         ..Default::default()
     };
-    let seed_authority = UnifiedDatabaseAuthority::new(
-        env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID")
-            .unwrap()
-            .parse()
-            .unwrap(),
-        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
-    )
-    .unwrap();
+    let seed_authority = authority.clone();
     let seed_service = astral_identity::auth::unified::UnifiedLoginService::new(
         pool.clone(),
         seed_authority,
@@ -891,6 +999,50 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
         identity_two.diagnostics(),
         gateway_two.diagnostics(),
     );
+
+    if let Some(c) = experiment {
+        let (batch, change, _, _, _) = deny_profile(&spec, rules, now, &pool).await;
+        let probe = cluster::Probe {
+            user: spec.admin_user_id,
+            rule: spec.rule_set_id,
+            c,
+            pool: &pool,
+            client: &client,
+            access,
+            urls: [&context, &second_context],
+            bases: [&base, &second_base],
+            members: [
+                (fence_node_one, fence_incarnation_one),
+                (fence_node_two, fence_incarnation_two),
+            ],
+            batch,
+            change,
+        };
+        let protected = probe.exercise(&spec, [&trustgraph, &trustgraph_two]).await;
+        trustgraph.stop().await;
+        let mut restart = trustgraph_variables.clone();
+        restart.push((
+            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".into(),
+            fence_manifest_one_restart.to_string_lossy().into_owned(),
+        ));
+        let replacement = spawn(
+            &temporary,
+            "trustgraph-restart",
+            "astral-trustgraph",
+            trustgraph_addr,
+            &restart,
+            redactions.clone(),
+        );
+        let restart_protected = probe.restart(replacement, trustgraph_addr).await;
+        for service in [gateway, gateway_two, identity, identity_two, trustgraph_two] {
+            service.stop().await;
+        }
+        assert!(
+            protected && restart_protected,
+            "Case 3a failed: expected witnessed V2, live rollback rejection and startup refusal"
+        );
+        return;
+    }
 
     // The initial administrator can create a user and an empty card through
     // the running Gateway/Identity/TrustGraph, without granting that card.
@@ -1174,40 +1326,9 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
     let tokens: serde_json::Value = login.json().await.unwrap();
     let access = tokens["accessToken"].as_str().unwrap();
     let refresh = tokens["refreshToken"].as_str().unwrap();
-    let timestamp = now.to_string();
-    let original_hash = rule_set_version_digest(
-        spec.rule_version.as_bytes(),
-        spec.rule_content.as_bytes(),
-        timestamp.as_bytes(),
-    );
-    rules["rules"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|rule| rule["ruleId"] == "profile")
-        .unwrap()["effect"] = "DENY".into();
-    let content = rules.to_string();
+    let (batch_id, change, next_hash, content, timestamp) =
+        deny_profile(&spec, rules, now, &pool).await;
     let version = "v2";
-    let next_hash =
-        rule_set_version_digest(version.as_bytes(), content.as_bytes(), timestamp.as_bytes());
-    let confirmed_at: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let batch_id = id();
-    let change = serde_json::json!({
-        "schemaVersion": 1, "batchId": batch_id, "targetTenantId": spec.tenant_id,
-        "changes": [{"operationId": id(), "messageId": id(),
-            "expectedRuleSet": {"ruleSetId": spec.rule_set_id, "generation": 1,
-                "currentVersion": spec.rule_version, "currentHash": hex::encode(original_hash)},
-            "expectedBindingSet": null,
-            "action": {"kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": spec.rule_set_id,
-                "version": version, "content": content, "timestamp": timestamp,
-                "hash": hex::encode(next_hash), "confirmation": {
-                    "confirmationId": id(), "affectedScope": "tenant", "confirmedAt": confirmed_at.to_string()
-                }}
-        }]
-    });
     let accepted = client
         .post(format!("{base}{UNIFIED_GOVERNANCE_BATCH_PATH}"))
         .bearer_auth(access)

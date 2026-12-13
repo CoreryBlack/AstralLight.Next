@@ -161,19 +161,42 @@ async fn insert_credential(
     credential
 }
 
+#[cfg(unix)]
+fn require_remote_host() {
+    use std::net::IpAddr;
+    let expected: IpAddr = std::env::var("CASE3A_REMOTE_HOST")
+        .expect("set CASE3A_REMOTE_HOST on the SSH destination")
+        .parse()
+        .unwrap();
+    assert!(!expected.is_loopback() && !expected.is_unspecified());
+    let connection = std::env::var("SSH_CONNECTION").expect("remote SSH session required");
+    let actual: IpAddr = connection
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(actual, expected, "wrong SSH destination");
+    assert_eq!(std::env::consts::OS, "linux");
+}
+
 async fn isolated_pool() -> MySqlPool {
     assert_eq!(env::var("RUST_INTEGRATION_REQUIRED").as_deref(), Ok("1"));
     let database =
         env::var("ASTRAL_UNIFIED_TEST_DATABASE").expect("isolated database name required");
     let server_uuid = env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").expect("server UUID required");
-    assert!(database.starts_with("astral_rehearsal_") && database.len() <= 64);
     let url = env::var("ASTRAL_UNIFIED_TEST_DATABASE_URL").expect("isolated database URL required");
+    isolated_pool_for(&database, &server_uuid, &url).await
+}
+
+async fn isolated_pool_for(database: &str, server_uuid: &str, url: &str) -> MySqlPool {
+    assert!(database.starts_with("astral_rehearsal_") && database.len() <= 64);
     assert!(!url.contains('?') && !url.contains('#'));
-    let options = MySqlConnectOptions::from_str(&url).expect("database URL must parse");
+    let options = MySqlConnectOptions::from_str(url).expect("database URL must parse");
     let host = options.get_host();
     assert!(host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()));
     assert!(options.get_socket().is_none());
-    assert_eq!(options.get_database(), Some(database.as_str()));
+    assert_eq!(options.get_database(), Some(database));
     let pool = MySqlPoolOptions::new()
         .max_connections(8)
         .acquire_timeout(DEADLINE)

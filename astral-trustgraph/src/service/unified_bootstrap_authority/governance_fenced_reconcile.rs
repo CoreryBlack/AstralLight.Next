@@ -54,6 +54,9 @@ impl AtomicFencedCommitReceipt {
     pub fn atomic(&self) -> &AtomicGovernanceObservation {
         &self.atomic
     }
+    pub(crate) fn take_fence(self) -> CommittedFenceReceipt {
+        self.fence
+    }
 }
 
 impl UnifiedBootstrapSelfAuthority {

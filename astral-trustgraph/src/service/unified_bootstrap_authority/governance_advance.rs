@@ -8,11 +8,14 @@ use astral_db::unified_governance_fence::{lock_all_fenced_from_store, CommittedF
 use astral_types::unified_authorization::FencePlan;
 use policy_engine::unified_request_fence::LocalFenceError;
 use sqlx::Connection;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use super::{
     FencePrepareReceipt, TrustedUnifiedGovernanceRequest, UnifiedBootstrapSelfAuthority,
-    UnifiedGovernanceCommitError,
+    UnifiedGovernanceCommitError, WitnessedFencedCommitOptions,
 };
 
 #[derive(Clone, Copy)]
@@ -127,15 +130,59 @@ impl UnifiedBootstrapSelfAuthority {
                     drop(connection);
                     if all_fenced {
                         let intent = self.prepare_fenced_commit(trusted, plan)?;
+                        // The distributed writer first reserves the exact
+                        // rollback transition on the independent witness. The
+                        // reservation blocks further witness progress even when
+                        // this process dies before or after its source COMMIT.
+                        let rollback = self.governance_rollback().map_err(|_| Error::Unknown)?;
+                        let reservation = Arc::new(
+                            tokio::time::timeout_at(
+                                deadline.into(),
+                                rollback.reserve(trusted.request().batch()),
+                            )
+                            .await
+                            .map_err(|_| Error::Unknown)?
+                            .map_err(|_| Error::Unknown)?,
+                        );
                         let remaining = deadline
                             .checked_duration_since(Instant::now())
                             .filter(|v| !v.is_zero())
                             .ok_or(Error::Unknown)?;
-                        return self
-                            .commit_prepared_fenced_governance(
-                                &intent, trusted, plan, &permit, remaining,
+                        let witness = rollback.witness();
+                        let source = rollback.source();
+                        let receipt = match self
+                            .commit_reconciled_witnessed_prepared_fenced_governance(
+                                &intent,
+                                trusted,
+                                plan,
+                                &permit,
+                                WitnessedFencedCommitOptions {
+                                    source,
+                                    witness,
+                                    reservation: &reservation,
+                                    timeout: remaining,
+                                },
+                                rollback,
                             )
-                            .await;
+                            .await
+                        {
+                            Ok(receipt) => receipt,
+                            Err(error) => {
+                                // The reservation is durable and cannot be
+                                // cancelled. Attempt one exact completion from
+                                // the committed source before reporting the
+                                // failure; its outcome is separately checked.
+                                let _ = tokio::time::timeout_at(
+                                    deadline.into(),
+                                    rollback.complete(&reservation),
+                                )
+                                .await;
+                                return Err(error);
+                            }
+                        };
+                        // The coordinator finalized the witness inside the
+                        // commit; the head advance is what the guard compares.
+                        return Ok(receipt.take_fence());
                     }
                 }
                 if check + 1 < budget.max_checks {

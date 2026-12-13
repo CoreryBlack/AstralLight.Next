@@ -49,6 +49,9 @@ use super::{actor, id, isolated_pool, CAPTURE_DEADLINE};
 
 #[path = "bootstrap_authority.rs"]
 mod bootstrap_authority;
+#[cfg(unix)]
+#[path = "case_3a.rs"]
+mod case_3a;
 #[path = "database_clock.rs"]
 mod database_clock;
 #[path = "governance_grant.rs"]
@@ -61,6 +64,8 @@ mod governance_version;
 mod identity_content_capture;
 #[path = "identity_creation_migration.rs"]
 mod identity_creation_migration;
+#[path = "ruleset_fixture.rs"]
+mod ruleset_fixture;
 #[path = "sdk_business_operation.rs"]
 mod sdk_business_operation;
 #[cfg(feature = "sdk-mapping-test-support")]

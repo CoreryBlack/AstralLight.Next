@@ -256,6 +256,8 @@ pub struct UnifiedBootstrapSelfAuthority {
     rollback_witness_pin: Option<([u8; 32], [u8; 32])>,
     rollback_request_guard:
         OnceLock<Arc<astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard>>,
+    governance_rollback:
+        OnceLock<Arc<astral_db::unified_rollback_request_guard::GovernanceRollback>>,
     distributed_governance_required: bool,
 }
 
@@ -315,6 +317,7 @@ impl UnifiedBootstrapSelfAuthority {
             governance_fence_verifier: None,
             rollback_witness_pin: None,
             rollback_request_guard: OnceLock::new(),
+            governance_rollback: OnceLock::new(),
             distributed_governance_required: false,
         })
     }
@@ -327,6 +330,16 @@ impl UnifiedBootstrapSelfAuthority {
 
     pub(crate) fn database(&self) -> &UnifiedDatabaseAuthority {
         &self.database
+    }
+
+    /// This deployment's admission signing key. The rollback writer verifies
+    /// it owns a different root; it is not exposed to HTTP callers.
+    pub(crate) fn governance_public_key(&self) -> [u8; 32] {
+        self.signer.verifying_key().to_bytes()
+    }
+
+    pub(crate) fn limits(&self) -> &UnifiedSnapshotLimits {
+        &self.limits
     }
 
     pub(crate) fn require_distributed_governance(mut self) -> Self {
@@ -406,6 +419,46 @@ impl UnifiedBootstrapSelfAuthority {
         self.rollback_request_guard
             .set(guard)
             .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)
+    }
+
+    /// Install the governance rollback writer before opening workers or
+    /// listeners. It must observe the same pinned witness as the request guard,
+    /// and its signing root must differ from this authority's admission key.
+    pub(crate) fn install_governance_rollback(
+        &self,
+        rollback: Arc<astral_db::unified_rollback_request_guard::GovernanceRollback>,
+    ) -> Result<(), UnifiedBootstrapAuthorityError> {
+        let (witness, root) = self
+            .rollback_witness_pin
+            .as_ref()
+            .ok_or(UnifiedBootstrapAuthorityError::Configuration)?;
+        if !rollback.matches_pins(&self.database, witness, root) {
+            return Err(UnifiedBootstrapAuthorityError::Configuration);
+        }
+        self.governance_rollback
+            .set(rollback)
+            .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)
+    }
+
+    /// The installed distributed governance writer. Startup installs it before
+    /// any batch submission; absent in local-only or test assemblies.
+    pub(crate) fn governance_rollback(
+        &self,
+    ) -> Result<
+        &Arc<astral_db::unified_rollback_request_guard::GovernanceRollback>,
+        UnifiedBootstrapAuthorityError,
+    > {
+        self.governance_rollback
+            .get()
+            .ok_or(UnifiedBootstrapAuthorityError::Configuration)
+    }
+
+    /// The installed distributed governance writer when present. Assemblies
+    /// without an external witness legitimately return `None`.
+    pub(crate) fn rollback_writer(
+        &self,
+    ) -> Option<&Arc<astral_db::unified_rollback_request_guard::GovernanceRollback>> {
+        self.governance_rollback.get()
     }
 
     /// Compare the live source marker with its independent witness head.

@@ -1165,13 +1165,14 @@ async fn real_source_database_restore_is_detected_by_independent_witness() {
 }
 
 pub(crate) async fn provision_process_witness(
+    witness_target: (MySqlPool, UnifiedDatabaseAuthority),
     source_pool: &MySqlPool,
     source_authority: &UnifiedDatabaseAuthority,
     root: SigningKey,
     governance: SigningKey,
     commitment: [u8; 32],
 ) -> Vec<u8> {
-    let (witness_pool, witness_authority) = witness_pool().await;
+    let (witness_pool, witness_authority) = witness_target;
     assert_ne!(source_authority.server_id(), witness_authority.server_id());
     sqlx::raw_sql(include_str!(
         "../../../../astral-db/fresh-schema/unified_authorization_witness.sql"

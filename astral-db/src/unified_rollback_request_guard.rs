@@ -17,6 +17,9 @@ use crate::{
     UnifiedDatabaseAuthority,
 };
 
+mod governance;
+pub use governance::GovernanceRollback;
+
 const ENV_WITNESS_SERVER_ID: &str = "ASTRAL_UNIFIED_WITNESS_SERVER_ID";
 const ENV_WITNESS_DATABASE_NAME: &str = "ASTRAL_UNIFIED_WITNESS_DATABASE_NAME";
 const ENV_WITNESS_DATABASE_URL: &str = "ASTRAL_UNIFIED_WITNESS_DATABASE_URL";
@@ -29,6 +32,7 @@ pub struct UnifiedRollbackRequestGuard {
     source_pool: MySqlPool,
     source: RollbackSourceWriter,
     witness: IndependentRollbackWitness,
+    roots: RootKeySchedule,
 }
 
 impl UnifiedRollbackRequestGuard {
@@ -49,13 +53,14 @@ impl UnifiedRollbackRequestGuard {
             witness_pool,
             witness_authority,
             &source_authority,
-            roots,
+            roots.clone(),
             timeout,
         )?;
         Ok(Self {
             source_pool,
             source,
             witness,
+            roots,
         })
     }
 
@@ -63,6 +68,15 @@ impl UnifiedRollbackRequestGuard {
     /// The genesis public key and chain file are trust inputs, never derived
     /// from the source database being protected.
     pub async fn from_env(
+        source_pool: MySqlPool,
+        source_authority: UnifiedDatabaseAuthority,
+    ) -> Result<Self, WitnessError> {
+        let guard = Self::load(source_pool, source_authority).await?;
+        guard.check().await?;
+        Ok(guard)
+    }
+
+    async fn load(
         source_pool: MySqlPool,
         source_authority: UnifiedDatabaseAuthority,
     ) -> Result<Self, WitnessError> {
@@ -107,16 +121,14 @@ impl UnifiedRollbackRequestGuard {
             .connect_with(options)
             .await
             .map_err(|_| WitnessError::Unknown)?;
-        let guard = Self::new(
+        Self::new(
             source_pool,
             source_authority,
             witness_pool,
             witness_authority,
             roots,
             DEFAULT_TIMEOUT,
-        )?;
-        guard.check().await?;
-        Ok(guard)
+        )
     }
 
     pub fn matches_pins(

@@ -182,17 +182,32 @@ where
             "unified TrustGraph requires session fence node pins"
         ));
     }
-    let rollback_guard = Arc::new(
-        astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard::from_env(
+    // The governance writer owns all source marker and witness mutations. Its
+    // signer comes from a deployment-fixed key file that never reaches the
+    // guard, Identity, Gateway or any HTTP caller. Assembling the writer first
+    // reconciles one exact lost post-COMMIT response from the committed source
+    // before the shared observer compares heads; a stale (rolled-back) source
+    // or any unresolved pending reservation still fails this startup with the
+    // observer's own rejection reason.
+    let governance_rollback = Arc::new(
+        astral_db::unified_rollback_request_guard::GovernanceRollback::from_env(
             startup_components.authority.pool().clone(),
             startup_components.authority.database().clone(),
+            startup_components.authority.governance_public_key(),
+            startup_components.authority.limits().max_bindings,
         )
         .await
         .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?,
     );
     startup_components
         .authority
-        .install_rollback_request_guard(Arc::clone(&rollback_guard))
+        .install_governance_rollback(Arc::clone(&governance_rollback))
+        .map_err(|_| anyhow::anyhow!("rollback witness pin does not match governance writer"))?;
+    // The read-only observer shares the writer's independently pinned witness
+    // and root schedule; it never signs or cancels a reservation.
+    startup_components
+        .authority
+        .install_rollback_request_guard(Arc::clone(governance_rollback.observer()))
         .map_err(|_| anyhow::anyhow!("rollback witness pin does not match runtime guard"))?;
     startup_components.authority.verify_runtime_schema().await?;
     startup_components
@@ -349,6 +364,7 @@ where
             )
             .await?,
         ),
+        rollback: Some(Arc::clone(&governance_rollback)),
     };
     let app: Router = routes.layer(axum::Extension(delivery.clone()))
         .fallback(unavailable)
@@ -361,7 +377,7 @@ where
             },
         ))
         .layer(axum::middleware::from_fn_with_state(
-            rollback_guard,
+            Arc::clone(governance_rollback.observer()),
             rollback_guard_middleware,
         ));
     let listener = tokio::net::TcpListener::bind(addr).await?;

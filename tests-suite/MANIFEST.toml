@@ -79,6 +79,28 @@ note = "仅限 run-scoped loopback MySQL/RabbitMQ；迁移及真实进程测试�
 run = "cargo test -p testsuite --test unified_authorization_integration real_services_start_with_only_unified_schema_and_enforce_session_state -- --ignored --test-threads=1"
 
 [[entry]]
+id = "astral-db/aaif_case_3a"
+category = "integration"
+owner_crate = "astral-db"
+path = "tests-suite/series/CORE/unified_authorization_integration/case_3a.rs"
+kind = "integration-ignored"
+requires = ["Linux", "SSH_CONNECTION", "RUST_INTEGRATION_REQUIRED", "CASE3A_REMOTE_HOST", "Docker mysql:8.0"]
+arch_status = "current"
+note = "AAIF Identity & Trust #22 Case 3a。仅在指定远端 SSH 会话中使用已有镜像创建两个网络隔离、内存存储的 MySQL 8.0 实例，验证固定请求、单成员治理、源库回放、独立见证与验证进程重启。未覆盖多节点或 MQ。"
+run = "cargo test --locked -p testsuite --test unified_authorization_integration -- --ignored --exact snapshot::case_3a::status_rollback --nocapture"
+
+[[entry]]
+id = "astral-db/aaif_case_3a_cluster"
+category = "integration"
+owner_crate = "astral-db"
+path = "tests-suite/series/CORE/unified_authorization_integration/unified_initialization/cluster.rs"
+kind = "integration-ignored"
+requires = ["Linux", "SSH_CONNECTION", "RUST_INTEGRATION_REQUIRED", "CASE3A_REMOTE_HOST", "CASE3A_PARTITION", "Docker mysql:8.0", "Docker rabbitmq:3-management"]
+arch_status = "current"
+note = "AAIF Identity & Trust #22 Case 3a 双节点 HTTP 集群。仅在指定 SSH 远端，为每次测试新建独立源库、见证库和 RabbitMQ。提前构建 Gateway、Identity、TrustGraph 三个二进制。CASE3A_PARTITION 分别取 healthy、prepare、published，后两项短时阻断第二个 TrustGraph 的 AMQP 流量。60 秒为实验收敛预算。"
+run = "cargo test --locked -p testsuite --test unified_authorization_integration -- --ignored --exact unified_initialization::process_runtime::cluster::http_partition_rollback --nocapture"
+
+[[entry]]
 id = "astral-db/local_message_stress"
 category = "integration"
 owner_crate = "astral-db"

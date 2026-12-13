@@ -824,7 +824,43 @@ async fn exercise_grant(
                 .unwrap(),
             ))
             .unwrap();
-            Some(apply)
+            // A genuinely different publication owner: another local fence
+            // instance and another signing key, so the node-level owner match
+            // rejects it on identity, not on request context alone.
+            let foreign_fence = Arc::new(
+                policy_engine::unified_request_fence::LocalRequestFence::new(8, 8).unwrap(),
+            );
+            let foreign = UnifiedBootstrapSelfAuthority::new(
+                pool.clone(),
+                UnifiedBootstrapAuthorityConfig {
+                    database: owner.clone(),
+                    gateway_secret: vec![42; 32],
+                    signing_seed: [44; 32],
+                    route: UnifiedBootstrapSelfRoute::new(
+                        "trustgraph".into(),
+                        "/main/api/v1/test".into(),
+                        "binding".into(),
+                        "create".into(),
+                    )
+                    .unwrap(),
+                    registry_generation: registry.generation(),
+                    registry_hash: *registry.content_hash(),
+                    anchors: f.anchors.clone(),
+                    limits: budget,
+                    max_gateway_skew_ms: 60_000,
+                },
+            )
+            .unwrap()
+            .with_local_request_fence(foreign_fence)
+            .with_governance_fence_verifier(Arc::new(
+                astral_db::unified_governance_fence::GovernanceFenceVerifier::new(
+                    owner.fingerprint(),
+                    membership.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+            Some((apply, foreign))
         } else {
             None
         };
@@ -862,7 +898,8 @@ async fn exercise_grant(
             target_card: target.user_card_id,
             local_fence: fence.as_ref().unwrap(),
             distributed_commit,
-            apply_service: apply_service.as_ref(),
+            apply_service: apply_service.as_ref().map(|(apply, _)| apply),
+            foreign_service: apply_service.as_ref().map(|(_, foreign)| foreign),
             recover_publication,
             fault,
         })
@@ -1425,6 +1462,7 @@ struct DistributedPrepareFixture<'a> {
     local_fence: &'a Arc<policy_engine::unified_request_fence::LocalRequestFence>,
     distributed_commit: bool,
     apply_service: Option<&'a UnifiedBootstrapSelfAuthority>,
+    foreign_service: Option<&'a UnifiedBootstrapSelfAuthority>,
     recover_publication: bool,
     fault: Option<DistributedCommitFault>,
 }
@@ -1441,6 +1479,7 @@ async fn exercise_distributed_prepare(fixture: DistributedPrepareFixture<'_>) {
         local_fence,
         distributed_commit,
         apply_service,
+        foreign_service,
         recover_publication,
         fault,
     } = fixture;
@@ -1697,6 +1736,7 @@ async fn exercise_distributed_prepare(fixture: DistributedPrepareFixture<'_>) {
             target_card,
             local_fence,
             apply_service: apply_service.expect("distributed fixture has a local content owner"),
+            foreign_service: foreign_service.expect("distributed fixture has a foreign owner"),
             recover_publication,
             fault,
         })
@@ -2125,6 +2165,7 @@ struct FencedCommitFixture<'a> {
     target_card: AuthorizationId,
     local_fence: &'a Arc<policy_engine::unified_request_fence::LocalRequestFence>,
     apply_service: &'a UnifiedBootstrapSelfAuthority,
+    foreign_service: &'a UnifiedBootstrapSelfAuthority,
     recover_publication: bool,
     fault: Option<DistributedCommitFault>,
 }
@@ -2141,6 +2182,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
         target_card,
         local_fence,
         apply_service,
+        foreign_service,
         recover_publication,
         fault,
     } = fixture;
@@ -2447,8 +2489,32 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
         if commit {
             let wrong_route = bind_fenced_reconcile(service, trusted, body);
             assert!(service.prepare_fenced_commit(&wrong_route, plan).is_err());
+            // After every signed FENCED acknowledgement this atomic fixture
+            // still has no rollback writer: the distributed advance must stay
+            // UNKNOWN and must not commit the batch as a degradation.
+            assert!(matches!(
+                service
+                    .advance_prepared_fenced_governance(trusted, plan, &prepared, readiness)
+                    .await,
+                Err(astral_trustgraph::service::unified_bootstrap_authority::UnifiedGovernanceCommitError::Unknown)
+            ));
+            let committed_without_writer: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM unified_auth_governance_batch WHERE batch_id=?",
+            )
+            .bind(plan.batch_id().as_bytes().as_slice())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(committed_without_writer, 0);
+            let intent = service.prepare_fenced_commit(trusted, plan).unwrap();
             let receipt = service
-                .advance_prepared_fenced_governance(trusted, plan, &prepared, readiness)
+                .commit_prepared_fenced_governance(
+                    &intent,
+                    trusted,
+                    plan,
+                    &permit,
+                    CAPTURE_DEADLINE,
+                )
                 .await
                 .unwrap();
             assert_eq!(receipt.ledger().ledger().batch_id(), batch.batch_id());
@@ -2808,6 +2874,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
         target_card,
         context,
         apply_service,
+        foreign_service,
         local_fence,
         node: live_node,
         recover_publication,
@@ -2826,6 +2893,7 @@ struct FencePublicationFixture<'a> {
     target_card: AuthorizationId,
     context: &'a astral_mq::unified_session_fence::SessionFenceContext,
     apply_service: &'a UnifiedBootstrapSelfAuthority,
+    foreign_service: &'a UnifiedBootstrapSelfAuthority,
     local_fence: &'a Arc<policy_engine::unified_request_fence::LocalRequestFence>,
     node: &'a astral_trustgraph::service::unified_governance_fence_node::GovernanceFenceNode,
     recover_publication: bool,
@@ -2843,6 +2911,7 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
         target_card,
         context,
         apply_service,
+        foreign_service,
         local_fence,
         node,
         recover_publication,
@@ -2985,7 +3054,7 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
         .await
         .unwrap();
     assert!(node
-        .recover_observed_publication(service, &observed)
+        .recover_observed_publication(foreign_service, &observed)
         .await
         .is_err());
     let recovered = node
@@ -3000,7 +3069,7 @@ async fn exercise_fence_publication(fixture: FencePublicationFixture<'_>) {
     assert_eq!(observed.context(), context);
     assert!(node
         .apply_observed_published_content(
-            service,
+            foreign_service,
             observed,
             batch,
             context,

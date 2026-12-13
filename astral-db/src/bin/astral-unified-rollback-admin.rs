@@ -16,7 +16,10 @@ use std::{
 
 use astral_db::{
     unified_governance_keys::{GovernanceKeyRecord, GovernanceKeySet, GovernanceKeyStatus},
-    unified_rollback_roots::{RootKeySchedule, MAX_ENCODED_ROOT_SCHEDULE_BYTES},
+    unified_rollback_roots::{
+        load_rollback_signer as load_signer, load_rollback_signer_from_env as load_signer_from_env,
+        RootKeySchedule, MAX_ENCODED_ROOT_SCHEDULE_BYTES,
+    },
     unified_rollback_witness::{
         IndependentRollbackWitness, MySqlSingleNodeRollbackMaintenanceFence,
         RollbackGenesisRequest, RootRotationPlan,
@@ -24,11 +27,9 @@ use astral_db::{
     UnifiedDatabaseAuthority,
 };
 use astral_types::unified_authorization::{AuthorizationId, RollbackCheckpoint};
-use ed25519_dalek::SigningKey;
 use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_PRIVATE_FILE_BYTES: u64 = 128;
 
 struct DatabasePair {
     source_pool: MySqlPool,
@@ -296,24 +297,6 @@ fn load_current_schedule(databases: &DatabasePair) -> Result<RootKeySchedule, Bo
         genesis_root,
         &encoded,
     )?)
-}
-
-fn load_signer_from_env() -> Result<SigningKey, Box<dyn Error>> {
-    let path = env::var("ASTRAL_UNIFIED_ROLLBACK_SIGNER_FILE")
-        .map_err(|_| "protected rollback signing key file is required")?;
-    load_signer(&path)
-}
-
-fn load_signer(path: &str) -> Result<SigningKey, Box<dyn Error>> {
-    let mut bytes = read_private_file(path, MAX_PRIVATE_FILE_BYTES)?;
-    let seed = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|text| parse_digest(text.trim()).ok());
-    bytes.fill(0);
-    let mut seed = seed.ok_or("rollback signing key file must contain a 32-byte hex seed")?;
-    let signer = SigningKey::from_bytes(&seed);
-    seed.fill(0);
-    Ok(signer)
 }
 
 fn parse_operation_id(value: &str) -> Result<AuthorizationId, Box<dyn Error>> {

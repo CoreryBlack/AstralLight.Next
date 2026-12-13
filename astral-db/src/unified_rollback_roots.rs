@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::unified_rollback_witness::{completion_signature_message, WitnessError};
 
+mod signer_file;
+pub use signer_file::{load_rollback_signer, load_rollback_signer_from_env};
+
 const MAX_HANDOVERS: usize = 64;
 const ROOT_SCHEDULE_MAGIC: &[u8; 8] = b"ALRTROOT";
 const ROOT_SCHEDULE_VERSION: u16 = 2;

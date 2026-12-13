@@ -70,6 +70,21 @@ pub struct RuleSetRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleSetVersionMetadata {
+    pub rule_set_id: AuthorizationId,
+    pub version: Vec<u8>,
+    pub timestamp: Vec<u8>,
+    pub hash: [u8; 32],
+}
+
+/// Selects the source columns only. Metadata is never an admission proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleVersionRead {
+    Full,
+    Metadata,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleSetVersionRecord {
     pub rule_set_id: AuthorizationId,
     pub version: Vec<u8>,

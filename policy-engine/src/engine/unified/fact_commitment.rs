@@ -197,11 +197,18 @@ pub(super) fn hash(evidence: &UnifiedPolicyEvidence) -> [u8; 32] {
             }
         }
         optional_id(&mut hash, row.version_rule_set_id);
-        match &row.version {
-            None => field(&mut hash, &[0]),
-            Some(version) => {
-                // This type can only be created after verifying the hash over
-                // the exact version, content and timestamp.
+        // Both observations commit the same triple. Only a prior verified
+        // DecisionProof may consume a body-free observation.
+        match (&row.version, &row.metadata) {
+            (None, None) => field(&mut hash, &[0]),
+            (Some(_), Some(_)) => field(&mut hash, &[2]),
+            (None, Some(header)) => {
+                field(&mut hash, &[1]);
+                field(&mut hash, &header.version);
+                field(&mut hash, &header.timestamp);
+                field(&mut hash, &header.hash);
+            }
+            (Some(version), None) => {
                 field(&mut hash, &[1]);
                 field(&mut hash, version.version());
                 field(&mut hash, version.timestamp());

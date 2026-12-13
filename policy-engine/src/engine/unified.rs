@@ -15,7 +15,7 @@ use astral_types::unified_authorization::{
     BindingConfirmationRecord, BindingRecord, CandidateIdentity, IdentityCardRecord,
     IntegrityCheckedRuleSetVersion, LifecycleState, OwnerScope, PublicationBoundary,
     PublicationScopeKind, RegistrySnapshot, RuleSetChangeConfirmationRecord, RuleSetRecord,
-    TenantRecord, TenantScope, UserCardRecord, UserRecord,
+    RuleSetVersionMetadata, RuleVersionRead, TenantRecord, TenantScope, UserCardRecord, UserRecord,
 };
 use sha2::{Digest, Sha256};
 
@@ -23,9 +23,8 @@ use crate::unified_request_fence::{
     LocalFenceLease, LocalFenceObservation, LocalFenceScope, LocalRequestFence,
 };
 use crate::unified_rules::{
-    analyze_loaded_candidates, compare_candidate_dependencies, CandidateAnalysis,
-    CandidateDependencySnapshot, CandidateFreshness, CandidateOutcome, CandidateRequest,
-    CandidateTarget, LoadedBinding, LoadedBindingRow, TargetDependency,
+    compare_candidate_dependencies, CandidateDependencySnapshot, CandidateFreshness,
+    CandidateOutcome, CandidateTarget, TargetDependency,
 };
 
 use super::{
@@ -33,7 +32,10 @@ use super::{
     PolicyEngine,
 };
 
+mod decision_proof;
 mod fact_commitment;
+
+use decision_proof::DecisionProof;
 
 const MAX_BINDINGS: usize = 64;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,7 +44,9 @@ pub const MAX_UNIFIED_FRESH_TARGET_OBSERVATION_MS: u64 = 5_000;
 
 /// One verified transport-bound request. The repository must independently
 /// authenticate its sender, session, resource owner, target and trusted time.
+#[derive(Clone)]
 pub struct UnifiedPolicyRequest {
+    rule_read: RuleVersionRead,
     identity: CandidateIdentity,
     resource: String,
     action: String,
@@ -122,6 +126,7 @@ impl UnifiedPolicyRequest {
             return Err(UnifiedPolicyRequestError);
         }
         Ok(Self {
+            rule_read: RuleVersionRead::Full,
             identity,
             resource,
             action,
@@ -134,6 +139,11 @@ impl UnifiedPolicyRequest {
             audit_id,
             timeout,
         })
+    }
+
+    /// Only the engine can request a metadata observation after full evaluation.
+    pub fn rule_version_read(&self) -> RuleVersionRead {
+        self.rule_read
     }
 
     pub fn identity(&self) -> CandidateIdentity {
@@ -252,6 +262,7 @@ pub struct UnifiedLoadedBinding {
     pub rule_set: Option<RuleSetRecord>,
     pub version_rule_set_id: Option<AuthorizationId>,
     pub version: Option<IntegrityCheckedRuleSetVersion>,
+    pub metadata: Option<RuleSetVersionMetadata>,
     pub binding_confirmations: Option<Vec<BindingConfirmationRecord>>,
     pub change_confirmations: Option<Vec<RuleSetChangeConfirmationRecord>>,
 }
@@ -546,7 +557,7 @@ impl<'a> UnifiedMutationProbe<'a> {
 pub struct UnifiedMutationCandidate {
     request_digest: [u8; 32],
     evidence_digest: [u8; 32],
-    state_digest: [u8; 32],
+    proof: DecisionProof,
     identity: CandidateIdentity,
     resource: String,
     action: String,
@@ -694,9 +705,10 @@ fn scope_key(head: &PublicationBoundary) -> ScopeKey {
 }
 
 struct Checked {
+    signed_binding: [u8; 32],
     evidence: UnifiedPolicyEvidence,
     heads: BTreeMap<ScopeKey, PublicationBoundary>,
-    analysis: CandidateAnalysis,
+    proof: DecisionProof,
     evaluated_at: Instant,
     engine_capture_started_at: Instant,
 }
@@ -719,7 +731,7 @@ fn decision_validity(
             .and_then(|window| window.until),
         evidence.user_card.validity.and_then(|window| window.until),
         request.target_valid_until,
-        checked.analysis.next_transition,
+        checked.proof.analysis.next_transition,
     ]
     .into_iter()
     .flatten()
@@ -759,12 +771,13 @@ fn decision_validity(
     Some(validity)
 }
 
-fn check(
+fn check_capture(
     engine: &PolicyEngine,
     request: &UnifiedPolicyRequest,
     evidence: UnifiedPolicyEvidence,
     nonce: UnifiedCaptureNonce,
     engine_capture_started_at: Instant,
+    prior: Option<&DecisionProof>,
 ) -> Result<Checked, UnifiedPendingReason> {
     let input = evidence.dependencies.input();
     if matches!(evidence.coverage, UnifiedEvidenceCoverage::Unknown)
@@ -822,22 +835,29 @@ fn check(
         return Err(UnifiedPendingReason::Incomplete);
     }
     let mut binding_sets = BTreeSet::new();
-    let mut rows = Vec::with_capacity(evidence.bindings.len());
     for row in &evidence.bindings {
         let UnifiedLoadedRow::Loaded(loaded) = row else {
             return Err(UnifiedPendingReason::Incomplete);
         };
+        if let Some(header) = &loaded.metadata {
+            if prior.is_none()
+                || loaded.version.is_some()
+                || loaded.version_rule_set_id != Some(header.rule_set_id)
+                || header.rule_set_id != loaded.binding.rule_set_id
+                || evidence
+                    .dependencies
+                    .rule_sets()
+                    .get(&header.rule_set_id)
+                    .is_none_or(|dep| {
+                        dep.version != header.version || dep.content_hash != header.hash
+                    })
+            {
+                return Err(UnifiedPendingReason::Incomplete);
+            }
+        }
         if loaded.binding.removal.is_none() {
             binding_sets.insert(loaded.binding.rule_set_id);
         }
-        rows.push(LoadedBindingRow::Loaded(LoadedBinding {
-            binding: &loaded.binding,
-            rule_set: loaded.rule_set.as_ref(),
-            version_rule_set_id: loaded.version_rule_set_id,
-            version: loaded.version.as_ref(),
-            binding_confirmations: loaded.binding_confirmations.as_deref(),
-            change_confirmations: loaded.change_confirmations.as_deref(),
-        }));
     }
     if binding_sets != evidence.dependencies.rule_sets().keys().copied().collect() {
         return Err(UnifiedPendingReason::Incomplete);
@@ -871,46 +891,21 @@ fn check(
     let Some(key) = &engine.unified_authority_key else {
         return Err(UnifiedPendingReason::Incomplete);
     };
-    let message = attestation_message(request, &evidence, &heads, nonce);
+    let inputs = DecisionInputs::new(&evidence);
+    let signed_binding = authority_binding(request, &evidence, &heads, &inputs);
+    let message = attestation_message(signed_binding, nonce);
     let signature = ed25519_dalek::Signature::from_bytes(&proof.signature);
     if key.verify_strict(&message, &signature).is_err() {
         return Err(UnifiedPendingReason::Incomplete);
     }
 
-    let candidate = CandidateRequest {
-        user_id: request.identity.user_id,
-        card_tenant_id: request.identity.tenant_id,
-        resource: &request.resource,
-        action: &request.action,
-        observed_at: evidence.observed_at,
-        target: request.target,
-    };
-    let mut analysis =
-        analyze_loaded_candidates(&candidate, request.identity, &evidence.registry, &rows);
-    for until in [
-        evidence.user_card.validity.and_then(|window| window.until),
-        request.target_valid_until,
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|until| *until > evidence.observed_at)
-    {
-        analysis.next_transition = Some(
-            analysis
-                .next_transition
-                .map_or(until, |current| current.min(until)),
-        );
-    }
-    if matches!(
-        analysis.outcome,
-        CandidateOutcome::Incomplete | CandidateOutcome::Unregistered
-    ) {
-        return Err(UnifiedPendingReason::Incomplete);
-    }
+    let state_digest = decision_state(request, &evidence, &heads, &inputs);
+    let proof = DecisionProof::verify_or_analyze(request, &evidence, state_digest, prior)?;
     Ok(Checked {
+        signed_binding,
         evidence,
         heads,
-        analysis,
+        proof,
         evaluated_at: Instant::now(),
         engine_capture_started_at,
     })
@@ -918,32 +913,19 @@ fn check(
 
 fn unchanged(initial: &Checked, current: &Checked) -> bool {
     let capture_order_valid = current.engine_capture_started_at > initial.evaluated_at;
-    let authority_digest_unchanged =
-        initial.evidence.authority_digest == current.evidence.authority_digest;
-    let publication_heads_unchanged = initial.heads == current.heads;
-    let facts_unchanged =
-        fact_commitment::hash(&initial.evidence) == fact_commitment::hash(&current.evidence);
-    let analysis_unchanged = initial.analysis == current.analysis;
+    let state_unchanged = initial.proof.state_digest == current.proof.state_digest;
     let dependencies_unchanged = compare_candidate_dependencies(
         &initial.evidence.dependencies,
         &current.evidence.dependencies,
         initial.evidence.observed_at,
         current.evidence.observed_at,
-        initial.analysis.next_transition,
+        initial.proof.analysis.next_transition,
     ) == CandidateFreshness::Unchanged;
-    let unchanged = capture_order_valid
-        && authority_digest_unchanged
-        && publication_heads_unchanged
-        && facts_unchanged
-        && analysis_unchanged
-        && dependencies_unchanged;
+    let unchanged = capture_order_valid && state_unchanged && dependencies_unchanged;
     if !unchanged {
         tracing::debug!(
             capture_order_valid,
-            authority_digest_unchanged,
-            publication_heads_unchanged,
-            facts_unchanged,
-            analysis_unchanged,
+            state_unchanged,
             dependencies_unchanged,
             "unified policy evidence changed during double capture"
         );
@@ -1033,10 +1015,27 @@ fn local_fence_unchanged(
     }
 }
 
+// Hash the variable-sized inputs once per observation. The signature binds
+// observation time and target freshness too, while the proof compares stable facts.
+struct DecisionInputs {
+    facts: [u8; 32],
+    dependencies: [u8; 32],
+}
+
+impl DecisionInputs {
+    fn new(evidence: &UnifiedPolicyEvidence) -> Self {
+        Self {
+            facts: fact_commitment::hash(evidence),
+            dependencies: evidence.dependencies.commitment_hash(),
+        }
+    }
+}
+
 fn authority_binding(
     request: &UnifiedPolicyRequest,
     evidence: &UnifiedPolicyEvidence,
     heads: &BTreeMap<ScopeKey, PublicationBoundary>,
+    inputs: &DecisionInputs,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"astrallight/unified-authorization/authority-observation/2\0");
@@ -1113,20 +1112,11 @@ fn authority_binding(
             hash.update(observation.valid_for_ms.to_be_bytes());
         }
     }
-    hash.update(fact_commitment::hash(evidence));
-    hash.update(evidence.dependencies.commitment_hash());
+    hash.update(inputs.facts);
+    hash.update(inputs.dependencies);
     hash.update(evidence.authority_digest);
     hash.update(evidence.observed_at.to_be_bytes());
-    hash.update((heads.len() as u64).to_be_bytes());
-    for ((kind, tenant, aggregate), head) in heads {
-        hash.update([*kind]);
-        hash.update(tenant.as_bytes());
-        hash.update(aggregate.as_bytes());
-        hash.update(head.publication_revision.get().to_be_bytes());
-        hash.update(head.source_generation.get().to_be_bytes());
-        hash.update(head.artifact_hash);
-        hash.update(head.commitment_hash);
-    }
+    hash_heads(&mut hash, heads);
     let base: [u8; 32] = hash.finalize().into();
     match evidence.source_clock_offset_ms {
         None => base,
@@ -1140,16 +1130,11 @@ fn authority_binding(
     }
 }
 
-fn attestation_message(
-    request: &UnifiedPolicyRequest,
-    evidence: &UnifiedPolicyEvidence,
-    heads: &BTreeMap<ScopeKey, PublicationBoundary>,
-    nonce: UnifiedCaptureNonce,
-) -> [u8; 32] {
+fn attestation_message(binding: [u8; 32], nonce: UnifiedCaptureNonce) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"astrallight/unified-authorization/authority-attestation/1\0");
     hash.update(nonce.as_bytes());
-    hash.update(authority_binding(request, evidence, heads));
+    hash.update(binding);
     hash.finalize().into()
 }
 
@@ -1170,18 +1155,18 @@ pub fn unified_authority_attestation_message(
             return Err(UnifiedPolicyRepositoryError);
         }
     }
-    Ok(attestation_message(request, evidence, &heads, nonce))
+    let inputs = DecisionInputs::new(evidence);
+    Ok(attestation_message(
+        authority_binding(request, evidence, &heads, &inputs),
+        nonce,
+    ))
 }
 
-fn evidence_digest(request: &UnifiedPolicyRequest, checked: &Checked) -> [u8; 32] {
+fn evidence_digest(checked: &Checked) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"astrallight/unified-authorization/decision-evidence/1\0");
-    hash.update(authority_binding(
-        request,
-        &checked.evidence,
-        &checked.heads,
-    ));
-    hash.update([match checked.analysis.outcome {
+    hash.update(checked.signed_binding);
+    hash.update([match checked.proof.analysis.outcome {
         CandidateOutcome::MatchingDeny => 1,
         CandidateOutcome::NoMatch => 2,
         CandidateOutcome::PossibleAllow => 3,
@@ -1191,15 +1176,9 @@ fn evidence_digest(request: &UnifiedPolicyRequest, checked: &Checked) -> [u8; 32
     hash.finalize().into()
 }
 
-fn stable_mutation_state(request: &UnifiedPolicyRequest, checked: &Checked) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"astrallight/unified-authorization/mutation-state/1\0");
-    hash.update(request.request_digest);
-    hash.update(fact_commitment::hash(&checked.evidence));
-    hash.update(checked.evidence.dependencies.commitment_hash());
-    hash.update(checked.evidence.authority_digest);
-    hash.update((checked.heads.len() as u64).to_be_bytes());
-    for ((kind, tenant, aggregate), head) in &checked.heads {
+fn hash_heads(hash: &mut Sha256, heads: &BTreeMap<ScopeKey, PublicationBoundary>) {
+    hash.update((heads.len() as u64).to_be_bytes());
+    for ((kind, tenant, aggregate), head) in heads {
         hash.update([*kind]);
         hash.update(tenant.as_bytes());
         hash.update(aggregate.as_bytes());
@@ -1208,6 +1187,21 @@ fn stable_mutation_state(request: &UnifiedPolicyRequest, checked: &Checked) -> [
         hash.update(head.artifact_hash);
         hash.update(head.commitment_hash);
     }
+}
+
+fn decision_state(
+    request: &UnifiedPolicyRequest,
+    evidence: &UnifiedPolicyEvidence,
+    heads: &BTreeMap<ScopeKey, PublicationBoundary>,
+    inputs: &DecisionInputs,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"astrallight/unified-authorization/mutation-state/1\0");
+    hash.update(request.request_digest);
+    hash.update(inputs.facts);
+    hash.update(inputs.dependencies);
+    hash.update(evidence.authority_digest);
+    hash_heads(&mut hash, heads);
     hash.finalize().into()
 }
 
@@ -1226,17 +1220,33 @@ async fn capture<R: UnifiedPolicyRepository>(
     request: &UnifiedPolicyRequest,
     repository: &R,
     deadline: tokio::time::Instant,
+    prior: Option<&DecisionProof>,
 ) -> Result<Checked, UnifiedPendingReason> {
     let engine_capture_started_at = Instant::now();
     let nonce = UnifiedCaptureNonce {
         bytes: *uuid::Uuid::new_v4().as_bytes(),
         started_at: engine_capture_started_at,
     };
-    let evidence = tokio::time::timeout_at(deadline, repository.capture(request, nonce))
+    // Pass the read mode only to the repository. It cannot be set by a client
+    // and does not change the signed application request or the audit digest.
+    let mut observation = request.clone();
+    observation.rule_read = if prior.is_some() {
+        RuleVersionRead::Metadata
+    } else {
+        RuleVersionRead::Full
+    };
+    let evidence = tokio::time::timeout_at(deadline, repository.capture(&observation, nonce))
         .await
         .map_err(|_| UnifiedPendingReason::Unavailable)?
         .map_err(|_| UnifiedPendingReason::Unavailable)?;
-    check(engine, request, evidence, nonce, engine_capture_started_at)
+    check_capture(
+        engine,
+        request,
+        evidence,
+        nonce,
+        engine_capture_started_at,
+        prior,
+    )
 }
 
 async fn evaluate<R: UnifiedPolicyRepository>(
@@ -1264,7 +1274,7 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
     permit_probe: bool,
 ) -> EvaluationResult {
     let deadline = tokio::time::Instant::now() + request.timeout;
-    let first = match capture(engine, request, repository, deadline).await {
+    let first = match capture(engine, request, repository, deadline, None).await {
         Ok(value) => value,
         Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
     };
@@ -1272,7 +1282,7 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
         Ok(observation) => observation,
         Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
     };
-    let second = match capture(engine, request, repository, deadline).await {
+    let second = match capture(engine, request, repository, deadline, Some(&first.proof)).await {
         Ok(value) => value,
         Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
     };
@@ -1284,7 +1294,7 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
     if !evidence_unchanged || !fence_unchanged {
         return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
     }
-    if second.analysis.outcome == CandidateOutcome::PossibleAllow {
+    if second.proof.analysis.outcome == CandidateOutcome::PossibleAllow {
         let Some(mut validity) = decision_validity(request, &second) else {
             return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
         };
@@ -1299,13 +1309,14 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
                     None,
                 ));
             }
-            if let (Some(owner_scope), Some(tenant_scope)) =
-                (second.analysis.owner_scope, second.analysis.tenant_scope)
-            {
+            if let (Some(owner_scope), Some(tenant_scope)) = (
+                second.proof.analysis.owner_scope,
+                second.proof.analysis.tenant_scope,
+            ) {
                 return EvaluationResult::Candidate(Box::new(UnifiedMutationCandidate {
                     request_digest: request.request_digest,
-                    evidence_digest: evidence_digest(request, &second),
-                    state_digest: stable_mutation_state(request, &second),
+                    evidence_digest: evidence_digest(&second),
+                    proof: second.proof,
                     identity: request.identity,
                     resource: request.resource.clone(),
                     action: request.action.clone(),
@@ -1326,7 +1337,10 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
             return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None));
         }
         return EvaluationResult::Decision(
-            match (second.analysis.owner_scope, second.analysis.tenant_scope) {
+            match (
+                second.proof.analysis.owner_scope,
+                second.proof.analysis.tenant_scope,
+            ) {
                 (Some(owner_scope), Some(tenant_scope)) => UnifiedPolicyDecision::Allow {
                     owner_scope,
                     tenant_scope,
@@ -1336,7 +1350,7 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
             },
         );
     }
-    let reason = match second.analysis.outcome {
+    let reason = match second.proof.analysis.outcome {
         CandidateOutcome::MatchingDeny => UnifiedDenyReason::MatchingDeny,
         CandidateOutcome::NoMatch => UnifiedDenyReason::NoMatchingAllow,
         _ => return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None)),
@@ -1356,7 +1370,7 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
         action: request.action.clone(),
         reason,
         request_digest: request.request_digest,
-        evidence_digest: evidence_digest(request, &second),
+        evidence_digest: evidence_digest(&second),
         decided_at: second.evidence.observed_at,
     };
     let receipt = match tokio::time::timeout_at(deadline, repository.persist_deny(&intent)).await {
@@ -1377,7 +1391,8 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
             Some(intent),
         ));
     }
-    let final_read = match capture(engine, request, repository, deadline).await {
+    let final_read = match capture(engine, request, repository, deadline, Some(&second.proof)).await
+    {
         Ok(value) => value,
         Err(reason) => return EvaluationResult::Decision(pending(reason, Some(intent))),
     };
@@ -1424,7 +1439,15 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationRecheck
     async fn evaluate_by_engine(&self, engine: &PolicyEngine, repository: &R) -> Self::Output {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + self.request.timeout;
-        let decision = match capture(engine, self.request, repository, deadline).await {
+        let decision = match capture(
+            engine,
+            self.request,
+            repository,
+            deadline,
+            Some(&self.candidate.proof),
+        )
+        .await
+        {
             Err(reason) => UnifiedMutationRecheckDecision::Pending(reason),
             Ok(current) => {
                 let unchanged = current.engine_capture_started_at > self.candidate.evaluated_at
@@ -1432,11 +1455,10 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationRecheck
                     && self
                         .candidate
                         .matches_request_at(self.request, current.evidence.observed_at)
-                    && current.analysis.outcome == CandidateOutcome::PossibleAllow
-                    && current.analysis.owner_scope == Some(self.candidate.owner_scope)
-                    && current.analysis.tenant_scope == Some(self.candidate.tenant_scope)
-                    && decision_validity(self.request, &current).is_some()
-                    && stable_mutation_state(self.request, &current) == self.candidate.state_digest;
+                    && current.proof.analysis.outcome == CandidateOutcome::PossibleAllow
+                    && current.proof.analysis.owner_scope == Some(self.candidate.owner_scope)
+                    && current.proof.analysis.tenant_scope == Some(self.candidate.tenant_scope)
+                    && decision_validity(self.request, &current).is_some();
                 if unchanged {
                     UnifiedMutationRecheckDecision::Unchanged
                 } else {

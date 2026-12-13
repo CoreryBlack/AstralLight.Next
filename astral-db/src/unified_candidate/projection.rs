@@ -39,7 +39,7 @@ impl CardCandidateCapture {
         &self,
         observed_at: i64,
     ) -> Result<CardProjectionCandidate, CandidateDependencyBuildError> {
-        let mut source = self.validate_sources(observed_at)?;
+        let mut source = self.captured_rules().validate_sources(observed_at)?;
         source.dependencies.sort_unstable_by_key(|(id, _)| *id);
         let mut shared_rule_sets = Vec::with_capacity(source.dependencies.len());
         for (rule_set_id, version) in source.dependencies {

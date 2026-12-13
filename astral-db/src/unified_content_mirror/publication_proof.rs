@@ -230,6 +230,7 @@ pub(super) async fn verify(
             observed_at,
             budget.max_source_bindings,
             timeout,
+            astral_types::unified_authorization::RuleVersionRead::Full,
         )
         .await
         .map_err(|_| Error::Unknown)?;

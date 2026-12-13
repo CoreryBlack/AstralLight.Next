@@ -1,11 +1,11 @@
 //! Canonical notification of a durable governance barrier transition.
 //!
-//! A message is only a hint to reread the authoritative barrier; it does not
+//! PUBLISHED carries signed edits checked against the durable barrier. It cannot
 //! prove policy admission, node membership, request drain, source COMMIT or
 //! local/database equality. The owner must persist the exact encoded bytes in
 //! its outbox transaction and reconcile uncertain delivery by stable message ID.
 
-use astral_types::unified_authorization::{AuthorizationId, FencePlan};
+use astral_types::unified_authorization::{AuthorizationId, FencePlan, SignedRuleDelta};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -17,8 +17,8 @@ use crate::{
 
 pub const UNIFIED_GOVERNANCE_FENCE_MESSAGE_TYPE: &str = "UNIFIED_GOVERNANCE_FENCE";
 pub const UNIFIED_GOVERNANCE_FENCE_EXCHANGE: &str = "astral.unified.governance.fence.fanout";
-const MAX_WIRE_BYTES: usize = 8192;
-const SCHEMA_VERSION: i32 = 1;
+const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
+const SCHEMA_VERSION: i32 = 2;
 
 mod subscription;
 mod transport;
@@ -55,7 +55,7 @@ impl GovernanceFenceNoticePhase {
     }
 }
 
-/// Scope contents are fetched from the independently verified durable plan.
+/// The durable plan determines the exact set of required rule deltas.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GovernanceFenceNoticePayload {
@@ -68,13 +68,24 @@ pub struct GovernanceFenceNoticePayload {
     pub plan_digest: [u8; 32],
     pub transition_generation: u64,
     pub phase: GovernanceFenceNoticePhase,
+    pub rule_deltas: Vec<SignedRuleDelta>,
 }
 
 impl GovernanceFenceNoticePayload {
     fn validate(&self) -> Result<(), GovernanceFenceNoticeError> {
-        if [self.cluster_id, self.batch_id]
-            .into_iter()
-            .any(|id| id.as_bytes() == &[0; 16])
+        if self.rule_deltas.len() > 64
+            || (!self.rule_deltas.is_empty() && self.phase != GovernanceFenceNoticePhase::Published)
+            || self
+                .rule_deltas
+                .iter()
+                .any(|v| v.signature.len() != 64 || !v.patch.valid())
+            || self.rule_deltas.windows(2).any(|pair| {
+                let key = |v: &SignedRuleDelta| (v.patch.tenant, v.patch.rule_set);
+                key(&pair[0]) >= key(&pair[1])
+            })
+            || [self.cluster_id, self.batch_id]
+                .into_iter()
+                .any(|id| id.as_bytes() == &[0; 16])
             || self.database_fingerprint == [0; 32]
             || self.membership_digest == [0; 32]
             || self.batch_digest == [0; 32]
@@ -132,10 +143,28 @@ impl UnifiedGovernanceFenceNotice {
                 plan_digest: *plan.digest(),
                 transition_generation,
                 phase,
+                rule_deltas: Vec::new(),
             },
             context,
             recorded_at,
         )
+    }
+
+    pub fn with_rule_deltas(
+        mut self,
+        deltas: Vec<SignedRuleDelta>,
+    ) -> Result<Self, GovernanceFenceNoticeError> {
+        self.payload.rule_deltas = deltas;
+        self.payload.validate()?;
+        self.envelope.payload = serde_json::to_value(&self.payload)
+            .map_err(|_| GovernanceFenceNoticeError::InvalidWire)?;
+        self.envelope.payload_sha256 = payload_digest(&self.envelope.payload)
+            .map_err(|_| GovernanceFenceNoticeError::InvalidWire)?;
+        Ok(self)
+    }
+
+    pub fn into_rule_deltas(self) -> Vec<SignedRuleDelta> {
+        self.payload.rule_deltas
     }
 
     fn from_payload(

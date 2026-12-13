@@ -83,6 +83,7 @@ fn branch(
         revocation: None,
     };
     let source = RuleSetCandidateCapture {
+        metadata: None,
         rule_set: Some(RuleSetRecord {
             rule_set_id,
             owner_tenant_id: id(4),

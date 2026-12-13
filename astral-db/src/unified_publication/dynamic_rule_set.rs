@@ -113,6 +113,7 @@ impl DynamicRuleSetBootstrapMaterial {
     fn initial_source(&self) -> RuleSetCandidateCapture {
         let version = self.initial_version();
         RuleSetCandidateCapture {
+            metadata: None,
             rule_set: Some(RuleSetRecord {
                 rule_set_id: self.rule_set_id,
                 owner_tenant_id: self.tenant_id,

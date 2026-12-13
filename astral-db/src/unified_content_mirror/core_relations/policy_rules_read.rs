@@ -349,6 +349,7 @@ pub(in crate::unified_content_mirror) fn read_rules(
         rule_sets.insert(
             id,
             RuleSetCandidateCapture {
+                metadata: None,
                 rule_set: Some(set),
                 generation: Some(generation),
                 current_version: Some(version),

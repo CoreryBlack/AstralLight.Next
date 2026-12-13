@@ -137,6 +137,7 @@ pub struct DurablePublicationChain {
 /// source facts in the same database snapshot.
 #[derive(Debug)]
 pub struct CurrentAtomicScopeProof {
+    pub(crate) change: Option<astral_types::unified_authorization::AtomicScopeChange>,
     head: PublicationBoundary,
     batch_id: Option<AuthorizationId>,
     admission: Option<PublicationAdmission>,

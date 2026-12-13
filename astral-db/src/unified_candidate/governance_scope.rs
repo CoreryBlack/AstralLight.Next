@@ -10,7 +10,7 @@ use astral_common::unified_gateway::{
     BoundUnifiedGovernanceAction, BoundUnifiedGovernanceRequest, UnifiedGatewayContext,
     UnifiedTargetCandidate,
 };
-use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
+use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity, RuleVersionRead};
 use policy_engine::{
     unified_governance::{
         plan_governance_rule_impacts, BindingStepCandidate, DelegationCoverageCandidate,
@@ -24,11 +24,24 @@ use sqlx::{MySql, Transaction};
 use uuid::Uuid;
 
 use super::{
-    capture_card_candidates_in_tx, lock_governance_binding_candidates, CaptureBudget,
-    GovernanceBindingLockError, GovernanceDelegationCaptureRequest,
+    capture_card_for_observation, lock_governance_binding_candidates, CaptureBudget,
+    CardCandidateCapture, GovernanceBindingLockError, GovernanceDelegationCaptureRequest,
     LockedAuthenticatedActorPolicyScope,
 };
 use crate::{unified_tenant_tree::UnifiedTenantRelationObservation, UnifiedDatabaseAuthority};
+
+/// Bound to one locked batch and its original actor observation. A matching
+/// digest only preserves this candidate. All action proofs remain mandatory.
+pub struct LockedDelegationObservation {
+    digest: [u8; 32],
+    outcome: DelegationCoverageCandidate,
+}
+
+impl LockedDelegationObservation {
+    pub fn outcome(&self) -> DelegationCoverageCandidate {
+        self.outcome
+    }
+}
 
 /// Carries the actor, exact request and target/impact locks in one transaction.
 /// This guard neither authorizes a mutation nor proves complete writer coverage.
@@ -324,14 +337,53 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
             .map_err(|_| GovernanceBindingLockError::Conflict)
     }
 
-    /// Re-capture the actor in this same transaction and compare every
-    /// potential rule expansion with its held policy. The result remains a
-    /// candidate until the engine and transaction owner finish admission.
+    /// Assess potential expansions once with verified rule bodies.
     pub async fn delegation_candidate(
         &mut self,
         request: &BoundUnifiedGovernanceRequest,
         timeout: Duration,
-    ) -> Result<DelegationCoverageCandidate, GovernanceBindingLockError> {
+    ) -> Result<LockedDelegationObservation, GovernanceBindingLockError> {
+        let source = self
+            .delegation_source(request, timeout, RuleVersionRead::Full)
+            .await?;
+        let rules = source.captured_rules();
+        let outcome = rules
+            .assess_delegation(&GovernanceDelegationCaptureRequest {
+                batch: request.batch(),
+                steps: &self.steps,
+                plan: &self.plan,
+                target_relation: self.relation.candidate_relation(),
+                observed_at: self.observed_at,
+            })
+            .outcome;
+        let digest = rules
+            .delegation_digest(self.scope_digest())
+            .map_err(|_| GovernanceBindingLockError::Conflict)?;
+        Ok(LockedDelegationObservation { digest, outcome })
+    }
+
+    pub async fn recheck_delegation(
+        &mut self,
+        request: &BoundUnifiedGovernanceRequest,
+        prior: &LockedDelegationObservation,
+        timeout: Duration,
+    ) -> Result<bool, GovernanceBindingLockError> {
+        let source = self
+            .delegation_source(request, timeout, RuleVersionRead::Metadata)
+            .await?;
+        let digest = source
+            .captured_rules()
+            .delegation_digest(self.scope_digest())
+            .map_err(|_| GovernanceBindingLockError::Conflict)?;
+        Ok(prior.digest == digest)
+    }
+
+    async fn delegation_source(
+        &mut self,
+        request: &BoundUnifiedGovernanceRequest,
+        timeout: Duration,
+        read: RuleVersionRead,
+    ) -> Result<CardCandidateCapture, GovernanceBindingLockError> {
         if !self.matches_request(request) || timeout.is_zero() || timeout > Duration::from_secs(30)
         {
             return Err(GovernanceBindingLockError::InvalidRequest);
@@ -340,12 +392,13 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
         let observed_at = self.observed_at;
         let source = tokio::time::timeout(
             timeout,
-            capture_card_candidates_in_tx(
+            capture_card_for_observation(
                 self.transaction,
                 actor,
                 CaptureBudget::new(64, timeout)
                     .map_err(|_| GovernanceBindingLockError::InvalidRequest)?,
                 observed_at,
+                read,
             ),
         )
         .await
@@ -354,14 +407,6 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
         if source.generations.tenant_tree != Some(self.relation.tree_generation()) {
             return Err(GovernanceBindingLockError::Conflict);
         }
-        Ok(source
-            .assess_untrusted_governance_delegation(&GovernanceDelegationCaptureRequest {
-                batch: request.batch(),
-                steps: &self.steps,
-                plan: &self.plan,
-                target_relation: self.relation.candidate_relation(),
-                observed_at,
-            })
-            .outcome)
+        Ok(source)
     }
 }

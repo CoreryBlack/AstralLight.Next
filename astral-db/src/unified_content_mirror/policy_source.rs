@@ -108,8 +108,8 @@ impl LocalPolicySourceObservation {
             }
             _ => return Err(invalid()),
         };
-        let dependency = self
-            .source
+        let rules = self.source.captured_rules();
+        let dependency = rules
             .dependency_candidate(
                 *request.request_digest(),
                 &self.session,
@@ -122,7 +122,7 @@ impl LocalPolicySourceObservation {
             return Err(invalid());
         }
         let evidence = crate::unified_snapshot::evidence_from_source(
-            &self.source,
+            &rules,
             dependency.snapshot,
             self.publication_heads.clone(),
             authority_digest,

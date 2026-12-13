@@ -76,12 +76,17 @@ impl Gate {
     }
 
     pub(super) fn observed(&self, wire: &[u8]) -> bool {
+        self.deliveries(wire) > 0
+    }
+
+    pub(super) fn deliveries(&self, wire: &[u8]) -> usize {
         self.traffic
             .lock()
             .unwrap()
             .streams
             .iter()
-            .any(|s| s.windows(wire.len()).any(|b| b == wire))
+            .map(|s| s.windows(wire.len()).filter(|b| *b == wire).count())
+            .sum()
     }
 }
 

@@ -1,3 +1,4 @@
+use super::decision_proof::MATCH_CALLS;
 use super::*;
 use std::{
     collections::VecDeque,
@@ -17,6 +18,23 @@ use astral_types::unified_authorization::{
     RegistryEntry, RuleSetState, UserCardState,
 };
 use ed25519_dalek::{Signer, SigningKey};
+
+fn check(
+    engine: &PolicyEngine,
+    request: &UnifiedPolicyRequest,
+    evidence: UnifiedPolicyEvidence,
+    nonce: UnifiedCaptureNonce,
+    engine_capture_started_at: Instant,
+) -> Result<Checked, UnifiedPendingReason> {
+    check_capture(
+        engine,
+        request,
+        evidence,
+        nonce,
+        engine_capture_started_at,
+        None,
+    )
+}
 
 fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&[42; 32])
@@ -67,6 +85,7 @@ fn binding(set: u8, effect: &str) -> UnifiedLoadedRow {
             state: RuleSetState::Active,
         }),
         version_rule_set_id: Some(id(set)),
+        metadata: None,
         version: Some(
             IntegrityCheckedRuleSetVersion::verify(
                 version,
@@ -281,7 +300,25 @@ fn fixture_proof(
     ));
 }
 
+fn metadata_only(mut evidence: UnifiedPolicyEvidence) -> UnifiedPolicyEvidence {
+    for row in &mut evidence.bindings {
+        let UnifiedLoadedRow::Loaded(binding) = row else {
+            continue;
+        };
+        if let Some(version) = binding.version.take() {
+            binding.metadata = Some(RuleSetVersionMetadata {
+                rule_set_id: binding.version_rule_set_id.unwrap(),
+                version: version.version().to_vec(),
+                timestamp: version.timestamp().to_vec(),
+                hash: *version.hash(),
+            });
+        }
+    }
+    evidence
+}
+
 struct Repository {
+    reads_requested: Mutex<Vec<RuleVersionRead>>,
     reads: Mutex<VecDeque<UnifiedPolicyEvidence>>,
     mint_fixture_proof: bool,
     signing_seed: [u8; 32],
@@ -294,6 +331,7 @@ struct Repository {
 impl Repository {
     fn new(reads: Vec<UnifiedPolicyEvidence>) -> Self {
         Self {
+            reads_requested: Mutex::new(Vec::new()),
             reads: Mutex::new(reads.into()),
             mint_fixture_proof: true,
             signing_seed: [42; 32],
@@ -698,6 +736,13 @@ impl UnifiedPolicyRepository for Repository {
             .unwrap()
             .pop_front()
             .ok_or(UnifiedPolicyRepositoryError)?;
+        self.reads_requested
+            .lock()
+            .unwrap()
+            .push(request.rule_version_read());
+        if request.rule_version_read() == RuleVersionRead::Metadata {
+            evidence = metadata_only(evidence);
+        }
         evidence.capture_started_at = Instant::now();
         if let Some(observation) = &mut evidence.target_observation {
             observation.started_offset_ms = u64::try_from(nonce.elapsed().as_millis()).unwrap();
@@ -1361,6 +1406,128 @@ async fn mutation_probe_preserves_deny_precedence_and_audit() {
 }
 
 #[tokio::test]
+async fn metadata_recheck_never_promotes_headers_to_initial_authority() {
+    let facts = evidence(&["ALLOW"]);
+    let header = metadata_only(facts.clone());
+    let repo = Repository::new(vec![header.clone()]);
+    assert!(matches!(
+        engine().evaluate(&request(), &repo).await,
+        UnifiedPolicyDecision::Pending {
+            reason: UnifiedPendingReason::Incomplete,
+            ..
+        }
+    ));
+    assert_eq!(
+        *repo.reads_requested.lock().unwrap(),
+        [RuleVersionRead::Full]
+    );
+
+    for field in ["version", "timestamp", "hash", "missing", "set"] {
+        let mut changed = header.clone();
+        let UnifiedLoadedRow::Loaded(binding) = &mut changed.bindings[0] else {
+            unreachable!()
+        };
+        let value = binding.metadata.as_mut().unwrap();
+        match field {
+            "version" => value.version.push(1),
+            "timestamp" => value.timestamp.push(1),
+            "hash" => value.hash[0] ^= 1,
+            "set" => value.rule_set_id = id(99),
+            "missing" => binding.metadata = None,
+            _ => unreachable!(),
+        }
+        let repo = Repository::new(vec![facts.clone(), changed, facts.clone()]);
+        assert!(
+            matches!(
+                engine().evaluate(&request(), &repo).await,
+                UnifiedPolicyDecision::Pending { .. }
+            ),
+            "{field}"
+        );
+        assert_eq!(
+            *repo.reads_requested.lock().unwrap(),
+            [RuleVersionRead::Full, RuleVersionRead::Metadata]
+        );
+        assert_eq!(repo.reads.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn decision_proof_matches_once_and_stops_at_future_deny_without_rematching() {
+    let mut request = request();
+    request.kind = UnifiedRequestKind::Mutation;
+    let mut facts = evidence(&["ALLOW", "DENY"]);
+    let UnifiedLoadedRow::Loaded(deny) = &mut facts.bindings[1] else {
+        unreachable!()
+    };
+    deny.binding.validity = Some(astral_types::unified_authorization::ValidityWindow {
+        from: Some(120),
+        until: None,
+    });
+    let before = MATCH_CALLS.get();
+    let repo = Repository::new(vec![facts.clone(), facts.clone()]);
+    let probe = UnifiedMutationProbe::new(&request).unwrap();
+    let UnifiedMutationProbeDecision::Candidate(candidate) = engine().evaluate(&probe, &repo).await
+    else {
+        panic!("expected a candidate before DENY starts")
+    };
+    assert_eq!(candidate.valid_until(), 120);
+    assert_eq!(
+        *repo.reads_requested.lock().unwrap(),
+        [RuleVersionRead::Full, RuleVersionRead::Metadata]
+    );
+    let recheck = UnifiedMutationRecheck::new(&request, &candidate).unwrap();
+    for (time, expected) in [
+        (101, UnifiedMutationRecheckDecision::Unchanged),
+        (
+            99,
+            UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed),
+        ),
+        (
+            120,
+            UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed),
+        ),
+    ] {
+        facts.observed_at = time;
+        let repo = Repository::new(vec![facts.clone()]);
+        assert_eq!(engine().evaluate(&recheck, &repo).await, expected);
+        assert_eq!(
+            *repo.reads_requested.lock().unwrap(),
+            [RuleVersionRead::Metadata]
+        );
+        assert!(repo.reads.lock().unwrap().is_empty());
+    }
+    assert_eq!(MATCH_CALLS.get() - before, 1);
+}
+
+#[tokio::test]
+async fn decision_proof_rejects_changed_content_confirmation_and_new_deny() {
+    let facts = evidence(&["ALLOW"]);
+    let mut confirmation = facts.clone();
+    let UnifiedLoadedRow::Loaded(row) = &mut confirmation.bindings[0] else {
+        unreachable!()
+    };
+    row.binding_confirmations.as_mut().unwrap()[0].confirmed_at = b"2".to_vec();
+    for changed in [
+        confirmation,
+        evidence(&["DENY"]),
+        evidence(&["ALLOW", "DENY"]),
+    ] {
+        let before = MATCH_CALLS.get();
+        let repo = Repository::new(vec![facts.clone(), changed]);
+        assert!(matches!(
+            engine().evaluate(&request(), &repo).await,
+            UnifiedPolicyDecision::Pending {
+                reason: UnifiedPendingReason::Changed,
+                ..
+            }
+        ));
+        assert_eq!(MATCH_CALLS.get() - before, 1);
+        assert_eq!(repo.audit_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn mutation_recheck_rejects_changed_unsigned_or_expired_state() {
     let mut request = request();
     request.kind = UnifiedRequestKind::Mutation;
@@ -1405,6 +1572,7 @@ async fn mutation_recheck_rejects_changed_unsigned_or_expired_state() {
 
 #[tokio::test]
 async fn deny_from_any_branch_requires_durable_audit_and_post_audit_recheck() {
+    let before = MATCH_CALLS.get();
     let facts = evidence(&["ALLOW", "DENY"]);
     let repo = Repository::new(vec![facts.clone(), facts.clone(), facts]);
     assert!(matches!(
@@ -1416,6 +1584,16 @@ async fn deny_from_any_branch_requires_durable_audit_and_post_audit_recheck() {
         } if audit_id == id(90) && validity.remaining().is_some()
     ));
     assert_eq!(repo.audit_calls.load(Ordering::SeqCst), 1);
+    assert!(repo.reads.lock().unwrap().is_empty());
+    assert_eq!(
+        *repo.reads_requested.lock().unwrap(),
+        [
+            RuleVersionRead::Full,
+            RuleVersionRead::Metadata,
+            RuleVersionRead::Metadata
+        ]
+    );
+    assert_eq!(MATCH_CALLS.get() - before, 1);
 }
 
 #[tokio::test]

@@ -4,6 +4,99 @@ use super::*;
 use sqlx::{MySql, Transaction};
 
 impl GovernanceFenceNode {
+    /// A completed operation has no active drain. Only settle an exact
+    /// redelivery after checking signed durable history under membership lock.
+    pub(super) async fn settle_completed(
+        &self,
+        authority: &crate::service::unified_bootstrap_authority::UnifiedBootstrapSelfAuthority,
+        notice: &UnifiedGovernanceFenceNotice,
+        delivery: GovernanceFenceBrokerDelivery,
+        timeout: Duration,
+    ) -> Result<(), GovernanceFenceNodeError> {
+        use GovernanceFenceNodeError as Error;
+        let mut guard = UnsettledDeliveryGuard {
+            fence: &self.fence,
+            acknowledged: false,
+        };
+        validate_timeout(timeout)?;
+        let payload = notice.payload();
+        if !self.matches_content_owner(authority)
+            || delivery.message_id() != Some(notice.message_id().to_string().as_str())
+        {
+            return Err(Error::Invalid);
+        }
+        tokio::time::timeout(timeout, async {
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
+            connection.close_on_drop();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *connection)
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
+            let mut membership = lock_fence_membership_in_transaction(
+                &mut tx,
+                &self.database,
+                &self.membership,
+                timeout,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            let member = membership
+                .nodes()
+                .iter()
+                .find(|m| m.node_id() == self.node)
+                .ok_or(Error::Unknown)?;
+            if member.state() != FenceNodeState::Ready
+                || member.incarnation_id() != Some(self.incarnation)
+                || member.generation() != self.runtime_generation().get()
+            {
+                return Err(Error::Unknown);
+            }
+            let recovered =
+                astral_db::unified_governance_fence::recover_published_plan_under_membership(
+                    &mut membership,
+                    payload.batch_id,
+                    &self.verifier,
+                    &self.governance,
+                    timeout,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
+            authority
+                .verify_completed_notice(
+                    membership.transaction(),
+                    recovered.plan(),
+                    recovered.request_digest(),
+                    notice,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            drop(connection);
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| Error::Unknown)?;
+            if self
+                .fence
+                .operation_status(payload.batch_id, payload.batch_digest)
+                != Ok(policy_engine::unified_request_fence::LocalFenceOperation::Completed)
+            {
+                return Err(Error::Unknown);
+            }
+            delivery.ack().await.map_err(|_| Error::Unknown)
+        })
+        .await
+        .map_err(|_| Error::Unknown)??;
+        guard.acknowledged = true;
+        metrics::counter!("astral_unified_governance_completed_redelivery_total").increment(1);
+        Ok(())
+    }
+
     pub(super) async fn verify_fenced_notice_in_transaction(
         &self,
         tx: &mut Transaction<'_, MySql>,
@@ -21,7 +114,7 @@ impl GovernanceFenceNode {
         ) {
             return Err(Error::Invalid);
         }
-        let row = sqlx::query("SELECT o.message_id,LEFT(o.wire_bytes,8193) AS wire_bytes,o.wire_sha256,CAST(o.notice_kind AS CHAR) AS notice_kind,CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_evidence,p.fenced_signature,p.row_generation,p.updated_at,h.incarnation_id AS h_incarnation,h.evidence_digest AS h_evidence,h.signature AS h_signature,h.recorded_at,b.created_at,b.updated_at AS barrier_updated FROM unified_auth_gf_outbox o JOIN unified_auth_gf_barrier b ON b.batch_id=o.batch_id JOIN unified_auth_gf_participant p ON p.batch_id=o.batch_id AND p.node_id=? JOIN unified_auth_gf_ack_history h ON h.batch_id=p.batch_id AND h.node_id=p.node_id AND h.node_generation=p.node_generation AND h.ack_phase='FENCED' WHERE o.batch_id=? AND o.transition_generation=? FOR UPDATE")
+        let row = sqlx::query("SELECT o.message_id,LEFT(o.wire_bytes,8388609) AS wire_bytes,o.wire_sha256,CAST(o.notice_kind AS CHAR) AS notice_kind,CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_evidence,p.fenced_signature,p.row_generation,p.updated_at,h.incarnation_id AS h_incarnation,h.evidence_digest AS h_evidence,h.signature AS h_signature,h.recorded_at,b.created_at,b.updated_at AS barrier_updated FROM unified_auth_gf_outbox o JOIN unified_auth_gf_barrier b ON b.batch_id=o.batch_id JOIN unified_auth_gf_participant p ON p.batch_id=o.batch_id AND p.node_id=? JOIN unified_auth_gf_ack_history h ON h.batch_id=p.batch_id AND h.node_id=p.node_id AND h.node_generation=p.node_generation AND h.ack_phase='FENCED' WHERE o.batch_id=? AND o.transition_generation=? FOR UPDATE")
             .bind(self.node.as_bytes().as_slice()).bind(plan.batch_id().as_bytes().as_slice()).bind(transition)
             .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
         let stored_id: Vec<u8> = row.try_get("message_id").map_err(|_| Error::Unknown)?;

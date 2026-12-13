@@ -1309,7 +1309,7 @@ CREATE TABLE unified_auth_gf_outbox (
         message_id BINARY(16) NOT NULL, batch_id BINARY(16) NOT NULL,
         transition_generation BIGINT UNSIGNED NOT NULL,
         notice_kind VARCHAR(12) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-        wire_bytes VARBINARY(8192) NOT NULL, wire_sha256 BINARY(32) NOT NULL,
+        wire_bytes MEDIUMBLOB NOT NULL, wire_sha256 BINARY(32) NOT NULL,
         delivery_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
         lease_owner BINARY(16) NULL, lease_token BINARY(16) NULL,
         lease_generation BIGINT UNSIGNED NOT NULL, lease_until BIGINT NULL,
@@ -1318,7 +1318,7 @@ CREATE TABLE unified_auth_gf_outbox (
         KEY ix_gf_outbox_pending(delivery_state,available_at,message_id),
         CONSTRAINT ck_gf_outbox_facts CHECK (message_id<>0x00000000000000000000000000000000
             AND transition_generation BETWEEN 1 AND 18446744073709551614
-            AND notice_kind IN ('PREPARE','PUBLISHED','CANCELLED') AND OCTET_LENGTH(wire_bytes)>0
+            AND notice_kind IN ('PREPARE','PUBLISHED','CANCELLED') AND OCTET_LENGTH(wire_bytes) BETWEEN 1 AND 8388608
             AND wire_sha256<>0x0000000000000000000000000000000000000000000000000000000000000000
             AND lease_generation<=18446744073709551614 AND available_at>0
             AND ((lease_generation=0 AND attempt_count=0 AND lease_token IS NULL AND delivery_state='PENDING')

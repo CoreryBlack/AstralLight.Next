@@ -89,6 +89,7 @@ mod sdk_recovery_ticket;
 mod sdk_write_execution_http;
 mod sdk_write_transaction;
 mod session_fence_node;
+mod shared_rules;
 mod source_policy;
 pub(crate) mod startup;
 mod transaction_probe;
@@ -238,6 +239,7 @@ use astral_trustgraph::service::unified_bootstrap_authority::CandidateUnifiedSdk
 "#
 )]
 pub struct UnifiedBootstrapSelfAuthority {
+    shared_rules: shared_rules::SharedRules,
     pool: MySqlPool,
     database: UnifiedDatabaseAuthority,
     gateway_secret: Vec<u8>,
@@ -312,6 +314,7 @@ impl UnifiedBootstrapSelfAuthority {
             limits: config.limits,
             max_gateway_skew_ms: config.max_gateway_skew_ms,
             authority_digest: hash.finalize().into(),
+            shared_rules: shared_rules::SharedRules::default(),
             instance_id: AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
             local_request_fence: None,
             governance_fence_verifier: None,
@@ -716,6 +719,7 @@ impl UnifiedPolicyRepository for UnifiedBootstrapSelfRequest<'_> {
             &authority.database,
             &self.bound,
             &anchors,
+            request.rule_version_read(),
             authority.limits,
         )
         .await

@@ -507,7 +507,7 @@ async fn run_services(experiment: Option<&cluster::Cluster>) {
         ("APP_PROFILE", "test".into()),
         (
             "RUST_LOG",
-            "error,astral_db=warn,policy_engine::engine::unified=debug,astral_trustgraph::runtime::unified_runtime=info"
+            "error,astral_db=warn,policy_engine::engine::unified=debug,astral_trustgraph::runtime::unified_runtime=info,astral_trustgraph::service::unified_governance_fence_node::published=info"
                 .into(),
         ),
         ("METRICS_LISTEN_ADDR", "".into()),
@@ -1002,7 +1002,7 @@ async fn run_services(experiment: Option<&cluster::Cluster>) {
 
     if let Some(c) = experiment {
         let (batch, change, _, _, _) = deny_profile(&spec, rules, now, &pool).await;
-        let probe = cluster::Probe {
+        let mut probe = cluster::Probe {
             user: spec.admin_user_id,
             rule: spec.rule_set_id,
             c,
@@ -1018,7 +1018,15 @@ async fn run_services(experiment: Option<&cluster::Cluster>) {
             batch,
             change,
         };
-        let protected = probe.exercise(&spec, [&trustgraph, &trustgraph_two]).await;
+        let incremental = env::var("CASE3A_PARTITION").as_deref() == Ok("delta");
+        let protected = if incremental {
+            tokio::time::timeout(Duration::from_secs(120), probe.incremental(&spec))
+                .await
+                .expect("incremental regression timed out");
+            true
+        } else {
+            probe.exercise(&spec, [&trustgraph, &trustgraph_two]).await
+        };
         trustgraph.stop().await;
         let mut restart = trustgraph_variables.clone();
         restart.push((
@@ -1033,7 +1041,19 @@ async fn run_services(experiment: Option<&cluster::Cluster>) {
             &restart,
             redactions.clone(),
         );
-        let restart_protected = probe.restart(replacement, trustgraph_addr).await;
+        let restart_protected = if incremental {
+            probe
+                .recovered(
+                    replacement,
+                    trustgraph_addr,
+                    fence_incarnation_one_restart,
+                    &spec,
+                )
+                .await;
+            true
+        } else {
+            probe.restart(replacement, trustgraph_addr).await
+        };
         for service in [gateway, gateway_two, identity, identity_two, trustgraph_two] {
             service.stop().await;
         }

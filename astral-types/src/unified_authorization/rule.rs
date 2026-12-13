@@ -1,6 +1,7 @@
 //! Closed rule grammar and DarkStar-compatible rule-set version hashing.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -97,7 +98,15 @@ struct RuleSetContentEncode<'a> {
 /// A rule-set body whose structure has been checked, but not authorized.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleSetContent {
+    data: Arc<IndexedRules>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IndexedRules {
     rules: Vec<Rule>,
+    // Positions only. Keep the wire order and the original strings intact.
+    by_action: Vec<usize>,
+    distinct: Vec<usize>,
 }
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -133,12 +142,12 @@ impl RuleSetContent {
     }
 
     /// Construct content without allowing a writer to bypass grammar checks.
-    pub fn from_rules(rules: Vec<Rule>) -> Result<Self, RuleSetContentError> {
+    pub(super) fn validate_rules(rules: &[Rule]) -> Result<(), RuleSetContentError> {
         if rules.len() > MAX_RULES {
             return Err(RuleSetContentError::TooManyRules);
         }
         let mut ids = BTreeSet::new();
-        for rule in &rules {
+        for rule in rules {
             if rule.rule_id.is_empty()
                 || rule.rule_id.len() > MAX_RULE_ID_BYTES
                 || rule.resource.is_empty()
@@ -155,21 +164,86 @@ impl RuleSetContent {
                 return Err(RuleSetContentError::InvalidValidity);
             }
         }
-        Ok(Self { rules })
+        Ok(())
+    }
+
+    pub fn from_rules(rules: Vec<Rule>) -> Result<Self, RuleSetContentError> {
+        Self::validate_rules(&rules)?;
+        let mut by_action: Vec<_> = (0..rules.len()).collect();
+        by_action.sort_by_key(|&i| (rules[i].resource.as_str(), rules[i].action.as_str()));
+        let distinct = by_action
+            .chunk_by(|&a, &b| {
+                rules[a].resource == rules[b].resource && rules[a].action == rules[b].action
+            })
+            .map(|group| group[0])
+            .collect();
+        Ok(Self {
+            data: Arc::new(IndexedRules {
+                rules,
+                by_action,
+                distinct,
+            }),
+        })
+    }
+
+    /// Move parsed rules into the local publication owner without copying any
+    /// rule. Shared snapshots stay immutable and cannot be detached this way.
+    pub fn try_into_rules(self) -> Option<Vec<Rule>> {
+        Arc::try_unwrap(self.data).ok().map(|data| data.rules)
     }
 
     pub fn rules(&self) -> &[Rule] {
-        &self.rules
+        &self.data.rules
+    }
+
+    /// Exact matches in original rule order, including every matching DENY.
+    pub fn matching(&self, resource: &str, action: &str) -> impl Iterator<Item = &Rule> {
+        let data = &self.data;
+        let key = |&i: &usize| {
+            (
+                data.rules[i].resource.as_str(),
+                data.rules[i].action.as_str(),
+            )
+        };
+        let target = (resource, action);
+        let start = data.by_action.partition_point(|i| key(i) < target);
+        let end = data.by_action.partition_point(|i| key(i) <= target);
+        data.by_action[start..end].iter().map(|&i| &data.rules[i])
+    }
+
+    /// Registration is a property of the whole version, including unrelated keys.
+    pub fn resource_actions(&self) -> impl Iterator<Item = (&str, &str)> {
+        let data = &self.data;
+        data.distinct.iter().map(|&i| {
+            let rule = &data.rules[i];
+            (rule.resource.as_str(), rule.action.as_str())
+        })
     }
 
     /// Serialize these validated rules; version hashes bind the returned bytes.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, RuleSetContentError> {
-        let bytes = serde_json::to_vec(&RuleSetContentEncode { rules: &self.rules })
-            .map_err(|error| RuleSetContentError::InvalidContent(error.to_string()))?;
+        let bytes = serde_json::to_vec(&RuleSetContentEncode {
+            rules: self.rules(),
+        })
+        .map_err(|error| RuleSetContentError::InvalidContent(error.to_string()))?;
         if bytes.len() > MAX_CONTENT_BYTES {
             return Err(RuleSetContentError::FieldTooLarge);
         }
         Ok(bytes)
+    }
+}
+
+// One framing contract for persistence, hashing and zero-copy comparison.
+fn visit_version_bytes(
+    version: &[u8],
+    content: &[u8],
+    timestamp: &[u8],
+    mut visit: impl FnMut(&[u8]),
+) {
+    visit(HASH_DOMAIN);
+    for field in [version, content, timestamp] {
+        visit(&(field.len() as u64).to_be_bytes());
+        visit(field);
     }
 }
 
@@ -183,26 +257,23 @@ pub fn canonical_rule_set_version_bytes(
     let mut bytes = Vec::with_capacity(
         HASH_DOMAIN.len() + version.len() + content.len() + timestamp.len() + 24,
     );
-    bytes.extend_from_slice(HASH_DOMAIN);
-    for field in [version, content, timestamp] {
-        bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        bytes.extend_from_slice(field);
-    }
+    visit_version_bytes(version, content, timestamp, |part| {
+        bytes.extend_from_slice(part)
+    });
     bytes
 }
 
 pub fn rule_set_version_digest(version: &[u8], content: &[u8], timestamp: &[u8]) -> [u8; 32] {
-    Sha256::digest(canonical_rule_set_version_bytes(
-        version, content, timestamp,
-    ))
-    .into()
+    let mut digest = Sha256::new();
+    visit_version_bytes(version, content, timestamp, |part| digest.update(part));
+    digest.finalize().into()
 }
 
 /// A structurally valid, hash-checked version, not a published or approved one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntegrityCheckedRuleSetVersion {
     version: Vec<u8>,
-    content: Vec<u8>,
+    content: Arc<[u8]>,
     timestamp: Vec<u8>,
     hash: [u8; 32],
     rules: RuleSetContent,
@@ -225,18 +296,22 @@ impl IntegrityCheckedRuleSetVersion {
         {
             return Err(RuleSetContentError::FieldTooLarge);
         }
-        let canonical = canonical_rule_set_version_bytes(version, content, timestamp);
-        if stored_hash_input != canonical {
+        // Compare the stored framing without allocating another full body.
+        let mut remaining = Some(stored_hash_input);
+        visit_version_bytes(version, content, timestamp, |part| {
+            remaining = remaining.and_then(|bytes| bytes.strip_prefix(part));
+        });
+        if remaining != Some(&[][..]) {
             return Err(RuleSetContentError::HashInputMismatch);
         }
-        let hash: [u8; 32] = Sha256::digest(&canonical).into();
+        let hash: [u8; 32] = Sha256::digest(stored_hash_input).into();
         if stored_hash != hash {
             return Err(RuleSetContentError::HashMismatch);
         }
         let rules = RuleSetContent::parse(content)?;
         Ok(Self {
             version: version.to_vec(),
-            content: content.to_vec(),
+            content: Arc::from(content),
             timestamp: timestamp.to_vec(),
             hash,
             rules,
@@ -267,6 +342,55 @@ impl IntegrityCheckedRuleSetVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_install_moves_unique_rules_and_refuses_to_copy_a_shared_version() {
+        let content = RuleSetContent::parse(
+            br#"{"rules":[{"ruleId":"x","resource":"invoice","action":"read","effect":"ALLOW"}]}"#,
+        )
+        .unwrap();
+        let ptr = content.rules().as_ptr();
+        assert!(content.clone().try_into_rules().is_none());
+        let rules = content.try_into_rules().unwrap();
+        assert_eq!(rules.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn indexed_candidates_match_linear_order_at_capacity() {
+        let rules: Vec<_> = (0..MAX_RULES)
+            .map(|i| Rule {
+                rule_id: i.to_string(),
+                resource: format!("resource-{}", i % 19),
+                action: format!("action-{}", i % 7),
+                effect: if i % 2 == 0 {
+                    RuleEffect::Deny
+                } else {
+                    RuleEffect::Allow
+                },
+                validity: None,
+                owner_scope: OwnerScope::SelfUser,
+                tenant_scope: TenantScope::SelfTenant,
+            })
+            .collect();
+        let set = RuleSetContent::from_rules(rules.clone()).unwrap();
+        assert_eq!(set.rules(), rules);
+        assert_eq!(set.resource_actions().count(), 19 * 7);
+        for (resource, action) in set.resource_actions() {
+            let linear = rules
+                .iter()
+                .filter(|r| r.resource == resource && r.action == action);
+            assert!(set.matching(resource, action).eq(linear));
+        }
+        assert_eq!(set.matching("resource-1", "missing").count(), 0);
+        assert_eq!(set.matching("missing", "action-1").count(), 0);
+        assert_eq!(
+            RuleSetContent::from_rules(vec![])
+                .unwrap()
+                .matching("a", "b")
+                .count(),
+            0
+        );
+    }
 
     #[test]
     fn parses_both_effects_with_strict_scope_defaults() {
@@ -362,6 +486,15 @@ mod tests {
         .unwrap();
         assert_eq!(checked.version(), version);
         assert_eq!(checked.content(), content);
+        let cloned = checked.clone();
+        assert!(Arc::ptr_eq(&checked.content, &cloned.content));
+        assert!(Arc::ptr_eq(&checked.rules.data, &cloned.rules.data));
+        let mut extra = canonical.clone();
+        extra.push(0);
+        assert_eq!(
+            IntegrityCheckedRuleSetVersion::verify(version, content, timestamp, &extra, &digest),
+            Err(RuleSetContentError::HashInputMismatch)
+        );
         assert!(checked.rules().rules().is_empty());
         assert_eq!(
             IntegrityCheckedRuleSetVersion::verify(

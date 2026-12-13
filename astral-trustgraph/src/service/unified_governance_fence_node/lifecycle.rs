@@ -113,7 +113,24 @@ impl Driver for RabbitDriver {
             metrics::counter!("astral_unified_session_prepare_delivery_total", "outcome" => if result.is_ok() { "fenced" } else { "unavailable" }).increment(1);
             return result.map_err(|_| ());
         }
-        if UnifiedGovernanceFenceNotice::decode(delivery.bytes())
+        let notice = UnifiedGovernanceFenceNotice::decode(delivery.bytes());
+        if let Ok(ref notice) = notice {
+            let payload = notice.payload();
+            if self
+                .node
+                .fence
+                .operation_status(payload.batch_id, payload.batch_digest)
+                == Ok(policy_engine::unified_request_fence::LocalFenceOperation::Completed)
+            {
+                let handoff = self.session_publication.as_ref().ok_or(())?;
+                return self
+                    .node
+                    .settle_completed(&handoff.authority, notice, delivery, timeout)
+                    .await
+                    .map_err(|_| ());
+            }
+        }
+        if notice
             .is_ok_and(|notice| notice.payload().phase == GovernanceFenceNoticePhase::Published)
         {
             let started = std::time::Instant::now();

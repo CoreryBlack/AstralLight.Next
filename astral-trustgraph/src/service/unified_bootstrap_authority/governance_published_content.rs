@@ -46,6 +46,7 @@ impl FenceContentBounds {
 /// An equality observation of represented candidate bytes, never an APPLIED
 /// acknowledgement, a serving permit or a proof of writer completeness.
 pub struct FenceContentAppliedCandidate {
+    installed: Vec<super::shared_rules::Installed>,
     authority_instance: AuthorizationId,
     plan: FencePlan,
     notice_id: AuthorizationId,
@@ -68,6 +69,7 @@ impl FenceContentAppliedCandidate {
     /// Checks local fence continuity only; it does not reread the writer.
     pub fn is_locally_current(&self, authority: &UnifiedBootstrapSelfAuthority) -> bool {
         authority.instance_id == self.authority_instance
+            && self.installed.iter().all(|entry| entry.current())
             && Instant::now() < self.deadline
             && authority.local_request_fence.as_ref().is_some_and(|fence| {
                 fence
@@ -215,21 +217,28 @@ impl UnifiedBootstrapSelfAuthority {
         batch: Option<&GovernanceBatch>,
         request_digest: &[u8; 32],
         context: &SessionFenceContext,
-    ) -> Result<(AuthorizationId, [u8; 32]), FenceContentApplyError> {
+    ) -> Result<
+        (
+            AuthorizationId,
+            [u8; 32],
+            Vec<astral_types::unified_authorization::SignedRuleDelta>,
+        ),
+        FenceContentApplyError,
+    > {
         let identity = match batch {
             Some(batch) => {
                 let receipt = self
                     .reconcile_fence_published(plan, batch, request_digest, context)
                     .await
                     .map_err(|_| FenceContentApplyError::Unknown)?;
-                (receipt.message_id(), *receipt.wire_digest())
+                (receipt.message_id(), *receipt.wire_digest(), receipt.deltas)
             }
             None => {
                 let receipt = self
                     .recover_fence_published(plan, request_digest, context)
                     .await
                     .map_err(|_| FenceContentApplyError::Unknown)?;
-                (receipt.message_id(), *receipt.wire_digest())
+                (receipt.message_id(), *receipt.wire_digest(), receipt.deltas)
             }
         };
         Ok(identity)
@@ -273,7 +282,7 @@ impl UnifiedBootstrapSelfAuthority {
         };
         let result = tokio::time::timeout(timeout, async {
             let local = fence.drain_active_plan(plan).map_err(|_| Error::Unknown)?;
-            let first = self
+            let (first_id, first_digest, _) = self
                 .publication_identity(plan, batch, request_digest, context)
                 .await
                 .inspect_err(|error| {
@@ -341,6 +350,7 @@ impl UnifiedBootstrapSelfAuthority {
                 &mut tx,
                 &verifier,
                 scopes.iter().copied(),
+                true,
                 deadline,
             )
             .await;
@@ -357,13 +367,31 @@ impl UnifiedBootstrapSelfAuthority {
                 .inspect_err(|error| {
                     tracing::error!(?error, "governance publication identity failed")
                 })?;
-            if first != last
+            if (first_id, first_digest) != (last.0, last.1)
                 || fence.recheck_drain_evidence(&local, plan).is_err()
                 || Instant::now() >= deadline
             {
                 return Err(Error::Unknown);
             }
+            // All database reads have finished. Keep the exact local drain
+            // through lock acquisition and the in-place install. A failed
+            // post-check leaves the fence held and replay is idempotent.
+            drop(connection);
+            self.check_rollback_witness()
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let installed = self
+                .shared_rules
+                .install(
+                    checked,
+                    last.2,
+                    super::shared_rules::InstallMode::Publish,
+                    deadline,
+                    || fence.recheck_drain_evidence(&local, plan).is_ok(),
+                )
+                .await?;
             let candidate = FenceContentAppliedCandidate {
+                installed,
                 authority_instance: self.instance_id,
                 plan: plan.clone(),
                 notice_id: last.0,
@@ -377,6 +405,12 @@ impl UnifiedBootstrapSelfAuthority {
         .await
         .unwrap_or(Err(Error::Unknown));
         if result.is_ok() && self.check_rollback_witness().await.is_err() {
+            return Err(Error::Unknown);
+        }
+        if result
+            .as_ref()
+            .is_ok_and(|candidate| !candidate.is_locally_current(self))
+        {
             return Err(Error::Unknown);
         }
         metrics::histogram!("astral_unified_governance_published_content_apply_seconds")

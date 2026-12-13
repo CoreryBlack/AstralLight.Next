@@ -14,6 +14,7 @@ fn payload() -> GovernanceFenceNoticePayload {
         plan_digest: [6; 32],
         transition_generation: 1,
         phase: GovernanceFenceNoticePhase::Prepare,
+        rule_deltas: Vec::new(),
     }
 }
 fn context() -> SessionFenceContext {
@@ -103,7 +104,8 @@ async fn rabbit_fanout_redelivery_prefetch_and_ack_are_distinct() {
             .unwrap();
         let mut second_payload = payload();
         second_payload.phase = GovernanceFenceNoticePhase::Published;
-        second_payload.transition_generation = 2;
+        second_payload.transition_generation = 3;
+        second_payload.rule_deltas = vec![large_delta()];
         let second =
             UnifiedGovernanceFenceNotice::from_payload(second_payload, &context(), 1_700_000_000)
                 .unwrap();
@@ -164,4 +166,54 @@ async fn rabbit_fanout_redelivery_prefetch_and_ack_are_distinct() {
     })
     .await
     .expect("bounded broker test timed out");
+}
+
+#[test]
+fn only_published_transports_canonical_changes_above_the_old_wire_limit() {
+    let first =
+        UnifiedGovernanceFenceNotice::from_payload(payload(), &context(), 1_700_000_000).unwrap();
+    let delta = large_delta();
+    assert!(first.with_rule_deltas(vec![delta.clone()]).is_err());
+    let mut published = payload();
+    published.phase = GovernanceFenceNoticePhase::Published;
+    published.transition_generation = 3;
+    let notice =
+        UnifiedGovernanceFenceNotice::from_payload(published, &context(), 1_700_000_000).unwrap();
+    assert!(notice
+        .clone()
+        .with_rule_deltas(vec![delta.clone(), delta.clone()])
+        .is_err());
+    let wire = notice
+        .with_rule_deltas(vec![delta.clone()])
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert!(wire.len() > 8192);
+    assert_eq!(
+        UnifiedGovernanceFenceNotice::decode(&wire)
+            .unwrap()
+            .into_rule_deltas(),
+        [delta]
+    );
+    let mut invalid = wire;
+    let offset = invalid.windows(7).position(|s| s == b"removed").unwrap();
+    invalid[offset] = b'x';
+    assert!(UnifiedGovernanceFenceNotice::decode(&invalid).is_err());
+}
+
+fn large_delta() -> SignedRuleDelta {
+    use astral_types::unified_authorization::RuleDelta;
+    SignedRuleDelta {
+        patch: RuleDelta {
+            tenant: id(1),
+            rule_set: id(2),
+            revision: 2,
+            before_generation: 1,
+            generation: 2,
+            commitment: [4; 32],
+            upserts: vec![],
+            removed: (0..1000).map(|n| format!("removed-{n:04}")).collect(),
+        },
+        signature: vec![3; 64],
+    }
 }

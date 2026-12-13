@@ -64,6 +64,27 @@ fn registry() -> Registry {
 }
 
 #[test]
+fn indexed_matches_keep_future_denials_and_ignore_unrelated_windows() {
+    let v = version(
+        br#"{"rules":[
+        {"ruleId":"z","resource":"invoice","action":"read","effect":"ALLOW"},
+        {"ruleId":"b","resource":"invoice","action":"write","effect":"DENY","validity":{"from":11}},
+        {"ruleId":"a","resource":"invoice","action":"read","effect":"DENY","validity":{"from":20}}
+    ]}"#,
+    );
+    let at = |time| {
+        analyze_candidates(
+            &request("invoice", "read", time),
+            &registry(),
+            &[present(&v)],
+        )
+    };
+    assert_eq!(at(10).outcome, CandidateOutcome::PossibleAllow);
+    assert_eq!(at(10).next_transition, Some(20));
+    assert_eq!(at(20).outcome, CandidateOutcome::MatchingDeny);
+}
+
+#[test]
 fn valid_deny_wins_across_bindings_even_with_incomplete_evidence() {
     let allow = version(
         br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"ALLOW"}]}"#,

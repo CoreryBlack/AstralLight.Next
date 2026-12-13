@@ -37,11 +37,20 @@ impl CardCandidateCapture {
         &self,
         request: &GovernanceDelegationCaptureRequest<'_>,
     ) -> CapturedGovernanceDelegationCandidate {
+        self.captured_rules().assess_delegation(request)
+    }
+}
+
+impl super::CapturedRules<'_> {
+    pub(super) fn assess_delegation(
+        &self,
+        request: &GovernanceDelegationCaptureRequest<'_>,
+    ) -> CapturedGovernanceDelegationCandidate {
         let incomplete = || CapturedGovernanceDelegationCandidate {
             outcome: DelegationCoverageCandidate::Incomplete,
-            coverage: self.coverage,
+            coverage: self.source().coverage,
         };
-        if self.requested != request.batch.actor() {
+        if self.source().requested != request.batch.actor() {
             return incomplete();
         }
         let Ok(source) = self.validate_sources(request.observed_at) else {
@@ -63,7 +72,38 @@ impl CardCandidateCapture {
         });
         CapturedGovernanceDelegationCandidate {
             outcome,
-            coverage: self.coverage,
+            coverage: self.source().coverage,
         }
+    }
+
+    /// The scope digest binds the locked batch, impact plan, actor, session,
+    /// observation time and tenant path. Every source input is checked again.
+    pub(super) fn delegation_digest(
+        &self,
+        scope: [u8; 32],
+    ) -> Result<[u8; 32], super::CandidateDependencyBuildError> {
+        use sha2::{Digest, Sha256};
+        let capture = self.source();
+        let source = self.validate_sources(capture.observed_at)?;
+        let mut hash = Sha256::new();
+        hash.update(b"astrallight/unified-governance/delegation-observation/1\0");
+        hash.update(scope);
+        hash.update(super::dependency_digest::source_facts_hash(
+            capture,
+            source.user,
+            source.identity,
+            source.card,
+            source.tenant,
+        ));
+        for generation in [
+            source.identity_generation,
+            source.binding_set_generation,
+            source.registry_generation,
+            source.tenant_tree_generation,
+        ] {
+            hash.update(generation.get().to_be_bytes());
+        }
+        hash.update(source.registry.content_hash());
+        Ok(hash.finalize().into())
     }
 }

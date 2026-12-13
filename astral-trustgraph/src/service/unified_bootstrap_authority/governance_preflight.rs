@@ -4,7 +4,7 @@
 //! keep the same transaction and recheck this result immediately before use.
 
 use astral_common::unified_gateway::BoundUnifiedGovernanceAction;
-use astral_db::unified_candidate::LockedGovernanceScope;
+use astral_db::unified_candidate::{LockedDelegationObservation, LockedGovernanceScope};
 use astral_types::unified_authorization::{
     AuthorizationId, GovernanceAdmissionMaterial, SignedGovernanceAdmission,
 };
@@ -43,7 +43,7 @@ pub struct UnifiedGovernancePreflight {
     scope_id: AuthorizationId,
     batch_id: AuthorizationId,
     batch_digest: [u8; 32],
-    delegation: DelegationCoverageCandidate,
+    delegation: LockedDelegationObservation,
     actions: Vec<EvaluatedAction>,
 }
 
@@ -164,10 +164,10 @@ impl UnifiedBootstrapSelfAuthority {
             .await
             .map_err(|_| Error::Unavailable)?;
         if !matches!(
-            delegation,
+            delegation.outcome(),
             DelegationCoverageCandidate::Covered | DelegationCoverageCandidate::NoExpansion
         ) {
-            return Err(Error::Delegation(delegation));
+            return Err(Error::Delegation(delegation.outcome()));
         }
         let plan = trusted.request().requirements();
         let batch = trusted.request().batch();
@@ -275,11 +275,15 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Changed);
         }
-        let delegation = scope
-            .delegation_candidate(trusted.request(), self.limits.timeout)
+        if !scope
+            .recheck_delegation(
+                trusted.request(),
+                &preflight.delegation,
+                self.limits.timeout,
+            )
             .await
-            .map_err(|_| Error::Unavailable)?;
-        if delegation != preflight.delegation {
+            .map_err(|_| Error::Unavailable)?
+        {
             return Err(Error::Changed);
         }
         for item in &preflight.actions {

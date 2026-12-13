@@ -254,9 +254,8 @@ pub fn analyze_candidates(
         // unusable; it cannot be ignored just because a different rule matched.
         if version
             .rules()
-            .rules()
-            .iter()
-            .any(|rule| registry.state(&rule.resource, &rule.action) != RegistryState::Active)
+            .resource_actions()
+            .any(|(resource, action)| registry.state(resource, action) != RegistryState::Active)
         {
             incomplete = true;
             continue;
@@ -267,10 +266,7 @@ pub fn analyze_candidates(
             *validity,
             request.observed_at,
         );
-        for rule in version.rules().rules() {
-            if rule.resource != request.resource || rule.action != request.action {
-                continue;
-            }
+        for rule in version.rules().matching(request.resource, request.action) {
             record_transition(
                 &mut analysis.next_transition,
                 rule.validity,

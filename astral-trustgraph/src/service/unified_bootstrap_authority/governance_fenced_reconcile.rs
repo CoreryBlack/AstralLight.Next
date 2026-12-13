@@ -295,6 +295,7 @@ impl UnifiedBootstrapSelfAuthority {
                             plan,
                             created_at,
                             published_at,
+                            governance.pinned_key(),
                         )
                         .await
                         .map_err(|_| Error::Unknown)?;
@@ -312,6 +313,7 @@ impl UnifiedBootstrapSelfAuthority {
                             actor.transaction(),
                             &governance,
                             scopes,
+                            false,
                             // A gateway validity window can exceed the DB read budget.
                             trusted.gateway_deadline.min(started + self.limits.timeout),
                         )

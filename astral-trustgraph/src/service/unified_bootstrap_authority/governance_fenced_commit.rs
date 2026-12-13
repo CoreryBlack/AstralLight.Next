@@ -343,7 +343,7 @@ impl UnifiedBootstrapSelfAuthority {
             self.limits.max_bindings,
             self.limits.timeout,
         );
-        let atomic = match source_stage {
+        let mut atomic = match source_stage {
             SourceStage::Atomic => {
                 stage_atomic_governance(
                     scope,
@@ -402,9 +402,16 @@ impl UnifiedBootstrapSelfAuthority {
         self.verify_atomic_governance_commit(tx, trusted.request().batch(), &governance)
             .await
             .map_err(|_| Error::Unknown)?;
-        self.stage_published_notice(tx, plan, revision, recorded_at, now)
-            .await
-            .map_err(|_| Error::Unknown)?;
+        self.stage_published_notice(
+            tx,
+            plan,
+            revision,
+            recorded_at,
+            now,
+            atomic.take_rule_deltas(),
+        )
+        .await
+        .map_err(|_| Error::Unknown)?;
         let later = scope
             .database_time(&self.database, self.limits.timeout)
             .await

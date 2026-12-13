@@ -20,10 +20,16 @@ async fn verify_initial_source(
     now: i64,
     budget: ScopeBootstrapBudget,
 ) -> Result<ScopeBootstrapCandidate, Error> {
-    let source =
-        capture_publication_source_in_tx(tx, scope, now, budget.max_bindings, budget.timeout)
-            .await
-            .map_err(source_error)?;
+    let source = capture_publication_source_in_tx(
+        tx,
+        scope,
+        now,
+        budget.max_bindings,
+        budget.timeout,
+        astral_types::unified_authorization::RuleVersionRead::Full,
+    )
+    .await
+    .map_err(source_error)?;
     if source.generation != NonZeroU64::MIN {
         return Err(Error::Conflict);
     }

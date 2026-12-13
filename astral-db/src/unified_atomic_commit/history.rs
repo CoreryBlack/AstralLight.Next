@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use astral_types::unified_authorization::{PublicationBootstrapAnchor, PublicationScope};
+use astral_types::unified_authorization::{
+    AtomicScopeChange, PublicationBootstrapAnchor, PublicationScope, RuleSetContent,
+    RuleVersionRead,
+};
 use sqlx::{MySql, Transaction};
 
 use super::{
@@ -14,6 +17,8 @@ use super::{
 /// Historical continuity comes from the independent rollback witness; this is
 /// not node readiness, fencing, complete writer coverage or admission.
 pub struct AtomicScopeCurrentObservation {
+    change: Option<AtomicScopeChange>,
+    rules: Option<RuleSetContent>,
     scope: PublicationScope,
     generation: u64,
     artifact_hash: [u8; 32],
@@ -24,6 +29,18 @@ pub struct AtomicScopeCurrentObservation {
 }
 
 impl AtomicScopeCurrentObservation {
+    /// The signed transition for this publication, absent at bootstrap.
+    pub fn change(&self) -> Option<&AtomicScopeChange> {
+        self.change.as_ref()
+    }
+    pub fn rule_count(&self) -> usize {
+        self.rules.as_ref().map_or(0, |rules| rules.rules().len())
+    }
+    /// Consume the exact version already checked against the current signed head.
+    pub fn into_rule_content(self) -> Option<RuleSetContent> {
+        self.rules
+    }
+
     pub fn scope(&self) -> PublicationScope {
         self.scope
     }
@@ -58,6 +75,50 @@ pub async fn verify_atomic_scope_current_in_transaction(
     anchor: &PublicationBootstrapAnchor,
     max_batch_items: usize,
     max_bindings: usize,
+    timeout: Duration,
+) -> Result<AtomicScopeCurrentObservation, Error> {
+    observe_source(
+        tx,
+        authority,
+        verifier,
+        anchor,
+        max_batch_items,
+        (max_bindings, RuleVersionRead::Full),
+        timeout,
+    )
+    .await
+}
+
+/// Rebuild the source commitment from headers only. Callers must authenticate
+/// the signed transition and an already verified base before applying a delta.
+pub async fn verify_atomic_scope_metadata_in_transaction(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    verifier: &UnifiedGovernanceAdmissionVerifier,
+    anchor: &PublicationBootstrapAnchor,
+    max_batch_items: usize,
+    max_bindings: usize,
+    timeout: Duration,
+) -> Result<AtomicScopeCurrentObservation, Error> {
+    observe_source(
+        tx,
+        authority,
+        verifier,
+        anchor,
+        max_batch_items,
+        (max_bindings, RuleVersionRead::Metadata),
+        timeout,
+    )
+    .await
+}
+
+async fn observe_source(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    verifier: &UnifiedGovernanceAdmissionVerifier,
+    anchor: &PublicationBootstrapAnchor,
+    max_batch_items: usize,
+    (max_bindings, read): (usize, RuleVersionRead),
     timeout: Duration,
 ) -> Result<AtomicScopeCurrentObservation, Error> {
     if max_batch_items == 0
@@ -97,7 +158,7 @@ pub async fn verify_atomic_scope_current_in_transaction(
         let commitment = current.head().commitment_hash;
         let publication_revision = current.head().publication_revision.get();
         let source =
-            capture_publication_source_in_tx(tx, scope, observed_at, max_bindings, timeout)
+            capture_publication_source_in_tx(tx, scope, observed_at, max_bindings, timeout, read)
                 .await
                 .map_err(|_| Error::Unknown)?;
         if source.generation != generation || source.artifact_hash != artifact {
@@ -115,6 +176,8 @@ pub async fn verify_atomic_scope_current_in_transaction(
             return Err(Error::Unknown);
         }
         Ok(AtomicScopeCurrentObservation {
+            rules: source.rules,
+            change: current.change.clone(),
             scope,
             generation: generation.get(),
             artifact_hash: artifact,
@@ -175,6 +238,8 @@ mod tests {
         let mirror = ContentMirror::new();
         let local = mirror.publish(&mirror.observe(), image).unwrap();
         let checked = AtomicScopeCurrentObservation {
+            change: None,
+            rules: None,
             scope,
             generation: 2,
             artifact_hash,

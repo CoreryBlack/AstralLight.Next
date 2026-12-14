@@ -151,7 +151,7 @@ async fn capture_pinned_inner(
         pins.database,
         bound,
         &anchors,
-        request.rule_version_read(),
+        request.rule_read_plan(),
         pins.limits,
     )
     .await

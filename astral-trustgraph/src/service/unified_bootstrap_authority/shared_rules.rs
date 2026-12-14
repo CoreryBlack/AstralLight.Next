@@ -10,8 +10,10 @@ use std::{
 
 use astral_db::unified_atomic_commit::AtomicScopeCurrentObservation;
 use astral_types::unified_authorization::{
-    AuthorizationId, PublicationScope, PublicationScopeKind, Rule, RuleDelta, SignedRuleDelta,
+    AuthorizationId, PublicationBoundary, PublicationScope, PublicationScopeKind, Rule, RuleDelta,
+    RuleSetContent, SignedRuleDelta,
 };
+use policy_engine::{UnifiedPendingReason, UnifiedRuleIndex, VerifiedRuleConsumer};
 use tokio::sync::RwLock;
 
 use super::governance_published_content::FenceContentApplyError as Error;
@@ -30,8 +32,61 @@ pub(super) enum InstallMode {
 const IDLE: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
+struct Slots {
+    entries: Mutex<BTreeMap<Key, Slot>>,
+}
+
 pub(super) struct SharedRules {
-    slots: Mutex<BTreeMap<Key, Slot>>,
+    slots: Arc<Slots>,
+    pub(super) read_index: Arc<UnifiedRuleIndex>,
+}
+
+impl Default for SharedRules {
+    fn default() -> Self {
+        let slots = Arc::new(Slots::default());
+        let read_index = Arc::new(UnifiedRuleIndex::with_consumer(slots.clone()));
+        Self { slots, read_index }
+    }
+}
+
+impl VerifiedRuleConsumer for Slots {
+    fn share_verified(
+        &self,
+        head: &PublicationBoundary,
+        rules: &RuleSetContent,
+    ) -> Result<(), UnifiedPendingReason> {
+        if head.scope.kind != PublicationScopeKind::SharedRuleSet {
+            return Err(UnifiedPendingReason::Incomplete);
+        }
+        let key = (head.scope.tenant_id, head.scope.aggregate_id);
+        let slot = self
+            .entries
+            .lock()
+            .map_err(|_| UnifiedPendingReason::Unavailable)?
+            .get(&key)
+            .cloned();
+        let Some(slot) = slot else { return Ok(()) };
+        let mut entry = slot
+            .try_write()
+            .map_err(|_| UnifiedPendingReason::Unavailable)?;
+        let expected = Head {
+            revision: head.publication_revision.get(),
+            generation: head.source_generation.get(),
+            artifact: head.artifact_hash,
+            commitment: head.commitment_hash,
+        };
+        if let Some(current) = entry.head {
+            if current.revision > expected.revision {
+                return Err(UnifiedPendingReason::Changed);
+            }
+            if current.revision == expected.revision
+                && (current != expected || !entry.index.share(rules))
+            {
+                return Err(UnifiedPendingReason::Changed);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,6 +181,7 @@ impl SharedRules {
     pub(super) fn has_base(&self, scope: PublicationScope) -> Result<bool, Error> {
         let slot = self
             .slots
+            .entries
             .lock()
             .map_err(|_| Error::Unknown)?
             .get(&(scope.tenant_id, scope.aggregate_id))
@@ -138,7 +194,7 @@ impl SharedRules {
 
     fn slots_for(&self, updates: &[Update]) -> Result<Vec<Slot>, Error> {
         let mut retired = Vec::new();
-        let mut slots = self.slots.lock().map_err(|_| Error::Unknown)?;
+        let mut slots = self.slots.entries.lock().map_err(|_| Error::Unknown)?;
         let missing = updates
             .iter()
             .filter(|item| !slots.contains_key(&item.key))
@@ -252,16 +308,51 @@ impl SharedRules {
         if Instant::now() >= deadline || !still_fenced() {
             return Err(Error::Unknown);
         }
+        let mut heads = Vec::with_capacity(slots.len());
         let mut installed = Vec::with_capacity(slots.len());
         let mut changes = 0;
+        #[cfg(feature = "test-support")]
+        let mut observations = Vec::new();
         for ((entry, slot), item) in locked.iter_mut().zip(&slots).zip(updates) {
             if entry.head != Some(item.after) {
+                #[cfg(feature = "test-support")]
+                if std::env::var_os("ASTRAL_TEST_RULE_LIFETIME").is_some() {
+                    eprintln!(
+                        "RULE_INSTALL {} {} {}",
+                        item.after.revision,
+                        item.rules.len(),
+                        item.removed.is_some()
+                    );
+                }
+                #[cfg(feature = "test-support")]
+                if let Some(sample) = entry.index.observe_replacement(&item.rules) {
+                    observations.push((item.after.revision, sample));
+                }
                 changes += match item.removed {
                     Some(ids) => entry.index.patch(item.rules, ids),
                     None => entry.index.apply(item.rules),
                 };
                 entry.head = Some(item.after);
             }
+            heads.push(PublicationBoundary {
+                scope: PublicationScope {
+                    tenant_id: item.key.0,
+                    aggregate_id: item.key.1,
+                    kind: PublicationScopeKind::SharedRuleSet,
+                },
+                publication_revision: item
+                    .after
+                    .revision
+                    .try_into()
+                    .expect("validated positive revision"),
+                source_generation: item
+                    .after
+                    .generation
+                    .try_into()
+                    .expect("validated positive generation"),
+                artifact_hash: item.after.artifact,
+                commitment_hash: item.after.commitment,
+            });
             entry.touched = Some(Instant::now());
             installed.push(Installed {
                 slot: Arc::clone(slot),
@@ -270,6 +361,33 @@ impl SharedRules {
             });
         }
         drop(locked);
+        // Retire every affected payload even if one reconciliation fails.
+        let mut failed = false;
+        for head in heads {
+            failed |= self.read_index.publication_installed(head).is_err();
+        }
+        #[cfg(feature = "test-support")]
+        for (revision, (start, old)) in observations {
+            let inline = old.strong_count() == 0;
+            let report = move || {
+                while old.strong_count() != 0 && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                eprintln!(
+                    "RULE_RELEASE {revision} {inline} {} {}",
+                    old.strong_count(),
+                    start.elapsed().as_micros()
+                );
+            };
+            if inline {
+                report();
+            } else {
+                std::thread::spawn(report);
+            }
+        }
+        if failed {
+            return Err(Error::Unknown);
+        }
         metrics::counter!("astral_unified_local_rule_changes_total").increment(changes as u64);
         if Instant::now() >= deadline || !still_fenced() {
             return Err(Error::Unknown);

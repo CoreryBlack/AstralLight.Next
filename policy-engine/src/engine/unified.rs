@@ -34,6 +34,12 @@ use super::{
 
 mod decision_proof;
 mod fact_commitment;
+mod locked_read;
+mod rule_index;
+pub use rule_index::{UnifiedRuleIndex, UnifiedRuleReadPlan, VerifiedRuleConsumer};
+
+use locked_read::ReadAllow;
+pub use locked_read::{UnifiedLockedRead, UnifiedLockedReadProbe};
 
 use decision_proof::DecisionProof;
 
@@ -46,7 +52,8 @@ pub const MAX_UNIFIED_FRESH_TARGET_OBSERVATION_MS: u64 = 5_000;
 /// authenticate its sender, session, resource owner, target and trusted time.
 #[derive(Clone)]
 pub struct UnifiedPolicyRequest {
-    rule_read: RuleVersionRead,
+    rule_read: UnifiedRuleReadPlan,
+    additional_read_set: Option<AuthorizationId>,
     identity: CandidateIdentity,
     resource: String,
     action: String,
@@ -126,7 +133,8 @@ impl UnifiedPolicyRequest {
             return Err(UnifiedPolicyRequestError);
         }
         Ok(Self {
-            rule_read: RuleVersionRead::Full,
+            rule_read: RuleVersionRead::Full.into(),
+            additional_read_set: None,
             identity,
             resource,
             action,
@@ -141,9 +149,33 @@ impl UnifiedPolicyRequest {
         })
     }
 
-    /// Only the engine can request a metadata observation after full evaluation.
+    /// Add the independently verified target to the response fence even when
+    /// the actor has no binding to that set. This can only constrain a read.
+    pub fn with_rule_set_read_fence(
+        mut self,
+        set: AuthorizationId,
+    ) -> Result<Self, UnifiedPolicyRequestError> {
+        if self.kind != UnifiedRequestKind::Read
+            || self.resource != "rule_set"
+            || self.action != "read"
+            || self.additional_read_set.is_some()
+            || set.as_bytes() == &[0; 16]
+            || !matches!(self.target, CandidateTarget::TenantObject {tenant:Some(tenant),..} if tenant==self.identity.tenant_id)
+        {
+            return Err(UnifiedPolicyRequestError);
+        }
+        self.additional_read_set = Some(set);
+        Ok(self)
+    }
+
+    /// Advisory read plan for a trusted snapshot owner, never a client field.
+    pub fn rule_read_plan(&self) -> UnifiedRuleReadPlan {
+        self.rule_read.clone()
+    }
+
+    /// Base mode for repositories without per-set column selection.
     pub fn rule_version_read(&self) -> RuleVersionRead {
-        self.rule_read
+        self.rule_read.mode
     }
 
     pub fn identity(&self) -> CandidateIdentity {
@@ -182,8 +214,7 @@ impl UnifiedPolicyRequest {
     }
 }
 
-/// Mutations require a same-transaction authorization guard before they can
-/// be admitted. That guard is not implemented in this edition yet.
+/// Only a mutation probe may produce a candidate for the transaction owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnifiedRequestKind {
     Read,
@@ -774,7 +805,7 @@ fn decision_validity(
 fn check_capture(
     engine: &PolicyEngine,
     request: &UnifiedPolicyRequest,
-    evidence: UnifiedPolicyEvidence,
+    mut evidence: UnifiedPolicyEvidence,
     nonce: UnifiedCaptureNonce,
     engine_capture_started_at: Instant,
     prior: Option<&DecisionProof>,
@@ -840,7 +871,9 @@ fn check_capture(
             return Err(UnifiedPendingReason::Incomplete);
         };
         if let Some(header) = &loaded.metadata {
-            if prior.is_none()
+            if (prior.is_none() && engine.unified_rule_index.is_none())
+                || header.version.is_empty()
+                || header.timestamp.is_empty()
                 || loaded.version.is_some()
                 || loaded.version_rule_set_id != Some(header.rule_set_id)
                 || header.rule_set_id != loaded.binding.rule_set_id
@@ -899,8 +932,25 @@ fn check_capture(
         return Err(UnifiedPendingReason::Incomplete);
     }
 
+    if let Some(index) = &engine.unified_rule_index {
+        index.check_local_heads(&heads)?;
+    }
     let state_digest = decision_state(request, &evidence, &heads, &inputs);
+    let index = engine
+        .unified_rule_index
+        .as_deref()
+        .filter(|_| prior.is_none());
+    let cold = match index {
+        Some(index) => index.resolve(&mut evidence, &heads)?,
+        None => false,
+    };
     let proof = DecisionProof::verify_or_analyze(request, &evidence, state_digest, prior)?;
+    if let Some(index) = index.filter(|_| cold) {
+        index.remember(&mut evidence, &heads)?;
+    }
+    // All later checks use signed digests, dependencies and deadlines. Release
+    // parsed rules and confirmation rows before any subsequent await.
+    drop(std::mem::take(&mut evidence.bindings));
     Ok(Checked {
         signed_binding,
         evidence,
@@ -980,6 +1030,12 @@ fn local_fence_observation(
                 rule_set: head.scope.aggregate_id,
             },
         });
+    }
+    if let Some(rule_set) = request.additional_read_set {
+        let tenant = request.identity.tenant_id;
+        if !checked.heads.contains_key(&(2, tenant, rule_set)) {
+            scopes.push(LocalFenceScope::RuleSet { tenant, rule_set });
+        }
     }
     let observed = match engine.unified_owned_fence.as_ref() {
         Some(lease) => fence.observe_for_owned_operation(&scopes, lease),
@@ -1227,13 +1283,14 @@ async fn capture<R: UnifiedPolicyRepository>(
         bytes: *uuid::Uuid::new_v4().as_bytes(),
         started_at: engine_capture_started_at,
     };
-    // Pass the read mode only to the repository. It cannot be set by a client
-    // and does not change the signed application request or the audit digest.
     let mut observation = request.clone();
     observation.rule_read = if prior.is_some() {
-        RuleVersionRead::Metadata
+        RuleVersionRead::Metadata.into()
     } else {
-        RuleVersionRead::Full
+        UnifiedRuleReadPlan {
+            mode: RuleVersionRead::Full,
+            index: engine.unified_rule_index.clone(),
+        }
     };
     let evidence = tokio::time::timeout_at(deadline, repository.capture(&observation, nonce))
         .await
@@ -1249,20 +1306,54 @@ async fn capture<R: UnifiedPolicyRepository>(
     )
 }
 
+// Both transaction owners require a new signed observation. Only the original
+// analysis is reusable, never the authority observation or the local fence.
+async fn recheck_allow<R: UnifiedPolicyRepository>(
+    engine: &PolicyEngine,
+    request: &UnifiedPolicyRequest,
+    repository: &R,
+    proof: &DecisionProof,
+    evaluated_at: Instant,
+    fence: Option<&Arc<DecisionLocalFence>>,
+) -> Result<Checked, UnifiedPendingReason> {
+    let deadline = tokio::time::Instant::now() + request.timeout;
+    let current = capture(engine, request, repository, deadline, Some(proof)).await?;
+    if current.engine_capture_started_at <= evaluated_at
+        || !local_fence_unchanged(engine, fence)
+        || current.proof.analysis.outcome != CandidateOutcome::PossibleAllow
+        || decision_validity(request, &current).is_none()
+    {
+        return Err(UnifiedPendingReason::Changed);
+    }
+    Ok(current)
+}
+
 async fn evaluate<R: UnifiedPolicyRepository>(
     engine: &PolicyEngine,
     request: &UnifiedPolicyRequest,
     repository: &R,
-) -> UnifiedPolicyDecision {
-    match evaluate_internal(engine, request, repository, false).await {
-        EvaluationResult::Decision(decision) => decision,
+) -> Result<ReadAllow, UnifiedPolicyDecision> {
+    let started = Instant::now();
+    let result = match evaluate_internal(engine, request, repository, false).await {
+        EvaluationResult::Decision(decision) => Err(decision),
+        EvaluationResult::Read(read) => Ok(read),
         EvaluationResult::Candidate(_) => {
-            pending(UnifiedPendingReason::CommitGuardUnavailable, None)
+            Err(pending(UnifiedPendingReason::CommitGuardUnavailable, None))
         }
-    }
+    };
+    let outcome = match &result {
+        Ok(_) => "allow",
+        Err(UnifiedPolicyDecision::Deny { .. }) => "deny",
+        Err(_) => "pending",
+    };
+    metrics::histogram!("astral_unified_policy_evaluate_seconds")
+        .record(started.elapsed().as_secs_f64());
+    metrics::counter!("astral_unified_policy_evaluate_total", "outcome" => outcome).increment(1);
+    result
 }
 
 enum EvaluationResult {
+    Read(ReadAllow),
     Decision(UnifiedPolicyDecision),
     Candidate(Box<UnifiedMutationCandidate>),
 }
@@ -1336,19 +1427,19 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
             }
             return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None));
         }
-        return EvaluationResult::Decision(
-            match (
-                second.proof.analysis.owner_scope,
-                second.proof.analysis.tenant_scope,
-            ) {
-                (Some(owner_scope), Some(tenant_scope)) => UnifiedPolicyDecision::Allow {
-                    owner_scope,
-                    tenant_scope,
-                    validity,
-                },
-                _ => pending(UnifiedPendingReason::Incomplete, None),
-            },
-        );
+        return match (
+            second.proof.analysis.owner_scope,
+            second.proof.analysis.tenant_scope,
+        ) {
+            (Some(owner_scope), Some(tenant_scope)) => EvaluationResult::Read(ReadAllow {
+                owner_scope,
+                tenant_scope,
+                validity,
+                proof: second.proof,
+                evaluated_at: second.evaluated_at,
+            }),
+            _ => EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None)),
+        };
     }
     let reason = match second.proof.analysis.outcome {
         CandidateOutcome::MatchingDeny => UnifiedDenyReason::MatchingDeny,
@@ -1438,33 +1529,27 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationRecheck
 
     async fn evaluate_by_engine(&self, engine: &PolicyEngine, repository: &R) -> Self::Output {
         let started = Instant::now();
-        let deadline = tokio::time::Instant::now() + self.request.timeout;
-        let decision = match capture(
+        let decision = match recheck_allow(
             engine,
             self.request,
             repository,
-            deadline,
-            Some(&self.candidate.proof),
+            &self.candidate.proof,
+            self.candidate.evaluated_at,
+            self.candidate.local_fence.as_ref(),
         )
         .await
         {
             Err(reason) => UnifiedMutationRecheckDecision::Pending(reason),
-            Ok(current) => {
-                let unchanged = current.engine_capture_started_at > self.candidate.evaluated_at
-                    && local_fence_unchanged(engine, self.candidate.local_fence.as_ref())
-                    && self
-                        .candidate
-                        .matches_request_at(self.request, current.evidence.observed_at)
-                    && current.proof.analysis.outcome == CandidateOutcome::PossibleAllow
+            Ok(current)
+                if self
+                    .candidate
+                    .matches_request_at(self.request, current.evidence.observed_at)
                     && current.proof.analysis.owner_scope == Some(self.candidate.owner_scope)
-                    && current.proof.analysis.tenant_scope == Some(self.candidate.tenant_scope)
-                    && decision_validity(self.request, &current).is_some();
-                if unchanged {
-                    UnifiedMutationRecheckDecision::Unchanged
-                } else {
-                    UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed)
-                }
+                    && current.proof.analysis.tenant_scope == Some(self.candidate.tenant_scope) =>
+            {
+                UnifiedMutationRecheckDecision::Unchanged
             }
+            Ok(_) => UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed),
         };
         let outcome = match decision {
             UnifiedMutationRecheckDecision::Unchanged => "unchanged",
@@ -1488,6 +1573,10 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationProbe<'
             EvaluationResult::Candidate(candidate) => {
                 UnifiedMutationProbeDecision::Candidate(candidate)
             }
+            EvaluationResult::Read(_) => UnifiedMutationProbeDecision::Rejected(pending(
+                UnifiedPendingReason::CommitGuardUnavailable,
+                None,
+            )),
             EvaluationResult::Decision(decision) => {
                 UnifiedMutationProbeDecision::Rejected(decision)
             }
@@ -1509,18 +1598,10 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedPolicyRequest {
     type Output = UnifiedPolicyDecision;
 
     async fn evaluate_by_engine(&self, engine: &PolicyEngine, repository: &R) -> Self::Output {
-        let started = Instant::now();
-        let decision = evaluate(engine, self, repository).await;
-        let outcome = match &decision {
-            UnifiedPolicyDecision::Allow { .. } => "allow",
-            UnifiedPolicyDecision::Deny { .. } => "deny",
-            UnifiedPolicyDecision::Pending { .. } => "pending",
-        };
-        metrics::histogram!("astral_unified_policy_evaluate_seconds")
-            .record(started.elapsed().as_secs_f64());
-        metrics::counter!("astral_unified_policy_evaluate_total", "outcome" => outcome)
-            .increment(1);
-        decision
+        match evaluate(engine, self, repository).await {
+            Ok(read) => read.into_decision(),
+            Err(decision) => decision,
+        }
     }
 }
 

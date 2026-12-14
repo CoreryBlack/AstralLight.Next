@@ -23,7 +23,7 @@ impl UnifiedBootstrapSelfAuthority {
             return Ok(anchor.clone());
         }
         resolve_dynamic_rule_set_bootstrap(
-            &self.pool,
+            &self.read_pool,
             &self.database,
             scope,
             self.signer.verifying_key().to_bytes(),

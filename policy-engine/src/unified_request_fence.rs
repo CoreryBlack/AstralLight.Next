@@ -2130,6 +2130,29 @@ impl LocalRequestFence {
         self.publish_writer_state(next)
     }
 
+    /// Scheduling hint only. Admission still requires observe and final validation.
+    pub fn rule_set_publication_pending(
+        &self,
+        tenant: AuthorizationId,
+        rule_set: AuthorizationId,
+    ) -> Result<bool, LocalFenceError> {
+        let state = self.snapshot.load();
+        if self.writer_unavailable() || state.isolated || !self.service_lease_is_current(&state) {
+            return Err(LocalFenceError::Blocked);
+        }
+        Ok([
+            LocalFenceScope::GlobalRuleSet { rule_set },
+            LocalFenceScope::RuleSet { tenant, rule_set },
+        ]
+        .iter()
+        .any(|scope| {
+            state
+                .scopes
+                .get(scope)
+                .is_some_and(|entry| has_other_operations(entry, None))
+        }))
+    }
+
     /// Capture the complete dependency set supplied by the policy owner.
     /// An empty or incomplete dependency set must never establish admission.
     pub fn observe(

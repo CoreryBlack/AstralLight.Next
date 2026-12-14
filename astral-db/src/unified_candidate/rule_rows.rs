@@ -70,7 +70,7 @@ pub(super) async fn capture(
     tx: &mut Transaction<'_, MySql>,
     tenant_id: AuthorizationId,
     bindings: &[BindingRecord],
-    read: RuleVersionRead,
+    read: policy_engine::UnifiedRuleReadPlan,
 ) -> Result<SourceRulesCapture, CaptureError> {
     let mut remaining = MAX_VARIABLE_BYTES;
     let mut binding_confirmations = BTreeMap::new();
@@ -155,9 +155,10 @@ pub(super) async fn capture_rule_sets(
     tenant_id: AuthorizationId,
     rule_set_ids: BTreeSet<AuthorizationId>,
     remaining: &mut usize,
-    read: RuleVersionRead,
+    read: impl Into<policy_engine::UnifiedRuleReadPlan>,
 ) -> Result<BTreeMap<AuthorizationId, RuleSetCandidateCapture>, CaptureError> {
     let mut rule_sets = BTreeMap::new();
+    let plan = read.into();
     for rule_set_id in rule_set_ids {
         let row = sqlx::query(
             "SELECT LEFT(rule_set_id, 17) AS rule_set_id, LEFT(owner_tenant_id, 17) AS owner_tenant_id, \
@@ -190,7 +191,14 @@ pub(super) async fn capture_rule_sets(
         let mut current_version = None;
         let mut metadata = None;
         let mut change_confirmations = Vec::new();
+        let generation = rule_set.1;
         if let Some(rule_set) = &rule_set.0 {
+            let read = plan.for_set(
+                tenant_id,
+                rule_set_id,
+                generation.ok_or(CaptureError::InvalidField)?.get(),
+                &rule_set.current_version,
+            );
             let row = sqlx::query(version_sql(read))
                 .bind(rule_set_id.as_bytes().as_slice())
                 .bind(&rule_set.current_version)

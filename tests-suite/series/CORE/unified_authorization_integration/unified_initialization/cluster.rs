@@ -33,6 +33,8 @@ const BUDGET: Duration = Duration::from_secs(60);
 
 #[path = "cluster/incremental.rs"]
 mod incremental;
+#[path = "cluster/pressure.rs"]
+mod pressure;
 
 impl Probe<'_> {
     async fn get(&self, index: usize) -> u16 {
@@ -219,14 +221,22 @@ impl Probe<'_> {
             "CLUSTER {}",
             json!({"event":"submit_response","http":result.status().as_u16(),"elapsed_ms":ms})
         );
-        assert_eq!(result.status(), reqwest::StatusCode::ACCEPTED);
+        if result.status() != reqwest::StatusCode::ACCEPTED {
+            let status = result.status();
+            let body = result.json::<Value>().await.unwrap_or_default();
+            panic!(
+                "unexpected submit HTTP {status}, code {:?}, state {:?}",
+                body.get("code"),
+                body.get("state")
+            );
+        }
         let result = result.json::<Value>().await.unwrap();
         assert_eq!(result["state"], "COMMITTED_PENDING_APPLICATION");
         assert_eq!(result["batchId"], self.batch.to_string());
         ms
     }
 
-    async fn observe(&self, index: usize, start: Instant) {
+    async fn observe(&self, index: usize, start: Instant, accepted_ms: u128) {
         let mut applied = None;
         let mut denied = None;
         let mut samples = 0;
@@ -257,7 +267,7 @@ impl Probe<'_> {
         assert!(self.receipt(index, "FENCED").await);
         println!(
             "CLUSTER {}",
-            json!({"event":"converged","node":index+1,"applied_ms":applied,"deny_ms":denied,"samples":samples})
+            json!({"event":"converged","node":index+1,"applied_ms":applied,"deny_ms":denied,"deny_from_202_ms":denied.unwrap() - accepted_ms,"samples":samples})
         );
     }
 
@@ -271,7 +281,10 @@ impl Probe<'_> {
         let start = Instant::now();
         let committed = async {
             let response = self.send(start).await;
-            tokio::join!(self.observe(0, start), self.observe(1, start));
+            tokio::join!(
+                self.observe(0, start, response),
+                self.observe(1, start, response)
+            );
             response
         };
         let (response, ()) = tokio::join!(committed, self.fault(mode, start));

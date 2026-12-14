@@ -203,8 +203,16 @@ pub(crate) async fn from_env_with_components(
     )?;
     let database_url = std::env::var("ASTRAL_UNIFIED_DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("unified database configuration unavailable"))?;
+    // Retain the per-node source budget. Readers cannot queue ahead of
+    // lease renewal, PREPARE or publication on the control connections.
+    const SOURCE_CONNECTIONS: u32 = 16;
+    const READ_CONNECTIONS: u32 = 8;
     let pool = MySqlPoolOptions::new()
-        .max_connections(16)
+        .max_connections(if require_distributed_governance {
+            SOURCE_CONNECTIONS - READ_CONNECTIONS
+        } else {
+            SOURCE_CONNECTIONS
+        })
         .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
         .await
@@ -220,7 +228,7 @@ pub(crate) async fn from_env_with_components(
     tx.rollback()
         .await
         .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
-    let authority = UnifiedBootstrapSelfAuthority::new(
+    let mut authority = UnifiedBootstrapSelfAuthority::new(
         pool,
         UnifiedBootstrapAuthorityConfig {
             database: database.clone(),
@@ -248,6 +256,12 @@ pub(crate) async fn from_env_with_components(
         },
     )?;
     let authority = if require_distributed_governance {
+        authority.read_pool = MySqlPoolOptions::new()
+            .max_connections(READ_CONNECTIONS)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with((*authority.pool.connect_options()).clone())
+            .await
+            .map_err(|_| anyhow::anyhow!("unified read database unavailable"))?;
         let witness = UnifiedDatabaseAuthority::new(
             std::env::var("ASTRAL_UNIFIED_WITNESS_SERVER_ID")?
                 .parse()

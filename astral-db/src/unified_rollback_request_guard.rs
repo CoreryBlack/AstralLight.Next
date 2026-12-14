@@ -71,7 +71,7 @@ impl UnifiedRollbackRequestGuard {
         source_pool: MySqlPool,
         source_authority: UnifiedDatabaseAuthority,
     ) -> Result<Self, WitnessError> {
-        let guard = Self::load(source_pool, source_authority).await?;
+        let guard = Self::load(source_pool, source_authority, 4).await?;
         guard.check().await?;
         Ok(guard)
     }
@@ -79,6 +79,7 @@ impl UnifiedRollbackRequestGuard {
     async fn load(
         source_pool: MySqlPool,
         source_authority: UnifiedDatabaseAuthority,
+        witness_connections: u32,
     ) -> Result<Self, WitnessError> {
         let witness_server = std::env::var(ENV_WITNESS_SERVER_ID)
             .map_err(|_| WitnessError::Conflict)?
@@ -116,7 +117,7 @@ impl UnifiedRollbackRequestGuard {
             &schedule_bytes,
         )?;
         let witness_pool = MySqlPoolOptions::new()
-            .max_connections(4)
+            .max_connections(witness_connections)
             .acquire_timeout(DEFAULT_TIMEOUT)
             .connect_with(options)
             .await

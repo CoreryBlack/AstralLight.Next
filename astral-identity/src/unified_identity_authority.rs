@@ -80,6 +80,7 @@ pub struct UnifiedIdentityAuthority {
     limits: UnifiedSnapshotLimits,
     max_gateway_skew_ms: u64,
     authority_digest: [u8; 32],
+    rule_index: Arc<policy_engine::UnifiedRuleIndex>,
     local_request_fence: Option<Arc<policy_engine::unified_request_fence::LocalRequestFence>>,
 }
 
@@ -160,6 +161,7 @@ impl UnifiedIdentityAuthority {
             limits,
             max_gateway_skew_ms,
             authority_digest: hash.finalize().into(),
+            rule_index: Arc::default(),
             local_request_fence: None,
         })
     }
@@ -169,6 +171,7 @@ impl UnifiedIdentityAuthority {
             self.observation_signer.verifying_key().to_bytes(),
         )
         .map_err(|_| UnifiedIdentityAuthorityError::Configuration)?;
+        let engine = engine.with_unified_rule_index(Arc::clone(&self.rule_index));
         let engine = match &self.local_request_fence {
             Some(fence) => engine.with_unified_local_fence(Arc::clone(fence)),
             None => engine,

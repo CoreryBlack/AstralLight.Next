@@ -4,18 +4,17 @@
 //! exact route and locked target; writes also require a final transaction guard.
 
 use astral_common::unified_gateway::{
-    parse_unified_rule_set_collection_path, parse_unified_rule_set_detail_path,
-    parse_unified_user_card_detail_path, prepare_unified_authorization_request,
-    prepare_unified_sdk_recovery_request, BoundUnifiedGovernanceAction, BoundUnifiedRequest,
-    VerifiedUnifiedGatewayContext, UNIFIED_GOVERNANCE_BATCH_PATH, UNIFIED_RULE_SET_CREATION_PATH,
+    parse_unified_rule_set_collection_path, parse_unified_user_card_detail_path,
+    prepare_unified_authorization_request, prepare_unified_sdk_recovery_request,
+    BoundUnifiedGovernanceAction, BoundUnifiedRequest, VerifiedUnifiedGatewayContext,
+    UNIFIED_GOVERNANCE_BATCH_PATH, UNIFIED_RULE_SET_CREATION_PATH,
     UNIFIED_RULE_SET_CREATION_RECONCILE_PATH, UNIFIED_SDK_MAPPING_CHANGE_PATH,
     UNIFIED_USER_CARD_ISSUANCE_PATH, UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
 };
 use astral_db::{
     unified_candidate::{
         LockedAuthenticatedActorPolicyScope, LockedCardCreationScope, LockedGovernanceScope,
-        LockedRuleSetCollectionScope, LockedRuleSetCreationScope, LockedRuleSetReadScope,
-        LockedUserCardReadScope,
+        LockedRuleSetCollectionScope, LockedRuleSetCreationScope, LockedUserCardReadScope,
     },
     unified_deny_audit::UnifiedPolicyDenyAuditStore,
     unified_policy_snapshot::UnifiedPolicySnapshotPins,
@@ -220,36 +219,6 @@ impl UnifiedBootstrapSelfAuthority {
         self.locked_transaction_repository(scope.transaction(), bound, actor, &rule_sets)
     }
 
-    /// Bind a read decision to the exact target protected by this transaction.
-    pub(super) fn rule_set_read_policy_repository<'a, 'db>(
-        &'a self,
-        scope: &'a mut LockedRuleSetReadScope<'_, 'db>,
-        gateway: &VerifiedUnifiedGatewayContext,
-        bound: &'a BoundUnifiedRequest,
-    ) -> Result<UnifiedTransactionPolicyRepository<'a, 'db>, UnifiedBootstrapAuthorityError> {
-        let context = gateway.context();
-        let expected =
-            prepare_unified_authorization_request(gateway, "rule_set", "read", scope.target())
-                .map_err(|_| UnifiedBootstrapAuthorityError::Request)?;
-        if context != scope.context()
-            || context.audience != self.route.audience
-            || context.method != "GET"
-            || context.operation_id.is_some()
-            || parse_unified_rule_set_detail_path(&context.path_and_query)
-                != Some(scope.detail().rule_set_id)
-            || bound.identity() != scope.actor()
-            || bound.token() != scope.token()
-            || bound.digest() != expected.digest()
-            || scope.rule_sets().len() + 1 > self.limits.max_scopes
-        {
-            return Err(UnifiedBootstrapAuthorityError::Request);
-        }
-        let actor = scope.actor();
-        let rule_sets = scope.rule_sets().to_vec();
-        self.locked_transaction_repository(scope.transaction(), bound, actor, &rule_sets)
-    }
-
-    /// Bind user-card metadata to the exact locked card and authenticated route.
     pub(super) fn user_card_read_policy_repository<'a, 'db>(
         &'a self,
         scope: &'a mut LockedUserCardReadScope<'_, 'db>,

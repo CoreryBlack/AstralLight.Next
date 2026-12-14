@@ -126,7 +126,7 @@ impl UnifiedSnapshotCandidate {
             .rule_sets
             .values()
             .any(|set| match request.rule_version_read() {
-                RuleVersionRead::Full => set.current_version.is_none() || set.metadata.is_some(),
+                RuleVersionRead::Full => set.current_version.is_some() == set.metadata.is_some(),
                 RuleVersionRead::Metadata => {
                     set.current_version.is_some() || set.metadata.is_none()
                 }

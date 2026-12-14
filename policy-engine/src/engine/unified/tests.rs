@@ -300,11 +300,33 @@ fn fixture_proof(
     ));
 }
 
-fn metadata_only(mut evidence: UnifiedPolicyEvidence) -> UnifiedPolicyEvidence {
+fn metadata_only(evidence: UnifiedPolicyEvidence) -> UnifiedPolicyEvidence {
+    select_versions(evidence, RuleVersionRead::Metadata.into()).0
+}
+
+fn select_versions(
+    mut evidence: UnifiedPolicyEvidence,
+    plan: UnifiedRuleReadPlan,
+) -> (UnifiedPolicyEvidence, Vec<RuleVersionRead>) {
+    let mut modes = vec![];
     for row in &mut evidence.bindings {
         let UnifiedLoadedRow::Loaded(binding) = row else {
             continue;
         };
+        let set = binding.binding.rule_set_id;
+        let mode = match evidence.dependencies.rule_sets().get(&set) {
+            Some(dep) => plan.for_set(
+                evidence.tenant.tenant_id,
+                set,
+                dep.generation.get(),
+                &dep.version,
+            ),
+            None => plan.mode,
+        };
+        modes.push(mode);
+        if mode == RuleVersionRead::Full {
+            continue;
+        }
         if let Some(version) = binding.version.take() {
             binding.metadata = Some(RuleSetVersionMetadata {
                 rule_set_id: binding.version_rule_set_id.unwrap(),
@@ -314,10 +336,11 @@ fn metadata_only(mut evidence: UnifiedPolicyEvidence) -> UnifiedPolicyEvidence {
             });
         }
     }
-    evidence
+    (evidence, modes)
 }
 
 struct Repository {
+    per_set: Mutex<Vec<Vec<RuleVersionRead>>>,
     reads_requested: Mutex<Vec<RuleVersionRead>>,
     reads: Mutex<VecDeque<UnifiedPolicyEvidence>>,
     mint_fixture_proof: bool,
@@ -331,6 +354,7 @@ struct Repository {
 impl Repository {
     fn new(reads: Vec<UnifiedPolicyEvidence>) -> Self {
         Self {
+            per_set: Mutex::default(),
             reads_requested: Mutex::new(Vec::new()),
             reads: Mutex::new(reads.into()),
             mint_fixture_proof: true,
@@ -424,10 +448,11 @@ async fn decision_and_mutation_lifetimes_do_not_exceed_observed_service_lease() 
         .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(2))
         .unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
-    let engine = engine().with_unified_local_fence(fence);
     let mut request = request();
     request.timeout = Duration::from_secs(4);
     for effect in ["ALLOW", "DENY"] {
+        // Independent fixtures reuse the same publication ID with different rules.
+        let engine = engine().with_unified_local_fence(Arc::clone(&fence));
         let sample = evidence(&[effect]);
         let repository = Repository::new(vec![sample.clone(), sample.clone(), sample]);
         let validity = match engine.evaluate(&request, &repository).await {
@@ -439,6 +464,7 @@ async fn decision_and_mutation_lifetimes_do_not_exceed_observed_service_lease() 
             .remaining()
             .is_some_and(|remaining| remaining <= Duration::from_secs(2)));
     }
+    let engine = engine().with_unified_local_fence(fence);
     request.kind = UnifiedRequestKind::Mutation;
     let sample = evidence(&["ALLOW"]);
     let repository = Repository::new(vec![sample.clone(), sample]);
@@ -740,9 +766,9 @@ impl UnifiedPolicyRepository for Repository {
             .lock()
             .unwrap()
             .push(request.rule_version_read());
-        if request.rule_version_read() == RuleVersionRead::Metadata {
-            evidence = metadata_only(evidence);
-        }
+        let (selected, modes) = select_versions(evidence, request.rule_read_plan());
+        self.per_set.lock().unwrap().push(modes);
+        evidence = selected;
         evidence.capture_started_at = Instant::now();
         if let Some(observation) = &mut evidence.target_observation {
             observation.started_offset_ms = u64::try_from(nonce.elapsed().as_millis()).unwrap();
@@ -1741,3 +1767,99 @@ async fn unpinned_signers_and_replayed_challenges_cannot_authorize() {
     assert!(UnifiedCaptureNonce::from_bytes([0; 16]).is_err());
     assert!(PolicyEngine::new_with_unified_authority([0; 32]).is_err());
 }
+
+#[tokio::test]
+async fn locked_read_matches_once_and_requires_fresh_target_at_each_checkpoint() {
+    let (request, sample) = owner_bound_fixture("ALLOW");
+    let probe = UnifiedLockedReadProbe::new(&request).unwrap();
+    let facts = sample
+        .clone()
+        .with_fresh_target_observation(104, 0, 4000)
+        .unwrap();
+    let before = MATCH_CALLS.get();
+    let repo = Repository::new(vec![facts.clone(), facts.clone(), facts.clone(), sample]);
+    let read = engine().evaluate(&probe, &repo).await.unwrap();
+    let original = read.validity().clone();
+    assert_eq!(engine().evaluate(&read, &repo).await, Ok(()));
+    assert_eq!(read.validity(), &original);
+    assert!(engine().evaluate(&read, &repo).await.is_err());
+    assert_eq!(
+        *repo.reads_requested.lock().unwrap(),
+        [
+            RuleVersionRead::Full,
+            RuleVersionRead::Metadata,
+            RuleVersionRead::Metadata,
+            RuleVersionRead::Metadata,
+        ]
+    );
+    assert_eq!(MATCH_CALLS.get() - before, 1);
+}
+
+#[tokio::test]
+async fn locked_read_rejects_new_version_unsigned_or_expired_evidence() {
+    let request = request();
+    let probe = UnifiedLockedReadProbe::new(&request).unwrap();
+    let facts = evidence(&["ALLOW"]);
+    let repo = Repository::new(vec![facts.clone(), facts.clone()]);
+    let read = engine().evaluate(&probe, &repo).await.unwrap();
+    let mut changed = metadata_only(facts.clone());
+    let UnifiedLoadedRow::Loaded(binding) = &mut changed.bindings[0] else {
+        unreachable!()
+    };
+    binding.metadata.as_mut().unwrap().version.push(1);
+    let mut unsigned = Repository::new(vec![facts.clone()]);
+    unsigned.mint_fixture_proof = false;
+    let mut expired = facts;
+    expired.observed_at = read.validity().valid_until;
+    for repo in [
+        Repository::new(vec![changed]),
+        unsigned,
+        Repository::new(vec![expired]),
+    ] {
+        assert!(engine().evaluate(&read, &repo).await.is_err());
+        assert_eq!(
+            *repo.reads_requested.lock().unwrap(),
+            [RuleVersionRead::Metadata]
+        );
+    }
+}
+
+#[tokio::test]
+async fn locked_read_retains_original_fence_and_cannot_authorize_mutations_or_denials() {
+    use crate::unified_request_fence::LocalFenceScope;
+    let mut mutation = request();
+    mutation.kind = UnifiedRequestKind::Mutation;
+    assert!(UnifiedLockedReadProbe::new(&mutation).is_err());
+    let request = request();
+    let probe = UnifiedLockedReadProbe::new(&request).unwrap();
+    let deny = evidence(&["DENY"]);
+    let repo = Repository::new(vec![deny.clone(), deny.clone(), deny]);
+    assert!(
+        matches!(engine().evaluate(&probe, &repo).await, Err(decision) if matches!(*decision, UnifiedPolicyDecision::Deny { .. }))
+    );
+    let fence = ready_local_fence();
+    let engine = engine().with_unified_local_fence(fence.clone());
+    let facts = evidence(&["ALLOW"]);
+    let repo = Repository::new(vec![facts.clone(), facts.clone(), facts]);
+    let read = engine.evaluate(&probe, &repo).await.unwrap();
+    fence
+        .begin(
+            id(91),
+            [42; 32],
+            &[LocalFenceScope::Card {
+                tenant: id(4),
+                card: id(3),
+            }],
+        )
+        .unwrap();
+    fence
+        .finish_after_external_reconciliation(id(91), [42; 32])
+        .unwrap();
+    assert_eq!(
+        engine.evaluate(&read, &repo).await,
+        Err(UnifiedPendingReason::Changed)
+    );
+    assert_eq!(repo.reads.lock().unwrap().len(), 1);
+}
+
+mod indexed;

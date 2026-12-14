@@ -34,9 +34,19 @@ pub enum RegistryState {
 /// Exact resource/action lookup, including retired and unavailable states.
 pub trait CandidateRegistry {
     fn state(&self, resource: &str, action: &str) -> RegistryState;
+    fn validates_version(&self, version: &IntegrityCheckedRuleSetVersion) -> bool {
+        version
+            .rules()
+            .resource_actions()
+            .all(|(r, a)| self.state(r, a) == RegistryState::Active)
+    }
 }
 
 impl CandidateRegistry for RegistrySnapshot {
+    fn validates_version(&self, version: &IntegrityCheckedRuleSetVersion) -> bool {
+        version.rules().registered_in(self)
+    }
+
     fn state(&self, resource: &str, action: &str) -> RegistryState {
         match self.lookup(resource, action) {
             RegistryLookup::Active => RegistryState::Active,
@@ -252,11 +262,7 @@ pub fn analyze_candidates(
         }
         // A corrupt or unregistered unrelated entry makes the whole version
         // unusable; it cannot be ignored just because a different rule matched.
-        if version
-            .rules()
-            .resource_actions()
-            .any(|(resource, action)| registry.state(resource, action) != RegistryState::Active)
-        {
+        if !registry.validates_version(version) {
             incomplete = true;
             continue;
         }

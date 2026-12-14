@@ -147,7 +147,7 @@ impl UnifiedSdkPolicyRepository<'_> {
                 &authority.database,
                 bound,
                 &anchors,
-                request.rule_version_read(),
+                request.rule_read_plan(),
                 authority.limits,
             )
             .await

@@ -110,8 +110,6 @@ mod credential_budget_tests;
 mod credential_commit_tests;
 #[path = "unified_login/credential_family_inventory_tests.rs"]
 mod credential_family_inventory_tests;
-#[path = "unified_login/credential_fence_migration_tests.rs"]
-mod credential_fence_migration_tests;
 #[cfg(feature = "credential-fence-test-support")]
 #[path = "unified_login/credential_fence_tests.rs"]
 mod credential_fence_tests;
@@ -121,12 +119,10 @@ mod credential_time_tests;
 mod node_consumer_recovery_tests;
 #[path = "unified_login/operation_identity_tests.rs"]
 mod operation_identity_tests;
-#[path = "unified_login/operation_key_v2_migration_tests.rs"]
-mod operation_key_v2_migration_tests;
 #[path = "unified_login/session_fence_prepare_tests.rs"]
 mod session_fence_prepare_tests;
-#[path = "unified_login/session_operation_migration.rs"]
-mod session_operation_migration;
+#[path = "unified_login/session_operation_schema.rs"]
+mod session_operation_schema;
 #[path = "unified_login/switch_tests.rs"]
 mod switch_tests;
 

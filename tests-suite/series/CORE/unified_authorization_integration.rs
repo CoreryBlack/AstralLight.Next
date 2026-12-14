@@ -180,6 +180,21 @@ fn require_remote_host() {
     assert_eq!(std::env::consts::OS, "linux");
 }
 
+async fn fresh_test_pool() -> MySqlPool {
+    let run = env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap();
+    assert!(!run.is_empty() && run.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    assert_eq!(
+        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
+        format!("astral_rehearsal_{run}")
+    );
+    let ddl = include_bytes!("../../../astral-db/fresh-schema/unified_authorization.sql");
+    assert_eq!(
+        hex::encode(Sha256::digest(ddl)),
+        env::var("ASTRAL_UNIFIED_TEST_SCHEMA_SHA256").unwrap()
+    );
+    isolated_pool().await
+}
+
 async fn isolated_pool() -> MySqlPool {
     assert_eq!(env::var("RUST_INTEGRATION_REQUIRED").as_deref(), Ok("1"));
     let database =

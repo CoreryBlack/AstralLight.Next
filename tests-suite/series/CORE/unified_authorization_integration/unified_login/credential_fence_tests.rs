@@ -119,28 +119,12 @@ async fn cleanup(connection: &Connection, nodes: &[&NodeIdentity]) {
 }
 
 #[tokio::test]
-#[ignore = "requires a fresh, guarded MySQL 8 schema including migration 11"]
-async fn credential_fence_schema_rejects_marker_index_and_check_drift() {
+#[ignore = "requires a fresh, guarded MySQL 8 schema"]
+async fn credential_fence_schema_rejects_index_and_check_drift() {
     let f = fixture().await;
     let authority = test_authority();
     let verify = || verify_credential_fence_schema(&f.pool, &authority, CAPTURE_DEADLINE);
     verify().await.unwrap();
-    let original: Vec<u8> =
-        sqlx::query_scalar("SELECT artifact_sha256 FROM unified_auth_credential_fence_schema_run")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    sqlx::query("UPDATE unified_auth_credential_fence_schema_run SET artifact_sha256=?")
-        .bind([1u8; 32].as_slice())
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert!(verify().await.is_err());
-    sqlx::query("UPDATE unified_auth_credential_fence_schema_run SET artifact_sha256=?")
-        .bind(original)
-        .execute(&f.pool)
-        .await
-        .unwrap();
     sqlx::raw_sql("ALTER TABLE unified_auth_credential_fence_outbox DROP INDEX ix_unified_cred_fence_outbox_work").execute(&f.pool).await.unwrap();
     assert!(verify().await.is_err());
     sqlx::raw_sql("ALTER TABLE unified_auth_credential_fence_outbox ADD INDEX ix_unified_cred_fence_outbox_work (delivery_state,available_at,message_id)").execute(&f.pool).await.unwrap();

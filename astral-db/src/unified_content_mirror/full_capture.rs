@@ -85,9 +85,6 @@ impl PublicationCheckedContentSnapshot {
     pub fn checked_sdk_mappings(&self) -> usize {
         self.checked_sdk_mappings
     }
-    pub fn into_snapshot(self) -> CapturedContentSnapshot {
-        self.snapshot
-    }
 }
 
 #[derive(Clone, Copy)]

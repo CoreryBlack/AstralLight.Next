@@ -240,7 +240,7 @@ fn scoped_versions_ignore_unrelated_rows_but_detect_deletion_and_aba() {
             &[],
         )
         .unwrap();
-    expired_stamp.limit_deadline(Instant::now());
+    expired_stamp.expire_original_for_test();
     assert!(!mirror.scoped_content_is_current(&expired_stamp));
     mirror
         .publish(

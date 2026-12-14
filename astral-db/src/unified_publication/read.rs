@@ -6,11 +6,11 @@ use astral_types::unified_authorization::{
     AuthorizationId, PublicationBootstrapAnchor, PublicationBoundary, PublicationScope,
     PublicationScopeKind,
 };
-use sqlx::{mysql::MySqlRow, Connection, MySql, MySqlPool, Row, Transaction};
+use sqlx::{mysql::MySqlRow, MySql, Row, Transaction};
 
 use super::{
-    CurrentAtomicScopeProof, DurablePublicationChain, PublicationAdmission,
-    PublicationReadAuthority, PublicationReadBudget, PublicationReadError as Error,
+    CurrentAtomicScopeProof, DurablePublicationChain, PublicationAdmission, PublicationReadBudget,
+    PublicationReadError as Error,
 };
 use crate::unified_governance_ledger::{capture_batch_ledger_in_tx_with_budget, BatchLedgerError};
 
@@ -107,35 +107,6 @@ async fn check_bootstrap(
         return Err(Error::Conflict);
     }
     Ok(())
-}
-
-pub(super) async fn read_chain(
-    pool: &MySqlPool,
-    authority: &PublicationReadAuthority,
-    anchor: &PublicationBootstrapAnchor,
-    budget: PublicationReadBudget,
-) -> Result<DurablePublicationChain, Error> {
-    let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        .execute(&mut *connection)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    let mut tx = connection
-        .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-        .await
-        .map_err(|_| Error::Unknown)?;
-    authority
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    let chain = read_chain_in_tx(&mut tx, anchor, budget).await?;
-    authority
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    tx.commit().await.map_err(|_| Error::Unknown)?;
-    Ok(chain)
 }
 
 /// The transaction must already hold one consistent snapshot; the caller owns

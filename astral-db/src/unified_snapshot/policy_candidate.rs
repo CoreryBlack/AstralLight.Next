@@ -151,7 +151,7 @@ impl UnifiedSnapshotCandidate {
     }
 }
 
-pub(crate) fn validate_bound_policy_request(
+fn validate_bound_policy_request(
     bound: &BoundUnifiedRequest,
     request: &UnifiedPolicyRequest,
     observed_at: i64,
@@ -176,7 +176,7 @@ pub(crate) fn validate_bound_policy_request(
 
 /// Shared source-to-engine conversion. This produces only Unknown coverage;
 /// all authority, publication and request-lifetime gates remain external.
-pub(crate) fn evidence_from_source(
+fn evidence_from_source(
     captured: &CapturedRules<'_>,
     dependencies: CandidateDependencySnapshot,
     publication_heads: Vec<PublicationBoundary>,

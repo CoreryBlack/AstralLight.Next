@@ -43,7 +43,6 @@ pub use evaluation::{
     compare_bound_candidate_evaluations, BoundCandidateError, BoundCandidateEvaluation,
 };
 pub use policy_candidate::UnifiedCandidatePolicyRepository;
-pub(crate) use policy_candidate::{evidence_from_source, validate_bound_policy_request};
 
 const MAX_SCOPES: usize = 64;
 

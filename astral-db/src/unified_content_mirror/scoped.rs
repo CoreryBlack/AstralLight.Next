@@ -37,35 +37,19 @@ pub struct ScopedContentStamp {
     original: ContentObservation,
     rows: Vec<(ContentFamily, Vec<u8>, u64)>,
     groups: Vec<(ContentCollection, [u8; 16], u64)>,
-    deadline: Option<Instant>,
 }
 
-/// Owns the exact mirror and scope stamp for the lifetime of an engine
-/// decision. It is an additional deny-only guard, never a source authority.
-pub struct ScopedPolicyGuard {
-    mirror: Arc<ContentMirror>,
-    stamp: ScopedContentStamp,
-}
-impl ScopedPolicyGuard {
-    pub fn new(
-        mirror: Arc<ContentMirror>,
-        stamp: ScopedContentStamp,
-    ) -> Result<Self, ContentMirrorError> {
-        if !mirror.scoped_content_is_current(&stamp) {
-            return Err(ContentMirrorError::Changed);
-        }
-        Ok(Self { mirror, stamp })
-    }
-    pub fn is_current(&self) -> bool {
-        self.mirror.scoped_content_is_current(&self.stamp)
-    }
-}
+#[cfg(test)]
 impl ScopedContentStamp {
-    pub(super) fn limit_deadline(&mut self, deadline: Instant) {
-        self.deadline = Some(
-            self.deadline
-                .map_or(deadline, |current| current.min(deadline)),
-        );
+    pub(super) fn expire_original_for_test(&mut self) {
+        // Expire the captured image independently of the installed image.
+        let version = &self.original.version;
+        self.original.version = Arc::new(super::Version {
+            generation: version.generation,
+            image: version.image.clone(),
+            expires_at: Some(Instant::now()),
+            revisions: version.revisions.clone(),
+        });
     }
 }
 
@@ -130,7 +114,6 @@ impl ContentMirror {
             original,
             rows: row_stamps,
             groups: group_stamps,
-            deadline: None,
         };
         if !self.scoped_content_is_current(&stamp) {
             return Err(Error::Changed);
@@ -170,24 +153,14 @@ impl ContentMirror {
             return false;
         }
         Arc::ptr_eq(&self.current.load_full(), &current)
-            && stamps.iter().all(|stamp| {
-                stamp.original.image().is_some()
-                    && stamp
-                        .deadline
-                        .is_none_or(|deadline| Instant::now() < deadline)
-            })
+            && stamps.iter().all(|stamp| stamp.original.image().is_some())
             && current
                 .expires_at
                 .is_some_and(|deadline| Instant::now() < deadline)
     }
 
     fn stamp_is_current_in(&self, stamp: &ScopedContentStamp, current: &super::Version) -> bool {
-        if !Arc::ptr_eq(&self.owner, &stamp.owner)
-            || stamp.original.image().is_none()
-            || stamp
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if !Arc::ptr_eq(&self.owner, &stamp.owner) || stamp.original.image().is_none() {
             return false;
         }
         if current.image.is_none()

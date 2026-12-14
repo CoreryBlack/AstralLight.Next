@@ -266,7 +266,7 @@ fn subject_command(
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn governance_creation_denials_hold_fence_until_body_is_consumed() {
     use astral_common::unified_gateway::{
         UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_USER_CARD_ISSUANCE_PATH,
@@ -386,7 +386,7 @@ async fn governance_creation_denials_hold_fence_until_body_is_consumed() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn creation_success_and_reconcile_hold_fence_until_body_is_consumed() {
     use astral_common::unified_gateway::{
         UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_CREATION_RECONCILE_PATH,
@@ -486,7 +486,7 @@ async fn creation_success_and_reconcile_hold_fence_until_body_is_consumed() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn creation_holds_fence_during_delayed_commit_reply() {
     use astral_common::unified_gateway::{
         UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_USER_CARD_ISSUANCE_PATH,
@@ -600,7 +600,7 @@ async fn creation_holds_fence_during_delayed_commit_reply() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_change_holds_fence_until_response_is_consumed() {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     let pool = isolated_pool().await;
@@ -678,7 +678,7 @@ async fn sdk_mapping_change_holds_fence_until_response_is_consumed() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_change_holds_fence_during_delayed_commit_reply() {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
@@ -787,7 +787,7 @@ async fn sdk_mapping_change_holds_fence_during_delayed_commit_reply() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn lost_commit_reply_isolates_creation_and_mapping_nodes() {
     use astral_common::unified_gateway::{
         UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_USER_CARD_ISSUANCE_PATH,
@@ -921,7 +921,7 @@ async fn lost_commit_reply_isolates_creation_and_mapping_nodes() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn cancelling_dispatched_creation_isolates_before_fence_release() {
     use astral_common::unified_gateway::UNIFIED_USER_CARD_ISSUANCE_PATH;
     use policy_engine::unified_request_fence::LocalRequestFence;
@@ -999,7 +999,7 @@ async fn cancelling_dispatched_creation_isolates_before_fence_release() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_governance_commits_rechecks_and_rejects_replay() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(
@@ -1107,7 +1107,7 @@ async fn sdk_mapping_governance_commits_rechecks_and_rejects_replay() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_governance_security_denies_and_rolls_back_partial_stage() {
     let pool = isolated_pool().await;
     let denied = fixture_with_rules(
@@ -1201,7 +1201,7 @@ async fn sdk_mapping_governance_security_denies_and_rolls_back_partial_stage() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_governance_application_root_and_subject_binding_are_explicit() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(
@@ -1310,7 +1310,7 @@ async fn sdk_mapping_governance_application_root_and_subject_binding_are_explici
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_governance_move_requires_permission_in_both_tenants() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(
@@ -1824,7 +1824,7 @@ async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_governance_lost_commit_reply_reconciles_original_operation() {
     use astral_db::unified_sdk_mapping::{
         reconcile_sdk_mapping, SdkMappingAdmissionVerifier, SdkMappingReconcileExpectation,

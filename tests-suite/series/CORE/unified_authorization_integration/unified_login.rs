@@ -984,8 +984,8 @@ async fn credential_revocation_and_login_share_one_operation_identity() {
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, migrated, run-owned MySQL 8 schema"]
-async fn credential_operation_schema_rejects_marker_and_constraint_drift() {
+#[ignore = "requires explicitly guarded, fresh, run-owned MySQL 8 schema"]
+async fn credential_operation_schema_rejects_constraint_drift() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
@@ -998,23 +998,6 @@ async fn credential_operation_schema_rejects_marker_and_constraint_drift() {
         )
     };
     assert_eq!(verify().await, Ok(()));
-    let credential_hash: [u8; 32] = Sha256::digest(include_bytes!(
-        "../../../../astral-db/unified-migrations/20261209000009_unified_credential_revocation.sql"
-    ))
-    .into();
-    sqlx::query("UPDATE unified_auth_credential_op_schema_run SET credential_artifact_sha256=?")
-        .bind([0u8; 32].as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(verify().await.is_err());
-    sqlx::query("UPDATE unified_auth_credential_op_schema_run SET credential_artifact_sha256=?")
-        .bind(credential_hash.as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(verify().await, Ok(()));
-
     sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP CHECK ck_unified_session_op_kind, ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','OTHER'))")
         .execute(&pool).await.unwrap();
     assert!(verify().await.is_err());

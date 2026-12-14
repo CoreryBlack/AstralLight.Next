@@ -162,7 +162,7 @@ async fn assert_http_response_holds_fence(
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with sensitive audit and governance migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn fenced_user_card_response_holds_registration_until_body_emission() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(&pool, false, "ALLOW", "user_card".into(), &["read"], false).await;
@@ -189,7 +189,7 @@ async fn fenced_user_card_response_holds_registration_until_body_emission() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with governance migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn fenced_rule_set_responses_hold_registration_until_body_emission() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(&pool, false, "ALLOW", "rule_set".into(), &["read"], true).await;
@@ -250,7 +250,7 @@ async fn assert_denial_holds_fence(
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with governance migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn fenced_user_card_denial_holds_registration_until_body_emission() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(&pool, false, "DENY", "user_card".into(), &["read"], false).await;
@@ -270,7 +270,7 @@ async fn fenced_user_card_denial_holds_registration_until_body_emission() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with governance migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn fenced_rule_set_denials_hold_registration_until_body_emission() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(&pool, false, "DENY", "rule_set".into(), &["read"], true).await;
@@ -287,7 +287,7 @@ async fn fenced_rule_set_denials_hold_registration_until_body_emission() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with governance migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn fenced_self_denial_holds_registration_until_body_emission() {
     use policy_engine::unified_request_fence::LocalFenceScope;
     let pool = isolated_pool().await;
@@ -351,7 +351,7 @@ async fn fenced_self_denial_holds_registration_until_body_emission() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with governance migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn response_expires_at_original_service_lease_even_after_renewal() {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     let pool = isolated_pool().await;
@@ -501,19 +501,6 @@ async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("ALTER TABLE unified_auth_sensitive_read_run MODIFY COLUMN run_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL")
-        .execute(&pool).await.unwrap();
-    assert_eq!(
-        astral_db::unified_sensitive_read_audit::verify_sensitive_read_schema(
-            &pool,
-            &authority(),
-            CAPTURE_DEADLINE,
-        )
-        .await,
-        Err(astral_db::unified_sensitive_read_audit::SensitiveReadAuditError::Conflict)
-    );
-    sqlx::query("ALTER TABLE unified_auth_sensitive_read_run MODIFY COLUMN run_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL")
-        .execute(&pool).await.unwrap();
     sqlx::raw_sql("CREATE TRIGGER unified_sensitive_read_test_trigger BEFORE INSERT ON unified_auth_sensitive_read_audit FOR EACH ROW SET NEW.resource_type=NEW.resource_type")
         .execute(&pool).await.unwrap();
     assert_eq!(
@@ -885,7 +872,7 @@ async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded MySQL 8 with sensitive-read audit migration"]
+#[ignore = "requires guarded MySQL 8 with the current unified schema"]
 async fn user_card_read_lost_audit_commit_response_remains_unknown_and_reconciles() {
     use astral_db::unified_sensitive_read_audit::{
         reconcile_sensitive_read_audit, SensitiveReadAuditInput, SensitiveReadAuditIntent,

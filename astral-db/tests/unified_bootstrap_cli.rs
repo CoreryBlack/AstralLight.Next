@@ -1,4 +1,7 @@
-//! Offline CLI behavior without contacting a database or exposing verifiers.
+//! Offline CLI checks and an explicitly guarded MySQL integration test.
+
+#[path = "support/fresh_schema.rs"]
+mod fresh_schema;
 
 use std::{fs::OpenOptions, io::Write, net::IpAddr, process::Command, str::FromStr};
 
@@ -138,7 +141,35 @@ async fn actual_cli_initializes_guarded_empty_database() {
     use sha2::{Digest, Sha256};
     let ddl = include_str!("../fresh-schema/unified_authorization.sql");
     assert_eq!(hex::encode(Sha256::digest(ddl.as_bytes())), schema_sha);
-    sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let server_id = server.parse().unwrap();
+    let wrong_server = Uuid::new_v4().to_string().parse().unwrap();
+    for (id, name) in [
+        (wrong_server, database.clone()),
+        (server_id, format!("wrong_{run_id}")),
+    ] {
+        let other = astral_db::UnifiedDatabaseAuthority::new(id, name).unwrap();
+        assert!(other.verify_in_tx(&mut tx).await.is_err());
+    }
+    astral_db::UnifiedDatabaseAuthority::new(server_id, database.clone())
+        .unwrap()
+        .verify_in_tx(&mut tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    let initialize = || {
+        Command::new(env!("CARGO_BIN_EXE_astral-unified-fresh-schema"))
+            .env("ASTRAL_UNIFIED_DATABASE_URL", &url)
+            .output()
+            .unwrap()
+    };
+    assert!(initialize().status.success());
+    fresh_schema::verify(&pool, &server, &run_id).await;
+    let repeated = initialize();
+    assert!(!repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stderr).contains("objects already exist"));
+    fresh_schema::verify(&pool, &server, &run_id).await;
 
     let (spec, verifier) = fixture();
     let prepare = command(&spec, "--prepare", &server)

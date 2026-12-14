@@ -25,7 +25,7 @@ use lapin::{uri::AMQPUri, Connection, ConnectionProperties};
 use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
 
 #[tokio::test]
-#[ignore = "requires task-exclusive migrated MySQL and RabbitMQ"]
+#[ignore = "requires task-exclusive fresh MySQL and RabbitMQ"]
 async fn prepare_delivery_drains_and_persists_fenced_before_broker_ack() {
     let pool = isolated_pool().await;
     let authority = UnifiedDatabaseAuthority::new(

@@ -42,19 +42,7 @@ async fn isolated_pool() -> (MySqlPool, UnifiedDatabaseAuthority) {
         .connect_with(options)
         .await
         .unwrap();
-    for marker in [
-        "unified_auth_sdk_replay_schema_run",
-        "unified_auth_sdk_mapping_schema_run",
-    ] {
-        // The table name is selected from this fixed in-process allowlist.
-        let sql = format!("SELECT COUNT(*) FROM {marker} WHERE run_id=? AND run_state='APPLIED'");
-        let count: i64 = sqlx::query_scalar(&sql)
-            .bind(run.as_bytes())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 1);
-    }
+    crate::fresh_schema::verify(&pool, &server, &run).await;
     let authority = UnifiedDatabaseAuthority::new(server.parse().unwrap(), database).unwrap();
     (pool, authority)
 }
@@ -141,7 +129,7 @@ async fn seed_mapping(
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
     let (pool, authority) = isolated_pool().await;
     let app = SigningKey::from_bytes(&random());

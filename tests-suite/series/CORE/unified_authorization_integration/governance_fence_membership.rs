@@ -1,4 +1,4 @@
-//! Membership capture against an explicitly migrated, isolated MySQL schema.
+//! Membership capture against an explicitly initialized, isolated MySQL schema.
 
 use std::sync::Arc;
 
@@ -1817,7 +1817,7 @@ async fn signed_fenced_ack_is_staged_only_for_the_current_incarnation() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable MySQL schema with updated governance fence migration"]
+#[ignore = "requires guarded disposable MySQL with the current unified schema"]
 async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable() {
     use astral_db::unified_governance_fence::{
         reconcile_member_transition, stage_member_transition_in_transaction,

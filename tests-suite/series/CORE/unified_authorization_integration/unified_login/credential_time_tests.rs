@@ -2,7 +2,7 @@
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires a fresh guarded MySQL 8 schema with credential fence migration"]
+#[ignore = "requires a fresh guarded MySQL 8 with the current unified schema"]
 async fn credential_reconcile_rechecks_original_refresh_after_waiting_for_writer() {
     let f = fixture().await;
     let mut profile = f.refresh_profile.clone();

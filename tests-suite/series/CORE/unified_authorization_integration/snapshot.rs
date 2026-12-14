@@ -62,8 +62,8 @@ mod governance_recovery;
 mod governance_version;
 #[path = "identity_content_capture.rs"]
 mod identity_content_capture;
-#[path = "identity_creation_migration.rs"]
-mod identity_creation_migration;
+#[path = "identity_creation_schema.rs"]
+mod identity_creation_schema;
 #[path = "ruleset_fixture.rs"]
 mod ruleset_fixture;
 #[path = "sdk_business_operation.rs"]

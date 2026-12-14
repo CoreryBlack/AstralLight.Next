@@ -1,4 +1,4 @@
-//! Recovery observation checks in an explicitly migrated disposable schema.
+//! Recovery observation checks in an explicitly initialized disposable schema.
 
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use ed25519_dalek::SigningKey;
 use policy_engine::unified_request_fence::{LocalFenceError, LocalFenceScope, LocalRequestFence};
 
 #[tokio::test]
-#[ignore = "requires fresh run-owned MySQL schema with governance fence migration"]
+#[ignore = "requires fresh run-owned MySQL with the current unified schema"]
 async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
     let pool = isolated_pool().await;
     let f = fixture_with_rule(&pool, false, "ALLOW", "binding".into(), "create").await;

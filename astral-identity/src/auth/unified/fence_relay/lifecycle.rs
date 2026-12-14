@@ -391,7 +391,7 @@ mod tests {
 
         use astral_db::UnifiedDatabaseAuthority;
         use lapin::{uri::AMQPUri, Connection, ConnectionProperties};
-        use sqlx::{mysql::MySqlConnectOptions, mysql::MySqlPoolOptions, Row};
+        use sqlx::{mysql::MySqlConnectOptions, mysql::MySqlPoolOptions};
 
         assert_eq!(
             std::env::var("RUST_INTEGRATION_REQUIRED").as_deref(),
@@ -420,24 +420,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let marker = sqlx::query("SELECT CAST(@@server_uuid AS CHAR) AS server_uuid,run_id,artifact_sha256,run_state FROM unified_auth_schema_run WHERE run_id=?")
-            .bind(run.as_bytes())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(marker.try_get::<String, _>("server_uuid").unwrap(), server);
-        assert_eq!(
-            marker.try_get::<Vec<u8>, _>("run_id").unwrap(),
-            run.as_bytes()
-        );
-        assert_eq!(
-            hex::encode(marker.try_get::<Vec<u8>, _>("artifact_sha256").unwrap()),
-            schema_sha
-        );
-        assert_eq!(
-            marker.try_get::<Vec<u8>, _>("run_state").unwrap(),
-            b"APPLIED"
-        );
+        crate::fresh_schema::verify(&pool, &server, &run).await;
         let authority = UnifiedDatabaseAuthority::new(server.parse().unwrap(), database).unwrap();
 
         let rabbit_url = std::env::var("ASTRAL_UNIFIED_TEST_AMQP_URL").unwrap();

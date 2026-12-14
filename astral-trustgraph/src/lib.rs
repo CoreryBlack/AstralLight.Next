@@ -1,5 +1,9 @@
 //! AstralTrustGraph — 权限治理中心后端
 
+#[cfg(test)]
+#[path = "../../astral-db/tests/support/fresh_schema.rs"]
+mod fresh_schema;
+
 pub mod api;
 pub mod observability;
 pub mod repository;

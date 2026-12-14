@@ -7,7 +7,7 @@ use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
 #[tokio::test]
-#[ignore = "requires a fresh guarded MySQL 8 schema with session and credential migrations"]
+#[ignore = "requires a fresh guarded MySQL 8 with the current unified schema"]
 async fn session_reconcile_requires_exact_operation_and_intact_invalidation() {
     let f = fixture().await;
     let target = CandidateIdentity {

@@ -35,13 +35,22 @@ async fn unavailable() -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
+#[derive(Clone)]
+struct RequestObservers {
+    read: Arc<astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard>,
+    control: Arc<astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard>,
+}
+
 async fn rollback_guard_middleware(
-    State(guard): State<
-        Arc<astral_db::unified_rollback_request_guard::UnifiedRollbackRequestGuard>,
-    >,
+    State(observers): State<RequestObservers>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    let guard = if request.method() == axum::http::Method::GET {
+        observers.read
+    } else {
+        observers.control
+    };
     let is_self_context =
         request.uri().path() == astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH;
     if is_self_context {
@@ -377,7 +386,11 @@ where
             },
         ))
         .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(governance_rollback.observer()),
+            RequestObservers {
+                read: Arc::new(governance_rollback.read_observer(authority.read_pool().clone()).await
+                    .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?),
+                control: Arc::clone(governance_rollback.observer()),
+            },
             rollback_guard_middleware,
         ));
     let listener = tokio::net::TcpListener::bind(addr).await?;

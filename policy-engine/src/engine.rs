@@ -28,6 +28,7 @@ pub use unified::*;
 /// PolicyEngine（线程安全，统计采用原子快照，断路器按资源隔离）
 pub struct PolicyEngine {
     stats: AtomicHitStats,
+    unified_rule_index: Option<Arc<UnifiedRuleIndex>>,
     /// Trusted verification key for unified authority observations. Absence is
     /// fail-closed and preserves the existing V6 engine configuration.
     unified_authority_key: Option<ed25519_dalek::VerifyingKey>,
@@ -53,6 +54,7 @@ impl PolicyEngine {
         );
         Self {
             stats: AtomicHitStats::default(),
+            unified_rule_index: None,
             unified_authority_key: None,
             unified_local_fence: None,
             unified_owned_fence: None,
@@ -75,7 +77,14 @@ impl PolicyEngine {
         }
         let mut engine = Self::new();
         engine.unified_authority_key = Some(key);
+        engine.unified_rule_index = Some(Arc::default());
         Ok(engine)
+    }
+
+    /// Use this deployment's verified rule index across request-scoped engines.
+    pub fn with_unified_rule_index(mut self, index: Arc<UnifiedRuleIndex>) -> Self {
+        self.unified_rule_index = Some(index);
+        self
     }
 
     /// Add a process-local deny-only fence to unified evaluation. The caller

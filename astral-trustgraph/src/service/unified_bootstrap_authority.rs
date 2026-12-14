@@ -241,6 +241,7 @@ use astral_trustgraph::service::unified_bootstrap_authority::CandidateUnifiedSdk
 pub struct UnifiedBootstrapSelfAuthority {
     shared_rules: shared_rules::SharedRules,
     pool: MySqlPool,
+    read_pool: MySqlPool,
     database: UnifiedDatabaseAuthority,
     gateway_secret: Vec<u8>,
     signer: SigningKey,
@@ -303,6 +304,7 @@ impl UnifiedBootstrapSelfAuthority {
             hash.update(field.as_bytes());
         }
         Ok(Self {
+            read_pool: pool.clone(),
             pool,
             database: config.database,
             gateway_secret: config.gateway_secret,
@@ -327,6 +329,10 @@ impl UnifiedBootstrapSelfAuthority {
 
     /// Production distributed assembly must not fall back to the local-only
     /// governance commit when distributed fencing is not yet available.
+    pub(crate) fn read_pool(&self) -> &MySqlPool {
+        &self.read_pool
+    }
+
     pub(crate) fn pool(&self) -> &MySqlPool {
         &self.pool
     }
@@ -490,6 +496,7 @@ impl UnifiedBootstrapSelfAuthority {
         let engine =
             PolicyEngine::new_with_unified_authority(self.signer.verifying_key().to_bytes())
                 .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)?;
+        let engine = engine.with_unified_rule_index(Arc::clone(&self.shared_rules.read_index));
         let engine = match &self.local_request_fence {
             Some(fence) => engine.with_unified_local_fence(Arc::clone(fence)),
             None => engine,
@@ -607,7 +614,7 @@ impl UnifiedBootstrapSelfAuthority {
         .bind(identity.user_id.as_bytes().as_slice())
         .bind(identity.tenant_id.as_bytes().as_slice())
         .bind(authority.limits.max_scopes as u64)
-        .fetch_all(&authority.pool)
+        .fetch_all(&authority.read_pool)
         .await
         .map_err(|_| UnifiedPolicyRepositoryError)?;
         if rows.len() >= authority.limits.max_scopes {
@@ -715,11 +722,11 @@ impl UnifiedPolicyRepository for UnifiedBootstrapSelfRequest<'_> {
             .await
             .map_err(|_| UnifiedPolicyRepositoryError)??;
         let snapshot = capture_bound_unified_snapshot_at_database_time(
-            &authority.pool,
+            &authority.read_pool,
             &authority.database,
             &self.bound,
             &anchors,
-            request.rule_version_read(),
+            request.rule_read_plan(),
             authority.limits,
         )
         .await

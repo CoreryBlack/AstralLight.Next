@@ -28,13 +28,32 @@ pub struct GovernanceRollback {
 }
 
 impl GovernanceRollback {
+    /// Separate HTTP read traffic from witness reservations. The two pools
+    /// share the same deployment pins and the original four-connection budget.
+    pub async fn read_observer(
+        &self,
+        pool: MySqlPool,
+    ) -> Result<UnifiedRollbackRequestGuard, WitnessError> {
+        let (witness_pool, witness_authority) = self.guard.witness.read_pool();
+        let observer = UnifiedRollbackRequestGuard::new(
+            pool,
+            self.authority.clone(),
+            witness_pool,
+            witness_authority,
+            self.guard.roots.clone(),
+            super::DEFAULT_TIMEOUT,
+        )?;
+        observer.check().await?;
+        Ok(observer)
+    }
+
     pub async fn from_env(
         pool: MySqlPool,
         authority: UnifiedDatabaseAuthority,
         governance_public: [u8; 32],
         max_bindings: usize,
     ) -> Result<Self, WitnessError> {
-        let guard = UnifiedRollbackRequestGuard::load(pool, authority.clone()).await?;
+        let guard = UnifiedRollbackRequestGuard::load(pool, authority.clone(), 2).await?;
         let signer = load_rollback_signer_from_env()?;
         let owner = Self {
             guard: Arc::new(guard),

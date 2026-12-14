@@ -35,7 +35,7 @@ impl RuleDelta {
             .rules()
             .iter()
             .filter(|r| prior.remove(r.rule_id.as_str()) != Some(*r))
-            .cloned()
+            .map(|rule| rule.as_ref().clone())
             .collect();
         upserts.sort_unstable_by(|a, b| a.rule_id.cmp(&b.rule_id));
         (upserts, prior.into_keys().map(str::to_owned).collect())

@@ -1,21 +1,22 @@
-//! Read one rule-set detail only through its locked, published policy path.
+//! Read one rule-set detail only from independently verified consistent snapshots.
 
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use astral_common::unified_gateway::{
     parse_unified_rule_set_detail_path, prepare_unified_authorization_request,
-    verify_unified_gateway_headers, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
+    verify_unified_gateway_headers_local, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
     UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_DETAIL_ROUTE,
 };
 use astral_db::{
-    unified_candidate::RuleSetDetailCandidate,
-    unified_session_candidate::lock_access_session_candidate,
+    unified_candidate::{PublishedRuleSetDetail, RuleSetDetailCandidate},
+    unified_snapshot::capture_bound_unified_snapshot_in_transaction,
 };
 use astral_types::unified_authorization::{
-    AuthorizationId, PublicationScope, PublicationScopeKind, RuleSetState,
+    AuthorizationId, PublicationBootstrapAnchor, PublicationScope, PublicationScopeKind,
+    RuleSetState,
 };
 use axum::{
     body::to_bytes,
@@ -25,7 +26,11 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use policy_engine::{UnifiedDecisionValidity, UnifiedPolicyDecision};
+use policy_engine::{
+    UnifiedCaptureNonce, UnifiedDecisionValidity, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt,
+    UnifiedPolicyDecision, UnifiedPolicyEvidence, UnifiedPolicyRepository,
+    UnifiedPolicyRepositoryError as CaptureError, UnifiedPolicyRequest,
+};
 use serde::Serialize;
 use sqlx::Connection;
 use uuid::Uuid;
@@ -106,25 +111,17 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(ReadError::BadRequest);
         }
-        let clock_started = Instant::now();
-        let now_ms: i64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ReadError::Unknown)?
-            .as_millis()
-            .try_into()
-            .map_err(|_| ReadError::Unknown)?;
-        let gateway = verify_unified_gateway_headers(
+        let gateway = verify_unified_gateway_headers_local(
             &self.gateway_secret,
             headers,
             actual,
-            now_ms,
             self.max_gateway_skew_ms,
             1,
         )
         .map_err(|_| ReadError::Unauthenticated)?;
         let deadline = gateway
-            .transport_deadline(clock_started, now_ms, self.max_gateway_skew_ms)
-            .map_err(|_| ReadError::Unauthenticated)?;
+            .local_transport_deadline()
+            .ok_or(ReadError::Unauthenticated)?;
         Ok((gateway, rule_set_id, deadline))
     }
 
@@ -136,7 +133,9 @@ impl UnifiedBootstrapSelfAuthority {
         let (gateway, rule_set_id, deadline) = self.bind_rule_set_read(headers, actual)?;
         let started = Instant::now();
         let result = tokio::time::timeout(
-            self.limits.timeout,
+            self.limits
+                .timeout
+                .min(deadline.saturating_duration_since(started)),
             self.read_rule_set_inner(&gateway, rule_set_id),
         )
         .await
@@ -171,99 +170,205 @@ impl UnifiedBootstrapSelfAuthority {
         gateway: &VerifiedUnifiedGatewayContext,
         rule_set_id: AuthorizationId,
     ) -> Result<(RuleSetDetail, UnifiedDecisionValidity), ReadError> {
-        let mut connection = self.pool.acquire().await.map_err(|_| ReadError::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| ReadError::Unknown)?;
-        let mut tx = connection.begin().await.map_err(|_| ReadError::Unknown)?;
-        let result = async {
-            let context = gateway.context();
-            let mut session = lock_access_session_candidate(
+        let scope = PublicationScope {
+            tenant_id: gateway.context().identity.tenant_id,
+            aggregate_id: rule_set_id,
+            kind: PublicationScopeKind::SharedRuleSet,
+        };
+        // Wait inside the transport budget, without a DB connection or a reader
+        // registration that the publisher would itself have to drain.
+        if let Some(fence) = &self.local_request_fence {
+            while fence
+                .rule_set_publication_pending(scope.tenant_id, rule_set_id)
+                .map_err(|_| ReadError::Unknown)?
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        let (anchor, detail) = {
+            let mut connection = read_connection(self)
+                .await
+                .map_err(|_| ReadError::Unknown)?;
+            let mut tx = connection
+                .inner
+                .begin_with(SNAPSHOT)
+                .await
+                .map_err(|_| ReadError::Unknown)?;
+            let anchor = self
+                .resolve_rule_set_anchor_in_transaction(&mut tx, scope)
+                .await
+                .map_err(|_| ReadError::Unknown)?;
+            let detail = PublishedRuleSetDetail::capture(
                 &mut tx,
                 &self.database,
                 gateway,
-                context.issued_at_ms / 1_000,
+                &anchor,
+                self.governance_public_key(),
                 self.limits.timeout,
             )
             .await
             .map_err(|_| ReadError::Unknown)?;
-            let mut actor = session
-                .lock_actor_policy_scope(&self.database, self.limits.timeout)
-                .await
+            tx.commit().await.map_err(|_| ReadError::Unknown)?;
+            connection.committed = true;
+            (anchor, detail)
+        };
+        let bound =
+            prepare_unified_authorization_request(gateway, "rule_set", "read", detail.target())
                 .map_err(|_| ReadError::Unknown)?;
-            let mut scope = actor
-                .lock_rule_set_read(&self.database, gateway, rule_set_id, self.limits.timeout)
-                .await
-                .map_err(|_| ReadError::Unknown)?;
-            let publication_scope = PublicationScope {
-                tenant_id: context.identity.tenant_id,
-                aggregate_id: rule_set_id,
-                kind: PublicationScopeKind::SharedRuleSet,
-            };
-            let anchor = self
-                .resolve_rule_set_anchor_in_transaction(scope.transaction(), publication_scope)
-                .await
-                .map_err(|_| ReadError::Unknown)?;
-            scope
-                .verify_publication(
-                    &self.database,
-                    &anchor,
-                    self.signer.verifying_key().to_bytes(),
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(|_| ReadError::Unknown)?;
-            let bound =
-                prepare_unified_authorization_request(gateway, "rule_set", "read", scope.target())
-                    .map_err(|_| ReadError::Unknown)?;
-            let request = bound
-                .policy_request(
-                    AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
-                    self.limits.timeout,
-                )
-                .map_err(|_| ReadError::Unknown)?;
-            let engine = self.policy_engine().map_err(|_| ReadError::Unknown)?;
-            let repository = self
-                .rule_set_read_policy_repository(&mut scope, gateway, &bound)
-                .map_err(|_| ReadError::Unknown)?;
-            let decision = engine.evaluate(&request, &repository).await;
-            drop(repository);
-            if let UnifiedPolicyDecision::Pending {
-                reason,
-                audit: Some(intent),
-            } = &decision
-            {
-                tracing::error!(
-                    pending_reason = ?reason,
-                    audit_id = %intent.audit_id,
-                    actor_user_id = %intent.actor.user_id,
-                    identity_card_id = %intent.actor.identity_card_id,
-                    user_card_id = %intent.actor.user_card_id,
-                    tenant_id = %intent.actor.tenant_id,
-                    session_id = %intent.session_id,
-                    resource = %intent.resource,
-                    action = %intent.action,
-                    deny_reason = ?intent.reason,
-                    request_digest = %hex::encode(intent.request_digest),
-                    evidence_digest = %hex::encode(intent.evidence_digest),
-                    decided_at = intent.decided_at,
-                    "unified rule-set deny audit needs reconciliation"
-                );
-            }
-            match decision {
-                UnifiedPolicyDecision::Allow { validity, .. } => {
-                    RuleSetDetail::try_from(scope.detail().clone())
-                        .map(|detail| (detail, validity))
-                        .map_err(|_| ReadError::Unknown)
-                }
-                other => Err(ReadError::Decision(Box::new(other))),
-            }
+        let actor = super::UnifiedBootstrapSelfRequest {
+            authority: self,
+            bound,
+        };
+        let request = actor
+            .policy_request(
+                AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
+                self.limits.timeout,
+            )
+            .and_then(|request| request.with_rule_set_read_fence(rule_set_id))
+            .map_err(|_| ReadError::Unknown)?;
+        let engine = self.policy_engine().map_err(|_| ReadError::Unknown)?;
+        let repository = DetailRepository {
+            anchors: actor.anchors().await.map_err(|_| ReadError::Unknown)?,
+            actor,
+            detail,
+            anchor,
+        };
+        let decision = engine.evaluate(&request, &repository).await;
+        if let UnifiedPolicyDecision::Pending {
+            reason,
+            audit: Some(intent),
+        } = &decision
+        {
+            tracing::error!(
+                pending_reason = ?reason,
+                audit_id = %intent.audit_id,
+                actor_user_id = %intent.actor.user_id,
+                identity_card_id = %intent.actor.identity_card_id,
+                user_card_id = %intent.actor.user_card_id,
+                tenant_id = %intent.actor.tenant_id,
+                session_id = %intent.session_id,
+                resource = %intent.resource,
+                action = %intent.action,
+                deny_reason = ?intent.reason,
+                request_digest = %hex::encode(intent.request_digest),
+                evidence_digest = %hex::encode(intent.evidence_digest),
+                decided_at = intent.decided_at,
+                "unified rule-set deny audit needs reconciliation"
+            );
         }
-        .await;
-        tx.rollback().await.map_err(|_| ReadError::Unknown)?;
-        result
+        match decision {
+            UnifiedPolicyDecision::Allow { validity, .. } => {
+                RuleSetDetail::try_from(repository.detail.into_detail())
+                    .map(|detail| (detail, validity))
+                    .map_err(|_| ReadError::Unknown)
+            }
+            other => Err(ReadError::Decision(Box::new(other))),
+        }
+    }
+}
+
+const SNAPSHOT: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
+
+struct SnapshotConnection {
+    inner: sqlx::pool::PoolConnection<sqlx::MySql>,
+    committed: bool,
+}
+
+impl Drop for SnapshotConnection {
+    fn drop(&mut self) {
+        // Cancellation between SET TRANSACTION and START must not leak
+        // transaction characteristics into the next borrower's connection.
+        if !self.committed {
+            self.inner.close_on_drop();
+        }
+    }
+}
+
+async fn read_connection(
+    authority: &UnifiedBootstrapSelfAuthority,
+) -> Result<SnapshotConnection, CaptureError> {
+    let mut connection = SnapshotConnection {
+        inner: authority
+            .read_pool
+            .acquire()
+            .await
+            .map_err(|_| CaptureError)?,
+        committed: false,
+    };
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *connection.inner)
+        .await
+        .map_err(|_| CaptureError)?;
+    Ok(connection)
+}
+
+struct DetailRepository<'a> {
+    actor: super::UnifiedBootstrapSelfRequest<'a>,
+    anchors: Vec<PublicationBootstrapAnchor>,
+    anchor: PublicationBootstrapAnchor,
+    detail: PublishedRuleSetDetail,
+}
+
+#[async_trait::async_trait]
+impl UnifiedPolicyRepository for DetailRepository<'_> {
+    async fn capture(
+        &self,
+        request: &UnifiedPolicyRequest,
+        nonce: UnifiedCaptureNonce,
+    ) -> Result<UnifiedPolicyEvidence, CaptureError> {
+        if !self.actor.transport_is_current() {
+            return Err(CaptureError);
+        }
+        let authority = self.actor.authority;
+        // A new snapshot on every observation. Reusing a REPEATABLE READ
+        // transaction would hide commits between evaluation and final check.
+        let mut connection = read_connection(authority).await?;
+        let mut tx = connection
+            .inner
+            .begin_with(SNAPSHOT)
+            .await
+            .map_err(|_| CaptureError)?;
+        let snapshot = capture_bound_unified_snapshot_in_transaction(
+            &mut tx,
+            &authority.database,
+            &self.actor.bound,
+            &self.anchors,
+            request.rule_read_plan(),
+            authority.limits,
+        )
+        .await
+        .map_err(|_| CaptureError)?;
+        self.detail
+            .recheck(
+                &mut tx,
+                &authority.database,
+                &self.anchor,
+                authority.governance_public_key(),
+                authority.limits.timeout,
+                &snapshot,
+            )
+            .await
+            .map_err(|_| CaptureError)?;
+        tx.commit().await.map_err(|_| CaptureError)?;
+        connection.committed = true;
+        drop(connection);
+        if !self.actor.transport_is_current() {
+            return Err(CaptureError);
+        }
+        authority.attest_snapshot(
+            &self.actor.bound,
+            request,
+            nonce,
+            &self.anchors,
+            &snapshot,
+            None,
+        )
+    }
+    async fn persist_deny(
+        &self,
+        intent: &UnifiedDenyAuditIntent,
+    ) -> Result<UnifiedDenyAuditReceipt, CaptureError> {
+        self.actor.persist_deny(intent).await
     }
 }
 

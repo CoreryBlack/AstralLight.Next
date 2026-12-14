@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use astral_types::unified_authorization::{
     classify_binding_confirmations, classify_rule_set_change_confirmations,
     confirmation_timeline_valid_at, validate_card_binding_rows, validate_card_references,
-    AuthorizationId, BindingConfirmationState, IdentityCardRecord, LifecycleState, RegistryLookup,
+    AuthorizationId, BindingConfirmationState, IdentityCardRecord, LifecycleState,
     RegistrySnapshot, RuleSetChangeConfirmationState, RuleSetState, TenantRecord, UserCardRecord,
     UserRecord,
 };
@@ -188,13 +188,7 @@ impl<'a> super::CapturedRules<'a> {
                     let checked = self
                         .version(&binding.rule_set_id)
                         .ok_or(CandidateDependencyBuildError::Invalid)?;
-                    if checked
-                        .rules()
-                        .resource_actions()
-                        .any(|(resource, action)| {
-                            registry.lookup(resource, action) != RegistryLookup::Active
-                        })
-                    {
+                    if !checked.rules().registered_in(registry) {
                         return Err(CandidateDependencyBuildError::Invalid);
                     }
                     (checked.version(), *checked.hash())

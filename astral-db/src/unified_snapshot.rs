@@ -141,10 +141,9 @@ impl UnifiedSnapshotCandidate {
     }
 }
 
-#[derive(Clone, Copy)]
 enum ObservationClock {
     Candidate(i64),
-    Database(RuleVersionRead),
+    Database(policy_engine::UnifiedRuleReadPlan),
 }
 
 struct CaptureInput<'a> {
@@ -270,7 +269,7 @@ pub async fn capture_bound_unified_snapshot_at_database_time(
     authority: &PublicationReadAuthority,
     request: &BoundUnifiedRequest,
     anchors: &[PublicationBootstrapAnchor],
-    read: RuleVersionRead,
+    read: impl Into<policy_engine::UnifiedRuleReadPlan>,
     limits: UnifiedSnapshotLimits,
 ) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
     capture_snapshot(
@@ -279,7 +278,7 @@ pub async fn capture_bound_unified_snapshot_at_database_time(
         request.gateway(),
         Some(request),
         anchors,
-        ObservationClock::Database(read),
+        ObservationClock::Database(read.into()),
         limits,
     )
     .await
@@ -294,7 +293,7 @@ pub async fn capture_bound_unified_snapshot_in_transaction(
     authority: &PublicationReadAuthority,
     request: &BoundUnifiedRequest,
     anchors: &[PublicationBootstrapAnchor],
-    read: RuleVersionRead,
+    read: impl Into<policy_engine::UnifiedRuleReadPlan>,
     limits: UnifiedSnapshotLimits,
 ) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
     limits.validate()?;
@@ -307,7 +306,7 @@ pub async fn capture_bound_unified_snapshot_in_transaction(
         gateway: request.gateway(),
         bound: Some(request),
         anchors,
-        clock: ObservationClock::Database(read),
+        clock: ObservationClock::Database(read.into()),
         limits,
         capture_started_at: started,
     };
@@ -448,9 +447,9 @@ async fn capture_in_transaction(
         CaptureBudget::new(limits.max_bindings.min(limits.max_scopes), limits.timeout)
             .map_err(source_error)?,
         observed_at,
-        match clock {
-            ObservationClock::Database(read) => read,
-            ObservationClock::Candidate(_) => RuleVersionRead::Full,
+        match &clock {
+            ObservationClock::Database(read) => read.clone(),
+            ObservationClock::Candidate(_) => RuleVersionRead::Full.into(),
         },
     )
     .await

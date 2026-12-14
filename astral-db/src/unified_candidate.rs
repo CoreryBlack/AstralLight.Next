@@ -61,7 +61,7 @@ pub(crate) use publisher_source::capture_publication_source_in_tx;
 pub use rule_rows::{RuleSetCandidateCapture, SourceRulesCapture};
 pub use rule_set_collection::LockedRuleSetCollectionScope;
 pub use rule_set_creation::LockedRuleSetCreationScope;
-pub use rule_set_read::{LockedRuleSetReadScope, RuleSetDetailCandidate};
+pub use rule_set_read::{LockedRuleSetReadScope, PublishedRuleSetDetail, RuleSetDetailCandidate};
 pub use user_card_read::{LockedUserCardReadScope, UserCardDetailCandidate};
 
 const MAX_BINDINGS: usize = 4096;
@@ -380,7 +380,7 @@ pub(crate) async fn capture_card_for_observation(
     requested: CandidateIdentity,
     budget: CaptureBudget,
     observed_at: i64,
-    read: astral_types::unified_authorization::RuleVersionRead,
+    read: impl Into<policy_engine::UnifiedRuleReadPlan>,
 ) -> Result<CardCandidateCapture, CaptureError> {
     if observed_at <= 0 {
         return Err(CaptureError::InvalidField);
@@ -534,7 +534,7 @@ pub(crate) async fn capture_card_for_observation(
             removal,
         });
     }
-    let rules = rule_rows::capture(tx, requested.tenant_id, &bindings, read).await?;
+    let rules = rule_rows::capture(tx, requested.tenant_id, &bindings, read.into()).await?;
     Ok(CardCandidateCapture {
         observed_at,
         requested,

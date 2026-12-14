@@ -2,8 +2,9 @@
 //! A rule ID always addresses the same bucket even when wire order changes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use astral_types::unified_authorization::Rule;
+use astral_types::unified_authorization::{Rule, RuleSetContent};
 use sha2::{Digest, Sha256};
 
 type Hash = [u8; 32];
@@ -12,8 +13,7 @@ const EMPTY: Hash = [0; 32];
 
 #[derive(Default)]
 pub(super) struct Index {
-    // Boxes preserve the addresses of unrelated rules across B-tree splits.
-    rules: BTreeMap<String, Box<Rule>>,
+    rules: BTreeMap<String, Arc<Rule>>,
     actions: BTreeMap<(String, String), BTreeSet<String>>,
     buckets: BTreeMap<usize, BTreeMap<String, Hash>>,
     nodes: BTreeMap<usize, Hash>,
@@ -41,6 +41,54 @@ fn leaf(rule: &Rule) -> Hash {
 }
 
 impl Index {
+    /// Called only for an exact publication. Verify the entire mapping before
+    /// rebinding anything, including on reordered snapshots. Never change hashes.
+    pub(super) fn share(&mut self, content: &RuleSetContent) -> bool {
+        if self.rules.len() != content.rules().len()
+            || content
+                .rules()
+                .iter()
+                .any(|rule| self.rules.get(&rule.rule_id) != Some(rule))
+        {
+            return false;
+        }
+        for rule in content.rules() {
+            let value = self
+                .rules
+                .get_mut(&rule.rule_id)
+                .expect("validated under exclusive lock");
+            *value = Arc::clone(rule);
+        }
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("ASTRAL_TEST_RULE_LIFETIME").is_some() {
+            let shared = content
+                .rules()
+                .iter()
+                .filter(|r| Arc::ptr_eq(r, &self.rules[&r.rule_id]))
+                .count();
+            eprintln!("RULE_SHARED {shared} {}", self.rules.len());
+        }
+        true
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn observe_replacement(
+        &self,
+        incoming: &[Rule],
+    ) -> Option<(std::time::Instant, std::sync::Weak<Rule>)> {
+        std::env::var_os("ASTRAL_TEST_RULE_LIFETIME")?;
+        let old = incoming
+            .iter()
+            .find_map(|r| self.rules.get(&r.rule_id).filter(|old| old.as_ref() != r))?;
+        // A weak reference would disable get_mut on an exclusively owned rule.
+        (Arc::strong_count(old) > 1).then(|| (std::time::Instant::now(), Arc::downgrade(old)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn rule(&self, id: &str) -> &Rule {
+        self.rules[id].as_ref()
+    }
+
     pub(super) fn root(&self) -> Hash {
         self.node(1)
     }
@@ -94,7 +142,7 @@ impl Index {
         let mut count = self.rules.len() - removed.len();
         for rule in incoming {
             match self.rules.get(&rule.rule_id) {
-                Some(old) if **old == *rule => return false,
+                Some(old) if old.as_ref() == rule => return false,
                 None => count += 1,
                 _ => {}
             }
@@ -118,15 +166,13 @@ impl Index {
         let mut dirty = BTreeSet::new();
         let mut changes = 0;
         for id in removed {
-            let mut old = self
+            let old = self
                 .rules
                 .remove(&id)
                 .expect("prevalidated removal under write lock");
             changes += 1;
-            let action = (
-                std::mem::take(&mut old.resource),
-                std::mem::take(&mut old.action),
-            );
+            let old = old.as_ref();
+            let action = (old.resource.clone(), old.action.clone());
             if let Some(ids) = self.actions.get_mut(&action) {
                 ids.remove(&id);
                 if ids.is_empty() {
@@ -144,7 +190,8 @@ impl Index {
         }
         for rule in incoming {
             if let Some(old) = self.rules.get(&rule.rule_id) {
-                if **old == rule {
+                let old = old.as_ref();
+                if *old == rule {
                     continue;
                 }
                 if old.resource != rule.resource || old.action != rule.action {
@@ -166,10 +213,16 @@ impl Index {
                 .entry((rule.resource.clone(), rule.action.clone()))
                 .or_default()
                 .insert(rule.rule_id.clone());
-            if let Some(old) = self.rules.get_mut(&rule.rule_id) {
-                **old = rule;
+            #[cfg(feature = "test-support")]
+            let started = std::time::Instant::now();
+            if let Some(old) = self.rules.get_mut(&rule.rule_id).and_then(Arc::get_mut) {
+                *old = rule;
+                #[cfg(feature = "test-support")]
+                if std::env::var_os("ASTRAL_TEST_RULE_LIFETIME").is_some() {
+                    eprintln!("RULE_IN_PLACE {}", started.elapsed().as_nanos());
+                }
             } else {
-                self.rules.insert(rule.rule_id.clone(), Box::new(rule));
+                self.rules.insert(rule.rule_id.clone(), Arc::new(rule));
             }
             dirty.insert(key);
             changes += 1;

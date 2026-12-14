@@ -70,6 +70,7 @@ impl Container {
                     "mysql:8.0",
                     "--skip-log-bin",
                     "--innodb-buffer-pool-size=64M",
+                    "--performance-schema=OFF",
                     "--mysqlx=OFF",
                 ]);
         } else {

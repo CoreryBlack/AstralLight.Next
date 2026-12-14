@@ -9,13 +9,13 @@ use astral_db::{
     unified_policy_snapshot::UnifiedPolicySnapshotPins,
 };
 use astral_types::unified_authorization::{
-    AuthorizationId, OwnerScope, PublicationScope, PublicationScopeKind, TenantScope,
+    AuthorizationId, PublicationScope, PublicationScopeKind,
 };
 use ed25519_dalek::Signer;
 use policy_engine::{
     unified_authority_attestation_message, unified_rules::TargetDependency, UnifiedAuthorityProof,
-    UnifiedCaptureNonce, UnifiedDecisionValidity, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt,
-    UnifiedPolicyDecision, UnifiedPolicyEvidence, UnifiedPolicyRepository,
+    UnifiedCaptureNonce, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt, UnifiedLockedRead,
+    UnifiedLockedReadProbe, UnifiedPolicyDecision, UnifiedPolicyEvidence, UnifiedPolicyRepository,
     UnifiedPolicyRepositoryError, UnifiedPolicyRequest, UnifiedRequestKind,
 };
 use sha2::{Digest, Sha256};
@@ -48,10 +48,7 @@ pub struct UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
     authority: &'g UnifiedBootstrapSelfAuthority,
     target: &'g mut UnifiedSdkReadTargetLock<'a, 'db, 'r, 'o>,
     bound: BoundUnifiedRequest,
-    request: UnifiedPolicyRequest,
-    validity: UnifiedDecisionValidity,
-    owner_scope: OwnerScope,
-    tenant_scope: TenantScope,
+    read: UnifiedLockedRead,
     card_scope: PublicationScope,
     rule_scopes: Vec<PublicationScope>,
     authority_digest: [u8; 32],
@@ -136,24 +133,19 @@ impl UnifiedBootstrapSelfAuthority {
             rule_scopes: &rule_scopes,
             authority_digest,
         };
-        let decision = engine.evaluate(&request, &repository).await;
-        let (validity, owner_scope, tenant_scope) = match decision {
-            UnifiedPolicyDecision::Allow {
-                validity,
-                owner_scope,
-                tenant_scope,
-            } if validity.remaining().is_some() => (validity, owner_scope, tenant_scope),
-            UnifiedPolicyDecision::Allow { .. } => return Err(Error::Unavailable),
-            other => return Err(Error::Decision(Box::new(other))),
-        };
+        let probe = UnifiedLockedReadProbe::new(&request).map_err(|_| Error::Invalid)?;
+        let read = engine
+            .evaluate(&probe, &repository)
+            .await
+            .map_err(Error::Decision)?;
+        if read.validity().remaining().is_none() {
+            return Err(Error::Unavailable);
+        }
         Ok(UnifiedSdkLockedReadPolicy {
             authority: self,
             target,
             bound,
-            request,
-            validity,
-            owner_scope,
-            tenant_scope,
+            read,
             card_scope,
             rule_scopes,
             authority_digest,
@@ -163,17 +155,17 @@ impl UnifiedBootstrapSelfAuthority {
 
 impl UnifiedSdkLockedReadPolicy<'_, '_, '_, '_, '_> {
     pub fn request_digest(&self) -> &[u8; 32] {
-        self.request.request_digest()
+        self.read.request().request_digest()
     }
     pub fn remaining(&self) -> Option<Duration> {
-        self.validity.remaining()
+        self.read.validity().remaining()
     }
 
-    /// Repeat the engine's complete read while all original locks remain held;
-    /// neither a newer result nor this method extends the initial deadline.
+    /// Revalidate signed metadata and target while retaining the original locks.
+    /// The original deadline remains in force.
     pub async fn recheck(&mut self) -> Result<(), UnifiedSdkLockedReadError> {
         use UnifiedSdkLockedReadError as Error;
-        if self.validity.remaining().is_none() {
+        if self.read.validity().remaining().is_none() {
             return Err(Error::Unavailable);
         }
         let engine = self
@@ -188,22 +180,16 @@ impl UnifiedSdkLockedReadPolicy<'_, '_, '_, '_, '_> {
             rule_scopes: &self.rule_scopes,
             authority_digest: self.authority_digest,
         };
-        let decision = engine.evaluate(&self.request, &repository).await;
-        match decision {
-            UnifiedPolicyDecision::Allow {
-                validity,
-                owner_scope,
-                tenant_scope,
-            } if validity.remaining().is_some()
-                && self.validity.remaining().is_some()
-                && owner_scope == self.owner_scope
-                && tenant_scope == self.tenant_scope =>
-            {
-                Ok(())
-            }
-            UnifiedPolicyDecision::Allow { .. } => Err(Error::Unavailable),
-            other => Err(Error::Decision(Box::new(other))),
-        }
+        let started = Instant::now();
+        let result = engine.evaluate(&self.read, &repository).await;
+        let outcome = if result.is_ok() {
+            "unchanged"
+        } else {
+            "pending"
+        };
+        metrics::histogram!("astral_unified_sdk_locked_read_recheck_seconds", "outcome" => outcome)
+            .record(started.elapsed().as_secs_f64());
+        result.map_err(|_| Error::Unavailable)
     }
 }
 

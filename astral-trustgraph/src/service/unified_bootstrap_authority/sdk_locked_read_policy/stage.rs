@@ -53,7 +53,8 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
         self.recheck().await?;
         let signed = self.target.request().signed_request().request.clone();
         let remaining = self
-            .validity
+            .read
+            .validity()
             .remaining()
             .ok_or(Error::Unavailable)?
             .min(self.authority.limits.timeout);
@@ -62,8 +63,8 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
             reader.read(
                 self.target.transaction(),
                 &signed,
-                self.owner_scope,
-                self.tenant_scope,
+                self.read.owner_scope(),
+                self.read.tenant_scope(),
             ),
         )
         .await
@@ -78,10 +79,10 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
             .recheck()
             .await
             .map_err(|_| Error::Unavailable)?;
-        if self.validity.remaining().is_none() {
+        if self.read.validity().remaining().is_none() {
             return Err(Error::Unavailable);
         }
-        let target_digest = match self.request.target_dependency() {
+        let target_digest = match self.read.request().target_dependency() {
             TargetDependency::Object {
                 identity_digest, ..
             } => identity_digest,
@@ -96,19 +97,20 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
         if target_id.as_bytes() == &[0; 16] {
             return Err(Error::Unavailable);
         }
-        let audit_id = self.request.audit_id();
+        let audit_id = self.read.request().audit_id();
         let input = SensitiveReadAuditInput {
             audit_id,
             actor: self.bound.identity(),
             session_id: self.bound.gateway().context().session_id,
             target_id,
-            resource: self.request.resource().to_owned(),
-            action: self.request.action().to_owned(),
-            request_digest: *self.request.request_digest(),
+            resource: self.read.request().resource().to_owned(),
+            action: self.read.request().action().to_owned(),
+            request_digest: *self.read.request().request_digest(),
             output_digest: Sha256::digest(&body).into(),
         };
         let remaining = self
-            .validity
+            .read
+            .validity()
             .remaining()
             .ok_or(Error::Unavailable)?
             .min(self.authority.limits.timeout);
@@ -124,7 +126,7 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
             .recheck()
             .await
             .map_err(|_| Error::AuditUnknown(audit_id))?;
-        if self.validity.remaining().is_none() {
+        if self.read.validity().remaining().is_none() {
             return Err(Error::AuditUnknown(audit_id));
         }
         Ok(UnifiedSdkStagedRead {
@@ -146,7 +148,7 @@ impl UnifiedSdkStagedRead<'_, '_, '_, '_, '_> {
             .recheck()
             .await
             .map_err(|_| Error::AuditUnknown(audit_id))?;
-        if self.policy.validity.remaining().is_none() {
+        if self.policy.read.validity().remaining().is_none() {
             return Err(Error::AuditUnknown(audit_id));
         }
         Ok(())
@@ -156,6 +158,6 @@ impl UnifiedSdkStagedRead<'_, '_, '_, '_, '_> {
     pub(in crate::service::unified_bootstrap_authority) fn into_commit_parts(
         self,
     ) -> (Vec<u8>, UnifiedDecisionValidity, SensitiveReadAuditIntent) {
-        (self.body, self.policy.validity, self.audit)
+        (self.body, self.policy.read.into_validity(), self.audit)
     }
 }

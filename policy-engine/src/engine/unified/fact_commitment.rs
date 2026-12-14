@@ -197,8 +197,8 @@ pub(super) fn hash(evidence: &UnifiedPolicyEvidence) -> [u8; 32] {
             }
         }
         optional_id(&mut hash, row.version_rule_set_id);
-        // Both observations commit the same triple. Only a prior verified
-        // DecisionProof may consume a body-free observation.
+        // The signature commits the same triple for full and indexed reads.
+        // A header alone cannot supply rules or a prior decision.
         match (&row.version, &row.metadata) {
             (None, None) => field(&mut hash, &[0]),
             (Some(_), Some(_)) => field(&mut hash, &[2]),

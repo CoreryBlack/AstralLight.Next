@@ -91,6 +91,9 @@ impl Probe<'_> {
         let (a, b) = self.checkpoint(spec, 2, "warm").await;
         assert_eq!(a, b);
         let first = self.batch;
+        if env::var("CASE3A_PARTITION").as_deref() == Ok("pressure") {
+            self.warm_details().await;
+        }
         self.duplicate("PREPARE").await;
         self.duplicate("PUBLISHED").await;
         self.batch = id();

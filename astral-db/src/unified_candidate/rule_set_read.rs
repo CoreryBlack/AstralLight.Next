@@ -1,8 +1,4 @@
-//! Locked tenant-owned rule-set detail and its checked publication candidate.
-//!
-//! The data in this module is never an access decision. Its caller must bind
-//! the exact Gateway request to the target and invoke PolicyEngine while the
-//! actor, target and transaction remain held.
+//! Rule-set detail snapshots and the locked target of a collection page.
 
 use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 
@@ -12,16 +8,13 @@ use astral_common::unified_gateway::{
 };
 use astral_types::unified_authorization::{
     canonical_rule_set_version_bytes, AuthorizationId, CandidateIdentity,
-    IntegrityCheckedRuleSetVersion, PublicationBootstrapAnchor, PublicationScope,
-    PublicationScopeKind, RuleSetState,
+    IntegrityCheckedRuleSetVersion, PublicationBootstrapAnchor, PublicationBoundary,
+    PublicationScope, PublicationScopeKind, RuleSetState, RuleVersionRead,
 };
 use policy_engine::unified_rules::{CandidateTokenSession, TenantRelation};
 use sqlx::{MySql, Row, Transaction};
 
-use super::{
-    generation, id, identity_lock_error, GovernanceBindingLockError as Error,
-    LockedAuthenticatedActorPolicyScope,
-};
+use super::{generation, id, identity_lock_error, GovernanceBindingLockError as Error};
 use crate::{
     unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
     unified_publication::{read_committed_publication_chain_in_tx, PublicationReadBudget},
@@ -32,7 +25,7 @@ use crate::{
 const MAX_CONTENT_BYTES: usize = 64 * 1024;
 const MAX_HASH_INPUT_BYTES: usize = MAX_CONTENT_BYTES + 1024;
 
-/// Locked data only; no field or signature in this candidate grants access.
+/// Candidate data only; no field or signature in this candidate grants access.
 #[derive(Clone, Debug)]
 pub struct RuleSetDetailCandidate {
     pub rule_set_id: AuthorizationId,
@@ -45,6 +38,198 @@ pub struct RuleSetDetailCandidate {
     pub hash: [u8; 32],
 }
 
+/// Read the response once. Rechecks compare the exact authenticated head and
+/// the metadata commitment, including the confirmation set, without the body.
+pub struct PublishedRuleSetDetail {
+    detail: RuleSetDetailCandidate,
+    head: PublicationBoundary,
+    observed_at: i64,
+}
+impl PublishedRuleSetDetail {
+    pub fn target(&self) -> UnifiedTargetCandidate {
+        UnifiedTargetCandidate::TenantObject {
+            object_key: self.detail.rule_set_id.as_bytes().to_vec(),
+            tenant: self.detail.tenant_id,
+            relation: TenantRelation::Unknown,
+            revision: self.detail.generation,
+            valid_until: None,
+        }
+    }
+    pub fn into_detail(self) -> RuleSetDetailCandidate {
+        self.detail
+    }
+
+    pub async fn capture(
+        tx: &mut Transaction<'_, MySql>,
+        authority: &UnifiedDatabaseAuthority,
+        gateway: &VerifiedUnifiedGatewayContext,
+        anchor: &PublicationBootstrapAnchor,
+        pinned_key: [u8; 32],
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let context = gateway.context();
+        let scope = anchor.scope();
+        if context.method != "GET"
+            || context.operation_id.is_some()
+            || scope.kind != PublicationScopeKind::SharedRuleSet
+            || scope.tenant_id != context.identity.tenant_id
+            || parse_unified_rule_set_detail_path(&context.path_and_query)
+                != Some(scope.aggregate_id)
+        {
+            return Err(Error::InvalidRequest);
+        }
+        let (head, source, observed_at) = read_published(
+            tx,
+            authority,
+            anchor,
+            pinned_key,
+            timeout,
+            RuleVersionRead::Full,
+        )
+        .await?;
+        let set = source.rule_set.ok_or(Error::Conflict)?;
+        let v = source.current_version.ok_or(Error::Conflict)?;
+        if set.current_version != v.version
+            || v.rule_set_id != scope.aggregate_id
+            || v.content.len() > MAX_CONTENT_BYTES
+            || v.hash_input.len() > MAX_HASH_INPUT_BYTES
+        {
+            return Err(Error::Conflict);
+        }
+        let checked = IntegrityCheckedRuleSetVersion::verify(
+            &v.version,
+            &v.content,
+            &v.timestamp,
+            &v.hash_input,
+            &v.hash,
+        )
+        .map_err(|_| Error::Conflict)?;
+        Ok(Self {
+            detail: RuleSetDetailCandidate {
+                rule_set_id: scope.aggregate_id,
+                tenant_id: scope.tenant_id,
+                state: set.state,
+                generation: head.source_generation,
+                version: v.version,
+                content: v.content,
+                timestamp: v.timestamp,
+                hash: *checked.hash(),
+            },
+            head,
+            observed_at,
+        })
+    }
+
+    pub async fn recheck(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        authority: &UnifiedDatabaseAuthority,
+        anchor: &PublicationBootstrapAnchor,
+        pinned_key: [u8; 32],
+        timeout: Duration,
+        snapshot: &crate::unified_snapshot::UnifiedSnapshotCandidate,
+    ) -> Result<(), Error> {
+        if snapshot.observed_at() < self.observed_at || anchor.scope() != self.head.scope {
+            return Err(Error::Conflict);
+        }
+        // The enclosing authority verifies every admission in this snapshot
+        // before signing. Unbound targets require their own publication proof.
+        if let Some(proof) = snapshot
+            .publications()
+            .iter()
+            .find(|p| p.head().scope == self.head.scope)
+        {
+            return if proof.head() == &self.head {
+                Ok(())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        let (head, _, _) = read_published(
+            tx,
+            authority,
+            anchor,
+            pinned_key,
+            timeout,
+            RuleVersionRead::Metadata,
+        )
+        .await?;
+        if head != self.head {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
+
+async fn read_published(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    anchor: &PublicationBootstrapAnchor,
+    pinned_key: [u8; 32],
+    timeout: Duration,
+    read: RuleVersionRead,
+) -> Result<
+    (
+        PublicationBoundary,
+        super::rule_rows::RuleSetCandidateCapture,
+        i64,
+    ),
+    Error,
+> {
+    authority
+        .verify_in_tx(tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    let scope = anchor.scope();
+    let now = crate::unified_authority::database_time(tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    if now < anchor.created_at() {
+        return Err(Error::Conflict);
+    }
+    let budget =
+        PublicationReadBudget::new(64, 64, 64, 64, timeout).map_err(|_| Error::InvalidRequest)?;
+    let chain = read_committed_publication_chain_in_tx(tx, anchor, budget)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    let verifier = UnifiedGovernanceAdmissionVerifier::new(authority.clone(), pinned_key)
+        .map_err(|_| Error::InvalidRequest)?;
+    chain
+        .verify_governance_admissions(&verifier)
+        .map_err(|_| Error::Conflict)?;
+    let mut remaining = super::rule_rows::MAX_VARIABLE_BYTES;
+    let source = super::rule_rows::capture_rule_sets(
+        tx,
+        scope.tenant_id,
+        BTreeSet::from([scope.aggregate_id]),
+        &mut remaining,
+        read,
+    )
+    .await
+    .map_err(|_| Error::Unknown)?
+    .remove(&scope.aggregate_id)
+    .ok_or(Error::Conflict)?;
+    let set = source.rule_set.as_ref().ok_or(Error::Conflict)?;
+    if set.owner_tenant_id != scope.tenant_id
+        || set.rule_set_id != scope.aggregate_id
+        || source.generation != Some(chain.head().source_generation)
+        || super::shared_rule_set_hash(scope.aggregate_id, &source) != chain.head().artifact_hash
+    {
+        return Err(Error::Conflict);
+    }
+    let later = crate::unified_authority::database_time(tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    if later < now {
+        return Err(Error::Conflict);
+    }
+    authority
+        .verify_in_tx(tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    Ok((chain.head().clone(), source, later))
+}
+
 pub struct LockedRuleSetReadScope<'a, 'db> {
     transaction: &'a mut Transaction<'db, MySql>,
     context: UnifiedGatewayContext,
@@ -54,46 +239,7 @@ pub struct LockedRuleSetReadScope<'a, 'db> {
     observed_at: i64,
 }
 
-impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
-    /// Lock the existing rule set in the actor's own tenant. Missing or changed
-    /// target state is a failed candidate, never a source-authorized response.
-    pub async fn lock_rule_set_read<'a>(
-        &'a mut self,
-        authority: &UnifiedDatabaseAuthority,
-        gateway: &VerifiedUnifiedGatewayContext,
-        rule_set_id: AuthorizationId,
-        timeout: Duration,
-    ) -> Result<LockedRuleSetReadScope<'a, 'db>, Error> {
-        let context = gateway.context().clone();
-        let token = self.token();
-        if timeout.is_zero()
-            || timeout > Duration::from_secs(30)
-            || context.identity != self.actor()
-            || gateway.candidate_token_session() != token
-            || context.method != "GET"
-            || context.operation_id.is_some()
-            || parse_unified_rule_set_detail_path(&context.path_and_query) != Some(rule_set_id)
-        {
-            return Err(Error::InvalidRequest);
-        }
-        let rule_sets = self.rule_sets().to_vec();
-        let tx = self.transaction();
-        lock_rule_set_read_target(
-            tx,
-            authority,
-            context,
-            token,
-            rule_sets,
-            rule_set_id,
-            timeout,
-        )
-        .await
-    }
-}
-
-/// Shared target lock for the exact-detail route and an already locked,
-/// bounded collection scope. Its callers must authenticate the route and
-/// establish that the requested item belongs to their permitted selection.
+/// The collection owns the actor and selection locks.
 pub(super) async fn lock_rule_set_read_target<'a, 'db>(
     tx: &'a mut Transaction<'db, MySql>,
     authority: &UnifiedDatabaseAuthority,

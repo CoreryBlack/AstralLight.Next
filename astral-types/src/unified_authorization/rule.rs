@@ -1,7 +1,8 @@
 //! Closed rule grammar and DarkStar-compatible rule-set version hashing.
 
+use super::{RegistryLookup, RegistrySnapshot};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -92,7 +93,15 @@ struct RuleSetContentWire {
 
 #[derive(Serialize)]
 struct RuleSetContentEncode<'a> {
-    rules: &'a [Rule],
+    #[serde(serialize_with = "serialize_rules")]
+    rules: &'a [Arc<Rule>],
+}
+
+fn serialize_rules<S: serde::Serializer>(
+    rules: &[Arc<Rule>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rules.iter().map(Arc::as_ref))
 }
 
 /// A rule-set body whose structure has been checked, but not authorized.
@@ -101,13 +110,23 @@ pub struct RuleSetContent {
     data: Arc<IndexedRules>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct IndexedRules {
-    rules: Vec<Rule>,
+    rules: Vec<Arc<Rule>>,
     // Positions only. Keep the wire order and the original strings intact.
     by_action: Vec<usize>,
     distinct: Vec<usize>,
+    // One immutable registry stamp per parsed version. This is derived state.
+    registered: OnceLock<(u64, [u8; 32])>,
 }
+
+impl PartialEq for IndexedRules {
+    fn eq(&self, other: &Self) -> bool {
+        self.rules == other.rules
+    }
+}
+
+impl Eq for IndexedRules {}
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RuleSetContentError {
@@ -179,9 +198,10 @@ impl RuleSetContent {
             .collect();
         Ok(Self {
             data: Arc::new(IndexedRules {
-                rules,
+                rules: rules.into_iter().map(Arc::new).collect(),
                 by_action,
                 distinct,
+                registered: OnceLock::new(),
             }),
         })
     }
@@ -189,10 +209,16 @@ impl RuleSetContent {
     /// Move parsed rules into the local publication owner without copying any
     /// rule. Shared snapshots stay immutable and cannot be detached this way.
     pub fn try_into_rules(self) -> Option<Vec<Rule>> {
-        Arc::try_unwrap(self.data).ok().map(|data| data.rules)
+        Arc::try_unwrap(self.data)
+            .ok()?
+            .rules
+            .into_iter()
+            .map(|rule| Arc::try_unwrap(rule).ok())
+            .collect()
     }
 
-    pub fn rules(&self) -> &[Rule] {
+    /// Handles retain only individual rules, never the entire version.
+    pub fn rules(&self) -> &[Arc<Rule>] {
         &self.data.rules
     }
 
@@ -208,7 +234,9 @@ impl RuleSetContent {
         let target = (resource, action);
         let start = data.by_action.partition_point(|i| key(i) < target);
         let end = data.by_action.partition_point(|i| key(i) <= target);
-        data.by_action[start..end].iter().map(|&i| &data.rules[i])
+        data.by_action[start..end]
+            .iter()
+            .map(|&i| data.rules[i].as_ref())
     }
 
     /// Registration is a property of the whole version, including unrelated keys.
@@ -218,6 +246,23 @@ impl RuleSetContent {
             let rule = &data.rules[i];
             (rule.resource.as_str(), rule.action.as_str())
         })
+    }
+
+    /// Reuse the complete registration check only for the same registry.
+    /// A changed registry must validate even unrelated keys again.
+    pub fn registered_in(&self, registry: &RegistrySnapshot) -> bool {
+        let stamp = (registry.generation().get(), *registry.content_hash());
+        if self.data.registered.get() == Some(&stamp) {
+            return true;
+        }
+        if self
+            .resource_actions()
+            .any(|(r, a)| registry.lookup(r, a) != RegistryLookup::Active)
+        {
+            return false;
+        }
+        let _ = self.data.registered.set(stamp);
+        true
     }
 
     /// Serialize these validated rules; version hashes bind the returned bytes.
@@ -344,15 +389,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registration_memo_is_bound_to_the_complete_registry() {
+        use super::super::{RegistrationState, RegistryEntry};
+        let rules = RuleSetContent::parse(br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"read","effect":"ALLOW"},{"ruleId":"b","resource":"invoice","action":"write","effect":"DENY"}]}"#).unwrap();
+        let registry = |actions| {
+            RegistrySnapshot::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+                [RegistryEntry {
+                    resource: "invoice".into(),
+                    actions,
+                    state: RegistrationState::Active,
+                }],
+            )
+            .unwrap()
+        };
+        let full = registry(vec!["read".into(), "write".into()]);
+        let reduced = registry(vec!["read".into()]);
+        assert!(rules.registered_in(&full));
+        assert!(rules.clone().registered_in(&full));
+        assert!(!rules.registered_in(&reduced));
+        assert!(rules.registered_in(&full));
+    }
+
+    #[test]
     fn local_install_moves_unique_rules_and_refuses_to_copy_a_shared_version() {
         let content = RuleSetContent::parse(
             br#"{"rules":[{"ruleId":"x","resource":"invoice","action":"read","effect":"ALLOW"}]}"#,
         )
         .unwrap();
-        let ptr = content.rules().as_ptr();
+        let ptr = content.rules()[0].rule_id.as_ptr();
         assert!(content.clone().try_into_rules().is_none());
         let rules = content.try_into_rules().unwrap();
-        assert_eq!(rules.as_ptr(), ptr);
+        assert_eq!(rules[0].rule_id.as_ptr(), ptr);
     }
 
     #[test]
@@ -373,7 +441,7 @@ mod tests {
             })
             .collect();
         let set = RuleSetContent::from_rules(rules.clone()).unwrap();
-        assert_eq!(set.rules(), rules);
+        assert!(set.rules().iter().map(Arc::as_ref).eq(&rules));
         assert_eq!(set.resource_actions().count(), 19 * 7);
         for (resource, action) in set.resource_actions() {
             let linear = rules

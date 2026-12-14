@@ -143,7 +143,7 @@ async fn pressure_only_reclaims_idle_unpinned_slots() {
     live[0].slot.write().await.touched = Some(idle);
     let tenant = AuthorizationId::from_bytes([3; 16]);
     {
-        let mut slots = store.slots.lock().unwrap();
+        let mut slots = store.slots.entries.lock().unwrap();
         for n in 1..MAX_SETS {
             let id = AuthorizationId::from_bytes((n as u128).to_be_bytes());
             let entry = Entry {
@@ -158,7 +158,7 @@ async fn pressure_only_reclaims_idle_unpinned_slots() {
     drop(live);
     let next = publish(&store, vec![update(1, 3, 2)]).await.unwrap();
     assert!(next[0].current());
-    assert_eq!(store.slots.lock().unwrap().len(), MAX_SETS);
+    assert_eq!(store.slots.entries.lock().unwrap().len(), MAX_SETS);
 }
 
 #[tokio::test]
@@ -261,4 +261,104 @@ async fn invalid_removal_cannot_partially_apply_a_batch() {
     second.removed = Some(vec!["absent".into()]);
     assert!(publish(&store, vec![first, second]).await.is_err());
     assert!(prior.iter().all(Installed::current));
+}
+
+fn boundary(tenant: u8, set: u8, revision: u8) -> PublicationBoundary {
+    let h = head(revision);
+    PublicationBoundary {
+        scope: PublicationScope {
+            tenant_id: AuthorizationId::from_bytes([tenant; 16]),
+            aggregate_id: AuthorizationId::from_bytes([set; 16]),
+            kind: PublicationScopeKind::SharedRuleSet,
+        },
+        source_generation: h.generation.try_into().unwrap(),
+        publication_revision: h.revision.try_into().unwrap(),
+        artifact_hash: h.artifact,
+        commitment_hash: h.commitment,
+    }
+}
+
+#[tokio::test]
+async fn publication_shares_verified_objects_and_detaches_only_deltas() {
+    let store = SharedRules::default();
+    let mut initial = update(1, 2, 2);
+    for name in ["keep", "remove"] {
+        let mut rule = initial.rules[0].clone();
+        rule.rule_id = name.into();
+        initial.rules.push(rule);
+    }
+    let mut reversed = initial.rules.clone();
+    reversed.reverse();
+    let content = RuleSetContent::from_rules(reversed).unwrap();
+    let first = publish(&store, vec![initial]).await.unwrap();
+    let before = first[0].root;
+    store
+        .slots
+        .share_verified(&boundary(1, 2, 2), &content)
+        .unwrap();
+    {
+        let entry = first[0].slot.read().await;
+        assert_eq!(entry.index.root(), before);
+        for rule in content.matching("invoice", "read") {
+            assert!(std::ptr::eq(rule, entry.index.rule(&rule.rule_id)));
+        }
+    }
+    let mut delta = update(1, 2, 3);
+    delta.removed = Some(vec!["remove".into()]);
+    let next = publish(&store, vec![delta]).await.unwrap();
+    let entry = next[0].slot.read().await;
+    assert_ne!(entry.index.root(), before);
+    assert!(std::ptr::eq(
+        entry.index.rule("keep"),
+        content.rules()[1].as_ref()
+    ));
+    assert_eq!(entry.index.rule("r").effect, RuleEffect::Deny);
+    assert!(content
+        .rules()
+        .iter()
+        .all(|r| r.effect == RuleEffect::Allow));
+    assert_eq!(content.rules().len(), 3);
+    drop(entry);
+    let mut current = update(1, 2, 3).rules;
+    current.push(content.rules()[1].as_ref().clone());
+    let next_content = RuleSetContent::from_rules(current).unwrap();
+    store
+        .slots
+        .share_verified(&boundary(1, 2, 3), &next_content)
+        .unwrap();
+    let entry = next[0].slot.read().await;
+    for rule in next_content.rules() {
+        assert!(std::ptr::eq(rule.as_ref(), entry.index.rule(&rule.rule_id)));
+    }
+    assert_eq!(entry.index.root(), next[0].root);
+}
+
+#[tokio::test]
+async fn object_sharing_never_changes_another_tenant_or_accepts_a_fork() {
+    let store = SharedRules::default();
+    let installed = publish(&store, vec![update(1, 2, 2), update(3, 2, 2)])
+        .await
+        .unwrap();
+    let rules = RuleSetContent::from_rules(update(1, 2, 2).rules).unwrap();
+    let other = RuleSetContent::from_rules(update(1, 2, 3).rules).unwrap();
+    let mut fork = boundary(1, 2, 2);
+    fork.artifact_hash[0] ^= 1;
+    assert!(store.slots.share_verified(&fork, &rules).is_err());
+    assert!(store
+        .slots
+        .share_verified(&boundary(1, 2, 2), &other)
+        .is_err());
+    store
+        .slots
+        .share_verified(&boundary(1, 2, 2), &rules)
+        .unwrap();
+    assert!(std::ptr::eq(
+        rules.rules()[0].as_ref(),
+        installed[0].slot.read().await.index.rule("r")
+    ));
+    assert!(!std::ptr::eq(
+        rules.rules()[0].as_ref(),
+        installed[1].slot.read().await.index.rule("r")
+    ));
+    assert!(installed.iter().all(Installed::current));
 }

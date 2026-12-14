@@ -206,8 +206,13 @@ fn spawn(
         .open(&path)
         .unwrap();
     let mut command = tokio::process::Command::new(binary(executable));
+    command.env_clear();
+    if executable == "astral-trustgraph"
+        && env::var("CASE3A_PARTITION").as_deref() == Ok("pressure")
+    {
+        command.env("ASTRAL_TEST_RULE_LIFETIME", "1");
+    }
     command
-        .env_clear()
         .current_dir(&temporary.0)
         .envs(variables.iter().map(|(key, value)| (key, value)))
         .env("LISTEN_ADDR", address.to_string())
@@ -365,6 +370,12 @@ async fn run_services(experiment: Option<&cluster::Cluster>) {
                 "ruleId": rule, "resource": resource, "action": action,
                 "effect": "ALLOW", "ownerScope": "all"
             }));
+    }
+    if experiment.is_some() && env::var("CASE3A_PARTITION").as_deref() == Ok("pressure") {
+        let rows = rules["rules"].as_array_mut().unwrap();
+        for i in rows.len()..512 {
+            rows.push(serde_json::json!({"ruleId":format!("load-{i}"),"resource":"user_card","action":"create","effect":"ALLOW","ownerScope":"all"}));
+        }
     }
     spec.rule_content = rules.to_string();
     spec.resources.push(UnifiedInitialResource {
@@ -1018,9 +1029,17 @@ async fn run_services(experiment: Option<&cluster::Cluster>) {
             batch,
             change,
         };
-        let incremental = env::var("CASE3A_PARTITION").as_deref() == Ok("delta");
+        let pressure = env::var("CASE3A_PARTITION").as_deref() == Ok("pressure");
+        let incremental = pressure || env::var("CASE3A_PARTITION").as_deref() == Ok("delta");
         let protected = if incremental {
-            tokio::time::timeout(Duration::from_secs(120), probe.incremental(&spec))
+            let run = async {
+                if pressure {
+                    probe.pressure(&spec, [&trustgraph, &trustgraph_two]).await;
+                } else {
+                    probe.incremental(&spec).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(180), run)
                 .await
                 .expect("incremental regression timed out");
             true

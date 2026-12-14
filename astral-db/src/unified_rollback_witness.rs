@@ -122,6 +122,14 @@ fn checkpoint(
 }
 
 impl IndependentRollbackWitness {
+    pub(crate) fn read_pool(&self) -> (MySqlPool, UnifiedDatabaseAuthority) {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(self.timeout)
+            .connect_lazy_with((*self.pool.connect_options()).clone());
+        (pool, self.witness.clone())
+    }
+
     pub fn new(
         pool: MySqlPool,
         witness: UnifiedDatabaseAuthority,
@@ -272,13 +280,9 @@ impl IndependentRollbackWitness {
     /// cannot on its own authorize a request or establish topology.
     pub async fn observe_head(&self) -> Result<WitnessHeadObservation, WitnessError> {
         tokio::time::timeout(self.timeout, async {
-            let mut conn = self
-                .pool
-                .acquire()
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            conn.close_on_drop();
-            let mut tx = conn.begin().await.map_err(|_| WitnessError::Unknown)?;
+            // No session settings or mutations. A completed rollback returns
+            // the connection to the pool; SQLx rolls back on cancellation.
+            let mut tx = self.pool.begin().await.map_err(|_| WitnessError::Unknown)?;
             self.witness
                 .verify_in_tx(&mut tx)
                 .await

@@ -166,7 +166,7 @@ fn append(
                 binding: *binding,
                 side,
                 version_hash: *version.hash(),
-                rule: rule.clone(),
+                rule: rule.as_ref().clone(),
             });
         }
     }

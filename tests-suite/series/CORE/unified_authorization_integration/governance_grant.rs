@@ -2426,7 +2426,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
         let task_permit = permit.clone();
         let mut task = tokio::spawn(async move {
             fault_service
-                .commit_prepared_fenced_governance(
+                .commit_atomic_prepared_fenced_governance(
                     &intent,
                     &fault_trusted,
                     &task_plan,
@@ -2508,7 +2508,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
             assert_eq!(committed_without_writer, 0);
             let intent = service.prepare_fenced_commit(trusted, plan).unwrap();
             let receipt = service
-                .commit_prepared_fenced_governance(
+                .commit_atomic_prepared_fenced_governance(
                     &intent,
                     trusted,
                     plan,
@@ -2517,11 +2517,14 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
                 )
                 .await
                 .unwrap();
-            assert_eq!(receipt.ledger().ledger().batch_id(), batch.batch_id());
-            assert_eq!(receipt.plan_digest(), plan.digest());
+            assert_eq!(
+                receipt.fence().ledger().ledger().batch_id(),
+                batch.batch_id()
+            );
+            assert_eq!(receipt.fence().plan_digest(), plan.digest());
             let intent = service.prepare_fenced_commit(trusted, plan).unwrap();
             assert!(service
-                .commit_prepared_fenced_governance(
+                .commit_atomic_prepared_fenced_governance(
                     &intent,
                     trusted,
                     plan,
@@ -2531,7 +2534,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
                 .await
                 .is_err());
             assert!(matches!(
-                service.commit_prepared_fenced_governance(
+                service.commit_atomic_prepared_fenced_governance(
                     &intent, trusted, plan, &permit, CAPTURE_DEADLINE,
                 ).await,
                 Err(astral_trustgraph::service::unified_bootstrap_authority::UnifiedGovernanceCommitError::Unknown)
@@ -2540,7 +2543,7 @@ async fn exercise_fenced_commit(fixture: FencedCommitFixture<'_>) {
             // PREPARING-to-COMMITTED compare-and-swap either.
             let duplicate = service.prepare_fenced_commit(trusted, plan).unwrap();
             assert!(service
-                .commit_prepared_fenced_governance(
+                .commit_atomic_prepared_fenced_governance(
                     &duplicate,
                     trusted,
                     plan,

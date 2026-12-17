@@ -6,12 +6,12 @@
 //! the database topology, source-writer admission, complete current source and
 //! identity/target facts, final freshness and applicable audit requirements.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use astral_types::unified_authorization::{
     AuthorizationId, PublicationBootstrapAnchor, PublicationBoundary, SignedGovernanceAdmission,
 };
-use sqlx::{MySql, MySqlPool, Transaction};
+use sqlx::{MySql, Transaction};
 
 mod dynamic_anchor;
 mod dynamic_card;
@@ -55,7 +55,6 @@ pub struct PublicationReadBudget {
     max_batches: usize,
     max_batch_items: usize,
     max_audit_change_bytes: usize,
-    timeout: Duration,
 }
 
 impl PublicationReadBudget {
@@ -81,7 +80,6 @@ impl PublicationReadBudget {
             max_batches,
             max_batch_items,
             max_audit_change_bytes: MAX_AUDIT_CHANGE_BYTES,
-            timeout,
         })
     }
 
@@ -284,37 +282,6 @@ pub(crate) async fn read_committed_publication_suffix_in_tx(
     budget: PublicationReadBudget,
 ) -> Result<DurablePublicationChain, PublicationReadError> {
     read::read_suffix_in_tx(tx, anchor, checkpoint, checkpoint_time, budget).await
-}
-
-/// Reconstruct and check the whole bounded chain from a pinned bootstrap through
-/// the current head, in one read-only consistent snapshot on the selected writer.
-/// No authority failure, truncation, missing audit or mismatch yields a receipt.
-pub async fn read_committed_publication_chain(
-    pool: &MySqlPool,
-    authority: &PublicationReadAuthority,
-    anchor: &PublicationBootstrapAnchor,
-    budget: PublicationReadBudget,
-) -> Result<DurablePublicationChain, PublicationReadError> {
-    let started = Instant::now();
-    let result = tokio::time::timeout(
-        budget.timeout,
-        read::read_chain(pool, authority, anchor, budget),
-    )
-    .await
-    .unwrap_or(Err(PublicationReadError::Unknown));
-    let outcome = match &result {
-        Ok(_) => "ok",
-        Err(PublicationReadError::InvalidRequest) => "invalid",
-        Err(PublicationReadError::Missing) => "missing",
-        Err(PublicationReadError::Incomplete) => "incomplete",
-        Err(PublicationReadError::Conflict) => "conflict",
-        Err(PublicationReadError::BudgetExceeded) => "budget",
-        Err(PublicationReadError::Unknown) => "unknown",
-    };
-    metrics::histogram!("astral_unified_publication_read_seconds")
-        .record(started.elapsed().as_secs_f64());
-    metrics::counter!("astral_unified_publication_read_total", "outcome" => outcome).increment(1);
-    result
 }
 
 #[cfg(test)]

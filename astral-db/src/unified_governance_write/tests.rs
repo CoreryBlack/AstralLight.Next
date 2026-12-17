@@ -58,21 +58,7 @@ async fn isolated_pool() -> (MySqlPool, UnifiedDatabaseAuthority) {
         .connect_with(options)
         .await
         .unwrap();
-    let row = sqlx::query("SELECT CAST(@@server_uuid AS CHAR) AS server_uuid, run_id, artifact_sha256, run_state FROM unified_auth_schema_run WHERE run_id=?")
-        .bind(run_id.as_bytes()).fetch_one(&pool).await.unwrap();
-    assert_eq!(
-        row.try_get::<String, _>("server_uuid").unwrap(),
-        server_uuid
-    );
-    assert_eq!(
-        row.try_get::<Vec<u8>, _>("run_id").unwrap(),
-        run_id.as_bytes()
-    );
-    assert_eq!(
-        hex::encode(row.try_get::<Vec<u8>, _>("artifact_sha256").unwrap()),
-        schema_sha
-    );
-    assert_eq!(row.try_get::<Vec<u8>, _>("run_state").unwrap(), b"APPLIED");
+    crate::fresh_schema::verify(&pool, &server_uuid, &run_id).await;
     let authority = UnifiedDatabaseAuthority::new(server_uuid.parse().unwrap(), database).unwrap();
     (pool, authority)
 }

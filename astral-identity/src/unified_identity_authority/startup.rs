@@ -160,14 +160,8 @@ mod tests {
         assert!(options.get_socket().is_none());
         assert_eq!(options.get_database(), Some(database.as_str()));
         let mut connection = sqlx::MySqlConnection::connect_with(&options).await.unwrap();
-        let marker: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT run_id FROM unified_auth_schema_run WHERE run_id=? AND run_state='APPLIED'",
-        )
-        .bind(run_id.as_bytes())
-        .fetch_optional(&mut connection)
-        .await
-        .unwrap();
-        assert_eq!(marker.as_deref(), Some(run_id.as_bytes()));
+        let server = std::env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
+        crate::fresh_schema::verify(&mut connection, &server, &run_id).await;
         connection.close().await.unwrap();
         let config = AppConfig::default();
         match std::env::var("ASTRAL_UNIFIED_TEST_STARTUP_CASE")

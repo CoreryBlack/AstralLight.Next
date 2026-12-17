@@ -113,24 +113,12 @@ async fn isolated_pool() -> (MySqlPool, UnifiedDatabaseAuthority) {
         .await
         .unwrap();
     let authority = UnifiedDatabaseAuthority::new(server.parse().unwrap(), database).unwrap();
-    let row = sqlx::query("SELECT CAST(@@server_uuid AS CHAR) AS server_uuid,run_id,artifact_sha256,run_state FROM unified_auth_sdk_replay_schema_run WHERE run_id=?")
-        .bind(run.as_bytes()).fetch_one(&pool).await.unwrap();
-    let found_server: String = row.try_get("server_uuid").unwrap();
-    let found_run: Vec<u8> = row.try_get("run_id").unwrap();
-    let found_hash: Vec<u8> = row.try_get("artifact_sha256").unwrap();
-    let found_state: Vec<u8> = row.try_get("run_state").unwrap();
-    let expected_hash = Sha256::digest(include_bytes!(
-        "../../unified-migrations/20261209000005_unified_sdk_replay.sql"
-    ));
-    assert_eq!(found_server, server);
-    assert_eq!(found_run, run.as_bytes());
-    assert_eq!(found_hash.as_slice(), expected_hash.as_slice());
-    assert_eq!(found_state, b"APPLIED");
+    crate::fresh_schema::verify(&pool, &server, &run).await;
     (pool, authority)
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema with SDK replay migration"]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 with the current unified schema"]
 async fn isolated_mysql_replay_claim_is_unique_and_lost_commit_reconciles() {
     use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
     use std::{env, net::SocketAddr, str::FromStr};
@@ -138,7 +126,7 @@ async fn isolated_mysql_replay_claim_is_unique_and_lost_commit_reconciles() {
     let (pool, authority) = isolated_pool().await;
     let schema = verify_unified_sdk_replay_schema(&pool, &authority, Duration::from_secs(25)).await;
     if schema.is_err() {
-        let checks = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_sdk_replay_schema_run','unified_auth_sdk_replay_clock','unified_auth_sdk_replay_claim') AND t.CONSTRAINT_TYPE='CHECK' ORDER BY 1")
+        let checks = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_sdk_replay_clock','unified_auth_sdk_replay_claim') AND t.CONSTRAINT_TYPE='CHECK' ORDER BY 1")
             .fetch_all(&pool).await.unwrap();
         for row in checks {
             eprintln!(
@@ -408,7 +396,7 @@ async fn isolated_mysql_replay_claim_is_unique_and_lost_commit_reconciles() {
 }
 
 #[tokio::test]
-#[ignore = "requires a fresh guarded MySQL 8 schema with replay retention migration 12"]
+#[ignore = "requires a fresh guarded MySQL 8 with the current unified schema"]
 async fn isolated_mysql_replay_retention_is_bounded_and_reconciles_lost_commit() {
     use astral_types::unified_authorization::AuthorizationId;
     use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
@@ -611,64 +599,9 @@ async fn isolated_mysql_replay_retention_is_bounded_and_reconciles_lost_commit()
 }
 
 #[tokio::test]
-#[ignore = "requires a fresh guarded MySQL 8 schema with base and replay migration 05 but without 12"]
-async fn isolated_mysql_retention_migration_refuses_old_state_and_checks_shape() {
+#[ignore = "requires a fresh guarded MySQL 8 schema"]
+async fn isolated_mysql_retention_schema_rejects_constraint_drift() {
     let (pool, authority) = isolated_pool().await;
-    let sql =
-        include_str!("../../unified-migrations/20261209000012_unified_sdk_replay_retention.sql");
-    let base = include_bytes!("../../unified-migrations/20261207000001_unified_authorization.sql");
-    let replay = include_bytes!("../../unified-migrations/20261209000005_unified_sdk_replay.sql");
-    let mut conn = pool.acquire().await.unwrap();
-    sqlx::query("SET @unified_expected_database=?,@unified_expected_server_uuid=?,@unified_run_id=?,@unified_artifact_sha256=?,@unified_base_artifact_sha256=?,@unified_replay_artifact_sha256=?,@unified_approval_ref=?,@unified_backup_ref=?,@unified_recovery_ref=?")
-        .bind(std::env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap()).bind(std::env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap())
-        .bind(std::env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap()).bind(hex::encode(Sha256::digest(sql.as_bytes())))
-        .bind(hex::encode(Sha256::digest(base))).bind(hex::encode(Sha256::digest(replay)))
-        .bind("isolated-rehearsal").bind("disposable-empty").bind("discard-container")
-        .execute(&mut *conn).await.unwrap();
-    let body = sql
-        .split_once("DELIMITER $$\n")
-        .unwrap()
-        .1
-        .split_once("END$$\nDELIMITER ;")
-        .unwrap()
-        .0;
-    sqlx::raw_sql(&format!("{body}END"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    let call = "CALL unified_sdk_replay_retention_migrate_20261209000012()";
-    sqlx::query("SET @unified_expected_database=?")
-        .bind("astral_rehearsal_wrong")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    assert!(sqlx::raw_sql(call).execute(&mut *conn).await.is_err());
-    sqlx::query("SET @unified_expected_database=?")
-        .bind(std::env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap())
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql("CREATE TABLE unified_rehearsal_replay_collision (n INT NOT NULL, CONSTRAINT ck_sdk_replay_budget CHECK (n>0)) ENGINE=InnoDB").execute(&mut *conn).await.unwrap();
-    assert!(sqlx::raw_sql(call).execute(&mut *conn).await.is_err());
-    sqlx::raw_sql("DROP TABLE unified_rehearsal_replay_collision")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO unified_auth_sdk_replay_clock (app_id,last_database_time) VALUES ('old_app',1)").execute(&mut *conn).await.unwrap();
-    assert!(sqlx::raw_sql(call).execute(&mut *conn).await.is_err());
-    let tables:i64=sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sdk_replay_retention_run','unified_auth_sdk_replay_budget','unified_auth_sdk_replay_gc')").fetch_one(&mut *conn).await.unwrap();
-    assert_eq!(tables, 0);
-    sqlx::query("DELETE FROM unified_auth_sdk_replay_clock WHERE app_id='old_app'")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(call).execute(&mut *conn).await.unwrap();
-    assert!(sqlx::raw_sql(call).execute(&mut *conn).await.is_err());
-    sqlx::raw_sql("DROP PROCEDURE unified_sdk_replay_retention_migrate_20261209000012")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    drop(conn);
     assert_eq!(
         retention_schema::verify(&pool, &authority, Duration::from_secs(25)).await,
         Ok(())

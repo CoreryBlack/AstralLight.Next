@@ -44,7 +44,7 @@ fn router(harness: &Harness, decision_key: &SigningKey) -> Router {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with SDK replay and mapping migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn sdk_allow_and_deny_responses_retain_the_local_request_fence() {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     let pool = isolated_pool().await;
@@ -79,7 +79,7 @@ async fn sdk_allow_and_deny_responses_retain_the_local_request_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn read_http_uses_live_policy_replay_owner_and_durable_deny() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
@@ -201,7 +201,7 @@ async fn assert_audited_deny(pool: &MySqlPool) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn read_http_denial_is_audited_before_the_response() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
@@ -229,7 +229,7 @@ async fn serve(router: Router) -> (String, LoopbackServer) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping, sensitive-audit and business-ledger migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
     use astral_sdk::SdkWriteExecutionError;
     let pool = isolated_pool().await;
@@ -371,7 +371,7 @@ async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated MySQL with SDK replay, retention, mapping, sensitive-audit and business-ledger migrations"]
+#[ignore = "requires isolated MySQL with the current unified schema"]
 async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
     use astral_sdk::SdkBusinessReadError;
     use astral_sdk_axum::{ApplicationBinding, AuthenticatedActor, UnifiedReadSigningInput};
@@ -838,7 +838,7 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping and business-ledger migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_business_write_denial_carries_exact_durable_audit() {
     use astral_sdk::SdkWriteExecutionError;
     let pool = isolated_pool().await;
@@ -962,7 +962,7 @@ fn local_context<'a>(
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_gateway_and_authority_read_chain_rechecks_the_live_session() {
     let pool = isolated_pool().await;
     let harness = harness(&pool, "ALLOW").await;

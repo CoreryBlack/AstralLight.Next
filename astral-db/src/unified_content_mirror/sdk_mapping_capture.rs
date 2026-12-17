@@ -204,7 +204,7 @@ fn encode(
     Ok((key, value))
 }
 
-/// All five families are required, even if empty. Missing SDK migrations are
+/// All five families are required, even if empty. Missing SDK tables are
 /// UNKNOWN, not evidence that no mappings exist. The caller owns the snapshot.
 pub async fn capture_sdk_mapping_content_in_transaction(
     tx: &mut Transaction<'_, MySql>,

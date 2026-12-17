@@ -660,37 +660,6 @@ impl UnifiedSdkMappedAdmission {
         Ok((UnifiedSdkAdmittedWrite { request, bundle }, body, metadata))
     }
 
-    /// Reconcile the original UNKNOWN nonce claim with its exact authenticated
-    /// bundle and Gateway context. No new claim is inserted by this method.
-    pub async fn reconcile_unknown_write(
-        &self,
-        intent: Box<UnifiedSdkReplayIntent>,
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<UnifiedSdkAdmittedWrite, UnifiedSdkAdmissionError> {
-        let verified = match self.inner.owner.verify_gateway_http_write_request(
-            &self.inner.gateway_secret,
-            headers,
-            actual,
-            self.inner.max_gateway_skew_ms,
-        ) {
-            Ok(verified) => verified,
-            Err(_) => return Err(UnifiedSdkAdmissionError::Unknown(intent)),
-        };
-        let (envelope, bundle) = verified.into_parts();
-        if !intent.matches_envelope(&envelope) {
-            return Err(UnifiedSdkAdmissionError::Unknown(intent));
-        }
-        let receipt = self
-            .inner
-            .replay
-            .reconcile(*intent)
-            .await
-            .map_err(replay_error)?;
-        let request = self.finish(envelope, receipt).await?;
-        Ok(UnifiedSdkAdmittedWrite { request, bundle })
-    }
-
     /// Recheck the original nonce claim while preserving the exact write
     /// commitment. Policy, mapping and owner freshness are separate checks.
     pub async fn recheck_write(
@@ -886,15 +855,6 @@ impl UnifiedSdkMappedAdmission {
             return Err(UnifiedSdkAdmissionError::Unavailable);
         }
         Ok(())
-    }
-
-    /// This checks replay only; callers must also refresh mappings, owner,
-    /// session and policy evidence before returning a decision.
-    pub async fn recheck_replay(
-        &self,
-        request: UnifiedSdkAdmittedRequest,
-    ) -> Result<UnifiedSdkAdmittedRequest, UnifiedSdkAdmissionError> {
-        self.inner.recheck(request).await
     }
 }
 

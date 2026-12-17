@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
 use sha2::{Digest, Sha256};
@@ -129,7 +130,9 @@ pub struct CandidateDependencyInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateDependencySnapshot {
     input: CandidateDependencyInput,
-    rule_sets: BTreeMap<AuthorizationId, RuleSetDependency>,
+    // Entries are immutable after validation. Per-capture request binding
+    // must not copy every dependency and version in the installed image.
+    rule_sets: Arc<BTreeMap<AuthorizationId, RuleSetDependency>>,
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
@@ -202,7 +205,7 @@ impl CandidateDependencySnapshot {
         }
         Ok(Self {
             input,
-            rule_sets: unique,
+            rule_sets: Arc::new(unique),
         })
     }
 
@@ -212,6 +215,14 @@ impl CandidateDependencySnapshot {
 
     pub fn request_digest(&self) -> &[u8; 32] {
         &self.input.request_digest
+    }
+
+    /// Only the request digest varies on an owned copy of a sealed image.
+    /// This preserves every validated session, target and generation. The
+    /// caller still has to attest the resulting commitment for this request.
+    pub(crate) fn for_request(mut self, digest: [u8; 32]) -> Self {
+        self.input.request_digest = digest;
+        self
     }
 
     pub(crate) fn input(&self) -> &CandidateDependencyInput {
@@ -226,6 +237,11 @@ impl CandidateDependencySnapshot {
     /// protects the association with an audit/decision; it does not establish
     /// provenance, completeness, freshness, or an authorization decision.
     pub fn commitment_hash(&self) -> [u8; 32] {
+        self.commitment_for_request(self.request_digest())
+    }
+
+    /// Encode the same validated snapshot for a new request without modifying it.
+    pub(crate) fn commitment_for_request(&self, request_digest: &[u8; 32]) -> [u8; 32] {
         fn field(hash: &mut Sha256, value: &[u8]) {
             hash.update((value.len() as u64).to_be_bytes());
             hash.update(value);
@@ -244,7 +260,7 @@ impl CandidateDependencySnapshot {
         ] {
             field(&mut hash, id.as_bytes());
         }
-        field(&mut hash, &input.request_digest);
+        field(&mut hash, request_digest);
         for generation in [
             input.identity_generation,
             input.session.token.binding.generation,
@@ -283,7 +299,7 @@ impl CandidateDependencySnapshot {
             }
         }
         field(&mut hash, &(self.rule_sets.len() as u64).to_be_bytes());
-        for (id, dependency) in &self.rule_sets {
+        for (id, dependency) in self.rule_sets.iter() {
             field(&mut hash, id.as_bytes());
             field(&mut hash, &dependency.version);
             field(&mut hash, &dependency.content_hash);

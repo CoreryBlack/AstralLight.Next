@@ -144,7 +144,7 @@ impl UnifiedBootstrapSelfAuthority {
             }
             Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
-            | Err(ReadError::Unknown) => "pending",
+            | Err(ReadError::Cold | ReadError::Unknown) => "pending",
         };
         metrics::histogram!("astral_unified_user_card_read_seconds")
             .record(started.elapsed().as_secs_f64());

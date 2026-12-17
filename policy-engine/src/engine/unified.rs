@@ -35,6 +35,8 @@ use super::{
 mod decision_proof;
 mod fact_commitment;
 mod locked_read;
+mod memory_read;
+pub use memory_read::{UnifiedMemoryInstall, UnifiedMemoryReadSlot};
 mod rule_index;
 pub use rule_index::{UnifiedRuleIndex, UnifiedRuleReadPlan, VerifiedRuleConsumer};
 
@@ -221,17 +223,21 @@ pub enum UnifiedRequestKind {
     Mutation,
 }
 
-/// A signature over one exact observation and engine-generated challenge.
-/// Only the key pinned in the engine can validate it; an arbitrary signature
-/// or caller-selected verifier cannot manufacture authority.
+/// Proof over one exact observation and engine-generated challenge.
+/// Repositories can only supply signatures for the deployment's pinned key.
+/// The private resident form can only originate from a verified local image.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnifiedAuthorityProof {
-    signature: [u8; 64],
+pub struct UnifiedAuthorityProof(ProofOrigin);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProofOrigin {
+    Signature([u8; 64]),
+    Resident(memory_read::ResidentProof),
 }
 
 impl UnifiedAuthorityProof {
     pub fn from_signature(signature: [u8; 64]) -> Self {
-        Self { signature }
+        Self(ProofOrigin::Signature(signature))
     }
 }
 
@@ -282,8 +288,7 @@ impl UnifiedCaptureNonce {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnifiedEvidenceCoverage {
     Unknown,
-    /// Signature bytes are present; only the engine can verify them against
-    /// its pinned key and the current capture challenge.
+    /// The engine must check the origin, pinned key and current challenge.
     Attested(UnifiedAuthorityProof),
 }
 
@@ -470,6 +475,7 @@ pub enum UnifiedPendingReason {
 pub struct UnifiedDecisionValidity {
     valid_until: i64,
     deadline: Instant,
+    memory: Option<memory_read::ReadGuard>,
     local_fence: Option<Arc<DecisionLocalFence>>,
 }
 
@@ -520,6 +526,12 @@ impl DecisionLocalFence {
 }
 
 impl UnifiedDecisionValidity {
+    /// Revalidate the additional memory qualification at response emission.
+    /// Durable reads retain their existing registration and deadline contract.
+    pub fn memory_read_current(&self) -> bool {
+        self.memory.as_ref().is_none_or(|guard| guard.current())
+    }
+
     /// Whether this decision owns a request-lifetime local fence registration.
     pub fn has_local_request_fence(&self) -> bool {
         self.local_fence.is_some()
@@ -533,6 +545,9 @@ impl UnifiedDecisionValidity {
     /// Conservative remaining time in this process. It does not prove a future
     /// revocation or serve as a business commit permit.
     pub fn remaining(&self) -> Option<Duration> {
+        if !self.memory_read_current() {
+            return None;
+        }
         if self
             .local_fence
             .as_ref()
@@ -738,7 +753,6 @@ fn scope_key(head: &PublicationBoundary) -> ScopeKey {
 struct Checked {
     signed_binding: [u8; 32],
     evidence: UnifiedPolicyEvidence,
-    heads: BTreeMap<ScopeKey, PublicationBoundary>,
     proof: DecisionProof,
     evaluated_at: Instant,
     engine_capture_started_at: Instant,
@@ -796,6 +810,7 @@ fn decision_validity(
     let validity = UnifiedDecisionValidity {
         valid_until,
         deadline,
+        memory: None,
         local_fence: None,
     };
     validity.remaining()?;
@@ -892,7 +907,10 @@ fn check_capture(
             binding_sets.insert(loaded.binding.rule_set_id);
         }
     }
-    if binding_sets != evidence.dependencies.rule_sets().keys().copied().collect() {
+    if !binding_sets
+        .iter()
+        .eq(evidence.dependencies.rule_sets().keys())
+    {
         return Err(UnifiedPendingReason::Incomplete);
     }
     let mut heads = BTreeMap::new();
@@ -927,9 +945,17 @@ fn check_capture(
     let inputs = DecisionInputs::new(&evidence);
     let signed_binding = authority_binding(request, &evidence, &heads, &inputs);
     let message = attestation_message(signed_binding, nonce);
-    let signature = ed25519_dalek::Signature::from_bytes(&proof.signature);
-    if key.verify_strict(&message, &signature).is_err() {
-        return Err(UnifiedPendingReason::Incomplete);
+    match &proof.0 {
+        ProofOrigin::Signature(bytes) => {
+            let signature = ed25519_dalek::Signature::from_bytes(bytes);
+            key.verify_strict(&message, &signature)
+                .map_err(|_| UnifiedPendingReason::Incomplete)?;
+        }
+        ProofOrigin::Resident(local) => {
+            if !local.verifies(engine, request, input.session.token, &message) {
+                return Err(UnifiedPendingReason::Incomplete);
+            }
+        }
     }
 
     if let Some(index) = &engine.unified_rule_index {
@@ -954,7 +980,6 @@ fn check_capture(
     Ok(Checked {
         signed_binding,
         evidence,
-        heads,
         proof,
         evaluated_at: Instant::now(),
         engine_capture_started_at,
@@ -983,6 +1008,48 @@ fn unchanged(initial: &Checked, current: &Checked) -> bool {
     unchanged
 }
 
+fn read_scopes(
+    request: &UnifiedPolicyRequest,
+    evidence: &UnifiedPolicyEvidence,
+) -> Vec<LocalFenceScope> {
+    let session = evidence.dependencies.input().session.token.binding;
+    let mut scopes = Vec::with_capacity(evidence.publication_heads.len() + 4);
+    scopes.extend([
+        LocalFenceScope::Session {
+            session: session.session_id,
+        },
+        LocalFenceScope::SessionFamily {
+            family: session.family_id,
+        },
+        LocalFenceScope::PrincipalSessions {
+            user: request.identity.user_id,
+        },
+    ]);
+    scopes.push(LocalFenceScope::Card {
+        tenant: request.identity.tenant_id,
+        card: request.identity.user_card_id,
+    });
+    for head in &evidence.publication_heads {
+        scopes.push(match head.scope.kind {
+            PublicationScopeKind::CardBindings => LocalFenceScope::Card {
+                tenant: head.scope.tenant_id,
+                card: head.scope.aggregate_id,
+            },
+            PublicationScopeKind::SharedRuleSet => LocalFenceScope::RuleSet {
+                tenant: head.scope.tenant_id,
+                rule_set: head.scope.aggregate_id,
+            },
+        });
+    }
+    if let Some(rule_set) = request.additional_read_set {
+        let tenant = request.identity.tenant_id;
+        if !scopes.contains(&LocalFenceScope::RuleSet { tenant, rule_set }) {
+            scopes.push(LocalFenceScope::RuleSet { tenant, rule_set });
+        }
+    }
+    scopes
+}
+
 // This observation adds a deny-only condition. The verified publication heads
 // identify rule-set dependencies, while the authenticated evidence identifies
 // the session, family and principal. It does not establish cross-node coverage
@@ -1002,44 +1069,15 @@ fn local_fence_observation(
     {
         return Err(UnifiedPendingReason::Changed);
     }
-    let session = checked.evidence.dependencies.input().session.token.binding;
-    let mut scopes = Vec::with_capacity(checked.heads.len() + 4);
-    scopes.extend([
-        LocalFenceScope::Session {
-            session: session.session_id,
-        },
-        LocalFenceScope::SessionFamily {
-            family: session.family_id,
-        },
-        LocalFenceScope::PrincipalSessions {
-            user: request.identity.user_id,
-        },
-    ]);
-    scopes.push(LocalFenceScope::Card {
-        tenant: request.identity.tenant_id,
-        card: request.identity.user_card_id,
-    });
-    for head in checked.heads.values() {
-        scopes.push(match head.scope.kind {
-            PublicationScopeKind::CardBindings => LocalFenceScope::Card {
-                tenant: head.scope.tenant_id,
-                card: head.scope.aggregate_id,
-            },
-            PublicationScopeKind::SharedRuleSet => LocalFenceScope::RuleSet {
-                tenant: head.scope.tenant_id,
-                rule_set: head.scope.aggregate_id,
-            },
-        });
-    }
-    if let Some(rule_set) = request.additional_read_set {
-        let tenant = request.identity.tenant_id;
-        if !checked.heads.contains_key(&(2, tenant, rule_set)) {
-            scopes.push(LocalFenceScope::RuleSet { tenant, rule_set });
-        }
-    }
+    let scopes = read_scopes(request, &checked.evidence);
     let observed = match engine.unified_owned_fence.as_ref() {
         Some(lease) => fence.observe_for_owned_operation(&scopes, lease),
-        None => fence.observe(&scopes),
+        None => match &checked.evidence.coverage {
+            UnifiedEvidenceCoverage::Attested(UnifiedAuthorityProof(ProofOrigin::Resident(
+                local,
+            ))) => local.observe(fence, &scopes),
+            _ => fence.observe(&scopes),
+        },
     };
     observed
         .map(|observation| {
@@ -1093,6 +1131,20 @@ fn authority_binding(
     heads: &BTreeMap<ScopeKey, PublicationBoundary>,
     inputs: &DecisionInputs,
 ) -> [u8; 32] {
+    finish_authority_binding(
+        authority_prefix(request, evidence, inputs),
+        evidence,
+        heads.values(),
+    )
+}
+
+// The prefix ends immediately before the first per-observation field.
+// Only the sealed reader can prepare it once within one evaluation.
+fn authority_prefix(
+    request: &UnifiedPolicyRequest,
+    evidence: &UnifiedPolicyEvidence,
+    inputs: &DecisionInputs,
+) -> Sha256 {
     let mut hash = Sha256::new();
     hash.update(b"astrallight/unified-authorization/authority-observation/2\0");
     for id in [
@@ -1171,6 +1223,14 @@ fn authority_binding(
     hash.update(inputs.facts);
     hash.update(inputs.dependencies);
     hash.update(evidence.authority_digest);
+    hash
+}
+
+fn finish_authority_binding<'a>(
+    mut hash: Sha256,
+    evidence: &UnifiedPolicyEvidence,
+    heads: impl ExactSizeIterator<Item = &'a PublicationBoundary>,
+) -> [u8; 32] {
     hash.update(evidence.observed_at.to_be_bytes());
     hash_heads(&mut hash, heads);
     let base: [u8; 32] = hash.finalize().into();
@@ -1232,10 +1292,15 @@ fn evidence_digest(checked: &Checked) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn hash_heads(hash: &mut Sha256, heads: &BTreeMap<ScopeKey, PublicationBoundary>) {
+// Callers must supply unique publication heads in ascending scope_key order.
+fn hash_heads<'a>(
+    hash: &mut Sha256,
+    heads: impl ExactSizeIterator<Item = &'a PublicationBoundary>,
+) {
     hash.update((heads.len() as u64).to_be_bytes());
-    for ((kind, tenant, aggregate), head) in heads {
-        hash.update([*kind]);
+    for head in heads {
+        let (kind, tenant, aggregate) = scope_key(head);
+        hash.update([kind]);
         hash.update(tenant.as_bytes());
         hash.update(aggregate.as_bytes());
         hash.update(head.publication_revision.get().to_be_bytes());
@@ -1257,7 +1322,7 @@ fn decision_state(
     hash.update(inputs.facts);
     hash.update(inputs.dependencies);
     hash.update(evidence.authority_digest);
-    hash_heads(&mut hash, heads);
+    hash_heads(&mut hash, heads.values());
     hash.finalize().into()
 }
 
@@ -1287,10 +1352,10 @@ async fn capture<R: UnifiedPolicyRepository>(
     observation.rule_read = if prior.is_some() {
         RuleVersionRead::Metadata.into()
     } else {
-        UnifiedRuleReadPlan {
-            mode: RuleVersionRead::Full,
-            index: engine.unified_rule_index.clone(),
-        }
+        engine
+            .unified_rule_index
+            .as_ref()
+            .map_or_else(|| RuleVersionRead::Full.into(), UnifiedRuleIndex::read_plan)
     };
     let evidence = tokio::time::timeout_at(deadline, repository.capture(&observation, nonce))
         .await
@@ -1306,8 +1371,8 @@ async fn capture<R: UnifiedPolicyRepository>(
     )
 }
 
-// Both transaction owners require a new signed observation. Only the original
-// analysis is reusable, never the authority observation or the local fence.
+// Both transaction owners require a newly authenticated observation. Only
+// the analysis is reusable, never the authority observation or local fence.
 async fn recheck_allow<R: UnifiedPolicyRepository>(
     engine: &PolicyEngine,
     request: &UnifiedPolicyRequest,

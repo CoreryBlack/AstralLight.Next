@@ -505,17 +505,14 @@ async fn platform_owner_client_rejects_compressed_responses_before_decoding() {
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema with SDK replay migration"]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 with the current unified schema"]
 async fn isolated_sdk_admission_claims_nonce_before_contacting_owner() {
     use astral_common::unified_gateway::{verify_unified_sdk_envelope, UnifiedSdkEnvelopeInput};
     use astral_db::{
         unified_sdk_replay::{UnifiedSdkReplayIntent, UnifiedSdkReplayStore},
         UnifiedDatabaseAuthority,
     };
-    use sqlx::{
-        mysql::{MySqlConnectOptions, MySqlPoolOptions},
-        Row,
-    };
+    use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
     use std::{env, net::IpAddr, str::FromStr};
 
     assert_eq!(env::var("RUST_INTEGRATION_REQUIRED").as_deref(), Ok("1"));
@@ -537,14 +534,7 @@ async fn isolated_sdk_admission_claims_nonce_before_contacting_owner() {
         .connect_with(options)
         .await
         .unwrap();
-    let row = sqlx::query("SELECT CAST(@@server_uuid AS CHAR) AS server_uuid,run_id,run_state FROM unified_auth_sdk_replay_schema_run WHERE run_id=?")
-        .bind(run.as_bytes()).fetch_one(&pool).await.unwrap();
-    assert_eq!(
-        row.try_get::<String, _>("server_uuid").unwrap(),
-        server_uuid
-    );
-    assert_eq!(row.try_get::<Vec<u8>, _>("run_id").unwrap(), run.as_bytes());
-    assert_eq!(row.try_get::<Vec<u8>, _>("run_state").unwrap(), b"APPLIED");
+    crate::fresh_schema::verify(&pool, &server_uuid, &run).await;
     let authority = UnifiedDatabaseAuthority::new(server_uuid.parse().unwrap(), database).unwrap();
     let replay = UnifiedSdkReplayStore::open(&pool, &authority, Duration::from_secs(25))
         .await

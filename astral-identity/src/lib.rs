@@ -11,6 +11,10 @@ let _ = UnifiedLoginHttp::credential_revocation_router_for_test;
 "#
 )]
 
+#[cfg(test)]
+#[path = "../../astral-db/tests/support/fresh_schema.rs"]
+mod fresh_schema;
+
 pub mod runtime;
 
 pub use runtime::{api, auth, middleware, srv, unified_identity_authority, unified_login_http};

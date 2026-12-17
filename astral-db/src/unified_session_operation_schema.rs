@@ -25,35 +25,15 @@ pub enum SessionOperationSchemaError {
 /// The caller must pin the writer and prohibit schema changes while serving.
 /// Restricted users may not see triggers; an empty trigger query is not proof
 /// without independently established metadata visibility and DDL control.
-pub async fn verify_session_operation_schema(
-    pool: &MySqlPool,
-    authority: &UnifiedDatabaseAuthority,
-    timeout: Duration,
-) -> Result<(), SessionOperationSchemaError> {
-    verify_with_edition(pool, authority, timeout, false).await
-}
-
-/// Verify the credential-aware operation-key edition required by unified
-/// runtime writers. The original verifier remains available for inspecting
-/// the historical 03 schema; it does not admit this edition.
 pub async fn verify_session_operation_schema_v2(
     pool: &MySqlPool,
     authority: &UnifiedDatabaseAuthority,
     timeout: Duration,
 ) -> Result<(), SessionOperationSchemaError> {
-    verify_with_edition(pool, authority, timeout, true).await
-}
-
-async fn verify_with_edition(
-    pool: &MySqlPool,
-    authority: &UnifiedDatabaseAuthority,
-    timeout: Duration,
-    credential_aware: bool,
-) -> Result<(), SessionOperationSchemaError> {
     if timeout.is_zero() || timeout > Duration::from_secs(30) {
         return Err(SessionOperationSchemaError::Invalid);
     }
-    tokio::time::timeout(timeout, verify_inner(pool, authority, credential_aware))
+    tokio::time::timeout(timeout, verify_inner(pool, authority))
         .await
         .map_err(|_| SessionOperationSchemaError::Unknown)?
 }
@@ -61,7 +41,6 @@ async fn verify_with_edition(
 async fn verify_inner(
     pool: &MySqlPool,
     authority: &UnifiedDatabaseAuthority,
-    credential_aware: bool,
 ) -> Result<(), SessionOperationSchemaError> {
     use SessionOperationSchemaError as Error;
     let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
@@ -74,25 +53,21 @@ async fn verify_inner(
     verify_tables_and_columns(&mut tx)
         .await
         .map_err(|error| phase("tables_and_columns", error))?;
-    if credential_aware {
-        verify_key_column_defaults(&mut tx)
-            .await
-            .map_err(|error| phase("key_column_defaults", error))?;
-    }
+    verify_key_column_defaults(&mut tx)
+        .await
+        .map_err(|error| phase("key_column_defaults", error))?;
     verify_indexes(&mut tx)
         .await
         .map_err(|error| phase("indexes", error))?;
     verify_no_foreign_keys(&mut tx)
         .await
         .map_err(|error| phase("foreign_keys", error))?;
-    verify_checks(&mut tx, credential_aware)
+    verify_checks(&mut tx)
         .await
         .map_err(|error| phase("checks", error))?;
-    if credential_aware {
-        crate::unified_credential_operation_schema::verify_in_tx(&mut tx, authority)
-            .await
-            .map_err(|error| phase("credential_operation", error))?;
-    }
+    crate::unified_credential_operation_schema::verify_in_tx(&mut tx, authority)
+        .await
+        .map_err(|error| phase("credential_operation", error))?;
     let triggers: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE='unified_auth_session_operation_key'")
         .fetch_one(&mut *tx).await.map_err(|_| Error::Unknown)?;
     if triggers != 0 {
@@ -251,10 +226,7 @@ fn normalized_check(value: &str) -> String {
     result
 }
 
-async fn verify_checks(
-    tx: &mut Transaction<'_, MySql>,
-    credential_aware: bool,
-) -> Result<(), SessionOperationSchemaError> {
+async fn verify_checks(tx: &mut Transaction<'_, MySql>) -> Result<(), SessionOperationSchemaError> {
     use SessionOperationSchemaError as Error;
     let rows = sqlx::query("SELECT CAST(t.CONSTRAINT_NAME AS CHAR) AS name,CAST(t.ENFORCED AS CHAR) AS enforced,CAST(c.CHECK_CLAUSE AS CHAR) AS clause FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME='unified_auth_session_operation_key' AND t.CONSTRAINT_TYPE='CHECK'")
         .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
@@ -273,20 +245,7 @@ async fn verify_checks(
             return Err(Error::Mismatch);
         }
     }
-    // MySQL can rewrite the literal introducer after ALTER TABLE. Both exact
-    // forms contain only the same ASCII values, and the checked column is
-    // independently required to use ascii_bin. Do not accept other clauses.
-    const KIND_ASCII: &str = "(`operation_kind` in (_ascii\\'LOGIN\\',_ascii\\'REFRESH\\',_ascii\\'SWITCH\\',_ascii\\'LOGOUT\\'))";
-    const KIND_UTF8: &str = "(`operation_kind` in (_utf8mb4\\'LOGIN\\',_utf8mb4\\'REFRESH\\',_utf8mb4\\'SWITCH\\',_utf8mb4\\'LOGOUT\\'))";
-    if !credential_aware
-        && actual.get("ck_unified_session_op_kind").map(String::as_str) == Some(KIND_ASCII)
-    {
-        actual.insert(
-            "ck_unified_session_op_kind".to_owned(),
-            KIND_UTF8.to_owned(),
-        );
-    }
-    let mut expected = BTreeMap::from([
+    let expected = BTreeMap::from([
         (
             "ck_unified_session_op_id".to_owned(),
             "(operation_id<>0x00000000000000000000000000000000)".to_owned(),
@@ -297,32 +256,24 @@ async fn verify_checks(
         ),
         (
             "ck_unified_session_op_kind".to_owned(),
-            "(`operation_kind` in (_utf8mb4\\'LOGIN\\',_utf8mb4\\'REFRESH\\',_utf8mb4\\'SWITCH\\',_utf8mb4\\'LOGOUT\\'))".to_owned(),
+            "(operation_kind in ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV'))".to_owned(),
         ),
         (
             "ck_unified_session_op_time".to_owned(),
             "(created_at>0)".to_owned(),
         ),
     ]);
-    if credential_aware {
-        expected.insert(
-            "ck_unified_session_op_kind".to_owned(),
-            "(operation_kind in ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV'))".to_owned(),
-        );
-        let normalize = |checks: BTreeMap<String, String>| -> Result<_, Error> {
-            checks
-                .into_iter()
-                .map(|(name, clause)| {
-                    crate::unified_schema_check::normalize_check(&clause)
-                        .map(|value| (name, value))
-                        .ok_or(Error::Mismatch)
-                })
-                .collect::<Result<BTreeMap<_, _>, _>>()
-        };
-        if normalize(actual)? != normalize(expected)? {
-            return Err(Error::Mismatch);
-        }
-    } else if actual != expected {
+    let normalize = |checks: BTreeMap<String, String>| -> Result<_, Error> {
+        checks
+            .into_iter()
+            .map(|(name, clause)| {
+                crate::unified_schema_check::normalize_check(&clause)
+                    .map(|value| (name, value))
+                    .ok_or(Error::Mismatch)
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()
+    };
+    if normalize(actual)? != normalize(expected)? {
         return Err(Error::Mismatch);
     }
     Ok(())

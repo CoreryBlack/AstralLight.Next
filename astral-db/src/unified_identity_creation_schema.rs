@@ -1,6 +1,6 @@
-//! Startup preflight for the additive Identity creation schema.
+//! Startup preflight for the current Identity creation schema.
 //!
-//! This checks the selected writer, pinned migration markers and required
+//! This checks the selected writer and required
 //! structure. It is not migration approval, topology fencing or proof that all
 //! writers and operators respect the schema.
 
@@ -199,7 +199,7 @@ const FOREIGN_KEYS: &[ForeignKey] = &[
     ),
 ];
 
-/// Verify the exact known migration versions and the security-relevant table,
+/// Verify the security-relevant table,
 /// index, FK and CHECK contracts before registering the creation route.
 /// Trigger metadata is privilege-filtered; production additionally requires
 /// independent complete visibility and DDL-control evidence.

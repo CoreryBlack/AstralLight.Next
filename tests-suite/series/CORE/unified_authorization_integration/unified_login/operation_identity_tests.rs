@@ -4,7 +4,7 @@ use super::*;
 use astral_mq::unified_session_fence::SessionFenceContext;
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, migrated, run-owned MySQL 8 schema"]
+#[ignore = "requires explicitly guarded, fresh, run-owned MySQL 8 schema"]
 async fn session_operation_ids_reject_cross_kind_and_incomplete_records() {
     let f = fixture().await;
     let login_operation = id();
@@ -169,7 +169,7 @@ async fn session_operation_ids_reject_cross_kind_and_incomplete_records() {
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, migrated, run-owned MySQL 8 schema"]
+#[ignore = "requires explicitly guarded, fresh, run-owned MySQL 8 schema"]
 async fn concurrent_session_operation_identity_has_one_cross_user_winner() {
     let left = fixture().await;
     let right = fixture().await;
@@ -215,7 +215,7 @@ async fn concurrent_session_operation_identity_has_one_cross_user_winner() {
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, migrated, run-owned MySQL 8 schema"]
+#[ignore = "requires explicitly guarded, fresh, run-owned MySQL 8 schema"]
 async fn concurrent_different_session_kinds_share_one_operation_identity() {
     let f = fixture().await;
     let original = f
@@ -306,7 +306,7 @@ async fn service_with_lost_commit(
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, migrated, run-owned MySQL 8 schema"]
+#[ignore = "requires explicitly guarded, fresh, run-owned MySQL 8 schema"]
 async fn refresh_and_logout_reconcile_lost_commit_with_original_operation() {
     let f = fixture().await;
     let original = f

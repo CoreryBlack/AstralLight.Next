@@ -238,6 +238,8 @@ fn historical_refresh_verification_never_enables_current_access() {
     let verifier = UnifiedRefreshVerifier::new(&refresh_profile).unwrap();
     assert!(verifier.verify(&token).is_err());
     let historical = verifier.verify_historical(&token, claims.nbf).unwrap();
+    // The historical check may never alter the verifier's current-time policy.
+    assert!(verifier.verify(&token).is_err());
     assert_eq!(historical.claims().token_id, claims.token_id);
     assert_eq!(
         *historical.token_digest(),

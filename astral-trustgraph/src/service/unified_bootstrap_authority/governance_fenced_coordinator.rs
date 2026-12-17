@@ -115,22 +115,7 @@ impl UnifiedBootstrapSelfAuthority {
     /// Commit at most once using the exact active local permit and the full
     /// signed durable acknowledgement set. An error after dispatch is UNKNOWN;
     /// the caller must retain this intent and reconcile rather than retry it.
-    pub async fn commit_prepared_fenced_governance(
-        &self,
-        intent: &PreparedFencedCommit,
-        trusted: &TrustedUnifiedGovernanceRequest,
-        plan: &FencePlan,
-        permit: &LocalFenceEvaluationPermit,
-        timeout: Duration,
-    ) -> Result<CommittedFenceReceipt, UnifiedGovernanceCommitError> {
-        self.commit_fenced_inner(intent, trusted, plan, permit, timeout, SourceMode::Atomic)
-            .await
-            .map(|(receipt, _)| receipt)
-    }
-
-    /// Parallel atomic path. An exact fenced ledger and atomic source/version
-    /// must be independently observed together after COMMIT. This does not
-    /// publish to nodes, release fences, or establish deployment coverage.
+    /// The receipt binds the fenced ledger to the observed atomic plan.
     pub async fn commit_atomic_prepared_fenced_governance(
         &self,
         intent: &PreparedFencedCommit,
@@ -139,13 +124,8 @@ impl UnifiedBootstrapSelfAuthority {
         permit: &LocalFenceEvaluationPermit,
         timeout: Duration,
     ) -> Result<AtomicFencedCommitReceipt, UnifiedGovernanceCommitError> {
-        let (fence, atomic) = self
-            .commit_fenced_inner(intent, trusted, plan, permit, timeout, SourceMode::Atomic)
-            .await?;
-        Ok(AtomicFencedCommitReceipt {
-            fence,
-            atomic: atomic.ok_or(UnifiedGovernanceCommitError::Unknown)?,
-        })
+        self.commit_fenced_inner(intent, trusted, plan, permit, timeout, SourceMode::Atomic)
+            .await
     }
 
     /// Commit the exact already-reserved source transaction at most once.
@@ -160,7 +140,7 @@ impl UnifiedBootstrapSelfAuthority {
         permit: &LocalFenceEvaluationPermit,
         options: WitnessedFencedCommitOptions<'_>,
     ) -> Result<WitnessedFencedSourceReceipt, UnifiedGovernanceCommitError> {
-        let (fence, atomic) = self
+        let receipt = self
             .commit_fenced_inner(
                 intent,
                 trusted,
@@ -175,12 +155,7 @@ impl UnifiedBootstrapSelfAuthority {
                 },
             )
             .await?;
-        Ok(WitnessedFencedSourceReceipt {
-            receipt: AtomicFencedCommitReceipt {
-                fence,
-                atomic: atomic.ok_or(UnifiedGovernanceCommitError::Unknown)?,
-            },
-        })
+        Ok(WitnessedFencedSourceReceipt { receipt })
     }
 
     /// Same witnessed commit with this deployment's governance writer. After
@@ -197,7 +172,7 @@ impl UnifiedBootstrapSelfAuthority {
         options: WitnessedFencedCommitOptions<'_>,
         governance: &astral_db::unified_rollback_request_guard::GovernanceRollback,
     ) -> Result<WitnessedFencedSourceReceipt, UnifiedGovernanceCommitError> {
-        let (fence, atomic) = self
+        let receipt = self
             .commit_fenced_inner(
                 intent,
                 trusted,
@@ -212,12 +187,7 @@ impl UnifiedBootstrapSelfAuthority {
                 },
             )
             .await?;
-        Ok(WitnessedFencedSourceReceipt {
-            receipt: AtomicFencedCommitReceipt {
-                fence,
-                atomic: atomic.ok_or(UnifiedGovernanceCommitError::Unknown)?,
-            },
-        })
+        Ok(WitnessedFencedSourceReceipt { receipt })
     }
 
     async fn commit_fenced_inner(
@@ -228,10 +198,7 @@ impl UnifiedBootstrapSelfAuthority {
         permit: &LocalFenceEvaluationPermit,
         timeout: Duration,
         mode: SourceMode<'_>,
-    ) -> Result<
-        (CommittedFenceReceipt, Option<AtomicGovernanceObservation>),
-        UnifiedGovernanceCommitError,
-    > {
+    ) -> Result<AtomicFencedCommitReceipt, UnifiedGovernanceCommitError> {
         use UnifiedGovernanceCommitError as Error;
         let witnessed = matches!(mode, SourceMode::Witnessed { .. });
         let mut witness_pending = super::commit_uncertainty::PendingCommitIsolation::new(
@@ -400,7 +367,7 @@ impl UnifiedBootstrapSelfAuthority {
             commit_guard.arm();
             let committed = tx.commit().await;
             drop(connection);
-            let (receipt, atomic_observation) = if let SourceMode::Witnessed {
+            let receipt = if let SourceMode::Witnessed {
                 source,
                 reservation,
                 ..
@@ -418,7 +385,7 @@ impl UnifiedBootstrapSelfAuthority {
                 if staged.atomic_plan() != receipt.atomic.plan() {
                     return Err(Error::Unknown);
                 }
-                (receipt.fence, Some(receipt.atomic))
+                receipt
             } else {
                 let receipt = self
                     .reconcile_atomic_fenced_submission(trusted, plan)
@@ -427,7 +394,7 @@ impl UnifiedBootstrapSelfAuthority {
                 if staged.atomic_plan() != receipt.atomic.plan() {
                     return Err(Error::Unknown);
                 }
-                (receipt.fence, Some(receipt.atomic))
+                receipt
             };
             if committed.is_err() {
                 metrics::counter!("astral_unified_fenced_commit_ambiguous_reconciled_total")
@@ -471,7 +438,7 @@ impl UnifiedBootstrapSelfAuthority {
                 commit_guard.resolved();
             }
             drop(staged);
-            Ok((receipt, atomic_observation))
+            Ok(receipt)
         })
         .await
         .unwrap_or(Err(Error::Unknown));

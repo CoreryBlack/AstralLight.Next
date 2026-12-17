@@ -37,7 +37,7 @@ async fn reconcile(
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_reconcile_holds_fence_and_original_service_lease() {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     let pool = isolated_pool().await;
@@ -159,7 +159,7 @@ async fn sdk_mapping_reconcile_holds_fence_and_original_service_lease() {
 }
 
 #[tokio::test]
-#[ignore = "requires run-owned MySQL 8 with SDK mapping and history migrations"]
+#[ignore = "requires run-owned MySQL 8 with the current unified schema"]
 async fn sdk_mapping_reconcile_requires_exact_actor_body_current_session_and_history() {
     let pool = isolated_pool().await;
     let f = fixture_with_rules(

@@ -77,7 +77,7 @@ async fn failed_intent_or_outbox_insert_rolls_back_the_whole_revocation() {
 }
 
 #[tokio::test]
-#[ignore = "requires a fresh disposable MySQL 8 schema with credential fence migration"]
+#[ignore = "requires a fresh disposable MySQL 8 with the current unified schema"]
 async fn concurrent_sessions_cannot_commit_two_credential_revocations() {
     let f = fixture().await;
     let first = f
@@ -128,7 +128,7 @@ async fn concurrent_sessions_cannot_commit_two_credential_revocations() {
 }
 
 #[tokio::test]
-#[ignore = "requires a fresh guarded MySQL 8 schema with credential fence migration"]
+#[ignore = "requires a fresh guarded MySQL 8 with the current unified schema"]
 async fn lost_credential_commit_reply_reconciles_exact_intent_without_replay() {
     let f = fixture().await;
     let issued = f

@@ -261,22 +261,7 @@ async fn expiry_during_a_blocked_snapshot_is_rechecked_before_return() {
         )
         .await
     });
-    let waiting = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-                 WHERE INFO LIKE 'SELECT initial_source_generation%' AND STATE LIKE 'Waiting%'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if count > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
+    let waiting = wait_for_publication_reader(&pool, Duration::from_secs(10)).await;
     assert!(
         waiting.is_ok(),
         "reader did not reach the blocked publication read"
@@ -340,23 +325,9 @@ async fn identity_expiry_during_a_blocked_snapshot_is_rechecked() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-                 WHERE INFO LIKE 'SELECT initial_source_generation%' AND STATE LIKE 'Waiting%'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if count > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("reader did not reach publication read");
+    wait_for_publication_reader(&pool, Duration::from_secs(10))
+        .await
+        .expect("reader did not reach publication read");
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")

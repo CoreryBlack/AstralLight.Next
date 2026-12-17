@@ -730,10 +730,19 @@ async fn exercise_distributed_self_ruleset(
         assert_eq!(recovered.atomic().plan(), receipt.atomic().plan());
     } else {
         let receipt = service
-            .commit_prepared_fenced_governance(&intent, trusted, &plan, &permit, CAPTURE_DEADLINE)
+            .commit_atomic_prepared_fenced_governance(
+                &intent,
+                trusted,
+                &plan,
+                &permit,
+                CAPTURE_DEADLINE,
+            )
             .await
             .unwrap();
-        assert_eq!(receipt.ledger().ledger().batch_id(), plan.batch_id());
+        assert_eq!(
+            receipt.fence().ledger().ledger().batch_id(),
+            plan.batch_id()
+        );
     }
     let stored: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_governance_batch WHERE batch_id=?")

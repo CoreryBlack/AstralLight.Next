@@ -8,9 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use astral_db::unified_atomic_commit::AtomicScopeCurrentObservation;
 use astral_db::unified_content_mirror::{
     capture_session_plan_content, ContentMirrorLimits, SessionPlanContentObservation,
 };
+use astral_db::unified_governance_admission::UnifiedGovernanceAdmissionVerifier;
 use astral_mq::unified_session_fence::SessionFenceContext;
 use astral_types::unified_authorization::{
     AuthorizationId, FenceMembership, FencePlan, FenceScope, FenceScopes, GovernanceBatch,
@@ -47,6 +49,7 @@ impl FenceContentBounds {
 /// acknowledgement, a serving permit or a proof of writer completeness.
 pub struct FenceContentAppliedCandidate {
     installed: Vec<super::shared_rules::Installed>,
+    signed_scopes: Vec<PublicationScope>,
     authority_instance: AuthorizationId,
     plan: FencePlan,
     notice_id: AuthorizationId,
@@ -68,14 +71,64 @@ impl FenceContentAppliedCandidate {
 
     /// Checks local fence continuity only; it does not reread the writer.
     pub fn is_locally_current(&self, authority: &UnifiedBootstrapSelfAuthority) -> bool {
+        self.is_current_with_drain(authority, &self.local)
+    }
+
+    /// The final release may use a new local drain for the identical boot,
+    /// plan, attempt and node generation. It cannot renew the content proof.
+    pub(in crate::service) fn is_current_with_drain(
+        &self,
+        authority: &UnifiedBootstrapSelfAuthority,
+        drain: &LocalDrainEvidence,
+    ) -> bool {
         authority.instance_id == self.authority_instance
+            && drain.digest() == self.local.digest()
             && self.installed.iter().all(|entry| entry.current())
             && Instant::now() < self.deadline
-            && authority.local_request_fence.as_ref().is_some_and(|fence| {
-                fence
-                    .recheck_drain_evidence(&self.local, &self.plan)
-                    .is_ok()
-            })
+            && authority
+                .local_request_fence
+                .as_ref()
+                .is_some_and(|fence| fence.recheck_drain_evidence(drain, &self.plan).is_ok())
+    }
+
+    /// Re-read the exact signed set after waiting for peers. The caller
+    /// brackets this with witnesses and authenticated notice / APPLIED checks.
+    /// Do not apply the same delta twice or issue a fresh content deadline.
+    pub(in crate::service) async fn recheck_installed_scopes(
+        &self,
+        authority: &UnifiedBootstrapSelfAuthority,
+        drain: &LocalDrainEvidence,
+        expected: &[u8; 32],
+    ) -> Result<(), FenceContentApplyError> {
+        use FenceContentApplyError as Error;
+        if &self.content_commitment != expected || !self.is_current_with_drain(authority, drain) {
+            return Err(Error::Unknown);
+        }
+        let verifier = authority
+            .governance_admission_verifier()
+            .map_err(|_| Error::Conflict)?;
+        let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
+        connection.close_on_drop();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *connection)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        let current = authority
+            .read_current_publication_scopes(
+                &mut connection,
+                &verifier,
+                &self.signed_scopes,
+                self.deadline,
+            )
+            .await?;
+        drop(connection);
+        if current_scope_commitment(&self.plan, &current, Some(self.plan.batch_id()))? != *expected
+            || Instant::now() >= self.deadline
+            || !self.installed.iter().all(|entry| entry.current())
+        {
+            return Err(Error::Unknown);
+        }
+        Ok(())
     }
 
     pub(crate) fn content_commitment(
@@ -244,6 +297,37 @@ impl UnifiedBootstrapSelfAuthority {
         Ok(identity)
     }
 
+    // Both initial application and post-peer comparison read only the signed
+    // affected scopes. Use a stable snapshot and the existing metadata path
+    // for verified resident rules. Do not retain a connection across peer I/O.
+    async fn read_current_publication_scopes(
+        &self,
+        connection: &mut sqlx::MySqlConnection,
+        verifier: &UnifiedGovernanceAdmissionVerifier,
+        scopes: &[PublicationScope],
+        deadline: Instant,
+    ) -> Result<Vec<AtomicScopeCurrentObservation>, FenceContentApplyError> {
+        use FenceContentApplyError as Error;
+        let mut tx = connection
+            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            .await
+            .map_err(|_| Error::Unknown)?;
+        let checked = super::governance_recovery::verify_anchored_current(
+            self,
+            &mut tx,
+            verifier,
+            scopes.iter().copied(),
+            true,
+            deadline,
+        )
+        .await;
+        tx.rollback().await.map_err(|_| Error::Unknown)?;
+        checked.map_err(|error| {
+            tracing::error!(?error, "governance current scope proof failed");
+            Error::Unknown
+        })
+    }
+
     async fn apply_fence_publication_content_inner(
         &self,
         plan: &FencePlan,
@@ -339,26 +423,10 @@ impl UnifiedBootstrapSelfAuthority {
                 return Err(Error::Unknown);
             }
             tx.rollback().await.map_err(|_| Error::Unknown)?;
-            // Read only the exact signed affected scopes. This does not build
-            // a database-wide content image or walk their historical chains.
-            let mut tx = connection
-                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let checked = super::governance_recovery::verify_anchored_current(
-                self,
-                &mut tx,
-                &verifier,
-                scopes.iter().copied(),
-                true,
-                deadline,
-            )
-            .await;
-            tx.rollback().await.map_err(|_| Error::Unknown)?;
-            let checked = checked.map_err(|error| {
-                tracing::error!(?error, "governance current scope proof failed");
-                Error::Unknown
-            })?;
+            let checked = self
+                .read_current_publication_scopes(&mut connection, &verifier, &scopes, deadline)
+                .await?;
+            drop(connection);
             let content_commitment =
                 current_scope_commitment(plan, &checked, Some(plan.batch_id()))?;
             let last = self
@@ -376,7 +444,6 @@ impl UnifiedBootstrapSelfAuthority {
             // All database reads have finished. Keep the exact local drain
             // through lock acquisition and the in-place install. A failed
             // post-check leaves the fence held and replay is idempotent.
-            drop(connection);
             self.check_rollback_witness()
                 .await
                 .map_err(|_| Error::Unknown)?;
@@ -392,6 +459,7 @@ impl UnifiedBootstrapSelfAuthority {
                 .await?;
             let candidate = FenceContentAppliedCandidate {
                 installed,
+                signed_scopes: scopes,
                 authority_instance: self.instance_id,
                 plan: plan.clone(),
                 notice_id: last.0,

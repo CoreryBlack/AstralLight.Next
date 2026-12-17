@@ -74,7 +74,7 @@ async fn assert_post_commit_recheck(
 }
 
 #[tokio::test]
-#[ignore = "requires a fresh guarded MySQL schema with the identity security migration"]
+#[ignore = "requires a fresh guarded MySQL with the current unified schema"]
 async fn card_options_enforce_subject_scope_audit_and_credential_recheck() {
     let f = fixture().await;
     let authority = authority().await;

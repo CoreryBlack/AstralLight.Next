@@ -72,15 +72,42 @@ pub(crate) async fn lock_tenant_row(
     tx: &mut Transaction<'_, MySql>,
     tenant_id: AuthorizationId,
 ) -> Result<TenantRecord, SessionCandidateError> {
-    let row = sqlx::query(
+    read_active_tenant(
+        tx,
+        tenant_id,
         "SELECT LEFT(tenant_id,17) AS tenant_id, LEFT(parent_tenant_id,17) AS parent_tenant_id, \
          LEFT(tenant_state,17) AS tenant_state \
          FROM unified_auth_tenant WHERE tenant_id=? FOR UPDATE",
     )
-    .bind(tenant_id.as_bytes().as_slice())
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(SessionCandidateError::Missing)?;
+    .await
+}
+
+/// Read-only range scans must exclude tenant changes while allowing another
+/// reader to hold the same tenant and page. Writers keep FOR UPDATE above.
+pub(crate) async fn share_tenant_row(
+    tx: &mut Transaction<'_, MySql>,
+    tenant_id: AuthorizationId,
+) -> Result<TenantRecord, SessionCandidateError> {
+    read_active_tenant(
+        tx,
+        tenant_id,
+        "SELECT LEFT(tenant_id,17) AS tenant_id, LEFT(parent_tenant_id,17) AS parent_tenant_id, \
+         LEFT(tenant_state,17) AS tenant_state \
+         FROM unified_auth_tenant WHERE tenant_id=? FOR SHARE",
+    )
+    .await
+}
+
+async fn read_active_tenant(
+    tx: &mut Transaction<'_, MySql>,
+    tenant_id: AuthorizationId,
+    statement: &'static str,
+) -> Result<TenantRecord, SessionCandidateError> {
+    let row = sqlx::query(statement)
+        .bind(tenant_id.as_bytes().as_slice())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(SessionCandidateError::Missing)?;
     let tenant = TenantRecord {
         tenant_id: id(row.try_get("tenant_id")?)?,
         parent_tenant_id: row

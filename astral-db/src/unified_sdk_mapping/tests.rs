@@ -36,19 +36,7 @@ async fn isolated_pool() -> (MySqlPool, UnifiedDatabaseAuthority) {
         .await
         .unwrap();
     let authority = UnifiedDatabaseAuthority::new(server.parse().unwrap(), database).unwrap();
-    let row = sqlx::query("SELECT CAST(@@server_uuid AS CHAR) AS server_uuid,run_id,artifact_sha256,run_state FROM unified_auth_sdk_mapping_schema_run WHERE run_id=?")
-        .bind(run.as_bytes()).fetch_one(&pool).await.unwrap();
-    let found_server: String = row.try_get("server_uuid").unwrap();
-    let found_run: Vec<u8> = row.try_get("run_id").unwrap();
-    let found_hash: Vec<u8> = row.try_get("artifact_sha256").unwrap();
-    let found_state: Vec<u8> = row.try_get("run_state").unwrap();
-    let expected_hash = Sha256::digest(include_bytes!(
-        "../../unified-migrations/20261209000006_unified_sdk_mapping.sql"
-    ));
-    assert_eq!(found_server, server);
-    assert_eq!(found_run, run.as_bytes());
-    assert_eq!(found_hash.as_slice(), expected_hash.as_slice());
-    assert_eq!(found_state, b"APPLIED");
+    crate::fresh_schema::verify(&pool, &server, &run).await;
     (pool, authority)
 }
 
@@ -283,7 +271,7 @@ async fn capture(
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema with SDK mapping migration"]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 with the current unified schema"]
 async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_consistent() {
     let (pool, authority) = isolated_pool().await;
     let key = SigningKey::from_bytes(&random32());

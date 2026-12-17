@@ -13,12 +13,16 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use axum::{
-    body::{Body, BodyDataStream, Bytes},
+    body::{Body, BodyDataStream, Bytes, HttpBody},
+    http::{
+        header::{CONTENT_LENGTH, TRANSFER_ENCODING},
+        StatusCode,
+    },
     response::Response,
 };
 use futures_util::{task::AtomicWaker, Stream};
 use policy_engine::{UnifiedDecisionValidity, UnifiedMutationCandidate, UnifiedPolicyDecision};
-use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// Exact deny-only actor scopes from an already verified Gateway context.
 /// The owner must still validate the session against its authoritative writer.
@@ -43,13 +47,29 @@ pub(super) fn gateway_actor_scopes(
     ]
 }
 
+struct Emission<T> {
+    validity: ArcSwapOption<T>,
+    wake: AtomicWaker,
+}
+
 struct GuardedBody<T> {
     inner: BodyDataStream,
-    validity: Arc<ArcSwapOption<T>>,
-    wake: Arc<AtomicWaker>,
+    can_emit: fn(&T) -> bool,
+    emission: Arc<Emission<T>>,
     deadline: Instant,
-    done: Option<oneshot::Sender<()>>,
+    timer: JoinHandle<()>,
     finished: bool,
+}
+
+impl<T> GuardedBody<T> {
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.emission.validity.store(None);
+            self.timer.abort();
+            self.emission.wake.take();
+        }
+    }
 }
 
 pub(super) fn hold_denial_response(
@@ -72,42 +92,37 @@ impl<T: Send + Sync + 'static> Stream for GuardedBody<T> {
         if self.finished {
             return Poll::Ready(None);
         }
-        self.wake.register(cx.waker());
-        // Hold this particular Arc until poll returns, including a concurrent
-        // timeout. A later poll cannot emit after the timer clears the slot.
-        let Some(_validity) = self.validity.load_full() else {
-            self.finished = true;
-            return Poll::Ready(Some(Err(io::Error::other(
+        self.emission.wake.register(cx.waker());
+        // Keep this guard through the poll even if the expiry task clears the
+        // shared slot concurrently. The next poll cannot emit under it.
+        let expired = || {
+            Poll::Ready(Some(Err(io::Error::other(
                 "authorization response expired",
-            ))));
+            ))))
+        };
+        let Some(validity) = self.emission.validity.load_full() else {
+            self.finish();
+            return expired();
         };
         if Instant::now() >= self.deadline {
-            self.validity.store(None);
-            self.finished = true;
-            return Poll::Ready(Some(Err(io::Error::other(
-                "authorization response expired",
-            ))));
+            self.finish();
+            return expired();
         }
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
-                if Instant::now() >= self.deadline {
-                    self.validity.store(None);
-                    self.finished = true;
-                    Poll::Ready(Some(Err(io::Error::other(
-                        "authorization response expired",
-                    ))))
+                if !(self.can_emit)(&validity) || Instant::now() >= self.deadline {
+                    self.finish();
+                    expired()
                 } else {
                     Poll::Ready(Some(Ok(bytes)))
                 }
             }
             Poll::Ready(Some(Err(error))) => {
-                self.validity.store(None);
-                self.finished = true;
+                self.finish();
                 Poll::Ready(Some(Err(io::Error::other(error))))
             }
             Poll::Ready(None) => {
-                self.validity.store(None);
-                self.finished = true;
+                self.finish();
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -117,23 +132,32 @@ impl<T: Send + Sync + 'static> Stream for GuardedBody<T> {
 
 impl<T> Drop for GuardedBody<T> {
     fn drop(&mut self) {
-        self.validity.store(None);
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
-        }
+        self.finish();
     }
 }
 
 /// Bound the lifetime even when the client stops polling. Unknown or expired
 /// validity is rejected before headers are handed to the HTTP server.
 pub(super) fn hold_buffered_response(
-    response: Response,
+    mut response: Response,
     validity: UnifiedDecisionValidity,
     gateway_deadline: Instant,
 ) -> Result<Response, ()> {
     let checked_at = Instant::now();
     let remaining = validity.remaining().ok_or(())?;
     let has_fence = validity.has_local_request_fence();
+    // The stream wrapper erases the exact size of a buffered JSON body.
+    // Preserve a known, positive size so the gateway can allocate once.
+    // Never infer it from an untrusted header or force it on an open stream.
+    if has_fence
+        && response.status() == StatusCode::OK
+        && !response.headers().contains_key(CONTENT_LENGTH)
+        && !response.headers().contains_key(TRANSFER_ENCODING)
+    {
+        if let Some(len) = response.body().size_hint().exact().filter(|&len| len > 0) {
+            response.headers_mut().insert(CONTENT_LENGTH, len.into());
+        }
+    }
     hold_with_guard(
         response,
         validity,
@@ -141,6 +165,7 @@ pub(super) fn hold_buffered_response(
         remaining,
         gateway_deadline,
         has_fence,
+        UnifiedDecisionValidity::memory_read_current,
     )
 }
 
@@ -161,6 +186,7 @@ pub(super) fn hold_mutation_response(
         remaining,
         gateway_deadline,
         has_fence,
+        |_| true,
     )
 }
 
@@ -187,6 +213,7 @@ pub(super) fn hold_mutation_responses(
         remaining,
         gateway_deadline,
         has_fence,
+        |_| true,
     )
 }
 
@@ -220,7 +247,15 @@ impl LocalResponseFence {
             .checked_duration_since(checked_at)
             .filter(|value| !value.is_zero())
             .ok_or(())?;
-        hold_with_guard(response, self, checked_at, remaining, deadline, true)
+        hold_with_guard(
+            response,
+            self,
+            checked_at,
+            remaining,
+            deadline,
+            true,
+            |_| true,
+        )
     }
 }
 
@@ -231,6 +266,7 @@ fn hold_with_guard<T: Send + Sync + 'static>(
     remaining: std::time::Duration,
     gateway_deadline: Instant,
     has_fence: bool,
+    can_emit: fn(&T) -> bool,
 ) -> Result<Response, ()> {
     let now = Instant::now();
     let deadline = checked_at
@@ -243,28 +279,108 @@ fn hold_with_guard<T: Send + Sync + 'static>(
     if !has_fence {
         return Ok(response);
     }
-    let validity = Arc::new(ArcSwapOption::from(Some(Arc::new(validity))));
-    let wake = Arc::new(AtomicWaker::new());
-    let (done, finished) = oneshot::channel();
-    let timer_validity = Arc::clone(&validity);
-    let timer_wake = Arc::clone(&wake);
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline.into()) => {
-                timer_validity.store(None);
-                timer_wake.wake();
-            }
-            _ = finished => {}
-        }
+    let emission = Arc::new(Emission {
+        validity: ArcSwapOption::from(Some(Arc::new(validity))),
+        wake: AtomicWaker::new(),
+    });
+    // Expiry must release the fence even when the body is never polled. The
+    // response owns cancellation directly, without a per-response channel.
+    let timeout = emission.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        timeout.validity.store(None);
+        timeout.wake.wake();
     });
     Ok(response.map(|body| {
         Body::from_stream(GuardedBody {
             inner: body.into_data_stream(),
-            validity,
-            wake,
+            can_emit,
+            emission,
             deadline,
-            done: Some(done),
+            timer,
             finished: false,
         })
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    fn tracked(ttl: Duration) -> (Response, oneshot::Receiver<()>) {
+        let (guard, released) = oneshot::channel();
+        let now = Instant::now();
+        let response = hold_with_guard(
+            Response::new(Body::from("payload")),
+            guard,
+            now,
+            ttl,
+            now + ttl,
+            true,
+            |_| true,
+        )
+        .unwrap();
+        (response, released)
+    }
+
+    #[tokio::test]
+    async fn unpolled_response_releases_its_guard_at_expiry_and_cannot_emit() {
+        let (response, released) = tracked(Duration::from_millis(50));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), released).await,
+            Ok(Err(_))
+        ));
+        assert!(axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn completion_and_disconnect_release_the_guard_before_the_deadline() {
+        for consume in [false, true] {
+            let (response, mut released) = tracked(Duration::from_secs(30));
+            assert!(matches!(
+                released.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            if consume {
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap(),
+                    "payload"
+                );
+            } else {
+                drop(response);
+            }
+            assert!(matches!(
+                released.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_bytes_are_not_emitted_after_memory_qualification_is_lost() {
+        let current = Arc::new(AtomicBool::new(true));
+        let now = Instant::now();
+        let ttl = std::time::Duration::from_secs(2);
+        let response = hold_with_guard(
+            Response::new(Body::from("context")),
+            current.clone(),
+            now,
+            ttl,
+            now + ttl,
+            true,
+            |flag| flag.load(Ordering::Acquire),
+        )
+        .unwrap();
+        current.store(false, Ordering::Release);
+        assert!(axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .is_err());
+    }
 }

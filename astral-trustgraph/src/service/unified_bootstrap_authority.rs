@@ -15,6 +15,7 @@ use std::{
 use astral_common::unified_gateway::{
     prepare_unified_authorization_request, verify_unified_gateway_headers_local,
     BoundUnifiedRequest, ObservedGatewayRequest, UnifiedTargetCandidate,
+    VerifiedUnifiedGatewayContext,
 };
 use astral_db::{
     unified_deny_audit::UnifiedPolicyDenyAuditStore,
@@ -68,6 +69,7 @@ mod governance_recovery;
 mod governance_start;
 mod guarded_response;
 mod http;
+mod partition_reads;
 mod rule_set_collection;
 mod rule_set_creation;
 mod rule_set_creation_http;
@@ -527,9 +529,16 @@ impl UnifiedBootstrapSelfAuthority {
             1,
         )
         .map_err(|_| UnifiedBootstrapAuthorityError::Request)?;
+        self.self_actor(&gateway)
+    }
+
+    fn self_actor(
+        &self,
+        gateway: &VerifiedUnifiedGatewayContext,
+    ) -> Result<UnifiedBootstrapSelfRequest<'_>, UnifiedBootstrapAuthorityError> {
         let identity = gateway.context().identity;
         let bound = prepare_unified_authorization_request(
-            &gateway,
+            gateway,
             &self.route.resource,
             &self.route.action,
             UnifiedTargetCandidate::Object {
@@ -643,14 +652,12 @@ impl UnifiedBootstrapSelfAuthority {
         Ok(result)
     }
 
-    fn attest_snapshot(
+    fn checked_snapshot_facts(
         &self,
         bound: &BoundUnifiedRequest,
         request: &UnifiedPolicyRequest,
-        nonce: UnifiedCaptureNonce,
         anchors: &[PublicationBootstrapAnchor],
         snapshot: &UnifiedSnapshotCandidate,
-        fresh_target_observation: Option<(i64, u64, u64)>,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let authority = self;
         let registry = snapshot
@@ -681,8 +688,20 @@ impl UnifiedBootstrapSelfAuthority {
         if database_ms.abs_diff(issued_at) > authority.max_gateway_skew_ms.saturating_add(999) {
             return Err(UnifiedPolicyRepositoryError);
         }
-        let mut evidence =
-            snapshot.unverified_policy_evidence(bound, request, authority.authority_digest)?;
+        snapshot.unverified_policy_evidence(bound, request, authority.authority_digest)
+    }
+
+    fn attest_snapshot(
+        &self,
+        bound: &BoundUnifiedRequest,
+        request: &UnifiedPolicyRequest,
+        nonce: UnifiedCaptureNonce,
+        anchors: &[PublicationBootstrapAnchor],
+        snapshot: &UnifiedSnapshotCandidate,
+        fresh_target_observation: Option<(i64, u64, u64)>,
+    ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        let authority = self;
+        let mut evidence = self.checked_snapshot_facts(bound, request, anchors, snapshot)?;
         if let Some((valid_until, started_offset_ms, valid_for_ms)) = fresh_target_observation {
             let source_clock_offset_ms = nonce
                 .offset_at(
@@ -749,6 +768,10 @@ impl UnifiedPolicyRepository for UnifiedBootstrapSelfRequest<'_> {
         if !self.transport_is_current() {
             return Err(UnifiedPolicyRepositoryError);
         }
+        let observation = self.authority.read_source_observation().await?;
+        if !self.transport_is_current() {
+            return Err(UnifiedPolicyRepositoryError);
+        }
         let receipt = UnifiedPolicyDenyAuditStore::new(
             &self.authority.pool,
             &self.authority.database,
@@ -758,7 +781,9 @@ impl UnifiedPolicyRepository for UnifiedBootstrapSelfRequest<'_> {
         .persist(intent)
         .await
         .map_err(|_| UnifiedPolicyRepositoryError)?;
-        if !self.transport_is_current() {
+        if self.authority.read_source_observation().await? != observation
+            || !self.transport_is_current()
+        {
             return Err(UnifiedPolicyRepositoryError);
         }
         Ok(receipt)

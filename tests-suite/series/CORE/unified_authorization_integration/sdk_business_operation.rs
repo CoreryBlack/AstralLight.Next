@@ -1,6 +1,7 @@
-//! Requires a disposable writer with the 01, 05 and 13 increments applied.
+//! Requires a disposable writer with the current unified schema.
 
 use super::*;
+use crate::fresh_test_pool;
 use astral_db::unified_sdk_business_operation::{
     UnifiedSdkBusinessOperation, UnifiedSdkBusinessOperationError as Error,
     UnifiedSdkBusinessOperationStore, UnifiedSdkBusinessPostconditionError,
@@ -9,58 +10,10 @@ use astral_db::unified_sdk_business_operation::{
 };
 use std::{future::Future, pin::Pin};
 
-const BUSINESS_MIGRATION: &str = include_str!(
-    "../../../../astral-db/unified-migrations/20261210000013_unified_sdk_business_operation.sql"
-);
-const REPLAY_MIGRATION: &[u8] = include_bytes!(
-    "../../../../astral-db/unified-migrations/20261209000005_unified_sdk_replay.sql"
-);
-
 #[tokio::test]
-#[ignore = "requires fresh guarded run-owned MySQL 8 schema with base and SDK replay migrations only"]
-async fn business_migration_rejects_wrong_replay_marker_and_installs_checked_schema() {
-    let pool = isolated_pool().await;
-    let database = std::env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap();
-    let server = std::env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
-    let run = std::env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap();
-    let base_sha = std::env::var("ASTRAL_UNIFIED_TEST_SCHEMA_SHA256").unwrap();
-    let business_sha = hex::encode(Sha256::digest(BUSINESS_MIGRATION.as_bytes()));
-    let replay_sha = hex::encode(Sha256::digest(REPLAY_MIGRATION));
-    let routine = BUSINESS_MIGRATION
-        .split_once("DELIMITER $$\n")
-        .unwrap()
-        .1
-        .split_once("\nEND$$")
-        .unwrap()
-        .0;
-    let routine = format!("{routine}\nEND");
-    let mut connection = pool.acquire().await.unwrap();
-    connection.close_on_drop();
-    sqlx::query("SET @unified_expected_database=?, @unified_expected_server_uuid=?, @unified_run_id=?, @unified_artifact_sha256=?, @unified_base_artifact_sha256=?, @unified_replay_artifact_sha256=?, @unified_approval_ref=?, @unified_backup_ref=?, @unified_recovery_ref=?")
-        .bind(&database).bind(&server).bind(&run).bind(&business_sha).bind(&base_sha)
-        .bind("00".repeat(32)).bind("isolated-rehearsal").bind("disposable-empty").bind("discard-isolated-schema")
-        .execute(&mut *connection).await.unwrap();
-    sqlx::raw_sql(&routine)
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    let call = "CALL unified_sdk_business_operation_migrate_20261210000013()";
-    assert!(sqlx::raw_sql(call).execute(&mut *connection).await.is_err());
-    let before: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_sdk_business_run','unified_auth_sdk_business_operation','unified_auth_sdk_recovery_budget','unified_auth_sdk_recovery_ticket')")
-        .fetch_one(&mut *connection).await.unwrap();
-    assert_eq!(before, 0);
-    sqlx::query("SET @unified_replay_artifact_sha256=?")
-        .bind(&replay_sha)
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    sqlx::raw_sql(call).execute(&mut *connection).await.unwrap();
-    assert!(sqlx::raw_sql(call).execute(&mut *connection).await.is_err());
-    sqlx::query("DROP PROCEDURE unified_sdk_business_operation_migrate_20261210000013")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    drop(connection);
+#[ignore = "requires fresh guarded run-owned MySQL 8 schema"]
+async fn fresh_business_schema_opens_with_verified_authority() {
+    let pool = fresh_test_pool().await;
     let database_authority = authority();
     UnifiedSdkBusinessOperationStore::open(&pool, &database_authority, CAPTURE_DEADLINE)
         .await
@@ -108,7 +61,7 @@ impl UnifiedSdkBusinessPostconditionReader for FixtureReader {
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 with SDK business operation migration"]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 with the current unified schema"]
 async fn ledger_tracks_exact_attempt_without_claiming_the_business_source() {
     let pool = isolated_pool().await;
     let database_authority = authority();
@@ -295,7 +248,7 @@ async fn ledger_tracks_exact_attempt_without_claiming_the_business_source() {
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 with SDK business operation migration"]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 with the current unified schema"]
 async fn recovery_ticket_is_bounded_exact_and_locked_until_transaction_end() {
     let pool = isolated_pool().await;
     let database_authority = authority();
@@ -395,7 +348,7 @@ async fn recovery_ticket_is_bounded_exact_and_locked_until_transaction_end() {
 }
 
 #[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 with SDK business operation migration"]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 with the current unified schema"]
 async fn recovery_ticket_lost_commit_reply_is_only_reconciled() {
     use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
 

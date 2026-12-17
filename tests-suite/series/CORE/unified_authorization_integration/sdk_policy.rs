@@ -814,7 +814,7 @@ async fn harness(pool: &MySqlPool, effect: &str) -> Harness {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_policy_uses_engine_and_rechecks_owner_mapping_and_deny_audit() {
     let pool = isolated_pool().await;
     let allow = harness(&pool, "ALLOW").await;
@@ -900,7 +900,7 @@ async fn sdk_policy_uses_engine_and_rechecks_owner_mapping_and_deny_audit() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_write_probe_uses_the_engine_but_does_not_issue_a_commit_permit() {
     use policy_engine::UnifiedMutationProbeDecision;
 
@@ -961,7 +961,7 @@ async fn sdk_write_probe_uses_the_engine_but_does_not_issue_a_commit_permit() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping and business ledger migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_write_transaction_locks_the_same_actor_mapping_and_nonce() {
     use astral_db::unified_session_candidate::lock_access_session_candidate;
 
@@ -1123,7 +1123,7 @@ async fn sdk_write_transaction_locks_the_same_actor_mapping_and_nonce() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay and mapping migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_read_transaction_locks_only_the_original_actor_mapping_and_nonce() {
     use astral_db::unified_session_candidate::lock_access_session_candidate;
 
@@ -1239,7 +1239,7 @@ async fn sdk_read_transaction_locks_only_the_original_actor_mapping_and_nonce() 
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping and sensitive-read audit migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_business_read_requires_current_target_and_durable_audit() {
     use astral_trustgraph::service::unified_bootstrap_authority::UnifiedSdkBusinessReadError;
     let pool = isolated_pool().await;
@@ -1322,13 +1322,13 @@ async fn sdk_business_read_requires_current_target_and_durable_audit() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping, sensitive-read audit and business ledger migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_owned_transaction_commits_once_and_observes_source_and_audit() {
     exercise_sdk_owned_transaction(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping and business ledger migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_execution_transport_rejects_tamper_and_commits_once() {
     use tower::ServiceExt;
     let pool = isolated_pool().await;
@@ -1470,7 +1470,7 @@ async fn sdk_execution_transport_rejects_tamper_and_commits_once() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with SDK replay, mapping, sensitive-read audit and business ledger migrations"]
+#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
 async fn sdk_owned_transaction_lost_commit_reply_reconciles_without_replay() {
     exercise_sdk_owned_transaction(true).await;
 }

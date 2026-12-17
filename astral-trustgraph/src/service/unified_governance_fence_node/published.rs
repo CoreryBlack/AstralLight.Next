@@ -35,6 +35,7 @@ pub struct PublishedNodeObservation {
     request_digest: [u8; 32],
     fenced: SignedFenceAck,
     local: LocalDrainEvidence,
+    participant_phase: FenceAckPhase,
     notice_id: AuthorizationId,
     notice_digest: [u8; 32],
     context: SessionFenceContext,
@@ -259,7 +260,7 @@ impl GovernanceFenceNode {
                 {
                     return Err(Error::Invalid);
                 }
-                let (signed, local) = self
+                let (signed, local, participant_phase) = self
                     .verify_fenced_notice_in_transaction(
                         membership.transaction(),
                         &plan,
@@ -270,11 +271,18 @@ impl GovernanceFenceNode {
                     )
                     .await?;
                 let actual_digest: [u8; 32] = Sha256::digest(bytes).into();
-                Ok::<_, Error>((plan, request_digest, signed, local, actual_digest))
+                Ok::<_, Error>((
+                    plan,
+                    request_digest,
+                    signed,
+                    local,
+                    participant_phase,
+                    actual_digest,
+                ))
             }
             .await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
-            let (plan, request_digest, fenced, local, notice_digest) = observed?;
+            let (plan, request_digest, fenced, local, participant_phase, notice_digest) = observed?;
             self.fence
                 .recheck_drain_evidence(&local, &plan)
                 .map_err(|_| Error::Unknown)?;
@@ -284,6 +292,7 @@ impl GovernanceFenceNode {
                 request_digest,
                 fenced,
                 local,
+                participant_phase,
                 notice_id: notice.message_id(),
                 notice_digest,
                 context,
@@ -352,6 +361,8 @@ impl GovernanceFenceNode {
         use astral_types::unified_authorization::{FenceAckPhase, SignedFenceAck};
         use sqlx::Connection;
 
+        let started = Instant::now();
+        let mut stage = "observe_notice";
         let mut guard = UnsettledGovernancePublicationGuard {
             fence: &self.fence,
             acknowledged: false,
@@ -368,12 +379,14 @@ impl GovernanceFenceNode {
                 .inspect_err(|error| {
                     tracing::error!(?error, "governance publication observation failed")
                 })?;
+            stage = "apply_content";
             let content = self
                 .apply_recovered_published_content(&authority, observed, bounds, timeout)
                 .await
                 .inspect_err(|error| {
                     tracing::error!(?error, "governance publication content failed")
                 })?;
+            stage = "sign_applied";
             let commitment = content
                 .candidate
                 .content_commitment(&authority)
@@ -408,98 +421,95 @@ impl GovernanceFenceNode {
                     _ => GovernanceFenceNodeError::Unknown,
                 }
             };
-            let receipt = match reconcile_applied_ack(
-                &self.pool,
-                &self.database,
-                content.observed.plan(),
-                content.observed.request_digest(),
-                pair,
-                checks,
-                timeout,
-            )
-            .await
-            {
-                Ok(receipt) => receipt,
-                Err(AppliedAckError::Unknown) => {
-                    let mut connection = self
-                        .pool
-                        .acquire()
+            // The exact notice transaction already observed the participant
+            // under the membership lock. This selects an action only. Staging
+            // independently checks the signed FENCED predecessor and row CAS.
+            if content.observed.participant_phase == FenceAckPhase::Fenced {
+                stage = "acquire_applied";
+                let mut connection = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                connection.close_on_drop();
+                let mut tx = connection
+                    .begin()
+                    .await
+                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                stage = "stage_applied";
+                let staged = stage_applied_ack_in_transaction(
+                    &mut tx,
+                    &self.database,
+                    content.observed.plan(),
+                    content.observed.request_digest(),
+                    pair,
+                    checks,
+                    timeout,
+                )
+                .await;
+                if let Err(error) = staged {
+                    tx.rollback()
                         .await
                         .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                    connection.close_on_drop();
-                    let mut tx = connection
-                        .begin()
-                        .await
-                        .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                    let staged = stage_applied_ack_in_transaction(
-                        &mut tx,
-                        &self.database,
-                        content.observed.plan(),
-                        content.observed.request_digest(),
-                        pair,
-                        checks,
-                        timeout,
-                    )
-                    .await;
-                    if let Err(error) = staged {
-                        tx.rollback()
-                            .await
-                            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                        return Err(map_store_error(error));
-                    }
-                    if !self.published_content_is_locally_current(&authority, &content) {
-                        tx.rollback()
-                            .await
-                            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                        return Err(GovernanceFenceNodeError::Unknown);
-                    }
-                    let committed = tx.commit().await;
-                    drop(connection);
-                    if committed.is_err() {
-                        metrics::counter!(
-                            "astral_unified_governance_applied_commit_ambiguous_total"
-                        )
-                        .increment(1);
-                    }
-                    // COMMIT may have reached MySQL even if the connection was
-                    // lost. Retry only an independent read of the exact signed
-                    // pair, within the delivery deadline and outside any tx.
-                    let mut retries = 2;
-                    loop {
-                        match reconcile_applied_ack(
-                            &self.pool,
-                            &self.database,
-                            content.observed.plan(),
-                            content.observed.request_digest(),
-                            pair,
-                            checks,
-                            timeout,
-                        )
-                        .await
-                        {
-                            Ok(receipt) => break receipt,
-                            Err(AppliedAckError::Unknown)
-                                if retries > 0
-                                    && self.published_content_is_locally_current(
-                                        &authority, &content,
-                                    ) =>
-                            {
-                                retries -= 1;
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                            Err(error) => return Err(map_store_error(error)),
-                        }
-                    }
+                    return Err(map_store_error(error));
                 }
-                Err(error) => return Err(map_store_error(error)),
+                stage = "check_staged_drain";
+                if !self.published_content_is_locally_current(&authority, &content) {
+                    tx.rollback()
+                        .await
+                        .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                    return Err(GovernanceFenceNodeError::Unknown);
+                }
+                stage = "commit_applied";
+                let committed = tx.commit().await;
+                drop(connection);
+                if committed.is_err() {
+                    metrics::counter!(
+                        "astral_unified_governance_applied_commit_ambiguous_total"
+                    )
+                    .increment(1);
+                }
+            }
+            // After any COMMIT outcome or an observed APPLIED, only reconcile
+            // the exact signed pair on a separate connection. A missing row
+            // never authorizes a replay or a local release.
+            stage = "reconcile_committed";
+            let mut retries = 2;
+            let receipt = loop {
+                match reconcile_applied_ack(
+                    &self.pool,
+                    &self.database,
+                    content.observed.plan(),
+                    content.observed.request_digest(),
+                    pair,
+                    checks,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(receipt) => break receipt,
+                    Err(AppliedAckError::Unknown)
+                        if retries > 0
+                            && self.published_content_is_locally_current(
+                                &authority, &content,
+                            ) =>
+                    {
+                        retries -= 1;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(error) => return Err(map_store_error(error)),
+                }
             };
             // The enclosing timeout isolates this node on missing or invalid proofs.
             // Never sleep while retaining a transaction or connection.
+            stage = "wait_peer";
+            let mut pause = Duration::from_millis(10);
             while !authority
                 .all_applied(content.observed.plan(), content.observed.request_digest())
                 .await
             {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(100));
             }
             authority
                 .check_rollback_witness()
@@ -509,50 +519,74 @@ impl GovernanceFenceNode {
             // while this node continuously renews its service lease. Obtain
             // new evidence once under the original delivery deadline. Never
             // extend the old observation or re-stage a durable APPLIED.
-            let content = if self.published_content_is_locally_current(&authority,&content) {
-                content
-            } else {
-                let observed=self.observe_published_message(delivery.bytes(),delivery.message_id(),timeout).await?;
-                if observed.plan()!=content.observed.plan()
-                    || observed.request_digest()!=content.observed.request_digest()
-                    || observed.notice_digest()!=content.observed.notice_digest()
-                    || observed.fenced!=content.observed.fenced
+            stage = "reobserve_after_peer";
+            if !self.published_content_is_locally_current(&authority, &content) {
+                let observed = self
+                    .observe_published_message(delivery.bytes(), delivery.message_id(), timeout)
+                    .await?;
+                if observed.participant_phase != FenceAckPhase::Applied
+                    || observed.plan() != content.observed.plan()
+                    || observed.request_digest() != content.observed.request_digest()
+                    || observed.notice_digest() != content.observed.notice_digest()
+                    || observed.fenced != content.observed.fenced
                 {
                     return Err(GovernanceFenceNodeError::Unknown);
                 }
-                let fresh=self.apply_recovered_published_content(&authority,observed,bounds,timeout).await?;
-                if fresh.candidate.content_commitment(&authority)!=Some(commitment)
-                    || !authority.all_applied(fresh.observed.plan(),fresh.observed.request_digest()).await {
+                stage = "recheck_installed_scopes";
+                content.candidate
+                    .recheck_installed_scopes(&authority, &observed.local, &commitment)
+                    .await
+                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+                stage = "confirm_peers";
+                if !authority.all_applied(observed.plan(), observed.request_digest()).await {
                     return Err(GovernanceFenceNodeError::Unknown);
                 }
-                authority.check_rollback_witness().await.map_err(|_|GovernanceFenceNodeError::Unknown)?;
+                authority
+                    .check_rollback_witness()
+                    .await
+                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
                 metrics::counter!("astral_unified_governance_drain_reobserved_total").increment(1);
-                tracing::info!(batch_id=%fresh.observed.plan().batch_id(), "reverified publication after peer wait");
-                fresh
-            };
-            if receipt.batch_id() != content.observed.plan().batch_id()
+                tracing::info!(batch_id=%observed.plan().batch_id(), "reverified publication after peer wait");
+            }
+
+            // Capture only after the last remote await. Requiring the signed
+            // FENCED digest prevents crossing attempts, restarts or plans.
+            stage = "release_drain";
+            let observed = &content.observed;
+            let drain = self.fence.drain_active_plan(observed.plan())
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+            if receipt.batch_id() != observed.plan().batch_id()
                 || receipt.node_id() != self.node
                 || receipt.incarnation_id() != self.incarnation
                 || receipt.node_generation() != self.runtime_generation()
                 || receipt.evidence_digest() != &evidence
-                || !self.published_content_is_locally_current(&authority, &content)
-                || !self.published_observation_is_current(&content.observed)
+                || !Arc::ptr_eq(&self.owner, &observed.owner)
+                || !self.matches_content_owner(&authority)
+                || observed.local.digest() != drain.digest()
+                || observed.fenced.material.evidence_digest != *drain.digest()
+                || !content.candidate.is_current_with_drain(&authority, &drain)
             {
                 return Err(GovernanceFenceNodeError::Unknown);
             }
+            stage = "release_fence";
             self.fence
-                .finish_after_external_reconciliation(
-                    content.observed.plan().batch_id(),
-                    // begin() keys governance operations by the batch digest.
-                    // Local drain evidence is specific to an attempt and node.
-                    *content.observed.plan().batch_digest(),
-                )
+                .finish_drained_plan_after_external_reconciliation(observed.plan(), &drain)
                 .map_err(|_| GovernanceFenceNodeError::Unknown)?;
             Ok(())
         })
         .await
         .unwrap_or(Err(GovernanceFenceNodeError::Unknown));
-        result?;
+        if let Err(error) = result {
+            tracing::error!(
+                stage,
+                ?error,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "governance publication delivery failed"
+            );
+            metrics::counter!("astral_unified_governance_publication_failed_total","stage"=>stage)
+                .increment(1);
+            return Err(error);
+        }
         authority
             .check_rollback_witness()
             .await

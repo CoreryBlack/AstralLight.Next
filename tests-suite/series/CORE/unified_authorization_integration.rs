@@ -1,9 +1,9 @@
 //! Real MySQL/RabbitMQ checks for unfinished unified authorization components.
 //!
 //! These tests require an explicitly identified, disposable database on
-//! loopback; they do not accept a missing dependency as a skip. Migration and
+//! loopback; they do not accept a missing dependency as a skip. Schema drift and
 //! real-process tests execute DDL and require a fresh isolated schema for each
-//! selected test; other tests may require a different migrated state.
+//! selected test; other tests may require a different fixture state.
 //! Bootstrap-only HTTP decisions use synthetic approvals and test keys; passing
 //! them does not establish governance admission, complete publication or rollout.
 
@@ -59,8 +59,8 @@ use uuid::Uuid;
 // The remote SSH tunnel adds latency to each bounded multi-query transaction.
 const DEADLINE: Duration = Duration::from_secs(25);
 const CAPTURE_DEADLINE: Duration = Duration::from_secs(25);
-const MIGRATION_SQL: &str =
-    include_str!("../../../astral-db/unified-migrations/20261207000001_unified_authorization.sql");
+#[path = "../../../astral-db/tests/support/fresh_schema.rs"]
+mod fresh_schema;
 
 // Structurally valid fixture material is not evidence of policy admission.
 fn synthetic_governance_change(
@@ -180,6 +180,14 @@ fn require_remote_host() {
     assert_eq!(std::env::consts::OS, "linux");
 }
 
+async fn fresh_test_pool() -> MySqlPool {
+    let pool = isolated_pool().await;
+    let run = env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap();
+    let server = env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
+    fresh_schema::verify(&pool, &server, &run).await;
+    pool
+}
+
 async fn isolated_pool() -> MySqlPool {
     assert_eq!(env::var("RUST_INTEGRATION_REQUIRED").as_deref(), Ok("1"));
     let database =
@@ -227,105 +235,8 @@ fn actor() -> CandidateIdentity {
 
 #[tokio::test]
 #[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
-async fn migration_target_preflight_rejects_wrong_database_and_server() {
-    let pool = isolated_pool().await;
-    let database = env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap();
-    let uuid = env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
-    let statement = MIGRATION_SQL
-        .split_once("SELECT IF(COALESCE(DATABASE() IS NOT NULL")
-        .unwrap()
-        .1
-        .split_once("AS target_preflight;")
-        .unwrap()
-        .0;
-    let statement =
-        format!("SELECT IF(COALESCE(DATABASE() IS NOT NULL{statement}AS target_preflight");
-    let mut connection = pool.acquire().await.unwrap();
-    sqlx::query("SET @unified_expected_database = ?, @unified_expected_server_uuid = ?")
-        .bind("astral_rehearsal_nonmatching")
-        .bind(&uuid)
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    assert!(sqlx::query(&statement)
-        .fetch_one(&mut *connection)
-        .await
-        .is_err());
-    sqlx::query("SET @unified_expected_database = ?, @unified_expected_server_uuid = ?")
-        .bind(&database)
-        .bind("nonmatching-server")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    assert!(sqlx::query(&statement)
-        .fetch_one(&mut *connection)
-        .await
-        .is_err());
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND LEFT(table_name,13)='unified_auth_'").fetch_one(&mut *connection).await.unwrap();
-    assert_eq!(count, 36);
-}
-
-#[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
-async fn migration_refuses_an_existing_namespace_without_changing_marker() {
-    let pool = isolated_pool().await;
-    let database = env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap();
-    let uuid = env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
-    let run_id = env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap();
-    let sha = env::var("ASTRAL_UNIFIED_TEST_SCHEMA_SHA256").unwrap();
-    let body = MIGRATION_SQL
-        .split_once("DELIMITER $$\n")
-        .unwrap()
-        .1
-        .split_once("\nEND$$")
-        .unwrap()
-        .0;
-    let create_procedure = format!("{body}\nEND");
-    let mut connection = pool.acquire().await.unwrap();
-    sqlx::query("SET @unified_expected_database=?, @unified_expected_server_uuid=?, @unified_run_id=?, @unified_artifact_sha256=?, @unified_approval_ref='isolated-test-authorized', @unified_backup_ref='ephemeral-empty-database', @unified_recovery_ref='discard-test-container'")
-        .bind(database).bind(uuid).bind(&run_id).bind(sha).execute(&mut *connection).await.unwrap();
-    sqlx::raw_sql(&create_procedure)
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    let attempted = sqlx::raw_sql("CALL unified_auth_migrate_20261207000001()")
-        .execute(&mut *connection)
-        .await;
-    let cleanup = sqlx::raw_sql("DROP PROCEDURE unified_auth_migrate_20261207000001")
-        .execute(&mut *connection)
-        .await;
-    cleanup.unwrap();
-    let failure = attempted.expect_err("existing namespace must fail closed");
-    let database_error = failure
-        .as_database_error()
-        .expect("expected MySQL rejection");
-    assert_eq!(database_error.code().as_deref(), Some("45000"));
-    assert!(database_error
-        .message()
-        .contains("unified namespace exists"));
-    let state: Vec<u8> =
-        sqlx::query_scalar("SELECT run_state FROM unified_auth_schema_run WHERE run_id=?")
-            .bind(run_id.as_bytes())
-            .fetch_one(&mut *connection)
-            .await
-            .unwrap();
-    assert_eq!(state, b"APPLIED");
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND LEFT(table_name,13)='unified_auth_'").fetch_one(&mut *connection).await.unwrap();
-    assert_eq!(count, 36);
-}
-
-#[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
 async fn schema_constraints_enforce_single_identity_and_overlay() {
-    let pool = isolated_pool().await;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() \
-         AND LEFT(table_name, 13) = 'unified_auth_'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(count, 36);
+    let pool = fresh_test_pool().await;
     let user = id();
     let tenant = id();
     let card = id();

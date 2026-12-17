@@ -709,6 +709,10 @@ fn governance_plan_binds_batch_digest_and_the_complete_card_scope() {
         fence.recheck_drain_evidence(&evidence, &distributed),
         Err(LocalFenceError::Blocked)
     );
+    assert_eq!(
+        fence.finish_drained_plan_after_external_reconciliation(&distributed, &evidence),
+        Err(LocalFenceError::Blocked)
+    );
     drop(own);
     let duplicate_evidence = fence.drain_active_plan(&distributed).unwrap();
     assert_eq!(duplicate_evidence.digest(), evidence.digest());
@@ -723,6 +727,10 @@ fn governance_plan_binds_batch_digest_and_the_complete_card_scope() {
         .drain_evidence(&restarted_lease, &distributed)
         .unwrap();
     assert_ne!(restarted_evidence.digest(), evidence.digest());
+    assert_eq!(
+        fence.finish_drained_plan_after_external_reconciliation(&distributed, &restarted_evidence),
+        Err(LocalFenceError::Changed)
+    );
     assert_eq!(
         fence.recheck_drain_evidence(&evidence, &distributed),
         Ok(())
@@ -776,6 +784,18 @@ fn governance_plan_binds_batch_digest_and_the_complete_card_scope() {
     assert!(expiring
         .recheck_drain_evidence(&expiring_evidence, &distributed)
         .is_err());
+    assert!(expiring
+        .finish_drained_plan_after_external_reconciliation(&distributed, &expiring_evidence)
+        .is_err());
+    let release = expiring.drain_active_plan(&distributed).unwrap();
+    assert_eq!(release.digest(), expiring_evidence.digest());
+    expiring
+        .finish_drained_plan_after_external_reconciliation(&distributed, &release)
+        .unwrap();
+    assert!(expiring.observe(plan.scopes()).is_ok());
+    assert!(expiring
+        .finish_drained_plan_after_external_reconciliation(&distributed, &release)
+        .is_err());
     let other_members = FenceMembership::prepare(
         id(60),
         [61; 32],
@@ -806,6 +826,59 @@ fn governance_plan_binds_batch_digest_and_the_complete_card_scope() {
         fence.recheck_drain_evidence(&evidence, &distributed),
         Err(LocalFenceError::Changed)
     );
+}
+
+#[test]
+fn closing_cas_rechecks_a_registration_and_rejects_an_earlier_attempt() {
+    let fence = ready();
+    let plan = governance_fence_plan();
+    let local = LocalGovernanceFencePlan::from_fence_plan(&plan).unwrap();
+    let open = || {
+        let LocalFenceBegin::Opened(lease) = fence
+            .begin(local.operation(), *local.digest(), local.scopes())
+            .unwrap()
+        else {
+            panic!("expected a new attempt")
+        };
+        lease
+    };
+    let first = open();
+    let stale = fence.drain_active_plan(&plan).unwrap();
+    fence.abort_after_confirmed_rollback(&first).unwrap();
+    let second = open();
+    assert_eq!(
+        fence.finish_drained_plan_after_external_reconciliation(&plan, &stale),
+        Err(LocalFenceError::Changed)
+    );
+    let drain = fence.drain_active_plan(&plan).unwrap();
+    assert_ne!(drain.digest(), stale.digest());
+
+    // Force a registration after the first successful check, before the CAS.
+    // The second check must observe it, even though the first snapshot was clear.
+    let registered = std::cell::OnceCell::new();
+    let result = fence.close_operation(
+        local.operation(),
+        *local.digest(),
+        Some(second.attempt),
+        OperationState::Completed,
+        || {
+            fence.recheck_drain_evidence(&drain, &plan)?;
+            registered.get_or_init(|| {
+                fence
+                    .observe_for_owned_operation(local.scopes(), &second)
+                    .unwrap()
+            });
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err(LocalFenceError::Blocked));
+    assert!(registered.get().is_some());
+    assert!(fence.observe(local.scopes()).is_err());
+    drop(registered);
+    fence
+        .finish_drained_plan_after_external_reconciliation(&plan, &drain)
+        .unwrap();
+    assert!(fence.observe(local.scopes()).is_ok());
 }
 
 #[test]
@@ -1316,7 +1389,9 @@ fn required_service_lease_expires_without_being_resurrected_by_renewal() {
 
     // Force the monotonic deadline into the past without timing-sensitive sleep.
     let mut state = (**fence.snapshot.load()).clone();
-    state.service_deadline = Some(Instant::now() - Duration::from_millis(1));
+    state.service_lease = Some(Arc::new(LeaseDeadline::initial(
+        Instant::now() - Duration::from_millis(1),
+    )));
     fence.snapshot.store(Arc::new(state));
     assert!(fence.observe(&[card(1, 3)]).is_err());
     assert_eq!(
@@ -1472,11 +1547,40 @@ fn service_transition_and_recovery_checkpoint_fail_closed() {
         .unwrap();
     fence.record_externally_reconciled(&replacement).unwrap();
     let observed = fence.observe(&[card(1, 2)]).unwrap();
-    fence.service_transition.store(true, Ordering::Release);
+    // Pause just after the writer CAS. New and in-flight requests still
+    // see the prior deadline, including registrations that clone the state.
+    let old = observed.service_deadline().unwrap();
+    let pending = Arc::new(LeaseDeadline::pending(old));
+    let mut state = (**fence.snapshot.load()).clone();
+    state.service_lease = Some(pending.clone());
+    fence.publish_writer_state(state).unwrap();
+    let during = fence.observe(&[card(1, 3)]).unwrap();
+    assert_eq!(during.service_deadline(), Some(old));
+    assert!(fence.recheck(&observed).is_ok());
+    assert_eq!(pending.confirmed(), None);
+    assert!(!pending.confirm(old));
+    let later = old + Duration::from_millis(1);
+    assert!(pending.confirm(later));
+    assert!(!pending.confirm(later + Duration::from_secs(1)));
+    assert_eq!(
+        fence.observe(&[card(1, 4)]).unwrap().service_deadline(),
+        Some(later)
+    );
+    assert_eq!(during.service_deadline(), Some(old));
+    assert!(fence.recheck(&during).is_ok());
+    assert!(fence.recheck(&observed).is_ok());
+
+    // A writer delayed past the old interval cannot revive the node.
+    let expired = Arc::new(LeaseDeadline::pending(
+        Instant::now() - Duration::from_millis(1),
+    ));
+    let mut state = (**fence.snapshot.load()).clone();
+    state.service_lease = Some(expired.clone());
+    fence.publish_writer_state(state).unwrap();
     assert!(fence.observe(&[card(1, 3)]).is_err());
     assert!(fence.recheck(&observed).is_err());
-    fence.service_transition.store(false, Ordering::Release);
-    assert!(fence.recheck(&observed).is_ok());
+    assert!(!expired.confirm(later));
+    assert!(fence.recheck(&during).is_err());
 }
 
 #[test]
@@ -1510,4 +1614,190 @@ fn verified_recovery_release_requires_checkpoint_generation_and_service_deadline
         fence.record_recovery_completed(&checkpoint, 1, &digest),
         Err(LocalFenceError::Blocked)
     ));
+}
+
+#[test]
+fn partition_requires_both_exact_locally_reconciled_publications() {
+    use astral_types::unified_authorization::SessionFenceKind;
+    let fence = LocalRequestFence::new_with_required_service_lease(16, 16).unwrap();
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence
+        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(4))
+        .unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let mut governance =
+        LocalGovernanceFencePlan::from_fence_plan(&governance_fence_plan()).unwrap();
+    let mut session =
+        LocalSessionFencePlan::from_material(&session_material(SessionFenceKind::Refresh)).unwrap();
+    let ready = |g: &LocalGovernanceFencePlan, s: &LocalSessionFencePlan| {
+        fence.published_scopes_protected(std::slice::from_ref(g), std::slice::from_ref(s))
+    };
+    assert!(fence.published_scopes_protected(&[], &[]));
+    assert!(!ready(&governance, &session));
+    let LocalFenceBegin::Opened(first) = fence
+        .begin(
+            governance.operation(),
+            *governance.digest(),
+            governance.scopes(),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    fence
+        .begin(session.operation(), *session.digest(), session.scopes())
+        .unwrap();
+    assert!(!ready(&governance, &session));
+    fence
+        .finish_after_external_reconciliation(session.operation(), *session.digest())
+        .unwrap();
+    assert!(!ready(&governance, &session));
+    fence.abort_after_confirmed_rollback(&first).unwrap();
+    assert!(!ready(&governance, &session));
+    fence
+        .begin(
+            governance.operation(),
+            *governance.digest(),
+            governance.scopes(),
+        )
+        .unwrap();
+    fence
+        .finish_after_external_reconciliation(governance.operation(), *governance.digest())
+        .unwrap();
+    assert!(ready(&governance, &session));
+    let duplicate = LocalGovernanceFencePlan::from_fence_plan(&governance_fence_plan()).unwrap();
+    let digest = governance.digest;
+    governance.digest = [89; 32];
+    assert!(!ready(&governance, &session));
+    governance.digest = digest;
+    let scopes = std::mem::replace(&mut session.scopes, vec![card(3, 4)]);
+    assert!(!ready(&governance, &session));
+    session.scopes = scopes;
+    assert!(ready(&governance, &session));
+    assert!(!fence.published_scopes_protected(&[governance, duplicate], &[]));
+    fence.isolate().unwrap();
+    assert!(!fence.published_scopes_protected(&[], &[session]));
+}
+
+#[test]
+fn restored_published_session_cannot_authorize_its_scope_or_block_a_new_session() {
+    use astral_types::unified_authorization::SessionFenceKind;
+    let fence = LocalRequestFence::new_with_required_service_lease(16, 16).unwrap();
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence
+        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(4))
+        .unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let material = session_material(SessionFenceKind::Refresh);
+    let session = LocalSessionFencePlan::from_material(&material).unwrap();
+    let epoch = fence.service_lease_epoch().unwrap();
+    let before = fence.memory_checkpoint().unwrap();
+    fence
+        .renew_service_lease_for_mixed_plans(
+            &epoch,
+            Instant::now(),
+            Duration::from_secs(4),
+            &[],
+            &[&material],
+            &BTreeSet::from([session.operation()]),
+        )
+        .unwrap();
+    let protected = || fence.published_scopes_protected(&[], std::slice::from_ref(&session));
+    assert!(protected());
+    assert!(fence.seal_memory(before, session.scopes()).is_none());
+    for &retired in session.scopes() {
+        assert!(fence
+            .seal_memory(fence.memory_checkpoint().unwrap(), &[retired])
+            .is_none());
+    }
+    let fresh = LocalFenceScope::Session { session: id(93) };
+    let stamp = fence
+        .seal_memory(fence.memory_checkpoint().unwrap(), &[fresh])
+        .unwrap();
+    assert!(fence.memory_service_deadline(&stamp).is_some());
+    // Even one missing local overlay makes a restored active plan insufficient.
+    let mut state = (**fence.snapshot.load()).clone();
+    state.scopes.remove(&session.scopes()[0]);
+    fence.snapshot.store(Arc::new(state));
+    assert!(!protected());
+}
+
+fn memory_fence() -> LocalRequestFence {
+    let fence = LocalRequestFence::new_with_required_service_lease(16, 16).unwrap();
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence
+        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(4))
+        .unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    fence
+}
+
+#[test]
+fn resident_group_counts_readers_not_slots_and_preserves_scope_expansion() {
+    let fence = memory_fence();
+    let rule = LocalFenceScope::RuleSet {
+        tenant: id(1),
+        rule_set: id(9),
+    };
+    let scopes = [card(1, 2), rule];
+    let stamp = fence
+        .seal_memory(fence.memory_checkpoint().unwrap(), &scopes)
+        .unwrap();
+    let view = fence.snapshot.load_full();
+    assert!(view.active().next().is_none());
+    assert!(fence.observe_memory(&stamp, &[rule]).is_err());
+    assert!(memory_fence().observe_memory(&stamp, &scopes).is_err());
+    let a = fence.observe_memory(&stamp, &scopes).unwrap();
+    let b = fence.observe_memory(&stamp, &scopes).unwrap();
+    let body = a.clone();
+    assert_ne!(a, b);
+    assert_eq!(a, body);
+    assert_eq!(view.active().count(), 1);
+    assert!(Arc::ptr_eq(&view, &fence.snapshot.load_full()));
+    fence.begin(id(30), [7; 32], &[card(3, 3)]).unwrap();
+    assert_eq!(fence.operation_drained(id(30), [7; 32]), Ok(true));
+    assert!(fence.recheck(&a).is_ok());
+    fence
+        .begin(
+            id(31),
+            [8; 32],
+            &[LocalFenceScope::GlobalRuleSet { rule_set: id(9) }],
+        )
+        .unwrap();
+    assert!(fence.observe_memory(&stamp, &scopes).is_err());
+    assert!(fence.recheck(&a).is_err());
+    drop((a, b, stamp));
+    assert_eq!(fence.operation_drained(id(31), [8; 32]), Ok(false));
+    drop(body);
+    assert_eq!(fence.operation_drained(id(31), [8; 32]), Ok(true));
+    assert!(fence.snapshot.load().active_requests.is_empty());
+}
+
+#[test]
+fn concurrent_resident_responses_drain_before_recovery() {
+    let fence = memory_fence();
+    let scopes = [card(1, 2)];
+    let stamp = fence
+        .seal_memory(fence.memory_checkpoint().unwrap(), &scopes)
+        .unwrap();
+    let barrier = std::sync::Barrier::new(17);
+    std::thread::scope(|threads| {
+        for _ in 0..16 {
+            threads.spawn(|| {
+                let guard = fence.observe_memory(&stamp, &scopes).unwrap();
+                barrier.wait();
+                barrier.wait();
+                assert!(fence.recheck(&guard).is_err());
+            });
+        }
+        barrier.wait();
+        assert_eq!(fence.snapshot.load().active_requests.len(), 1);
+        fence.isolate().unwrap();
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        assert_eq!(fence.recovery_requests_drained(&checkpoint), Ok(false));
+        assert!(fence.observe_memory(&stamp, &scopes).is_err());
+        barrier.wait();
+    });
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    assert_eq!(fence.recovery_requests_drained(&checkpoint), Ok(true));
 }

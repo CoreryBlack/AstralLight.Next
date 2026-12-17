@@ -1,119 +1,19 @@
-//! Incremental Identity DDL is exercised only in the guarded disposable schema.
+//! Identity creation is exercised only in the guarded disposable schema.
 
 use super::*;
+use crate::fresh_test_pool;
 use sha2::{Digest, Sha256};
-use sqlx::Row;
-
-const IDENTITY_MIGRATION: &str = include_str!(
-    "../../../../astral-db/unified-migrations/20261208000002_unified_identity_creation.sql"
-);
 
 #[tokio::test]
 #[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
-async fn identity_migration_checks_order_and_preserves_atomic_receipt_constraints() {
+async fn identity_creation_schema_preserves_atomic_receipt_constraints() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
         .try_init();
-    let pool = isolated_pool().await;
-    let database = std::env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap();
-    let server = std::env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID").unwrap();
-    let run = std::env::var("ASTRAL_UNIFIED_TEST_RUN_ID").unwrap();
-    let base_sha = std::env::var("ASTRAL_UNIFIED_TEST_SCHEMA_SHA256").unwrap();
-    let identity_sha = hex::encode(Sha256::digest(IDENTITY_MIGRATION.as_bytes()));
-
-    let preflight = IDENTITY_MIGRATION
-        .split_once("SELECT IF(COALESCE(DATABASE() IS NOT NULL")
-        .unwrap()
-        .1
-        .split_once("AS target_preflight;")
-        .unwrap()
-        .0;
-    let preflight =
-        format!("SELECT IF(COALESCE(DATABASE() IS NOT NULL{preflight}AS target_preflight");
-    // DELIMITER is a mysql-client directive; send the exact routine body as
-    // one statement over the test's already verified disposable connection.
-    let routine = IDENTITY_MIGRATION
-        .split_once("DELIMITER $$\n")
-        .unwrap()
-        .1
-        .split_once("END$$\nDELIMITER ;")
-        .unwrap()
-        .0;
-    let routine = format!("{routine}END");
-    let mut connection = pool.acquire().await.unwrap();
-    sqlx::query("SET @unified_expected_database=?, @unified_expected_server_uuid=?, @unified_run_id=?, @unified_artifact_sha256=?, @unified_base_artifact_sha256=?, @unified_approval_ref=?, @unified_backup_ref=?, @unified_recovery_ref=?")
-        .bind("astral_rehearsal_wrong_target")
-        .bind(&server)
-        .bind(&run)
-        .bind(&identity_sha)
-        .bind("00".repeat(32))
-        .bind("isolated-rehearsal")
-        .bind("disposable-empty")
-        .bind("discard-container")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    assert!(sqlx::query(&preflight)
-        .fetch_one(&mut *connection)
-        .await
-        .is_err());
-    sqlx::query("SET @unified_expected_database=?")
-        .bind(&database)
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    sqlx::query(&preflight)
-        .fetch_one(&mut *connection)
-        .await
-        .unwrap();
-    sqlx::raw_sql(&routine)
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    let call = "CALL unified_identity_migrate_20261208000002()";
-    assert!(sqlx::raw_sql(call).execute(&mut *connection).await.is_err());
-    sqlx::query("SET @unified_base_artifact_sha256=?")
-        .bind(&base_sha)
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    // Even a correct baseline is insufficient until initialization exists.
-    assert!(sqlx::raw_sql(call).execute(&mut *connection).await.is_err());
-    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('unified_auth_identity_schema_run','unified_auth_identity_creation')")
-        .fetch_one(&mut *connection).await.unwrap();
-    assert_eq!(before, 0);
-
+    let pool = fresh_test_pool().await;
     let f = fixture(&pool).await;
-    sqlx::raw_sql(call).execute(&mut *connection).await.unwrap();
-    let marker = sqlx::query("SELECT run_id, artifact_sha256, base_artifact_sha256, run_state FROM unified_auth_identity_schema_run")
-        .fetch_one(&mut *connection).await.unwrap();
-    assert_eq!(
-        marker.try_get::<Vec<u8>, _>("run_id").unwrap(),
-        run.as_bytes()
-    );
-    assert_eq!(
-        hex::encode(marker.try_get::<Vec<u8>, _>("artifact_sha256").unwrap()),
-        identity_sha
-    );
-    assert_eq!(
-        hex::encode(
-            marker
-                .try_get::<Vec<u8>, _>("base_artifact_sha256")
-                .unwrap()
-        ),
-        base_sha
-    );
-    assert_eq!(
-        marker.try_get::<Vec<u8>, _>("run_state").unwrap(),
-        b"APPLIED"
-    );
-    assert!(sqlx::raw_sql(call).execute(&mut *connection).await.is_err());
-    let baseline_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_schema_run")
-        .fetch_one(&mut *connection)
-        .await
-        .unwrap();
-    assert_eq!(baseline_count, 1);
+    let mut connection = pool.acquire().await.unwrap();
     let owner = authority();
     let result = astral_db::unified_identity_creation_schema::verify_identity_creation_schema(
         &pool,
@@ -121,31 +21,7 @@ async fn identity_migration_checks_order_and_preserves_atomic_receipt_constraint
         CAPTURE_DEADLINE,
     )
     .await;
-    if result.is_err() {
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT CAST(t.CONSTRAINT_NAME AS CHAR),CAST(c.CHECK_CLAUSE AS CHAR) FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ('unified_auth_identity_schema_run','unified_auth_identity_creation') AND t.CONSTRAINT_TYPE='CHECK' ORDER BY 1")
-            .fetch_all(&pool).await.unwrap();
-        eprintln!("isolated schema check clauses: {rows:?}");
-    }
     assert_eq!(result, Ok(()));
-    sqlx::query("UPDATE unified_auth_identity_schema_run SET artifact_sha256=?")
-        .bind([0u8; 32].as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(
-        astral_db::unified_identity_creation_schema::verify_identity_creation_schema(
-            &pool,
-            &owner,
-            CAPTURE_DEADLINE
-        )
-        .await
-        .is_err()
-    );
-    sqlx::query("UPDATE unified_auth_identity_schema_run SET artifact_sha256=UNHEX(?)")
-        .bind(&identity_sha)
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::raw_sql(
         "ALTER TABLE unified_auth_identity_creation DROP CHECK ck_unified_identity_create_time",
     )
@@ -255,14 +131,10 @@ async fn identity_migration_checks_order_and_preserves_atomic_receipt_constraint
     .await
     .unwrap();
     assert_eq!(count, 0);
-    sqlx::raw_sql("DROP PROCEDURE unified_identity_migrate_20261208000002")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires identity migration in an explicitly guarded, run-owned MySQL 8 schema"]
+#[ignore = "requires an explicitly guarded, run-owned MySQL 8 schema"]
 async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
     use astral_common::unified_gateway::UNIFIED_USER_CREATION_PATH;
     use astral_db::unified_bootstrap_manifest::UnifiedBootstrapManifest;
@@ -280,7 +152,7 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
     };
     use std::sync::Arc;
 
-    let pool = isolated_pool().await;
+    let pool = fresh_test_pool().await;
     let f = fixture_with_rules(
         &pool,
         false,
@@ -562,7 +434,7 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
 }
 
 #[tokio::test]
-#[ignore = "requires identity migration in an explicitly guarded, run-owned MySQL 8 schema"]
+#[ignore = "requires an explicitly guarded, run-owned MySQL 8 schema"]
 async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
     use astral_common::unified_gateway::{
         encode_unified_gateway_headers, UNIFIED_USER_CREATION_PATH,
@@ -662,7 +534,7 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
             .unwrap(),
         )
     }
-    let pool = isolated_pool().await;
+    let pool = fresh_test_pool().await;
     let f = fixture_with_rules(
         &pool,
         false,
@@ -1133,7 +1005,7 @@ async fn identity_creation_startup_verifies_real_environment_and_schema() {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    let pool = isolated_pool().await;
+    let pool = fresh_test_pool().await;
     let f = fixture(&pool).await;
     let captured = capture_card_candidates(
         &pool,
@@ -1247,11 +1119,12 @@ async fn identity_creation_startup_verifies_real_environment_and_schema() {
     )
     .await;
     run_case(&executable, &manifest.0, &secret, &public_key, "disabled").await;
-    sqlx::query("UPDATE unified_auth_identity_schema_run SET artifact_sha256=?")
-        .bind([0u8; 32].as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "ALTER TABLE unified_auth_identity_creation DROP CHECK ck_unified_identity_create_time",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     run_case(
         &executable,
         &manifest.0,
@@ -1260,9 +1133,7 @@ async fn identity_creation_startup_verifies_real_environment_and_schema() {
         "schema_mismatch",
     )
     .await;
-    let hash = hex::encode(Sha256::digest(IDENTITY_MIGRATION.as_bytes()));
-    sqlx::query("UPDATE unified_auth_identity_schema_run SET artifact_sha256=UNHEX(?)")
-        .bind(hash)
+    sqlx::query("ALTER TABLE unified_auth_identity_creation ADD CONSTRAINT ck_unified_identity_create_time CHECK (created_at > 0)")
         .execute(&pool)
         .await
         .unwrap();

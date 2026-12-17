@@ -473,13 +473,9 @@ async fn tree_and_authorization_are_read_in_one_snapshot_during_move() {
         )
         .await
     });
-    let waited = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT initial_source_generation%' AND STATE LIKE 'Waiting%'").fetch_one(&pool).await.unwrap();
-            if count > 0 { break; }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }).await.is_ok();
+    let waited = super::wait_for_publication_reader(&pool, Duration::from_secs(15))
+        .await
+        .is_ok();
     if waited {
         let mut changed = pool.begin().await.unwrap();
         sqlx::query("UPDATE unified_auth_tenant SET parent_tenant_id=? WHERE tenant_id=?")

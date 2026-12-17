@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 use std::str::FromStr;
 
 use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
+use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
 use super::{
@@ -69,11 +70,12 @@ const LEGACY_IDENTITY_HEADERS: &[&str] = &[
 fn insert(
     headers: &mut HeaderMap,
     name: &'static str,
-    value: &str,
+    value: String,
 ) -> Result<(), UnifiedGatewayError> {
     headers.insert(
         HeaderName::from_static(name),
-        HeaderValue::from_str(value).map_err(|_| UnifiedGatewayError::InvalidHeaders)?,
+        HeaderValue::from_maybe_shared(Bytes::from(value))
+            .map_err(|_| UnifiedGatewayError::InvalidHeaders)?,
     );
     Ok(())
 }
@@ -103,13 +105,15 @@ fn parse_id(value: &str) -> Result<AuthorizationId, UnifiedGatewayError> {
 }
 
 fn canonical_u64(value: &str) -> Result<u64, UnifiedGatewayError> {
-    let parsed = value
-        .parse::<u64>()
-        .map_err(|_| UnifiedGatewayError::InvalidHeaders)?;
-    if parsed.to_string() != value {
+    // An unsigned decimal has no sign and no redundant leading zeroes.
+    if !value.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || (value.len() > 1 && value.starts_with('0'))
+    {
         return Err(UnifiedGatewayError::InvalidHeaders);
     }
-    Ok(parsed)
+    value
+        .parse()
+        .map_err(|_| UnifiedGatewayError::InvalidHeaders)
 }
 
 fn digest32(value: &str) -> Result<[u8; 32], UnifiedGatewayError> {
@@ -120,10 +124,38 @@ fn digest32(value: &str) -> Result<[u8; 32], UnifiedGatewayError> {
     {
         return Err(UnifiedGatewayError::InvalidHeaders);
     }
-    hex::decode(value)
-        .map_err(|_| UnifiedGatewayError::InvalidHeaders)?
-        .try_into()
-        .map_err(|_| UnifiedGatewayError::InvalidHeaders)
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(value, &mut bytes).map_err(|_| UnifiedGatewayError::InvalidHeaders)?;
+    Ok(bytes)
+}
+
+#[test]
+fn canonical_decimal_and_digest_accept_only_the_wire_encoding() {
+    for number in [0, 1, 10, u64::MAX] {
+        assert_eq!(canonical_u64(&number.to_string()).unwrap(), number);
+    }
+    for value in [
+        "",
+        "+1",
+        "-0",
+        "00",
+        "01",
+        " 1",
+        "1 ",
+        "1a",
+        "18446744073709551616",
+    ] {
+        assert!(canonical_u64(value).is_err());
+    }
+    assert_eq!(digest32(&"ab".repeat(32)).unwrap(), [0xab; 32]);
+    for value in [
+        "AB".repeat(32),
+        "ab".repeat(31),
+        "ab".repeat(33),
+        "gh".repeat(32),
+    ] {
+        assert!(digest32(&value).is_err());
+    }
 }
 
 /// Return a fresh internal-header map; Gateway must strip all client supplied
@@ -134,7 +166,7 @@ pub fn encode_unified_gateway_headers(
     context: &UnifiedGatewayContext,
 ) -> Result<HeaderMap, UnifiedGatewayError> {
     let signature = sign_unified_gateway_context(secret, context)?;
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(CONTEXT_HEADERS.len());
     for (name, value) in [
         (VERSION, "1".to_owned()),
         (USER, context.identity.user_id.to_string()),
@@ -151,10 +183,10 @@ pub fn encode_unified_gateway_headers(
         (TIMESTAMP, context.issued_at_ms.to_string()),
         (SIGNATURE, hex::encode(signature)),
     ] {
-        insert(&mut headers, name, &value)?;
+        insert(&mut headers, name, value)?;
     }
     if let Some(operation_id) = context.operation_id {
-        insert(&mut headers, OPERATION, &operation_id.to_string())?;
+        insert(&mut headers, OPERATION, operation_id.to_string())?;
     }
     Ok(headers)
 }

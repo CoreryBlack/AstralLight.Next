@@ -24,13 +24,8 @@ mod delta;
 mod full_capture;
 mod identity_capture;
 mod policy_index;
-mod policy_publication_scope;
 mod policy_registry;
-mod policy_rules_scope;
-mod policy_scope;
 mod policy_snapshot;
-mod policy_source;
-mod policy_tenant_scope;
 mod publication_capture;
 mod publication_proof;
 mod registry_capture;
@@ -61,10 +56,7 @@ pub use full_capture::{
 pub use identity_capture::{
     capture_identity_content_in_transaction, IdentityContentCapture, IdentityContentCaptureError,
 };
-pub use policy_rules_scope::{LocalRulesCandidate, LocalRulesReadLimits};
-pub use policy_scope::{LocalBindingCandidates, LocalRegistryCandidate};
 pub use policy_snapshot::compare_policy_snapshot_content;
-pub use policy_source::{LocalPolicySourceInput, LocalPolicySourceObservation};
 pub use publication_capture::{
     capture_publication_content_in_transaction, PublicationContentCapture,
     PublicationContentCaptureError,
@@ -76,7 +68,7 @@ pub use registry_capture::{
 pub use rule_capture::{
     capture_rule_content_in_transaction, RuleContentCapture, RuleContentCaptureError,
 };
-pub use scoped::{ContentCollection, ScopedContentStamp, ScopedPolicyGuard};
+pub use scoped::{ContentCollection, ScopedContentStamp};
 pub use sdk_mapping_capture::{
     capture_sdk_mapping_content_in_transaction, SdkMappingContentCapture,
     SdkMappingContentCaptureError,

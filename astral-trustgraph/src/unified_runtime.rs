@@ -51,36 +51,14 @@ async fn rollback_guard_middleware(
     } else {
         observers.control
     };
-    let is_self_context =
-        request.uri().path() == astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH;
-    if is_self_context {
-        tracing::info!("rollback witness check started before self-context");
-    }
     if let Err(error) = guard.check().await {
-        tracing::error!(
-            ?error,
-            is_self_context,
-            "rollback witness check rejected request before handler"
-        );
+        tracing::error!(?error, "rollback witness rejected request");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    if is_self_context {
-        tracing::info!("rollback witness check passed before self-context");
     }
     let response = next.run(request).await;
-    if is_self_context {
-        tracing::info!("rollback witness check started after self-context");
-    }
     if let Err(error) = guard.check().await {
-        tracing::error!(
-            ?error,
-            is_self_context,
-            "rollback witness check rejected response after handler"
-        );
+        tracing::error!(?error, "rollback witness rejected response");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    if is_self_context {
-        tracing::info!("rollback witness check passed after self-context");
     }
     response
 }
@@ -333,7 +311,9 @@ where
             .renew_owned_mixed_candidate_service_lease(
                 &ownership,
                 &session,
-                &fence_node.fence_service_lease_epoch()?,
+                &fence_node.fence_service_lease_epoch().map_err(|error| {
+                    anyhow::anyhow!("missing post-recovery lease epoch: {error}")
+                })?,
                 session_fence_lease_valid_for,
                 session_fence_lease_timeout,
             )
@@ -359,6 +339,7 @@ where
         .as_ref()
         .map(|worker: &GovernanceFenceLeaseWorker| worker.observation());
     let delivery = crate::service::unified_bootstrap_authority::GovernanceDelivery {
+        committed: Arc::default(),
         membership: startup_components
             .session_fence
             .as_ref()
@@ -375,7 +356,25 @@ where
         ),
         rollback: Some(Arc::clone(&governance_rollback)),
     };
-    let app: Router = routes.layer(axum::Extension(delivery.clone()))
+    // Apply the per-request database witness to the durable routes before
+    // merging the typed memory handlers. No URI or header can opt out.
+    let observers = RequestObservers {
+        read: Arc::new(
+            governance_rollback
+                .read_observer(authority.read_pool().clone())
+                .await
+                .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?,
+        ),
+        control: Arc::clone(governance_rollback.observer()),
+    };
+    let (memory, mut partition_worker) = authority
+        .clone()
+        .partition_read_router(Arc::clone(&fence_node), session)
+        .map_err(|_| anyhow::anyhow!("partition reader unavailable"))?;
+    let app: Router = routes
+        .layer(axum::middleware::from_fn_with_state(observers,rollback_guard_middleware))
+        .merge(memory)
+        .layer(axum::Extension(delivery.clone()))
         .fallback(unavailable)
         .layer(axum::middleware::from_fn(
             astral_common::error::global_exception_handler,
@@ -384,14 +383,6 @@ where
             |request: &axum::http::Request<axum::body::Body>| {
                 tracing::info_span!("http_request", method = %request.method(), path = %request.uri().path())
             },
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            RequestObservers {
-                read: Arc::new(governance_rollback.read_observer(authority.read_pool().clone()).await
-                    .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?),
-                control: Arc::clone(governance_rollback.observer()),
-            },
-            rollback_guard_middleware,
         ));
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
@@ -423,8 +414,17 @@ where
             let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
             Err(anyhow::anyhow!("session fence worker stopped: {reason}; HTTP drain outcome: {drain:?}"))
         }
+        result = &mut partition_worker => {
+            let _ = stop.send(());
+            let drain = tokio::time::timeout(Duration::from_secs(30), &mut server).await;
+            Err(anyhow::anyhow!("partition reader stopped: {result:?}; HTTP drain outcome: {drain:?}"))
+        }
         _ = delivery.run(&authority) => Err(anyhow::anyhow!("governance relay stopped")),
     };
+    if !partition_worker.is_finished() {
+        partition_worker.abort();
+        let _ = partition_worker.await;
+    }
     let lease_stopped = match lease_worker.take() {
         Some(worker) => worker.shutdown().await,
         None => Ok(()),
@@ -433,8 +433,14 @@ where
         Some(worker) => worker.shutdown().await,
         None => Ok(()),
     };
-    lease_stopped.map_err(anyhow::Error::msg)?;
-    fence_stopped.map_err(anyhow::Error::msg)?;
+    // Preserve the first failing worker. Shutdown of a failed subscription
+    // can independently report an unknown acknowledgement outcome.
+    if let Err(error) = served.as_ref() {
+        tracing::error!(%error, "unified TrustGraph stopped serving");
+    }
+    if lease_stopped.is_err() || fence_stopped.is_err() {
+        anyhow::bail!("TrustGraph worker shutdown failed, serving={served:?}, lease={lease_stopped:?}, subscription={fence_stopped:?}");
+    }
     if tokio::time::timeout(Duration::from_secs(4_200), producers_drained)
         .await
         .is_err()

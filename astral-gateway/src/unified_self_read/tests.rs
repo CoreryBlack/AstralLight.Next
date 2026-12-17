@@ -112,7 +112,20 @@ async fn user_card_route_binds_gateway_identity_and_exact_path() {
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
+    let context_path = astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH;
     let app = Router::new()
+        .route(
+            context_path,
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]) }),
+        )
+        .route(
+            UNIFIED_RULE_SET_CREATION_PATH,
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]) }),
+        )
+        .route(
+            UNIFIED_RULE_SET_DETAIL_ROUTE,
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]) }),
+        )
         .route(UNIFIED_USER_CARD_DETAIL_ROUTE, get(signed_upstream))
         .with_state(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -126,6 +139,21 @@ async fn user_card_route_binds_gateway_identity_and_exact_path() {
         .unwrap(),
     )
     .router();
+    for path in [
+        context_path.to_string(),
+        format!("{UNIFIED_RULE_SET_CREATION_PATH}?after={}", id(11)),
+        format!("/main/api/v1/rule-sets/{}", id(11)),
+    ] {
+        let cold = Request::builder()
+            .uri(path)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(RETRY_AFTER, "99")
+            .body(Body::empty())
+            .unwrap();
+        let pending = gateway.clone().oneshot(cold).await.unwrap();
+        assert_eq!(pending.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(pending.headers()[RETRY_AFTER], "1");
+    }
     let path = format!("/main/api/v1/user-cards/{}", id(3));
     let request = Request::builder()
         .uri(&path)

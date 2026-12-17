@@ -99,6 +99,14 @@ debug = "line-tables-only"
 # 增量编译（保留，加快迭代速度）
 incremental = true
 
+# 分布式调试构建也要在原有服务租约内完成成员签名、回执和见证核验。
+# 保持应用层的调试检查、租约和超时配置，仅优化已有的签名依赖。
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
 [profile.release]
 # 剥离所有调试符号
 debug = "none"
@@ -107,7 +115,32 @@ lto = "thin"
 # 代码生成单元 = 1 可更好地跨函数内联和优化
 # 代价是编译更慢；如 CI 编译时间敏感可改为 16
 codegen-units = 1
-# 优化级别保持默认 s（体积优先）
+# 其余依赖继续按体积优化。
 opt-level = "s"
 # 剥离符号表
 strip = "symbols"
+
+# 只对授权热路径及其运行时使用速度优化，保持通用 CPU 目标。
+[profile.release.package]
+# 本仓访问、授权和发布复核
+astral-gateway = { opt-level = 3 }
+astral-common = { opt-level = 3 }
+astral-types = { opt-level = 3 }
+policy-engine = { opt-level = 3 }
+astral-trustgraph = { opt-level = 3 }
+astral-db = { opt-level = 3 }
+# 既有签名、摘要及令牌校验
+sha2 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+jsonwebtoken = { opt-level = 3 }
+# HTTP 数据传输、任务调度及 JSON 编解码
+tokio = { opt-level = 3 }
+bytes = { opt-level = 3 }
+http = { opt-level = 3 }
+hyper = { opt-level = 3 }
+hyper-util = { opt-level = 3 }
+axum = { opt-level = 3 }
+tower = { opt-level = 3 }
+reqwest = { opt-level = 3 }
+serde_json = { opt-level = 3 }

@@ -30,6 +30,15 @@ struct SelfContext {
     tenant_id: AuthorizationId,
 }
 
+#[derive(Clone)]
+enum SelfReads {
+    Durable(Arc<UnifiedBootstrapSelfAuthority>),
+    Memory(
+        Arc<UnifiedBootstrapSelfAuthority>,
+        super::partition_reads::Reads,
+    ),
+}
+
 impl UnifiedBootstrapSelfAuthority {
     /// The handler returns only the authenticated user's own verified context.
     /// It performs Gateway verification and PolicyEngine authorization itself;
@@ -38,14 +47,50 @@ impl UnifiedBootstrapSelfAuthority {
         let path = self.route.path.clone();
         Router::new()
             .route(&path, get(self_context))
-            .with_state(self)
+            .with_state(SelfReads::Durable(self))
+    }
+
+    pub(crate) fn partition_read_router(
+        self: Arc<Self>,
+        node: Arc<crate::service::unified_governance_fence_node::GovernanceFenceNode>,
+        sessions: astral_db::unified_governance_fence::SessionFenceVerifier,
+    ) -> Result<(Router, tokio::task::JoinHandle<()>), policy_engine::UnifiedPolicyRepositoryError>
+    {
+        let (reads, worker) = self.start_partition_reads(node, sessions)?;
+        Ok((self.memory_router(reads), worker))
+    }
+
+    pub(super) fn memory_router(self: Arc<Self>, reads: super::partition_reads::Reads) -> Router {
+        Router::new()
+            .route(&self.route.path, get(self_context))
+            .with_state(SelfReads::Memory(self.clone(), reads.clone()))
+            .merge(self.rule_set_reads(Some(reads)))
+    }
+
+    /// Isolated rehearsal only. No production route or configuration can
+    /// select a fixture lease in place of the distributed publication proof.
+    #[cfg(feature = "test-support")]
+    pub async fn memory_self_router_for_test(
+        self: Arc<Self>,
+        headers: &axum::http::HeaderMap,
+        actual: &ObservedGatewayRequest<'_>,
+        deadline: Instant,
+    ) -> Result<Router, policy_engine::UnifiedPolicyRepositoryError> {
+        use policy_engine::UnifiedPolicyRepositoryError as Error;
+        if self.distributed_governance_required || self.rollback_request_guard.get().is_some() {
+            return Err(Error);
+        }
+        let bound = self.bind(headers, actual).map_err(|_| Error)?;
+        let reads = self.fixture_partition(bound.bound, deadline).await?;
+        Ok(self.memory_router(reads))
     }
 }
 
-async fn self_context(
-    State(authority): State<Arc<UnifiedBootstrapSelfAuthority>>,
-    request: Request,
-) -> Response {
+async fn self_context(State(reads): State<SelfReads>, request: Request) -> Response {
+    let authority = match &reads {
+        SelfReads::Durable(authority) => authority,
+        SelfReads::Memory(authority, _) => authority,
+    };
     let started = Instant::now();
     let (parts, body) = request.into_parts();
     let body = match tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 1)).await {
@@ -76,14 +121,30 @@ async fn self_context(
             return response(StatusCode::SERVICE_UNAVAILABLE);
         }
     };
-    let engine = match authority.policy_engine() {
-        Ok(engine) => engine,
-        Err(_) => {
-            tracing::error!("unified self-context policy engine unavailable");
-            return response(StatusCode::SERVICE_UNAVAILABLE);
+    let decision = match &reads {
+        SelfReads::Durable(_) => {
+            let Ok(engine) = authority.policy_engine() else {
+                tracing::error!("unified self-context policy engine unavailable");
+                return response(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            engine.evaluate(&policy_request, &bound).await
+        }
+        SelfReads::Memory(_, directory) => {
+            let Some(slot) = directory.acquire(&bound.bound).await else {
+                return super::rule_set_read::read_error_response(
+                    super::rule_set_read::ReadError::Cold,
+                );
+            };
+            slot.evaluate_read(
+                directory.engine(),
+                &policy_request,
+                bound.bound.gateway().candidate_token_session(),
+                &bound,
+            )
+            .await
         }
     };
-    match engine.evaluate(&policy_request, &bound).await {
+    match decision {
         UnifiedPolicyDecision::Allow { validity, .. } => {
             let identity = bound.identity();
             let mut response = Json(SelfContext {

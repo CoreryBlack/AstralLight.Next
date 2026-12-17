@@ -2,7 +2,7 @@
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires guarded disposable MySQL 8, migration 11, and capacity for 262145 temporary token rows"]
+#[ignore = "requires guarded disposable MySQL 8, the current unified schema, and capacity for 262145 temporary token rows"]
 async fn credential_revocation_rejects_token_overflow_before_bulk_update() {
     let f = fixture().await;
     let issued = f
@@ -105,7 +105,7 @@ async fn credential_revocation_rejects_token_overflow_before_bulk_update() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable MySQL 8 with migration 11"]
+#[ignore = "requires guarded disposable MySQL 8 with the current unified schema"]
 async fn credential_revocation_rejects_more_than_1024_sessions_atomically() {
     let f = fixture().await;
     let issued = f

@@ -59,7 +59,10 @@ pub use plan::CardCandidatePlan;
 pub use projection::{CardProjectionCandidate, SharedRuleSetReferenceCandidate};
 pub(crate) use publisher_source::capture_publication_source_in_tx;
 pub use rule_rows::{RuleSetCandidateCapture, SourceRulesCapture};
-pub use rule_set_collection::LockedRuleSetCollectionScope;
+pub use rule_set_collection::{
+    collection_tree_generation, rule_set_collection_target, LockedRuleSetCollectionScope,
+    LockedRuleSetPage,
+};
 pub use rule_set_creation::LockedRuleSetCreationScope;
 pub use rule_set_read::{LockedRuleSetReadScope, PublishedRuleSetDetail, RuleSetDetailCandidate};
 pub use user_card_read::{LockedUserCardReadScope, UserCardDetailCandidate};

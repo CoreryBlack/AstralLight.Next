@@ -1,3 +1,5 @@
+mod memory_read;
+
 use super::decision_proof::MATCH_CALLS;
 use super::*;
 use std::{

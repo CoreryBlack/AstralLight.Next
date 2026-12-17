@@ -34,6 +34,10 @@ use sha2::{Digest, Sha256};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 
 #[cfg(test)]
+#[path = "../tests/support/fresh_schema.rs"]
+mod fresh_schema;
+
+#[cfg(test)]
 #[path = "unified_governance_write/commit_fault_proxy.rs"]
 mod commit_fault_proxy;
 
@@ -98,6 +102,7 @@ pub mod unified_governance_write;
 pub mod unified_identity_creation_schema;
 pub mod unified_identity_security_schema;
 pub mod unified_initialization;
+pub mod unified_partition_lease;
 pub mod unified_policy_snapshot;
 pub mod unified_publication;
 mod unified_schema_check;

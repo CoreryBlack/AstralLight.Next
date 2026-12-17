@@ -15,16 +15,16 @@ use astral_db::{
     unified_snapshot::capture_bound_unified_snapshot_in_transaction,
 };
 use astral_types::unified_authorization::{
-    AuthorizationId, PublicationBootstrapAnchor, PublicationScope, PublicationScopeKind,
-    RuleSetState,
+    AuthorizationId, PublicationBootstrapAnchor, PublicationBoundary, PublicationScope,
+    PublicationScopeKind, RuleSetState,
 };
 use axum::{
-    body::to_bytes,
+    body::{to_bytes, Bytes},
     extract::{Request, State},
     http::{header::CACHE_CONTROL, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
-    Json, Router,
+    Router,
 };
 use policy_engine::{
     UnifiedCaptureNonce, UnifiedDecisionValidity, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt,
@@ -35,7 +35,10 @@ use serde::Serialize;
 use sqlx::Connection;
 use uuid::Uuid;
 
-use super::UnifiedBootstrapSelfAuthority;
+use super::{partition_reads::Reads, UnifiedBootstrapSelfAuthority, UnifiedBootstrapSelfRequest};
+use astral_common::unified_gateway::UnifiedTargetCandidate;
+use astral_db::unified_snapshot::UnifiedSnapshotCandidate;
+use policy_engine::UnifiedRuleReadPlan;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,8 +70,58 @@ impl TryFrom<RuleSetDetailCandidate> for RuleSetDetail {
     }
 }
 
+// The response is encoded once per verified target. Only a matching
+// per-actor decision may expose its bytes.
+pub(super) struct PreparedDetail {
+    head: PublicationBoundary,
+    target: UnifiedTargetCandidate,
+    body: Bytes,
+}
+
+impl PreparedDetail {
+    fn encode(detail: PublishedRuleSetDetail) -> Result<Self, CaptureError> {
+        Self::from_parts(detail.boundary().clone(), detail.into_detail())
+    }
+
+    pub(super) fn from_parts(
+        head: PublicationBoundary,
+        candidate: RuleSetDetailCandidate,
+    ) -> Result<Self, CaptureError> {
+        if head.scope.kind != PublicationScopeKind::SharedRuleSet
+            || head.scope.tenant_id != candidate.tenant_id
+            || head.scope.aggregate_id != candidate.rule_set_id
+            || head.source_generation != candidate.generation
+        {
+            return Err(CaptureError);
+        }
+        let target = candidate.target();
+        let body = RuleSetDetail::try_from(candidate).map_err(|_| CaptureError)?;
+        let body = serde_json::to_vec(&body).map_err(|_| CaptureError)?.into();
+        Ok(Self { head, target, body })
+    }
+
+    pub(super) fn matches(&self, tenant: AuthorizationId, set: AuthorizationId) -> bool {
+        self.head.scope.kind == PublicationScopeKind::SharedRuleSet
+            && self.head.scope.tenant_id == tenant
+            && self.head.scope.aggregate_id == set
+    }
+    pub(super) fn same_object(&self, other: &Self) -> bool {
+        self.head.scope == other.head.scope
+    }
+    pub(super) fn same_publication(&self, other: &Self) -> bool {
+        self.head == other.head && self.target == other.target && self.body == other.body
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RuleSetReader {
+    pub(super) authority: Arc<UnifiedBootstrapSelfAuthority>,
+    pub(super) directory: Option<Reads>,
+}
+
 #[derive(Debug)]
 pub(super) enum ReadError {
+    Cold,
     BadRequest,
     Unauthenticated,
     Decision(Box<UnifiedPolicyDecision>),
@@ -88,13 +141,20 @@ impl ReadError {
 
 impl UnifiedBootstrapSelfAuthority {
     pub fn rule_set_read_router(self: Arc<Self>) -> Router {
+        self.rule_set_reads(None)
+    }
+
+    pub(super) fn rule_set_reads(self: Arc<Self>, directory: Option<Reads>) -> Router {
         Router::new()
             .route(UNIFIED_RULE_SET_DETAIL_ROUTE, get(read_rule_set))
             .route(
                 UNIFIED_RULE_SET_CREATION_PATH,
                 get(super::rule_set_collection::read_rule_set_collection),
             )
-            .with_state(self)
+            .with_state(RuleSetReader {
+                authority: self,
+                directory,
+            })
     }
 
     fn bind_rule_set_read(
@@ -127,16 +187,17 @@ impl UnifiedBootstrapSelfAuthority {
 
     async fn read_rule_set_http(
         &self,
+        directory: Option<&Reads>,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<(RuleSetDetail, UnifiedDecisionValidity, Instant), ReadError> {
+    ) -> Result<(Bytes, UnifiedDecisionValidity, Instant), ReadError> {
         let (gateway, rule_set_id, deadline) = self.bind_rule_set_read(headers, actual)?;
         let started = Instant::now();
         let result = tokio::time::timeout(
             self.limits
                 .timeout
                 .min(deadline.saturating_duration_since(started)),
-            self.read_rule_set_inner(&gateway, rule_set_id),
+            self.read_rule_set_inner(&gateway, rule_set_id, directory),
         )
         .await
         .unwrap_or(Err(ReadError::Unknown));
@@ -157,7 +218,7 @@ impl UnifiedBootstrapSelfAuthority {
             }
             Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
-            | Err(ReadError::Unknown) => "pending",
+            | Err(ReadError::Cold | ReadError::Unknown) => "pending",
         };
         metrics::histogram!("astral_unified_rule_set_read_seconds")
             .record(started.elapsed().as_secs_f64());
@@ -165,11 +226,32 @@ impl UnifiedBootstrapSelfAuthority {
         result
     }
 
-    async fn read_rule_set_inner(
+    fn detail_actor(
         &self,
         gateway: &VerifiedUnifiedGatewayContext,
         rule_set_id: AuthorizationId,
-    ) -> Result<(RuleSetDetail, UnifiedDecisionValidity), ReadError> {
+        target: UnifiedTargetCandidate,
+        audit: AuthorizationId,
+    ) -> Result<(UnifiedBootstrapSelfRequest<'_>, UnifiedPolicyRequest), ReadError> {
+        let bound = prepare_unified_authorization_request(gateway, "rule_set", "read", target)
+            .map_err(|_| ReadError::Unknown)?;
+        let actor = UnifiedBootstrapSelfRequest {
+            authority: self,
+            bound,
+        };
+        let request = actor
+            .policy_request(audit, self.limits.timeout)
+            .and_then(|request| request.with_rule_set_read_fence(rule_set_id))
+            .map_err(|_| ReadError::Unknown)?;
+        Ok((actor, request))
+    }
+
+    async fn open_detail(
+        &self,
+        gateway: &VerifiedUnifiedGatewayContext,
+        rule_set_id: AuthorizationId,
+        audit: AuthorizationId,
+    ) -> Result<(DetailRepository<'_>, UnifiedPolicyRequest), ReadError> {
         let scope = PublicationScope {
             tenant_id: gateway.context().identity.tenant_id,
             aggregate_id: rule_set_id,
@@ -212,28 +294,77 @@ impl UnifiedBootstrapSelfAuthority {
             connection.committed = true;
             (anchor, detail)
         };
-        let bound =
-            prepare_unified_authorization_request(gateway, "rule_set", "read", detail.target())
-                .map_err(|_| ReadError::Unknown)?;
-        let actor = super::UnifiedBootstrapSelfRequest {
-            authority: self,
-            bound,
-        };
-        let request = actor
-            .policy_request(
-                AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
-                self.limits.timeout,
-            )
-            .and_then(|request| request.with_rule_set_read_fence(rule_set_id))
-            .map_err(|_| ReadError::Unknown)?;
-        let engine = self.policy_engine().map_err(|_| ReadError::Unknown)?;
+        let (actor, request) = self.detail_actor(gateway, rule_set_id, detail.target(), audit)?;
         let repository = DetailRepository {
             anchors: actor.anchors().await.map_err(|_| ReadError::Unknown)?,
             actor,
             detail,
             anchor,
         };
-        let decision = engine.evaluate(&request, &repository).await;
+        Ok((repository, request))
+    }
+
+    /// Background only. The committed target is checked against the actor
+    /// snapshot, including when the target is absent from the card's bindings.
+    pub(super) async fn capture_memory_detail(
+        &self,
+        gateway: &VerifiedUnifiedGatewayContext,
+        set: AuthorizationId,
+        audit: AuthorizationId,
+    ) -> Result<(UnifiedPolicyRequest, UnifiedPolicyEvidence, PreparedDetail), CaptureError> {
+        let (repository, request) = self
+            .open_detail(gateway, set, audit)
+            .await
+            .map_err(|_| CaptureError)?;
+        let snapshot = repository
+            .snapshot(self.shared_rules.read_index.read_plan())
+            .await?;
+        let facts = self.checked_snapshot_facts(
+            &repository.actor.bound,
+            &request,
+            &repository.anchors,
+            &snapshot,
+        )?;
+        let prepared = PreparedDetail::encode(repository.detail)?;
+        Ok((request, facts, prepared))
+    }
+
+    async fn read_rule_set_inner(
+        &self,
+        gateway: &VerifiedUnifiedGatewayContext,
+        rule_set_id: AuthorizationId,
+        directory: Option<&Reads>,
+    ) -> Result<(Bytes, UnifiedDecisionValidity), ReadError> {
+        let audit = AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes());
+        let (decision, detail) = if let Some(reads) = directory {
+            let (slot, detail) = reads
+                .detail(gateway, rule_set_id)
+                .await
+                .ok_or(ReadError::Cold)?;
+            let (actor, request) =
+                self.detail_actor(gateway, rule_set_id, detail.target.clone(), audit)?;
+            let decision = slot
+                .evaluate_read(
+                    reads.engine(),
+                    &request,
+                    gateway.candidate_token_session(),
+                    &actor,
+                )
+                .await;
+            (decision, detail.body.clone())
+        } else {
+            let engine = self.policy_engine().map_err(|_| ReadError::Unknown)?;
+            let (repository, request) = self.open_detail(gateway, rule_set_id, audit).await?;
+            let decision = engine.evaluate(&request, &repository).await;
+            let body = if matches!(decision, UnifiedPolicyDecision::Allow { .. }) {
+                PreparedDetail::encode(repository.detail)
+                    .map_err(|_| ReadError::Unknown)?
+                    .body
+            } else {
+                Bytes::new()
+            };
+            (decision, body)
+        };
         if let UnifiedPolicyDecision::Pending {
             reason,
             audit: Some(intent),
@@ -257,11 +388,7 @@ impl UnifiedBootstrapSelfAuthority {
             );
         }
         match decision {
-            UnifiedPolicyDecision::Allow { validity, .. } => {
-                RuleSetDetail::try_from(repository.detail.into_detail())
-                    .map(|detail| (detail, validity))
-                    .map_err(|_| ReadError::Unknown)
-            }
+            UnifiedPolicyDecision::Allow { validity, .. } => Ok((detail, validity)),
             other => Err(ReadError::Decision(Box::new(other))),
         }
     }
@@ -309,13 +436,11 @@ struct DetailRepository<'a> {
     detail: PublishedRuleSetDetail,
 }
 
-#[async_trait::async_trait]
-impl UnifiedPolicyRepository for DetailRepository<'_> {
-    async fn capture(
+impl DetailRepository<'_> {
+    async fn snapshot(
         &self,
-        request: &UnifiedPolicyRequest,
-        nonce: UnifiedCaptureNonce,
-    ) -> Result<UnifiedPolicyEvidence, CaptureError> {
+        plan: UnifiedRuleReadPlan,
+    ) -> Result<UnifiedSnapshotCandidate, CaptureError> {
         if !self.actor.transport_is_current() {
             return Err(CaptureError);
         }
@@ -333,7 +458,7 @@ impl UnifiedPolicyRepository for DetailRepository<'_> {
             &authority.database,
             &self.actor.bound,
             &self.anchors,
-            request.rule_read_plan(),
+            plan,
             authority.limits,
         )
         .await
@@ -355,7 +480,19 @@ impl UnifiedPolicyRepository for DetailRepository<'_> {
         if !self.actor.transport_is_current() {
             return Err(CaptureError);
         }
-        authority.attest_snapshot(
+        Ok(snapshot)
+    }
+}
+
+#[async_trait::async_trait]
+impl UnifiedPolicyRepository for DetailRepository<'_> {
+    async fn capture(
+        &self,
+        request: &UnifiedPolicyRequest,
+        nonce: UnifiedCaptureNonce,
+    ) -> Result<UnifiedPolicyEvidence, CaptureError> {
+        let snapshot = self.snapshot(request.rule_read_plan()).await?;
+        self.actor.authority.attest_snapshot(
             &self.actor.bound,
             request,
             nonce,
@@ -372,10 +509,7 @@ impl UnifiedPolicyRepository for DetailRepository<'_> {
     }
 }
 
-async fn read_rule_set(
-    State(authority): State<Arc<UnifiedBootstrapSelfAuthority>>,
-    request: Request,
-) -> Response {
+async fn read_rule_set(State(reader): State<RuleSetReader>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let body = match tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 1)).await {
         Ok(Ok(body)) if body.is_empty() => body,
@@ -392,9 +526,17 @@ async fn read_rule_set(
         body: &body,
         operation_id: None,
     };
-    match authority.read_rule_set_http(&parts.headers, &actual).await {
+    match reader
+        .authority
+        .read_rule_set_http(reader.directory.as_ref(), &parts.headers, &actual)
+        .await
+    {
         Ok((detail, validity, deadline)) => {
-            let mut result = Json(detail).into_response();
+            let mut result = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                detail,
+            )
+                .into_response();
             result
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
@@ -407,6 +549,14 @@ async fn read_rule_set(
 
 pub(super) fn read_error_response(error: ReadError) -> Response {
     match error {
+        ReadError::Cold => {
+            let mut pending = response(StatusCode::SERVICE_UNAVAILABLE);
+            pending.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+            pending
+        }
         ReadError::BadRequest => response(StatusCode::BAD_REQUEST),
         ReadError::Unauthenticated => response(StatusCode::UNAUTHORIZED),
         ReadError::Decision(_) => response(StatusCode::SERVICE_UNAVAILABLE),

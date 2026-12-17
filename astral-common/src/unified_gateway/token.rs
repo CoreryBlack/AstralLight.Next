@@ -153,20 +153,28 @@ pub struct UnifiedAccessVerifier {
     key: DecodingKey,
     algorithm: Algorithm,
     kid: String,
-    issuer: String,
-    audience: String,
+    validation: Validation,
     max_lifetime: u64,
 }
 
 impl UnifiedAccessVerifier {
     pub fn new(profile: &JwtTokenProfile) -> Result<Self, UnifiedTokenError> {
         let (key, algorithm) = key_and_algorithm(profile)?;
+        // Only the validation parameters are shared. Every token is still
+        // decoded, signature checked and validated against the current time.
+        let mut validation = Validation::new(algorithm);
+        validation.algorithms = vec![algorithm];
+        validation.leeway = 0;
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["iss", "aud", "sub", "exp", "nbf"]);
+        validation.set_issuer(&[profile.issuer.as_str()]);
+        validation.set_audience(&[profile.audience.as_str()]);
         Ok(Self {
             key,
             algorithm,
             kid: profile.kid.clone(),
-            issuer: profile.issuer.clone(),
-            audience: profile.audience.clone(),
+            validation,
             max_lifetime: u64::try_from(profile.expiry_seconds)
                 .map_err(|_| UnifiedTokenError::InvalidProfile)?,
         })
@@ -212,15 +220,16 @@ impl UnifiedAccessVerifier {
         {
             return Err(UnifiedTokenError::InvalidHeader);
         }
-        let mut validation = Validation::new(self.algorithm);
-        validation.algorithms = vec![self.algorithm];
-        validation.leeway = 0;
-        validation.validate_exp = validate_current_time;
-        validation.validate_nbf = validate_current_time;
-        validation.set_required_spec_claims(&["iss", "aud", "sub", "exp", "nbf"]);
-        validation.set_issuer(&[self.issuer.as_str()]);
-        validation.set_audience(&[self.audience.as_str()]);
-        Ok(decode::<T>(token, &self.key, &validation)
+        let mut historical;
+        let validation = if validate_current_time {
+            &self.validation
+        } else {
+            historical = self.validation.clone();
+            historical.validate_exp = false;
+            historical.validate_nbf = false;
+            &historical
+        };
+        Ok(decode::<T>(token, &self.key, validation)
             .map_err(|_| UnifiedTokenError::InvalidToken)?
             .claims)
     }

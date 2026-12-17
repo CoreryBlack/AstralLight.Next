@@ -105,7 +105,7 @@ impl GovernanceFenceNode {
         bytes: &[u8],
         transition: u64,
         expected_kind: &str,
-    ) -> Result<(SignedFenceAck, LocalDrainEvidence), GovernanceFenceNodeError> {
+    ) -> Result<(SignedFenceAck, LocalDrainEvidence, FenceAckPhase), GovernanceFenceNodeError> {
         use GovernanceFenceNodeError as Error;
         if !matches!(
             (notice.payload().phase, transition, expected_kind),
@@ -124,6 +124,11 @@ impl GovernanceFenceNode {
         let state: String = row
             .try_get("participant_state")
             .map_err(|_| Error::Unknown)?;
+        let participant_phase = match state.as_str() {
+            "FENCED" => FenceAckPhase::Fenced,
+            "APPLIED" => FenceAckPhase::Applied,
+            _ => return Err(Error::Unknown),
+        };
         let incarnation: Vec<u8> = row.try_get("incarnation_id").map_err(|_| Error::Unknown)?;
         let generation: u64 = row.try_get("node_generation").map_err(|_| Error::Unknown)?;
         let evidence: Vec<u8> = row.try_get("fenced_evidence").map_err(|_| Error::Unknown)?;
@@ -144,7 +149,6 @@ impl GovernanceFenceNode {
             || wire != bytes
             || stored_digest.as_slice() != actual_digest.as_slice()
             || kind != expected_kind
-            || !matches!(state.as_str(), "FENCED" | "APPLIED")
             || incarnation.as_slice() != self.incarnation.as_bytes()
             || generation != self.runtime_generation().get()
             || history_incarnation != incarnation
@@ -190,6 +194,6 @@ impl GovernanceFenceNode {
         self.fence
             .recheck_drain_evidence(&local, plan)
             .map_err(|_| Error::Unknown)?;
-        Ok((signed, local))
+        Ok((signed, local, participant_phase))
     }
 }

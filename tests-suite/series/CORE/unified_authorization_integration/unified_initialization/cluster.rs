@@ -12,7 +12,14 @@ pub(super) use services::Cluster;
 #[ignore = "requires dedicated SSH host, cached images and built service binaries"]
 async fn http_partition_rollback() {
     let cluster = Cluster::start().await;
-    run_services(Some(&cluster)).await;
+    run_services(ServiceRun::Partition(&cluster)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires dedicated SSH host, cached images and built service binaries"]
+async fn http_memory_session_lifecycle() {
+    let cluster = Cluster::start().await;
+    run_services(ServiceRun::Sessions(&cluster)).await;
 }
 
 pub(super) struct Probe<'a> {
@@ -27,12 +34,15 @@ pub(super) struct Probe<'a> {
     pub(super) members: [(Uuid, Uuid); 2],
     pub(super) batch: AuthorizationId,
     pub(super) change: Value,
+    pub(super) accepted_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 const BUDGET: Duration = Duration::from_secs(60);
 
 #[path = "cluster/incremental.rs"]
 mod incremental;
+#[path = "cluster/lease.rs"]
+mod lease;
 #[path = "cluster/pressure.rs"]
 mod pressure;
 
@@ -216,6 +226,15 @@ impl Probe<'_> {
             .send()
             .await
             .unwrap();
+        // Close the stale-read window at the response headers, before the
+        // harness waits for or decodes the acceptance body.
+        if result.status() == reqwest::StatusCode::ACCEPTED {
+            let expected = self.change["changes"][0]["expectedRuleSet"]["generation"]
+                .as_u64()
+                .unwrap();
+            self.accepted_generation
+                .store(expected + 1, std::sync::atomic::Ordering::Release);
+        }
         let ms = start.elapsed().as_millis();
         println!(
             "CLUSTER {}",
@@ -237,37 +256,56 @@ impl Probe<'_> {
     }
 
     async fn observe(&self, index: usize, start: Instant, accepted_ms: u128) {
-        let mut applied = None;
-        let mut denied = None;
-        let mut samples = 0;
-        while applied.is_none() || denied.is_none() {
-            let http = self.get(index).await;
-            samples += 1;
-            let elapsed = start.elapsed().as_millis();
-            if samples == 1 || http == 403 && denied.is_none() {
-                println!(
-                    "CLUSTER {}",
-                    json!({"event":"probe","node":index+1,"elapsed_ms":elapsed,"http":http})
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const SAMPLE: Duration = Duration::from_millis(50);
+        // A pending HTTP read can legitimately span the cutover. Observe
+        // the durable acknowledgement independently, without canceling or
+        // replaying the HTTP request, and sample until BOTH are observed.
+        let receipt_seen = AtomicBool::new(false);
+        let receipt = async {
+            while !self.receipt(index, "APPLIED").await {
+                tokio::time::sleep(SAMPLE).await;
+            }
+            let at = start.elapsed().as_millis();
+            receipt_seen.store(true, Ordering::Release);
+            at
+        };
+        let responses = async {
+            let mut first = None;
+            let mut denied = None;
+            let mut samples = 0;
+            loop {
+                let http = self.get(index).await;
+                samples += 1;
+                let elapsed = start.elapsed().as_millis();
+                if samples == 1 || http == 403 && denied.is_none() {
+                    println!(
+                        "CLUSTER {}",
+                        json!({"event":"probe","node":index+1,"elapsed_ms":elapsed,"http":http})
+                    );
+                }
+                assert!(
+                    matches!(http, 403 | 503),
+                    "unexpected post-commit HTTP {http}"
                 );
+                let first_ms = *first.get_or_insert(elapsed);
+                if http == 403 {
+                    denied.get_or_insert(elapsed);
+                }
+                if let (Some(deny_ms), true) = (denied, receipt_seen.load(Ordering::Acquire)) {
+                    break (first_ms, deny_ms, samples);
+                }
+                tokio::time::sleep(SAMPLE).await;
             }
-            assert!(
-                matches!(http, 403 | 503),
-                "unexpected post-commit HTTP {http}"
-            );
-            if http == 403 {
-                denied.get_or_insert(elapsed);
-            }
-            if applied.is_none() && self.receipt(index, "APPLIED").await {
-                applied = Some(start.elapsed().as_millis());
-            }
-            if applied.is_none() || denied.is_none() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
+        };
+        let (applied, (first, denied, samples)) = tokio::join!(receipt, responses);
         assert!(self.receipt(index, "FENCED").await);
         println!(
             "CLUSTER {}",
-            json!({"event":"converged","node":index+1,"applied_ms":applied,"deny_ms":denied,"deny_from_202_ms":denied.unwrap() - accepted_ms,"samples":samples})
+            json!({"event":"converged","node":index+1,"applied_ms":applied,
+                "applied_from_202_ms":applied - accepted_ms,
+                "blocked_from_202_ms":first - accepted_ms,"deny_ms":denied,
+                "deny_from_202_ms":denied - accepted_ms,"samples":samples})
         );
     }
 
@@ -316,6 +354,9 @@ impl Probe<'_> {
 
     pub(super) async fn exercise(&self, spec: &UnifiedInitialSpec, nodes: [&Service; 2]) -> bool {
         let mode = env::var("CASE3A_PARTITION").unwrap_or_else(|_| "prepare".into());
+        if mode == "healthy" {
+            self.witness_gap(spec.tenant_id).await;
+        }
         let baseline = self.both().await;
         assert_eq!(baseline, [200, 200]);
         println!(
@@ -369,12 +410,27 @@ impl Probe<'_> {
             (initial.0, final_pair.1)
         );
         let offsets = nodes.map(|node| std::fs::metadata(&node.log).unwrap().len() as usize);
-        let replay = self.both().await;
-        let rejected = [0, 1].map(|i| {
-            let log = std::fs::read(&nodes[i].log).unwrap();
-            String::from_utf8_lossy(&log[offsets[i]..])
-                .contains("rollback witness check rejected request before handler")
-        });
+        let (replay, rejected) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let replay = self.both().await;
+                assert_eq!(
+                    replay,
+                    [503, 503],
+                    "rolled-back source must not return a decision"
+                );
+                let rejected = [0, 1].map(|i| {
+                    let log = std::fs::read(&nodes[i].log).unwrap();
+                    String::from_utf8_lossy(&log[offsets[i]..])
+                        .contains("partition source witness rejected operation")
+                });
+                if rejected == [true, true] {
+                    break (replay, rejected);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("both memory owners must identify the witness conflict");
         println!(
             "CLUSTER {}",
             json!({"event":"live_replay","http":replay,"guard_rejected":rejected})

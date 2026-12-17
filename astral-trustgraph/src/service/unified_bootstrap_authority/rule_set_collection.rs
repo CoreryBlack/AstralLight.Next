@@ -1,17 +1,20 @@
 //! Authorized, tenant-owned rule-set summaries from one locked page.
 
 use std::{
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    num::NonZeroU64,
+    time::{Duration, Instant},
 };
 
 use astral_common::unified_gateway::{
     parse_unified_rule_set_collection_path, prepare_unified_authorization_request,
-    verify_unified_gateway_headers, BoundUnifiedRequest, ObservedGatewayRequest,
-    VerifiedUnifiedGatewayContext,
+    verify_unified_gateway_headers_local, BoundUnifiedRequest, ObservedGatewayRequest,
+    UnifiedTargetCandidate, VerifiedUnifiedGatewayContext,
 };
 use astral_db::{
-    unified_candidate::{LockedRuleSetCollectionScope, RuleSetDetailCandidate},
+    unified_candidate::{
+        rule_set_collection_target, LockedRuleSetCollectionScope, LockedRuleSetPage,
+        RuleSetDetailCandidate,
+    },
     unified_session_candidate::lock_access_session_candidate,
 };
 use astral_types::unified_authorization::{
@@ -30,8 +33,9 @@ use sqlx::Connection;
 use uuid::Uuid;
 
 use super::{
-    rule_set_read::{read_error_response, response, ReadError},
-    UnifiedBootstrapSelfAuthority,
+    partition_reads::Reads,
+    rule_set_read::{read_error_response, response, ReadError, RuleSetReader},
+    UnifiedBootstrapSelfAuthority, UnifiedBootstrapSelfRequest,
 };
 
 #[derive(Serialize)]
@@ -46,17 +50,17 @@ struct RuleSetSummary {
     hash: String,
 }
 
-impl TryFrom<RuleSetDetailCandidate> for RuleSetSummary {
+impl TryFrom<&RuleSetDetailCandidate> for RuleSetSummary {
     type Error = ();
 
-    fn try_from(value: RuleSetDetailCandidate) -> Result<Self, Self::Error> {
+    fn try_from(value: &RuleSetDetailCandidate) -> Result<Self, Self::Error> {
         Ok(Self {
             rule_set_id: value.rule_set_id,
             tenant_id: value.tenant_id,
             state: value.state,
             generation: value.generation.get(),
-            version: String::from_utf8(value.version).map_err(|_| ())?,
-            timestamp: String::from_utf8(value.timestamp).map_err(|_| ())?,
+            version: String::from_utf8(value.version.clone()).map_err(|_| ())?,
+            timestamp: String::from_utf8(value.timestamp.clone()).map_err(|_| ())?,
             hash: hex::encode(value.hash),
         })
     }
@@ -83,26 +87,70 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(ReadError::BadRequest);
         }
-        let clock_started = Instant::now();
-        let now_ms: i64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ReadError::Unknown)?
-            .as_millis()
-            .try_into()
-            .map_err(|_| ReadError::Unknown)?;
-        let gateway = verify_unified_gateway_headers(
+        let gateway = verify_unified_gateway_headers_local(
             &self.gateway_secret,
             headers,
             actual,
-            now_ms,
             self.max_gateway_skew_ms,
             1,
         )
         .map_err(|_| ReadError::Unauthenticated)?;
         let deadline = gateway
-            .transport_deadline(clock_started, now_ms, self.max_gateway_skew_ms)
-            .map_err(|_| ReadError::Unauthenticated)?;
+            .local_transport_deadline()
+            .ok_or(ReadError::Unauthenticated)?;
         Ok((gateway, deadline))
+    }
+
+    pub(super) fn collection_actor(
+        &self,
+        gateway: &VerifiedUnifiedGatewayContext,
+        tree: NonZeroU64,
+    ) -> Result<UnifiedBootstrapSelfRequest<'_>, ReadError> {
+        let context = gateway.context();
+        if context.audience != self.route.audience
+            || context.method != "GET"
+            || context.operation_id.is_some()
+            || parse_unified_rule_set_collection_path(&context.path_and_query).is_none()
+        {
+            return Err(ReadError::BadRequest);
+        }
+        let target = rule_set_collection_target(context.identity.tenant_id, tree);
+        let bound = prepare_unified_authorization_request(gateway, "rule_set", "read", target)
+            .map_err(|_| ReadError::Unknown)?;
+        Ok(UnifiedBootstrapSelfRequest {
+            authority: self,
+            bound,
+        })
+    }
+
+    /// Authorization completes before the business connection is acquired.
+    /// The cursor selects data, never a different authorization object.
+    pub(super) async fn authorize_memory_collection(
+        &self,
+        reads: &Reads,
+        gateway: &VerifiedUnifiedGatewayContext,
+    ) -> Result<(UnifiedTargetCandidate, UnifiedDecisionValidity), ReadError> {
+        let (slot, tree) = reads.collection(gateway).await.ok_or(ReadError::Cold)?;
+        let actor = self.collection_actor(gateway, tree)?;
+        let request = actor
+            .policy_request(
+                AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
+                self.limits.timeout,
+            )
+            .map_err(|_| ReadError::Unknown)?;
+        let decision = slot
+            .evaluate_read(
+                reads.engine(),
+                &request,
+                gateway.candidate_token_session(),
+                &actor,
+            )
+            .await;
+        let validity = Self::collection_decision(decision)?;
+        Ok((
+            rule_set_collection_target(gateway.context().identity.tenant_id, tree),
+            validity,
+        ))
     }
 
     async fn evaluate_rule_set_collection(
@@ -122,7 +170,12 @@ impl UnifiedBootstrapSelfAuthority {
             .rule_set_collection_policy_repository(scope, gateway, bound)
             .map_err(|_| ReadError::Unknown)?;
         let decision = engine.evaluate(&request, &repository).await;
-        drop(repository);
+        Self::collection_decision(decision)
+    }
+
+    fn collection_decision(
+        decision: UnifiedPolicyDecision,
+    ) -> Result<UnifiedDecisionValidity, ReadError> {
         if let UnifiedPolicyDecision::Pending {
             reason,
             audit: Some(intent),
@@ -151,10 +204,58 @@ impl UnifiedBootstrapSelfAuthority {
         }
     }
 
+    async fn read_collection_page(
+        &self,
+        scope: &mut LockedRuleSetPage<'_, '_>,
+    ) -> Result<RuleSetCollection, ReadError> {
+        let tenant = scope.tenant();
+        let ids = scope.ids().to_vec();
+        let next_after = scope.next_after();
+        let mut items = Vec::with_capacity(ids.len());
+        for set in ids {
+            let mut item = scope
+                .lock_item(&self.database, set, self.limits.timeout)
+                .await
+                .map_err(|_| ReadError::Unknown)?;
+            let publication = PublicationScope {
+                tenant_id: tenant,
+                aggregate_id: set,
+                kind: PublicationScopeKind::SharedRuleSet,
+            };
+            let anchor = self
+                .resolve_rule_set_anchor_in_transaction(item.transaction(), publication)
+                .await
+                .map_err(|_| ReadError::Unknown)?;
+            item.verify_publication(
+                &self.database,
+                &anchor,
+                self.signer.verifying_key().to_bytes(),
+                self.limits.timeout,
+            )
+            .await
+            .map_err(|_| ReadError::Unknown)?;
+            items.push(RuleSetSummary::try_from(item.detail()).map_err(|_| ReadError::Unknown)?);
+        }
+        scope
+            .verify_current(&self.database)
+            .await
+            .map_err(|_| ReadError::Unknown)?;
+        Ok(RuleSetCollection { items, next_after })
+    }
+
     async fn read_rule_set_collection_inner(
         &self,
         gateway: &VerifiedUnifiedGatewayContext,
+        directory: Option<&Reads>,
     ) -> Result<(RuleSetCollection, UnifiedDecisionValidity), ReadError> {
+        let memory = match directory {
+            Some(reads) => Some(self.authorize_memory_collection(reads, gateway).await?),
+            None => None,
+        };
+        let observation = self
+            .read_source_observation()
+            .await
+            .map_err(|_| ReadError::Unknown)?;
         let mut connection = self.pool.acquire().await.map_err(|_| ReadError::Unknown)?;
         connection.close_on_drop();
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -163,6 +264,20 @@ impl UnifiedBootstrapSelfAuthority {
             .map_err(|_| ReadError::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| ReadError::Unknown)?;
         let result = async {
+            if let Some((target, validity)) = memory {
+                let mut page =
+                    LockedRuleSetPage::lock(&mut tx, &self.database, gateway, self.limits.timeout)
+                        .await
+                        .map_err(|_| ReadError::Unknown)?;
+                if page.target() != target || validity.remaining().is_none() {
+                    return Err(ReadError::Unknown);
+                }
+                let collection = self.read_collection_page(&mut page).await?;
+                // Recheck the exact captured generation and local dependencies
+                // while the page is still locked. Never substitute a later grant.
+                validity.remaining().ok_or(ReadError::Unknown)?;
+                return Ok((collection, validity));
+            }
             let context = gateway.context();
             let mut session = lock_access_session_candidate(
                 &mut tx,
@@ -186,60 +301,39 @@ impl UnifiedBootstrapSelfAuthority {
                     .map_err(|_| ReadError::Unknown)?;
             self.evaluate_rule_set_collection(&mut scope, gateway, &bound)
                 .await?;
-            let ids = scope.ids().to_vec();
-            let next_after = scope.next_after();
-            let mut items = Vec::with_capacity(ids.len());
-            for set in ids {
-                let mut item = scope
-                    .lock_item(&self.database, set, self.limits.timeout)
-                    .await
-                    .map_err(|_| ReadError::Unknown)?;
-                let publication = PublicationScope {
-                    tenant_id: context.identity.tenant_id,
-                    aggregate_id: set,
-                    kind: PublicationScopeKind::SharedRuleSet,
-                };
-                let anchor = self
-                    .resolve_rule_set_anchor_in_transaction(item.transaction(), publication)
-                    .await
-                    .map_err(|_| ReadError::Unknown)?;
-                item.verify_publication(
-                    &self.database,
-                    &anchor,
-                    self.signer.verifying_key().to_bytes(),
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(|_| ReadError::Unknown)?;
-                items.push(
-                    RuleSetSummary::try_from(item.detail().clone())
-                        .map_err(|_| ReadError::Unknown)?,
-                );
-            }
-            scope
-                .verify_current(&self.database)
-                .await
-                .map_err(|_| ReadError::Unknown)?;
+            let collection = self.read_collection_page(scope.page()).await?;
             let validity = self
                 .evaluate_rule_set_collection(&mut scope, gateway, &bound)
                 .await?;
-            Ok((RuleSetCollection { items, next_after }, validity))
+            Ok((collection, validity))
         }
         .await;
         tx.rollback().await.map_err(|_| ReadError::Unknown)?;
+        drop(connection);
+        if self
+            .read_source_observation()
+            .await
+            .map_err(|_| ReadError::Unknown)?
+            != observation
+        {
+            return Err(ReadError::Unknown);
+        }
         result
     }
 
     async fn read_rule_set_collection_http(
         &self,
+        directory: Option<&Reads>,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
     ) -> Result<(RuleSetCollection, UnifiedDecisionValidity, Instant), ReadError> {
         let (gateway, deadline) = self.bind_rule_set_collection(headers, actual)?;
         let started = Instant::now();
         let result = tokio::time::timeout(
-            self.limits.timeout,
-            self.read_rule_set_collection_inner(&gateway),
+            self.limits
+                .timeout
+                .min(deadline.saturating_duration_since(started)),
+            self.read_rule_set_collection_inner(&gateway, directory),
         )
         .await
         .unwrap_or(Err(ReadError::Unknown));
@@ -260,7 +354,7 @@ impl UnifiedBootstrapSelfAuthority {
             }
             Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
-            | Err(ReadError::Unknown) => "pending",
+            | Err(ReadError::Cold | ReadError::Unknown) => "pending",
         };
         metrics::histogram!("astral_unified_rule_set_collection_seconds")
             .record(started.elapsed().as_secs_f64());
@@ -271,7 +365,7 @@ impl UnifiedBootstrapSelfAuthority {
 }
 
 pub(super) async fn read_rule_set_collection(
-    State(authority): State<Arc<UnifiedBootstrapSelfAuthority>>,
+    State(reader): State<RuleSetReader>,
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
@@ -290,8 +384,9 @@ pub(super) async fn read_rule_set_collection(
         body: &body,
         operation_id: None,
     };
-    match authority
-        .read_rule_set_collection_http(&parts.headers, &actual)
+    match reader
+        .authority
+        .read_rule_set_collection_http(reader.directory.as_ref(), &parts.headers, &actual)
         .await
     {
         Ok((collection, validity, deadline)) => {

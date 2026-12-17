@@ -49,6 +49,7 @@ const TABLES: &[&str] = &[
     "unified_auth_deny_audit",
     "unified_auth_mutation_outbox",
     "unified_auth_rollback_head",
+    "unified_auth_partition_lease",
     "unified_auth_atomic_scope_head",
     "unified_auth_atomic_scope_commit",
     "unified_auth_witnessed_governance",

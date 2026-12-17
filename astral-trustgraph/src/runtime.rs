@@ -114,12 +114,10 @@ fn unified_routes(
     validate_unified_route_resources(registry)?;
     Ok(authority
         .clone()
-        .self_read_router()
-        .merge(authority.clone().governance_router())
+        .governance_router()
         .merge(authority.clone().card_issuance_router())
         .merge(authority.clone().user_card_read_router())
-        .merge(authority.clone().rule_set_creation_router())
-        .merge(authority.rule_set_read_router()))
+        .merge(authority.rule_set_creation_router()))
 }
 
 fn validate_unified_route_resources(
@@ -343,7 +341,9 @@ where
             Some(authority) => {
                 authority.verify_sensitive_read_schema().await?;
                 let registry = authority.startup_registry().await?;
-                let routes = unified_routes(authority.clone(), &registry)?;
+                let routes = unified_routes(authority.clone(), &registry)?
+                    .merge(authority.clone().self_read_router())
+                    .merge(authority.clone().rule_set_read_router());
                 (routes, Some(authority))
             }
             None => (Router::new(), None),
@@ -2284,6 +2284,14 @@ mod tests {
             .map(|offset| routes + offset)
             .expect("the unified read route must remain registered");
         assert!(source[routes..route].contains("validate_unified_route_resources(registry)?"));
+        let distributed = include_str!("unified_runtime.rs");
+        let registration = distributed
+            .find("unified_routes(authority.clone(), &registry)?")
+            .unwrap();
+        let memory = distributed.find(".partition_read_router(").unwrap();
+        assert!(registration < memory);
+        assert!(include_str!("service/unified_bootstrap_authority/http.rs")
+            .contains(".rule_set_reads(Some("));
         astral_types::registry::ResourceRegistry::global()
             .validate("rule_set", "read")
             .unwrap();

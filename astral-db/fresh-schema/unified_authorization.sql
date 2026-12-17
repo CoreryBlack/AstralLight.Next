@@ -1505,3 +1505,23 @@ CREATE TABLE unified_auth_sf_outbox (
         CONSTRAINT fk_sf_outbox_barrier FOREIGN KEY(operation_id)
             REFERENCES unified_auth_sf_barrier(operation_id) ON UPDATE RESTRICT ON DELETE RESTRICT
     ) ENGINE=InnoDB;
+
+-- Read-image publisher ownership only. Never grants a business write.
+CREATE TABLE unified_auth_partition_lease (
+    tenant_id BINARY(16) NOT NULL,
+    cluster_id BINARY(16) NOT NULL,
+    node_id BINARY(16) NOT NULL,
+    incarnation_id BINARY(16) NOT NULL,
+    node_generation BIGINT UNSIGNED NOT NULL,
+    cluster_revision BIGINT UNSIGNED NOT NULL,
+    writer_epoch BIGINT UNSIGNED NOT NULL,
+    source_generation BIGINT UNSIGNED NOT NULL,
+    head_digest BINARY(32) NOT NULL,
+    operation_id BINARY(16) NOT NULL,
+    issued_us BIGINT NOT NULL,
+    expires_us BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id),
+    CONSTRAINT fk_partition_lease_tenant FOREIGN KEY (tenant_id) REFERENCES unified_auth_tenant (tenant_id),
+    CONSTRAINT ck_partition_lease_time CHECK (issued_us > 0 AND expires_us > issued_us AND expires_us-issued_us <= 4000000),
+    CONSTRAINT ck_partition_lease_generation CHECK (node_generation > 0 AND cluster_revision > 0 AND writer_epoch > 0 AND writer_epoch < 18446744073709551615 AND source_generation > 0)
+) ENGINE=InnoDB;

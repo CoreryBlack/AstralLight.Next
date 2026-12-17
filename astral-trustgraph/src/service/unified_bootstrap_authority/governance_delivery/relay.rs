@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct GovernanceDelivery {
+    pub(crate) committed: Arc<tokio::sync::Notify>,
     pub(crate) membership: FenceMembership,
     pub(crate) region: String,
     pub(crate) owner: AuthorizationId,
@@ -40,7 +41,12 @@ impl GovernanceDelivery {
             ) {
                 metrics::counter!("astral_governance_relay_unavailable_total").increment(1);
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // The hint only wakes the durable scan. A missed or coalesced
+            // signal cannot replace lease acquisition or witness validation.
+            tokio::select! {
+                _ = self.committed.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+            }
         }
     }
 

@@ -132,13 +132,17 @@ impl UnifiedRollbackRequestGuard {
         )
     }
 
+    pub(crate) fn matches_source(&self, source: &UnifiedDatabaseAuthority) -> bool {
+        self.source.matches_authority(source)
+    }
+
     pub fn matches_pins(
         &self,
         source_authority: &UnifiedDatabaseAuthority,
         witness_authority: &[u8; 32],
         genesis_root: &[u8; 32],
     ) -> bool {
-        self.source.matches_authority(source_authority)
+        self.matches_source(source_authority)
             && self
                 .source
                 .matches_witness(&source_authority.fingerprint(), genesis_root)
@@ -152,6 +156,13 @@ impl UnifiedRollbackRequestGuard {
     /// Compare one repeatable-read source snapshot with the current independent
     /// head. This is an observation; request handlers must recheck after work.
     pub async fn check(&self) -> Result<(), WitnessError> {
+        self.verified_head().await.map(|_| ())
+    }
+
+    /// Bracket background materialization with two independent observations.
+    pub async fn verified_head(
+        &self,
+    ) -> Result<crate::unified_rollback_source::SourceRollbackObservation, WitnessError> {
         let mut tx = self
             .source_pool
             .begin()
@@ -162,7 +173,8 @@ impl UnifiedRollbackRequestGuard {
         let source = source?;
         rolled_back.map_err(|_| WitnessError::Unknown)?;
         let witness = self.witness.observe_head().await?;
-        compare_rollback_observations(&source, &witness)
+        compare_rollback_observations(&source, &witness)?;
+        Ok(source)
     }
 }
 

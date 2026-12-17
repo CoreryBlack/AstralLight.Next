@@ -3,22 +3,19 @@
 use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 
 use astral_common::unified_gateway::{
-    parse_unified_rule_set_detail_path, UnifiedGatewayContext, UnifiedTargetCandidate,
-    VerifiedUnifiedGatewayContext,
+    parse_unified_rule_set_detail_path, UnifiedTargetCandidate, VerifiedUnifiedGatewayContext,
 };
 use astral_types::unified_authorization::{
-    canonical_rule_set_version_bytes, AuthorizationId, CandidateIdentity,
-    IntegrityCheckedRuleSetVersion, PublicationBootstrapAnchor, PublicationBoundary,
-    PublicationScope, PublicationScopeKind, RuleSetState, RuleVersionRead,
+    AuthorizationId, IntegrityCheckedRuleSetVersion, PublicationBootstrapAnchor,
+    PublicationBoundary, PublicationScope, PublicationScopeKind, RuleSetState, RuleVersionRead,
 };
-use policy_engine::unified_rules::{CandidateTokenSession, TenantRelation};
+use policy_engine::unified_rules::TenantRelation;
 use sqlx::{MySql, Row, Transaction};
 
-use super::{generation, id, identity_lock_error, GovernanceBindingLockError as Error};
+use super::{generation, id, GovernanceBindingLockError as Error};
 use crate::{
     unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
     unified_publication::{read_committed_publication_chain_in_tx, PublicationReadBudget},
-    unified_session_candidate::identity_lock,
     UnifiedDatabaseAuthority,
 };
 
@@ -38,6 +35,18 @@ pub struct RuleSetDetailCandidate {
     pub hash: [u8; 32],
 }
 
+impl RuleSetDetailCandidate {
+    pub fn target(&self) -> UnifiedTargetCandidate {
+        UnifiedTargetCandidate::TenantObject {
+            object_key: self.rule_set_id.as_bytes().to_vec(),
+            tenant: self.tenant_id,
+            relation: TenantRelation::Unknown,
+            revision: self.generation,
+            valid_until: None,
+        }
+    }
+}
+
 /// Read the response once. Rechecks compare the exact authenticated head and
 /// the metadata commitment, including the confirmation set, without the body.
 pub struct PublishedRuleSetDetail {
@@ -46,14 +55,12 @@ pub struct PublishedRuleSetDetail {
     observed_at: i64,
 }
 impl PublishedRuleSetDetail {
+    pub fn boundary(&self) -> &PublicationBoundary {
+        &self.head
+    }
+
     pub fn target(&self) -> UnifiedTargetCandidate {
-        UnifiedTargetCandidate::TenantObject {
-            object_key: self.detail.rule_set_id.as_bytes().to_vec(),
-            tenant: self.detail.tenant_id,
-            relation: TenantRelation::Unknown,
-            revision: self.detail.generation,
-            valid_until: None,
-        }
+        self.detail.target()
     }
     pub fn into_detail(self) -> RuleSetDetailCandidate {
         self.detail
@@ -232,20 +239,15 @@ async fn read_published(
 
 pub struct LockedRuleSetReadScope<'a, 'db> {
     transaction: &'a mut Transaction<'db, MySql>,
-    context: UnifiedGatewayContext,
-    token: CandidateTokenSession,
-    rule_sets: Vec<AuthorizationId>,
     detail: RuleSetDetailCandidate,
     observed_at: i64,
 }
 
-/// The collection owns the actor and selection locks.
+/// The page already holds the tenant and ordered selection locks.
 pub(super) async fn lock_rule_set_read_target<'a, 'db>(
     tx: &'a mut Transaction<'db, MySql>,
     authority: &UnifiedDatabaseAuthority,
-    context: UnifiedGatewayContext,
-    token: CandidateTokenSession,
-    rule_sets: Vec<AuthorizationId>,
+    tenant_id: AuthorizationId,
     rule_set_id: AuthorizationId,
     timeout: Duration,
 ) -> Result<LockedRuleSetReadScope<'a, 'db>, Error> {
@@ -256,14 +258,12 @@ pub(super) async fn lock_rule_set_read_target<'a, 'db>(
     let (detail, observed_at) = tokio::time::timeout(timeout, async {
             authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
             let now = crate::unified_authority::database_time(tx).await.map_err(|_| Error::Unknown)?;
-            identity_lock::lock_tenant_row(tx, context.identity.tenant_id)
-                .await.map_err(identity_lock_error)?;
-            let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id, LEFT(current_version,256) AS current_version, LEFT(rule_set_state,17) AS rule_set_state, generation FROM unified_auth_rule_set WHERE rule_set_id=? FOR UPDATE")
+            let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id, LEFT(current_version,256) AS current_version, LEFT(rule_set_state,17) AS rule_set_state, generation FROM unified_auth_rule_set WHERE rule_set_id=? FOR SHARE")
                 .bind(rule_set_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?
                 .ok_or(Error::Conflict)?;
             let tenant = id(row.try_get("owner_tenant_id").map_err(|_| Error::Unknown)?)
                 .map_err(|_| Error::Conflict)?;
-            if tenant != context.identity.tenant_id { return Err(Error::Conflict); }
+            if tenant != tenant_id { return Err(Error::Conflict); }
             let version: Vec<u8> = row.try_get("current_version").map_err(|_| Error::Unknown)?;
             let state: Vec<u8> = row.try_get("rule_set_state").map_err(|_| Error::Unknown)?;
             let state = match state.as_slice() {
@@ -274,7 +274,7 @@ pub(super) async fn lock_rule_set_read_target<'a, 'db>(
             let revision = generation(row.try_get("generation").map_err(|_| Error::Unknown)?)
                 .map_err(|_| Error::Conflict)?;
             if version.is_empty() || version.len() > 255 { return Err(Error::Conflict); }
-            let row = sqlx::query("SELECT LEFT(version_bytes,256) AS version_bytes, LEFT(content_bytes,65537) AS content_bytes, LEFT(timestamp_bytes,256) AS timestamp_bytes, LEFT(hash_input_bytes,66561) AS hash_input_bytes, LEFT(hash_bytes,33) AS hash_bytes FROM unified_auth_rule_set_version WHERE rule_set_id=? AND version_bytes=? FOR UPDATE")
+            let row = sqlx::query("SELECT LEFT(version_bytes,256) AS version_bytes, LEFT(content_bytes,65537) AS content_bytes, LEFT(timestamp_bytes,256) AS timestamp_bytes, LEFT(hash_input_bytes,66561) AS hash_input_bytes, LEFT(hash_bytes,33) AS hash_bytes FROM unified_auth_rule_set_version WHERE rule_set_id=? AND version_bytes=? FOR SHARE")
                 .bind(rule_set_id.as_bytes().as_slice()).bind(&version)
                 .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Conflict)?;
             let stored_version: Vec<u8> = row.try_get("version_bytes").map_err(|_| Error::Unknown)?;
@@ -297,27 +297,12 @@ pub(super) async fn lock_rule_set_read_target<'a, 'db>(
         }).await.map_err(|_| Error::Unknown)??;
     Ok(LockedRuleSetReadScope {
         transaction: tx,
-        context,
-        token,
-        rule_sets,
         detail,
         observed_at,
     })
 }
 
 impl<'db> LockedRuleSetReadScope<'_, 'db> {
-    pub fn actor(&self) -> CandidateIdentity {
-        self.context.identity
-    }
-    pub fn token(&self) -> CandidateTokenSession {
-        self.token
-    }
-    pub fn context(&self) -> &UnifiedGatewayContext {
-        &self.context
-    }
-    pub fn rule_sets(&self) -> &[AuthorizationId] {
-        &self.rule_sets
-    }
     pub fn detail(&self) -> &RuleSetDetailCandidate {
         &self.detail
     }
@@ -325,13 +310,7 @@ impl<'db> LockedRuleSetReadScope<'_, 'db> {
         self.transaction
     }
     pub fn target(&self) -> UnifiedTargetCandidate {
-        UnifiedTargetCandidate::TenantObject {
-            object_key: self.detail.rule_set_id.as_bytes().to_vec(),
-            tenant: self.detail.tenant_id,
-            relation: TenantRelation::Unknown,
-            revision: self.detail.generation,
-            valid_until: None,
-        }
+        self.detail.target()
     }
 
     /// Verify an externally pinned or separately verified signed genesis and
@@ -356,73 +335,31 @@ impl<'db> LockedRuleSetReadScope<'_, 'db> {
             return Err(Error::InvalidRequest);
         }
         tokio::time::timeout(timeout, async {
-            authority
-                .verify_in_tx(self.transaction)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let now = crate::unified_authority::database_time(self.transaction)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            if now < self.observed_at || now < anchor.created_at() {
-                return Err(Error::Conflict);
-            }
-            let budget = PublicationReadBudget::new(64, 64, 64, 64, timeout)
-                .map_err(|_| Error::InvalidRequest)?;
-            let chain = read_committed_publication_chain_in_tx(self.transaction, anchor, budget)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let verifier = UnifiedGovernanceAdmissionVerifier::new(authority.clone(), pinned_key)
-                .map_err(|_| Error::InvalidRequest)?;
-            chain
-                .verify_governance_admissions(&verifier)
-                .map_err(|_| Error::Conflict)?;
-            let mut remaining = super::rule_rows::MAX_VARIABLE_BYTES;
-            let mut captures = super::rule_rows::capture_rule_sets(
+            // The locked version above has already verified the full canonical
+            // bytes. Compare only its commitment, timestamp and version under
+            // the same signed publication chain, including confirmations.
+            let (head, source, later) = read_published(
                 self.transaction,
-                self.detail.tenant_id,
-                BTreeSet::from([self.detail.rule_set_id]),
-                &mut remaining,
-                astral_types::unified_authorization::RuleVersionRead::Full,
+                authority,
+                anchor,
+                pinned_key,
+                timeout,
+                RuleVersionRead::Metadata,
             )
-            .await
-            .map_err(|_| Error::Unknown)?;
-            let source = captures
-                .remove(&self.detail.rule_set_id)
-                .ok_or(Error::Unknown)?;
-            let set = source.rule_set.as_ref().ok_or(Error::Unknown)?;
-            let version = source.current_version.as_ref().ok_or(Error::Unknown)?;
-            if set.rule_set_id != self.detail.rule_set_id
-                || set.owner_tenant_id != self.detail.tenant_id
+            .await?;
+            let set = source.rule_set.ok_or(Error::Conflict)?;
+            let version = source.metadata.ok_or(Error::Conflict)?;
+            if later < self.observed_at
+                || head.source_generation != self.detail.generation
                 || set.state != self.detail.state
                 || set.current_version != self.detail.version
-                || source.generation != Some(self.detail.generation)
                 || version.rule_set_id != self.detail.rule_set_id
                 || version.version != self.detail.version
-                || version.content != self.detail.content
                 || version.timestamp != self.detail.timestamp
-                || version.hash.as_slice() != self.detail.hash
-                || version.hash_input
-                    != canonical_rule_set_version_bytes(
-                        &self.detail.version,
-                        &self.detail.content,
-                        &self.detail.timestamp,
-                    )
-                || self.detail.generation != chain.head().source_generation
-                || super::shared_rule_set_hash(self.detail.rule_set_id, &source)
-                    != chain.head().artifact_hash
+                || version.hash != self.detail.hash
             {
-                return Err(Error::Unknown);
+                return Err(Error::Conflict);
             }
-            let later = crate::unified_authority::database_time(self.transaction)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            if later < now {
-                return Err(Error::Unknown);
-            }
-            authority
-                .verify_in_tx(self.transaction)
-                .await
-                .map_err(|_| Error::Unknown)?;
             Ok(())
         })
         .await

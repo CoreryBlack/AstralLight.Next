@@ -120,6 +120,27 @@ impl UnifiedRuleReadPlan {
 }
 
 impl UnifiedRuleIndex {
+    /// Only hints which body columns a trusted owner needs. The snapshot
+    /// must still prove the full publication boundary and version metadata.
+    pub fn read_plan(self: &Arc<Self>) -> UnifiedRuleReadPlan {
+        UnifiedRuleReadPlan {
+            mode: RuleVersionRead::Full,
+            index: Some(self.clone()),
+        }
+    }
+
+    pub(super) fn resident(&self, head: &PublicationBoundary) -> bool {
+        self.lookup((head.scope.tenant_id, head.scope.aggregate_id))
+            .ok()
+            .flatten()
+            .is_some_and(|entry| {
+                entry.ready
+                    && entry.installed.elapsed() < TTL
+                    && entry.head == *head
+                    && entry.version.is_some()
+            })
+    }
+
     fn lookup(&self, key: Key) -> Result<Option<Arc<Entry>>, UnifiedPendingReason> {
         if self.directory.is_poisoned() {
             return Err(UnifiedPendingReason::Unavailable);

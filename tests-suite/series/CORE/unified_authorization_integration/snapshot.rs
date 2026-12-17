@@ -87,6 +87,32 @@ struct Fixture {
     anchors: Vec<PublicationBootstrapAnchor>,
 }
 
+// Observe the specific blocked bootstrap read in this disposable schema.
+// The order of its SELECT columns is not part of the snapshot contract.
+async fn wait_for_publication_reader(
+    pool: &MySqlPool,
+    timeout: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST
+                 WHERE DB=DATABASE() AND ID<>CONNECTION_ID() AND STATE LIKE 'Waiting%lock%'
+                 AND INFO LIKE 'SELECT %' AND LOCATE('initial_source_generation', INFO)>0
+                 AND LOCATE('FROM unified_auth_publication_bootstrap ', INFO)>0",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+}
+
 fn limits() -> UnifiedSnapshotLimits {
     UnifiedSnapshotLimits {
         max_bindings: 8,
@@ -2216,14 +2242,9 @@ async fn session_source_and_publications_share_one_snapshot() {
         )
         .await
     });
-    let observed_wait = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT initial_source_generation%' AND STATE LIKE 'Waiting%'")
-                .fetch_one(&pool).await.unwrap();
-            if count > 0 { break; }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }).await.is_ok();
+    let observed_wait = wait_for_publication_reader(&pool, Duration::from_secs(15))
+        .await
+        .is_ok();
     if observed_wait {
         let mut changed = pool.begin().await.unwrap();
         sqlx::query("UPDATE unified_auth_access_token SET token_state='REVOKED' WHERE token_id=?")

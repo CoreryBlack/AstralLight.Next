@@ -1172,10 +1172,11 @@ async fn rule_set_collection_checks_scope_publication_and_bounded_pagination() {
             .lock_rule_set_collection(&owner, &gateway, CAPTURE_DEADLINE)
             .await
             .unwrap();
-        assert_eq!(scope.ids().len(), 8);
-        assert_eq!(scope.next_after(), scope.ids().last().copied());
+        let page = scope.page();
+        assert_eq!(page.ids().len(), 8);
+        assert_eq!(page.next_after(), page.ids().last().copied());
         assert!(matches!(
-            scope.lock_item(&owner, id(), CAPTURE_DEADLINE).await,
+            page.lock_item(&owner, id(), CAPTURE_DEADLINE).await,
             Err(GovernanceBindingLockError::InvalidRequest)
         ));
     }
@@ -2932,8 +2933,9 @@ async fn real_login_gateway_and_policy_engine_form_one_authorization_chain() {
         .await
         .unwrap();
     assert_eq!(allowed_rotated.status(), reqwest::StatusCode::OK);
+    let logout_operation = id();
     let logout_body = serde_json::json!({
-        "operationId": id(), "refreshToken": rotated["refreshToken"].as_str().unwrap(),
+        "operationId": logout_operation, "refreshToken": rotated["refreshToken"].as_str().unwrap(),
     });
     let logout_path = astral_common::unified_login_transport::UNIFIED_LOGOUT_PATH;
     let logout_url = format!("http://{gateway_addr}{logout_path}");
@@ -2950,25 +2952,31 @@ async fn real_login_gateway_and_policy_engine_form_one_authorization_chain() {
         .send()
         .await
         .unwrap();
-    assert_eq!(logged_out.status(), reqwest::StatusCode::OK);
+    // This standalone HTTP fixture has no session barrier. The process
+    // suite verifies successful logout and reconciliation with both nodes.
+    assert_eq!(
+        logged_out.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(logged_out.headers()["cache-control"], "no-store");
-    let retry = client
-        .post(&logout_url)
-        .json(&logout_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(retry.status(), reqwest::StatusCode::OK);
-    let after_logout = client
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_session_operation_key WHERE operation_id=?",
+    )
+    .bind(logout_operation.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded, 0,
+        "the missing barrier must prevent source writes"
+    );
+    let after_unavailable = client
         .get(&read_url)
         .bearer_auth(token)
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        after_logout.status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
-    );
+    assert_eq!(after_unavailable.status(), reqwest::StatusCode::OK);
 
     let mut second_body = body.clone();
     second_body["operationId"] = serde_json::json!(id());
@@ -3006,4 +3014,74 @@ async fn real_login_gateway_and_policy_engine_form_one_authorization_chain() {
     policy_task.await.unwrap();
     identity_stop.send(()).unwrap();
     identity_task.await.unwrap();
+}
+
+#[cfg(feature = "sdk-mapping-test-support")]
+#[tokio::test]
+#[ignore = "requires an explicitly guarded, run-owned fresh MySQL 8 schema"]
+async fn self_read_uses_only_memory_after_loading_and_stops_on_isolation() {
+    use policy_engine::unified_request_fence::LocalRequestFence;
+    let pool = crate::fresh_test_pool().await;
+    let f = fixture(&pool).await;
+    let (context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(64, 64).unwrap());
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    let started = std::time::Instant::now();
+    let ttl = policy_engine::unified_request_fence::MAX_LOCAL_SERVICE_LEASE;
+    fence
+        .install_recovery_service_lease(&checkpoint, started, ttl)
+        .unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let authority = Arc::new(
+        configured(&pool, &f, context.issued_at_ms / 1000)
+            .await
+            .with_local_request_fence(fence.clone()),
+    );
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let app = authority
+        .memory_self_router_for_test(&headers, &observed(), started + ttl)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert!(pool.is_closed());
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(signed_collection_request(
+                &context,
+                observed().path_and_query,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["userCardId"], f.identity.user_card_id.to_string());
+    }
+    let buffered = app
+        .clone()
+        .oneshot(signed_collection_request(
+            &context,
+            observed().path_and_query,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(buffered.status(), axum::http::StatusCode::OK);
+    fence.isolate().unwrap();
+    assert!(axum::body::to_bytes(buffered.into_body(), 4096)
+        .await
+        .is_err());
+    let response = app
+        .oneshot(signed_collection_request(
+            &context,
+            observed().path_and_query,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
 }

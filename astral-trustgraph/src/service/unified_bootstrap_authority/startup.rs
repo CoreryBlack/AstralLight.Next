@@ -104,6 +104,9 @@ impl UnifiedBootstrapSelfAuthority {
     /// Fresh deployments need the audit owner to be available; authorization
     /// and audit writes are still checked in their owning transactions.
     pub(crate) async fn verify_runtime_schema(&self) -> anyhow::Result<()> {
+        astral_db::unified_partition_lease::verify_partition_schema(&self.pool, &self.database)
+            .await
+            .map_err(|_| anyhow::anyhow!("unified partition lease schema is not verified"))?;
         astral_db::unified_credential_fence_schema::verify_credential_fence_schema(
             &self.pool,
             &self.database,

@@ -24,7 +24,7 @@ use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
     http::{
-        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER},
         StatusCode,
     },
     response::{IntoResponse, Response},
@@ -264,10 +264,22 @@ async fn forward_read(
         upstream_status,
         StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE
     ) {
-        if upstream_status == StatusCode::SERVICE_UNAVAILABLE {
-            tracing::error!("unified self-read upstream returned service unavailable");
-        }
         let mut response = status(upstream_status);
+        if upstream_status == StatusCode::SERVICE_UNAVAILABLE {
+            let mut hints = upstream.headers().get_all(RETRY_AFTER).iter();
+            if (path == gateway.path
+                || parse_unified_rule_set_detail_path(&path).is_some()
+                || parse_unified_rule_set_collection_path(&path).is_some())
+                && hints.next().is_some_and(|v| v == "1")
+                && hints.next().is_none()
+            {
+                response
+                    .headers_mut()
+                    .insert(RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
+            } else {
+                tracing::error!("unified self-read upstream returned service unavailable");
+            }
+        }
         if let Some(value) = upstream.headers().get("x-authorization-audit-id") {
             if value
                 .to_str()
@@ -306,17 +318,37 @@ async fn forward_read(
     if audit_values.next().is_some() || (require_audit_id && audit_id.is_none()) {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     }
+    // Never forward a partial body. A known, bounded length avoids repeated
+    // copies for large rule-set details. Single-frame responses stay shared.
+    let expected = upstream.content_length().map(|n| n as usize);
+    let mut first = None;
     let mut body = Vec::new();
     loop {
         match upstream.chunk().await {
-            Ok(Some(chunk)) if chunk.len() <= max_response_bytes.saturating_sub(body.len()) => {
-                body.extend_from_slice(&chunk);
+            Ok(Some(chunk)) => {
+                if let Some(previous) = first.take() {
+                    let previous: axum::body::Bytes = previous;
+                    body.reserve_exact(expected.unwrap_or(previous.len()).min(max_response_bytes));
+                    body.extend_from_slice(&previous);
+                }
+                if chunk.len() > max_response_bytes.saturating_sub(body.len()) {
+                    return status(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                if body.is_empty() {
+                    first = Some(chunk);
+                } else {
+                    body.extend_from_slice(&chunk);
+                }
             }
             Ok(None) => break,
             _ => return status(StatusCode::SERVICE_UNAVAILABLE),
         }
     }
-    let mut response = Response::new(Body::from(body));
+    let bytes = first.unwrap_or_else(|| body.into());
+    if expected.is_some_and(|n| n != bytes.len()) {
+        return status(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         CONTENT_TYPE,
         "application/json".parse().expect("static header"),

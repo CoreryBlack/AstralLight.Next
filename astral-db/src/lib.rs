@@ -102,6 +102,7 @@ pub mod unified_governance_write;
 pub mod unified_identity_creation_schema;
 pub mod unified_identity_security_schema;
 pub mod unified_initialization;
+pub mod unified_partition_lease;
 pub mod unified_policy_snapshot;
 pub mod unified_publication;
 mod unified_schema_check;

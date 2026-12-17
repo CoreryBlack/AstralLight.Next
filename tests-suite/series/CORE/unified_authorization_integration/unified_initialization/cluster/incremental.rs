@@ -69,11 +69,38 @@ impl Probe<'_> {
         ));
         item["action"]["content"] = v2.into();
         item["action"]["hash"] = hash.clone().into();
+        let pressure = env::var("CASE3A_PARTITION").as_deref() == Ok("pressure");
+        let before = self.observed_term(spec.tenant_id).await;
         let start = Instant::now();
-        self.send(start).await;
+        let accepted = self.send(start).await;
         while !self.receipt(0, "APPLIED").await || !self.receipt(1, "APPLIED").await {
             assert!(start.elapsed() < BUDGET, "v2 not applied");
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !pressure {
+            // No HTTP read on either node until the idle owner has published
+            // the new term. A follower must not need traffic on the writer.
+            let idle = Instant::now();
+            loop {
+                let next = self.observed_term(spec.tenant_id).await;
+                if next.3 == before.3 + 1 {
+                    assert_eq!(
+                        (&next.0, &next.1, next.2),
+                        (&before.0, &before.1, before.2 + 1)
+                    );
+                    println!(
+                        "CLUSTER {}",
+                        json!({"event":"idle_publisher","source":next.3,"epoch":next.2,
+                        "wait_ms":idle.elapsed().as_millis(),"from_202_ms":start.elapsed().as_millis()-accepted})
+                    );
+                    break;
+                }
+                assert!(
+                    idle.elapsed() < Duration::from_secs(2),
+                    "idle publisher stalled after APPLIED"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
         // APPLIED is durable before both local fences have been released.
         loop {
@@ -87,13 +114,20 @@ impl Probe<'_> {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        println!(
+            "CLUSTER {}",
+            json!({"event":"v2_visible","from_202_ms":start.elapsed().as_millis()-accepted})
+        );
         self.distribution("read-user-card").await;
         let (a, b) = self.checkpoint(spec, 2, "warm").await;
         assert_eq!(a, b);
         let first = self.batch;
-        if env::var("CASE3A_PARTITION").as_deref() == Ok("pressure") {
-            self.warm_details().await;
-        }
+        let middle = if pressure {
+            self.warm_details(2).await;
+            Some(self.observed_term(spec.tenant_id).await)
+        } else {
+            None
+        };
         self.duplicate("PREPARE").await;
         self.duplicate("PUBLISHED").await;
         self.batch = id();
@@ -132,6 +166,20 @@ impl Probe<'_> {
         tokio::time::timeout(BUDGET, self.revoke("healthy"))
             .await
             .expect("v3 revocation exceeded budget");
+        if let Some(second) = middle {
+            let first = before;
+            let third = self.observed_term(spec.tenant_id).await;
+            for (previous, next) in [(&first, &second), (&second, &third)] {
+                println!(
+                    "CLUSTER {}",
+                    json!({"event":"term_change","epoch":next.2,"source":next.3,
+                    "same_owner":previous.0==next.0 && previous.1==next.1,"issuance_gap_us":next.4-previous.4})
+                );
+                assert_eq!((&previous.0, &previous.1), (&next.0, &next.1));
+                assert_eq!((previous.2 + 1, previous.3 + 1), (next.2, next.3));
+                assert!(next.4 > previous.4);
+            }
+        }
         let (a, b) = self.checkpoint(spec, 3, "after_duplicate").await;
         assert_eq!(a, b);
         assert_eq!(a.0, 3);
@@ -164,6 +212,14 @@ impl Probe<'_> {
         let (a, b) = self.checkpoint(spec, 3, "restart").await;
         assert_eq!(a, b);
         assert_eq!(a.0, 3);
+        for i in 0..2 {
+            let read = initialized_get(
+                self.client.get(self.urls[i]).bearer_auth(self.access),
+                i == 0,
+            )
+            .await;
+            assert_eq!(read.status(), reqwest::StatusCode::FORBIDDEN);
+        }
         for _ in 0..3 {
             assert_eq!(self.both().await, [403, 403]);
         }

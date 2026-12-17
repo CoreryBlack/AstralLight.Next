@@ -132,6 +132,7 @@ async fn governance_batch(
             .await
         {
             Ok(StartedGovernanceAdvance::Committed { .. }) => {
+                delivery.committed.notify_one();
                 let mut response = (
                     StatusCode::ACCEPTED,
                     Json(AcceptedBatch {

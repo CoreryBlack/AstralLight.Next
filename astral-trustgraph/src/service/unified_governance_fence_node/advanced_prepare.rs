@@ -91,7 +91,7 @@ impl GovernanceFenceNode {
                 {
                     return Err(Error::Invalid);
                 }
-                let (_, local) = self
+                let (_, local, _) = self
                     .verify_fenced_notice_in_transaction(
                         membership.transaction(),
                         &plan,

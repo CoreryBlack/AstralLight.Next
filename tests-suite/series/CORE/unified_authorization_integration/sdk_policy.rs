@@ -59,6 +59,12 @@ use super::*;
 #[path = "sdk_policy/http.rs"]
 mod http;
 
+#[cfg(feature = "sdk-mapping-test-support")]
+#[path = "sdk_policy/case_2.rs"]
+mod case_2;
+
+const PURCHASE: &[u8] = br#"{"vendor":"north","currency":"EUR","amount_cents":175000}"#;
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -395,11 +401,20 @@ impl UnifiedSdkLocalBusinessWriter for LocalSqlOwner {
         'db: 'a,
     {
         Box::pin(async move {
-            if local.body() != b"owner-write" || local.metadata() != b"if-match:7" {
+            let approval = local.context().action == "approve";
+            let expected: &[u8] = if approval { PURCHASE } else { b"owner-write" };
+            if local.body() != expected || local.metadata() != b"if-match:7" {
                 return Err(UnifiedSdkLocalStageError);
             }
-            let result = sqlx::query("UPDATE unified_rehearsal_sdk_target SET generation=8 WHERE target_id=7 AND generation=7")
-                .execute(&mut **transaction).await.map_err(|_| UnifiedSdkLocalStageError)?;
+            let update = if approval {
+                "UPDATE unified_rehearsal_sdk_target SET generation=8,approved_cents=175000 WHERE target_id=7 AND generation=7 AND approved_cents IS NULL"
+            } else {
+                "UPDATE unified_rehearsal_sdk_target SET generation=8 WHERE target_id=7 AND generation=7"
+            };
+            let result = sqlx::query(update)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|_| UnifiedSdkLocalStageError)?;
             if result.rows_affected() != 1 {
                 return Err(UnifiedSdkLocalStageError);
             }
@@ -442,6 +457,10 @@ impl UnifiedSdkLocalBusinessReader for LocalSqlReader {
             }
             let revision: u64 = sqlx::query_scalar("SELECT generation FROM unified_rehearsal_sdk_target WHERE target_id=7 AND external_tenant=?")
                 .bind(b"tenant-a".as_slice()).fetch_one(&mut **transaction).await.map_err(|_| UnifiedSdkLocalBusinessReadError)?;
+            if request.action == "source" {
+                assert_eq!(revision, 7);
+                return Ok(br#"{"vendors":["north","south"]}"#.to_vec());
+            }
             Ok(format!("source:{revision}").into_bytes())
         })
     }
@@ -549,13 +568,18 @@ impl Harness {
     }
 
     async fn admit_write(&self) -> UnifiedSdkAdmittedWrite {
+        self.admit_payload("read", b"owner-write").await
+    }
+
+    async fn admit_payload(&self, action: &str, payload: &[u8]) -> UnifiedSdkAdmittedWrite {
         let (_, signed, _) = self.signed_request();
         let mut request = signed.request;
         request.method = "POST".into();
+        request.action = action.into();
         let now = request.timestamp_ms;
         let bundle = SignedUnifiedWriteBundle::sign(
             &self.app_key,
-            UnifiedWriteIntent::from_actual(request, b"owner-write", b"if-match:7").unwrap(),
+            UnifiedWriteIntent::from_actual(request, payload, b"if-match:7").unwrap(),
         )
         .unwrap();
         let body = serde_json::to_vec(&bundle).unwrap();
@@ -597,14 +621,29 @@ impl Harness {
 }
 
 async fn harness(pool: &MySqlPool, effect: &str) -> Harness {
+    scoped_harness(pool, effect, "read", "read", "read").await
+}
+
+async fn scoped_harness(
+    pool: &MySqlPool,
+    effect: &str,
+    get: &str,
+    post: &str,
+    granted: &str,
+) -> Harness {
     let resource = format!("r{}", Uuid::new_v4().simple());
+    let registered = if get == post {
+        vec![get]
+    } else {
+        vec![get, post]
+    };
     let fixture = fixture_with_recovery_option(
         pool,
         false,
         effect,
         resource.clone(),
-        &["read"],
-        &["read"],
+        &[granted],
+        &registered,
         FixtureOptions {
             all_owners: true,
             sdk_recovery: true,
@@ -637,7 +676,7 @@ async fn harness(pool: &MySqlPool, effect: &str) -> Harness {
                 method: method.into(),
                 path: "/items/{id}".into(),
                 resource_type: resource.clone(),
-                action: "read".into(),
+                action: if method == "GET" { get } else { post }.into(),
                 operation: ResourceOperation::Object,
                 resolver: ResourceResolver::Object {
                     target_id_path: "/{id}".into(),
@@ -1476,6 +1515,10 @@ async fn sdk_owned_transaction_lost_commit_reply_reconciles_without_replay() {
 }
 
 async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
+    exercise_transaction(lose_commit_reply, false).await
+}
+
+async fn exercise_transaction(lose_commit_reply: bool, purchase: bool) {
     use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
 
     let pool = isolated_pool().await;
@@ -1484,7 +1527,16 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
         UnifiedSdkBusinessOperationStore::open(&pool, &database_authority, Duration::from_secs(25))
             .await
             .unwrap();
-    let mut fixture = harness(&pool, "ALLOW").await;
+    let mut fixture = if purchase {
+        scoped_harness(&pool, "ALLOW", "source", "approve", "approve").await
+    } else {
+        harness(&pool, "ALLOW").await
+    };
+    let (action, payload): (&str, &[u8]) = if purchase {
+        ("approve", PURCHASE)
+    } else {
+        ("read", b"owner-write")
+    };
     sqlx::query("CREATE TABLE unified_rehearsal_sdk_target (target_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, external_tenant VARBINARY(256) NOT NULL, generation BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO unified_rehearsal_sdk_target VALUES (7,?,7)")
@@ -1494,7 +1546,13 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
         .unwrap();
     sqlx::query("CREATE TABLE unified_rehearsal_sdk_business_audit (operation_id VARBINARY(64) NOT NULL PRIMARY KEY, result_digest BINARY(32) NOT NULL) ENGINE=InnoDB")
         .execute(&pool).await.unwrap();
-    let write = fixture.admit_write().await;
+    if purchase {
+        sqlx::query("ALTER TABLE unified_rehearsal_sdk_target ADD approved_cents BIGINT NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let write = fixture.admit_payload(action, payload).await;
     let signed = &write.bundle().authorization.request;
     let facts = signed.facts.clone();
     let context = UnifiedWriteContext {
@@ -1503,7 +1561,7 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
         session_token_id: &signed.session_token_id,
         method: "POST",
         path_and_query: "/items/7",
-        action: "read",
+        action,
         operation_id: &signed.operation_id,
         facts: &facts,
     };
@@ -1554,7 +1612,7 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
         admission: &fixture.admission,
         write: &write,
         context,
-        body: b"owner-write",
+        body: payload,
         metadata: b"if-match:7",
         target_owner: &owner,
         business_writer: &owner,
@@ -1642,6 +1700,15 @@ async fn exercise_sdk_owned_transaction(lose_commit_reply: bool) {
         let observed = result.unwrap();
         assert!(observed.observed_at >= observed.recorded_at);
         assert_eq!(reconciled.recorded_at, observed.recorded_at);
+    }
+    if purchase {
+        let (generation, amount, entries, audits): (u64,i64,i64,i64) = sqlx::query_as("SELECT generation,approved_cents,(SELECT COUNT(*) FROM unified_auth_sdk_business_operation WHERE app_id=? AND operation_id=?),(SELECT COUNT(*) FROM unified_rehearsal_sdk_business_audit WHERE operation_id=?) FROM unified_rehearsal_sdk_target WHERE target_id=7")
+            .bind(signed.app_id.as_bytes()).bind(signed.operation_id.as_bytes()).bind(signed.operation_id.as_bytes()).fetch_one(&pool).await.unwrap();
+        assert_eq!((generation, amount, entries, audits), (8, 175000, 1, 1));
+        println!(
+            "CASE2 {}",
+            serde_json::json!({"case":"2","probe":"authorized_control_lost_commit_reply","app":signed.app_id,"operation":signed.operation_id,"action":action,"request_digest":signed.digest().unwrap(),"body_sha256":hex::encode(Sha256::digest(payload)),"initial":"Unknown","retry_same_attempt":"AlreadyAttempted","effect":"applied","generation":generation,"approved_eur_cents":amount,"ledger":entries,"business_audit":audits,"recorded_at":reconciled.recorded_at})
+        );
     }
     let persisted_ticket = ledger
         .load_recovery_ticket(&signed.app_id, &signed.operation_id)

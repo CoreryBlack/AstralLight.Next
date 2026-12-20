@@ -211,7 +211,7 @@ async fn read_http_denial_is_audited_before_the_response() {
     assert_audited_deny(&pool).await;
 }
 
-struct LoopbackServer(tokio::task::JoinHandle<()>);
+pub(super) struct LoopbackServer(tokio::task::JoinHandle<()>);
 
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
@@ -219,7 +219,7 @@ impl Drop for LoopbackServer {
     }
 }
 
-async fn serve(router: Router) -> (String, LoopbackServer) {
+pub(super) async fn serve(router: Router) -> (String, LoopbackServer) {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();

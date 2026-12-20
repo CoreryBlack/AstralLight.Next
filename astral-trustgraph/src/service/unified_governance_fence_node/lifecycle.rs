@@ -121,6 +121,14 @@ impl Driver for RabbitDriver {
                 .fence
                 .operation_status(payload.batch_id, payload.batch_digest)
                 == Ok(policy_engine::unified_request_fence::LocalFenceOperation::Completed)
+                || (payload.phase == GovernanceFenceNoticePhase::Published
+                    && self.session_publication.as_ref().is_some_and(|handoff| {
+                        handoff.authority.recovered_publication(
+                            self.node.incarnation(),
+                            self.node.runtime_generation().get(),
+                            notice,
+                        )
+                    }))
             {
                 let handoff = self.session_publication.as_ref().ok_or(())?;
                 return self

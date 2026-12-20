@@ -154,7 +154,7 @@ impl UnifiedBootstrapSelfAuthority {
 }
 
 impl UnifiedBootstrapSelfAuthority {
-    pub(crate) async fn all_applied(&self, plan: &FencePlan, request_digest: &[u8; 32]) -> bool {
+    pub(crate) async fn peers_covered(&self, plan: &FencePlan, request_digest: &[u8; 32]) -> bool {
         let Ok(mut tx) = self.pool.begin().await else {
             return false;
         };
@@ -167,6 +167,51 @@ impl UnifiedBootstrapSelfAuthority {
             )
             .await
             .is_ok();
-        tx.rollback().await.is_ok() && observed
+        if tx.rollback().await.is_err() {
+            return false;
+        }
+        if observed {
+            return true;
+        }
+        // Separate eligibility proof for peer drain release. It cannot be
+        // returned to callers asking for historical all-APPLIED completion.
+        let Some(pin) = self.governance_fence_verifier.as_ref() else {
+            return false;
+        };
+        let Ok(governance) = self.governance_admission_verifier() else {
+            return false;
+        };
+        let Ok(mut tx) = self.pool.begin().await else {
+            return false;
+        };
+        let timeout = self.limits.timeout.min(Duration::from_secs(30));
+        let ok = tokio::time::timeout(timeout, async {
+            let ledger = astral_db::unified_governance_fence::lock_replacement_coverage(
+                &mut tx,
+                &self.database,
+                plan,
+                request_digest,
+                pin,
+                &governance,
+                timeout,
+            )
+            .await
+            .ok()?;
+            super::governance_recovery::verify_notice_history(
+                &mut tx,
+                plan,
+                ledger.created_at(),
+                ledger.published_at(),
+                governance.pinned_key(),
+            )
+            .await
+            .ok()?;
+            self.verify_atomic_governance_plan(&mut tx, plan, &governance)
+                .await
+                .ok()?;
+            Some(())
+        })
+        .await;
+        tx.rollback().await.is_ok() && matches!(ok, Ok(Some(())))
     }
 }

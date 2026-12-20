@@ -228,6 +228,12 @@ pub enum UnifiedBootstrapAuthorityError {
 
 type ScopeKey = UnifiedPolicyScopeKey;
 
+struct RecoveredPublications {
+    incarnation: AuthorizationId,
+    generation: u64,
+    plans: Vec<(AuthorizationId, [u8; 32])>,
+}
+
 /// Long-lived, deployment-owned authority. Neither keys nor signatures are
 /// accepted from an HTTP client, and no generic signing method is exposed.
 #[cfg_attr(
@@ -255,6 +261,7 @@ pub struct UnifiedBootstrapSelfAuthority {
     max_gateway_skew_ms: u64,
     authority_digest: [u8; 32],
     instance_id: AuthorizationId,
+    recovered_publications: OnceLock<RecoveredPublications>,
     local_request_fence: Option<Arc<policy_engine::unified_request_fence::LocalRequestFence>>,
     governance_fence_verifier:
         Option<Arc<astral_db::unified_governance_fence::GovernanceFenceVerifier>>,
@@ -321,6 +328,7 @@ impl UnifiedBootstrapSelfAuthority {
             shared_rules: shared_rules::SharedRules::default(),
             instance_id: AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
             local_request_fence: None,
+            recovered_publications: OnceLock::new(),
             governance_fence_verifier: None,
             rollback_witness_pin: None,
             rollback_request_guard: OnceLock::new(),

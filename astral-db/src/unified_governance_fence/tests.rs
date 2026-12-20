@@ -12,7 +12,7 @@ fn id(value: u8) -> AuthorizationId {
     AuthorizationId::from_bytes([value; 16])
 }
 
-fn batch() -> GovernanceBatch {
+pub(super) fn batch() -> GovernanceBatch {
     let operation = id(10);
     let change = PreparedGovernanceChange::prepare(GovernanceDraft {
         operation_id: operation,

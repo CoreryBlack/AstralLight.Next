@@ -72,7 +72,7 @@ mod sdk_business_operation;
 #[path = "sdk_mapping_governance.rs"]
 mod sdk_mapping_governance;
 #[path = "sdk_policy.rs"]
-mod sdk_policy;
+pub(crate) mod sdk_policy;
 #[path = "tenant_relation.rs"]
 mod tenant_relation;
 

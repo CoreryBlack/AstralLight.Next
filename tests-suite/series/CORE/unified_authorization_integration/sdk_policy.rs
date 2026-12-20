@@ -65,6 +65,19 @@ mod case_2;
 
 const PURCHASE: &[u8] = br#"{"vendor":"north","currency":"EUR","amount_cents":175000}"#;
 
+#[path = "sdk_policy/case_3b.rs"]
+mod case_3b;
+
+#[cfg(unix)]
+#[path = "case_3b_r1_r5.rs"]
+mod case_3b_r1_r5;
+
+#[path = "sdk_policy/case_3b_full.rs"]
+mod case_3b_full;
+#[cfg(unix)]
+#[path = "sdk_policy/payment_process.rs"]
+pub(crate) mod payment_process;
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -229,6 +242,25 @@ async fn seed_mapping(
     app_id: &str,
     value: SdkMappingValue,
 ) {
+    seed_mapping_on_writer(
+        pool,
+        signer,
+        identity,
+        app_id,
+        value,
+        authority().fingerprint(),
+    )
+    .await;
+}
+
+async fn seed_mapping_on_writer(
+    pool: &MySqlPool,
+    signer: &SigningKey,
+    identity: CandidateIdentity,
+    app_id: &str,
+    value: SdkMappingValue,
+    fingerprint: [u8; 32],
+) {
     let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
         .fetch_one(pool)
         .await
@@ -246,7 +278,7 @@ async fn seed_mapping(
         actor: identity,
         target_tenant_id: identity.tenant_id,
         scope_id: id(),
-        database_fingerprint: authority().fingerprint(),
+        database_fingerprint: fingerprint,
         scope_digest: [21; 32],
         request_digest: [22; 32],
         decisions_digest: [23; 32],
@@ -571,6 +603,11 @@ impl Harness {
         self.admit_payload("read", b"owner-write").await
     }
 
+    async fn admit_body(&self, payload: &[u8]) -> UnifiedSdkAdmittedWrite {
+        self.admit_payload(&self.manifest.routes[1].action, payload)
+            .await
+    }
+
     async fn admit_payload(&self, action: &str, payload: &[u8]) -> UnifiedSdkAdmittedWrite {
         let (_, signed, _) = self.signed_request();
         let mut request = signed.request;
@@ -637,13 +674,33 @@ async fn scoped_harness(
     } else {
         vec![get, post]
     };
+    harness_routes(pool, effect, resource, [get, post], &[granted], &registered).await
+}
+
+async fn harness_actions(
+    pool: &MySqlPool,
+    effect: &str,
+    resource: String,
+    actions: &[&str],
+) -> Harness {
+    harness_routes(pool, effect, resource, [actions[0]; 2], actions, actions).await
+}
+
+async fn harness_routes(
+    pool: &MySqlPool,
+    effect: &str,
+    resource: String,
+    [get, post]: [&str; 2],
+    granted: &[&str],
+    registered: &[&str],
+) -> Harness {
     let fixture = fixture_with_recovery_option(
         pool,
         false,
         effect,
         resource.clone(),
-        &[granted],
-        &registered,
+        granted,
+        registered,
         FixtureOptions {
             all_owners: true,
             sdk_recovery: true,

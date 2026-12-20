@@ -3,9 +3,12 @@ use super::*;
 use serde_json::{json, Value};
 #[path = "cluster/gate.rs"]
 mod gate;
+#[path = "cluster/r2_process.rs"]
+mod r2_process;
 #[path = "cluster/services.rs"]
 mod services;
 use gate::Gate;
+pub(crate) use r2_process::{R2ProcessConfig, R2ProcessMode, R2ProcessServices};
 pub(super) use services::Cluster;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -20,6 +23,34 @@ async fn http_partition_rollback() {
 async fn http_memory_session_lifecycle() {
     let cluster = Cluster::start().await;
     run_services(ServiceRun::Sessions(&cluster)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires dedicated SSH host, cached images and built service binaries"]
+async fn case3b_r2_process_published_gap() {
+    let cluster = Cluster::start_with_binlog().await;
+    run_services(ServiceRun::R2ProcessPublishedGap(&cluster)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires dedicated SSH host, cached images and built service binaries"]
+async fn case3b_r2_process_delayed_stop() {
+    let cluster = Cluster::start_with_binlog().await;
+    run_services(ServiceRun::R2ProcessDelayedStop(&cluster)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires dedicated SSH host, cached images and built service binaries"]
+async fn case3b_r2_process_applied_restart() {
+    let cluster = Cluster::start_with_binlog().await;
+    run_services(ServiceRun::R2ProcessAppliedRestart(&cluster)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires dedicated SSH host, cached images and built service binaries"]
+async fn case3b_r2_process_release_both() {
+    let cluster = Cluster::start_with_binlog().await;
+    run_services(ServiceRun::R2ProcessReleaseBoth(&cluster)).await;
 }
 
 pub(super) struct Probe<'a> {

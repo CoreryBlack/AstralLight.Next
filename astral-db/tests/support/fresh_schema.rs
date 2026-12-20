@@ -47,7 +47,8 @@ pub(crate) async fn verify<'a>(
 #[test]
 fn fresh_schema_covers_the_current_namespace() {
     let names = tables();
-    assert_eq!(names.len(), 71);
+    assert_eq!(names.len(), 72);
+    assert!(names.contains("unified_auth_gf_replacement_receipt"));
     assert!(names
         .iter()
         .all(|name| name.starts_with("unified_auth_") && !name.ends_with("_run")));

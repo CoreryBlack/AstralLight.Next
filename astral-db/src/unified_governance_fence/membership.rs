@@ -244,3 +244,19 @@ async fn capture(
     }
     Ok((cluster_revision, active_barriers, nodes))
 }
+
+#[cfg(test)]
+pub(super) fn replacement_member(
+    incarnation: AuthorizationId,
+    generation: u64,
+    digest: [u8; 32],
+    state: FenceNodeState,
+) -> LockedFenceNode {
+    LockedFenceNode {
+        node_id: AuthorizationId::from_bytes([1; 16]),
+        incarnation_id: Some(incarnation),
+        generation,
+        state,
+        reconciled_digest: Some(digest),
+    }
+}

@@ -2,7 +2,10 @@
 //! including new connections, while leaving its HTTP and MySQL paths intact.
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,6 +26,15 @@ pub(super) struct Gate {
     pause: watch::Sender<bool>,
     traffic: Arc<Mutex<Traffic>>,
     task: JoinHandle<()>,
+    opened: Arc<AtomicUsize>,
+    active: Arc<AtomicUsize>,
+}
+
+struct ActiveConnection(Arc<AtomicUsize>);
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Gate {
@@ -32,10 +44,17 @@ impl Gate {
         let (pause, rx) = watch::channel(false);
         let traffic = Arc::new(Mutex::new(Traffic::default()));
         let capture = traffic.clone();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let opened_task = opened.clone();
+        let active_task = active.clone();
         let task = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             loop {
                 let (client, _) = listener.accept().await.unwrap();
+                opened_task.fetch_add(1, Ordering::AcqRel);
+                active_task.fetch_add(1, Ordering::AcqRel);
+                let active_connection = ActiveConnection(active_task.clone());
                 let server = TcpStream::connect(target).await.unwrap();
                 let (client_in, client_out) = client.into_split();
                 let (server_in, server_out) = server.into_split();
@@ -48,6 +67,7 @@ impl Gate {
                 let (a, b) = (rx.clone(), rx.clone());
                 let record = capture.clone();
                 tasks.spawn(async move {
+                    let _active_connection = active_connection;
                     tokio::select! {
                         _=forward(client_in,server_out,a,None)=>{},
                         _=forward(server_in,client_out,b,Some((record,index)))=>{},
@@ -60,7 +80,21 @@ impl Gate {
             pause,
             traffic,
             task,
+            opened,
+            active,
         }
+    }
+
+    pub(super) fn opened(&self) -> usize {
+        self.opened.load(Ordering::Acquire)
+    }
+
+    pub(super) fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        *self.pause.borrow()
     }
 
     pub(super) fn block(&self, blocked: bool) {

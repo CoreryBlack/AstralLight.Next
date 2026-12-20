@@ -505,7 +505,7 @@ impl GovernanceFenceNode {
             stage = "wait_peer";
             let mut pause = Duration::from_millis(10);
             while !authority
-                .all_applied(content.observed.plan(), content.observed.request_digest())
+                .peers_covered(content.observed.plan(), content.observed.request_digest())
                 .await
             {
                 tokio::time::sleep(pause).await;
@@ -538,7 +538,7 @@ impl GovernanceFenceNode {
                     .await
                     .map_err(|_| GovernanceFenceNodeError::Unknown)?;
                 stage = "confirm_peers";
-                if !authority.all_applied(observed.plan(), observed.request_digest()).await {
+                if !authority.peers_covered(observed.plan(), observed.request_digest()).await {
                     return Err(GovernanceFenceNodeError::Unknown);
                 }
                 authority

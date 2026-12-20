@@ -1525,3 +1525,16 @@ CREATE TABLE unified_auth_partition_lease (
     CONSTRAINT ck_partition_lease_time CHECK (issued_us > 0 AND expires_us > issued_us AND expires_us-issued_us <= 4000000),
     CONSTRAINT ck_partition_lease_generation CHECK (node_generation > 0 AND cluster_revision > 0 AND writer_epoch > 0 AND writer_epoch < 18446744073709551615 AND source_generation > 0)
 ) ENGINE=InnoDB;
+
+-- Current-instance recovery evidence. Never part of the original APPLIED history.
+CREATE TABLE unified_auth_gf_replacement_receipt (
+    batch_id BINARY(16) NOT NULL,
+    node_id BINARY(16) NOT NULL,
+    node_generation BIGINT UNSIGNED NOT NULL,
+    incarnation_id BINARY(16) NOT NULL,
+    reconciled_digest BINARY(32) NOT NULL,
+    signature BINARY(64) NOT NULL,
+    recorded_at BIGINT NOT NULL,
+    PRIMARY KEY(batch_id,node_id,node_generation),
+    CONSTRAINT ck_gf_replacement_generation CHECK (node_generation > 0 AND recorded_at > 0)
+) ENGINE=InnoDB;

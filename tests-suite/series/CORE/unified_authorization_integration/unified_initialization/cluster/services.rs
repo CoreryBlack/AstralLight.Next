@@ -17,6 +17,7 @@ pub(super) struct Container {
     id: String,
     addr: SocketAddr,
     password: String,
+    root_password: String,
 }
 
 impl Drop for Container {
@@ -32,9 +33,10 @@ impl Drop for Container {
 }
 
 impl Container {
-    fn launch(database: Option<&str>, run: Uuid) -> Self {
+    fn launch(database: Option<&str>, run: Uuid, binlog: bool) -> Self {
         let name = format!("al3a-{}", Uuid::new_v4().simple());
         let password = Uuid::new_v4().simple().to_string();
+        let root_password = Uuid::new_v4().simple().to_string();
         let port = if database.is_some() { 3306 } else { 5672 };
         let mut cmd = docker();
         cmd.args([
@@ -54,7 +56,22 @@ impl Container {
             &format!("{}::{port}", Ipv4Addr::LOCALHOST),
         ]);
         if let Some(db) = database {
-            cmd.env("MYSQL_ROOT_PASSWORD", Uuid::new_v4().simple().to_string())
+            let mut server_args: Vec<String> = Vec::new();
+            if binlog {
+                server_args.extend([
+                    "--log-bin=orderlog".to_string(),
+                    "--binlog-format=ROW".to_string(),
+                    "--server-id=1".to_string(),
+                ]);
+            } else {
+                server_args.push("--skip-log-bin".to_string());
+            }
+            server_args.extend([
+                "--innodb-buffer-pool-size=64M".to_string(),
+                "--performance-schema=OFF".to_string(),
+                "--mysqlx=OFF".to_string(),
+            ]);
+            cmd.env("MYSQL_ROOT_PASSWORD", &root_password)
                 .env("MYSQL_PASSWORD", &password)
                 .args([
                     "--tmpfs",
@@ -68,11 +85,8 @@ impl Container {
                     "-e",
                     &format!("MYSQL_DATABASE={db}"),
                     "mysql:8.0",
-                    "--skip-log-bin",
-                    "--innodb-buffer-pool-size=64M",
-                    "--performance-schema=OFF",
-                    "--mysqlx=OFF",
-                ]);
+                ])
+                .args(server_args);
         } else {
             cmd.env("RABBITMQ_DEFAULT_PASS", &password).args([
                 "--tmpfs",
@@ -100,6 +114,7 @@ impl Container {
             id,
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             password,
+            root_password,
         };
         let output = docker()
             .args(["port", &server.id, &format!("{port}/tcp")])
@@ -227,6 +242,71 @@ impl Database {
         child.stdin.take().unwrap().write_all(&sql).unwrap();
         assert!(child.wait().unwrap().success(), "source restore failed");
     }
+
+    fn root_sql(&self, query: &str) -> String {
+        let mut cmd = docker();
+        cmd.env("MYSQL_PWD", &self.server.root_password).args([
+            "exec",
+            "-i",
+            "-e",
+            "MYSQL_PWD",
+            &self.server.id,
+            "mysql",
+            "-uroot",
+            "--batch",
+            "--skip-column-names",
+            "-e",
+            query,
+            &self.name,
+        ]);
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "root query failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    pub(super) fn binlog_status(&self) -> (String, u64) {
+        let text = self.root_sql("SHOW MASTER STATUS");
+        let line = text.lines().next().expect("master status row");
+        let mut fields = line.split('\t');
+        let file = fields.next().expect("binlog file").to_string();
+        let pos: u64 = fields.next().expect("binlog pos").parse().unwrap();
+
+        (file, pos)
+    }
+
+    pub(super) fn binlog_events_since(&self, start: &(String, u64)) -> Vec<serde_json::Value> {
+        // SHOW BINLOG EVENTS requires a literal log name.
+        assert!(start.0.strip_prefix("orderlog.").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        }));
+        let query = format!("SHOW BINLOG EVENTS IN '{}' FROM {}", start.0, start.1);
+        let text = self.root_sql(&query);
+        let mut events = Vec::new();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 6 {
+                continue;
+            }
+            let info = if parts[5].len() > 512 {
+                format!("{}...", &parts[5][..512])
+            } else {
+                parts[5].to_string()
+            };
+            events.push(serde_json::json!({
+                "log_name": parts[0],
+                "pos": parts[1].parse::<u64>().ok(),
+                "event_type": parts[2],
+                "server_id": parts[3].parse::<u64>().ok(),
+                "end_log_pos": parts[4].parse::<u64>().ok(),
+                "info": info,
+            }));
+        }
+        events
+    }
 }
 
 pub(in super::super) struct Cluster {
@@ -242,15 +322,26 @@ pub(in super::super) struct Cluster {
 
 impl Cluster {
     pub(super) async fn start() -> Self {
+        Self::start_inner(false).await
+    }
+
+    pub(super) async fn start_with_binlog() -> Self {
+        Self::start_inner(true).await
+    }
+
+    async fn start_inner(binlog: bool) -> Self {
         crate::require_remote_host();
         assert_eq!(env::var("RUST_INTEGRATION_REQUIRED").as_deref(), Ok("1"));
         let run = Uuid::new_v4();
-        println!("CLUSTER {}", json!({"event":"start","run":run.to_string()}));
+        println!(
+            "CLUSTER {}",
+            json!({"event":"start","run":run.to_string(),"binlog":binlog})
+        );
         let source = "astral_rehearsal_cluster";
         let witness = "astral_witness_test_cluster";
-        let rabbit = Container::launch(None, run);
-        let a = Container::launch(Some(source), run);
-        let b = Container::launch(Some(witness), run);
+        let rabbit = Container::launch(None, run, false);
+        let a = Container::launch(Some(source), run, binlog);
+        let b = Container::launch(Some(witness), run, binlog);
         let (source, witness) = tokio::join!(Database::open(a, source), Database::open(b, witness));
         assert_ne!(source.uuid, witness.uuid);
         let broker = rabbit.url("amqp", rabbit.addr, "case3a");

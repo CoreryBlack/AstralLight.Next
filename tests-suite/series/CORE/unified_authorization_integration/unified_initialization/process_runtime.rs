@@ -3,10 +3,13 @@
 use super::*;
 use std::{
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use tokio::{net::TcpListener, process::Child};
@@ -14,7 +17,7 @@ use tokio::{net::TcpListener, process::Child};
 const FRESH_SCHEMA: &str =
     include_str!("../../../../../astral-db/fresh-schema/unified_authorization.sql");
 
-struct TemporaryFiles(PathBuf);
+struct TemporaryFiles(PathBuf, Mutex<Option<(PathBuf, Arc<Vec<String>>)>>);
 
 impl TemporaryFiles {
     fn new() -> Self {
@@ -26,7 +29,34 @@ impl TemporaryFiles {
             .mode(0o700)
             .create(&path)
             .unwrap();
-        Self(path)
+        Self(path, Mutex::new(None))
+    }
+
+    fn configure_log_export(&self, dir: PathBuf, redactions: Arc<Vec<String>>) {
+        *self.1.lock().unwrap() = Some((dir, redactions));
+    }
+
+    fn export_logs(&self) {
+        let export = self.1.lock().unwrap().clone();
+        let Some((dir, redactions)) = export else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let Ok(entries) = std::fs::read_dir(&self.0) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            if !(name_text.ends_with(".log") || name_text.ends_with(".stderr")) {
+                continue;
+            }
+            let mut text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            for value in redactions.iter().filter(|value| !value.is_empty()) {
+                text = text.replace(value, "[redacted]");
+            }
+            let _ = std::fs::write(dir.join(name_text.as_ref()), text);
+        }
     }
 
     // Extract only the phase and timing of coordination events. Under
@@ -94,6 +124,7 @@ impl TemporaryFiles {
 
 impl Drop for TemporaryFiles {
     fn drop(&mut self) {
+        self.export_logs();
         if std::thread::panicking() {
             for name in [
                 "trustgraph",
@@ -218,7 +249,7 @@ impl Service {
         }
     }
 
-    async fn stop(mut self) {
+    async fn stop_graceful(&mut self) {
         let pid = self.child.id().expect("owned service has a process id");
         assert!(
             self.child.try_wait().unwrap().is_none(),
@@ -242,6 +273,32 @@ impl Service {
             self.name,
             self.diagnostics()
         );
+    }
+
+    async fn stop(mut self) {
+        self.stop_graceful().await;
+    }
+
+    /// Request graceful shutdown but return the observed exit instead of
+    /// panicking. Used by R2 cleanup for a peer that may already be in a
+    /// failed worker state after PUBLISHED rejection; the scenario assertions
+    /// and structured event are emitted before cleanup.
+    async fn stop_tolerant(&mut self) -> (Option<i32>, Option<i32>, bool) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            return (status.code(), status.signal(), status.success());
+        }
+        let pid = self.child.id().expect("owned service has a process id");
+        if unsafe { libc::kill(i32::try_from(pid).unwrap(), libc::SIGINT) } != 0 {
+            return (None, None, false);
+        }
+        match tokio::time::timeout(Duration::from_secs(90), self.child.wait()).await {
+            Ok(Ok(status)) => (status.code(), status.signal(), status.success()),
+            _ => {
+                let _ = self.child.start_kill();
+                let _ = self.child.wait().await;
+                (None, None, false)
+            }
+        }
     }
 }
 
@@ -287,8 +344,24 @@ fn spawn(
             .open(path)
             .unwrap()
     };
-    let mut command = tokio::process::Command::new(binary(executable));
+    let sdk = temporary.0.join("payment-test-keys").is_file()
+        && matches!(executable, "astral-trustgraph" | "astral-gateway");
+    let mut command = if sdk {
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--ignored",
+            "--nocapture",
+            "--exact",
+            "snapshot::sdk_policy::payment_process::sdk_payment_host_child",
+        ]);
+        cmd
+    } else {
+        tokio::process::Command::new(binary(executable))
+    };
     command.env_clear();
+    if sdk {
+        command.env("PAYMENT_ROLE", executable);
+    }
     if executable == "astral-trustgraph"
         && env::var("CASE3A_PARTITION").as_deref() == Ok("pressure")
     {
@@ -388,6 +461,14 @@ async fn deny_profile(
         .iter_mut()
         .find(|rule| rule["ruleId"] == "profile")
         .unwrap()["effect"] = "DENY".into();
+    if let Some(pay) = rules["rules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["ruleId"] == "sdk-pay")
+    {
+        pay["effect"] = "DENY".into();
+    }
     let content = rules.to_string();
     let version = "v2";
     let next_hash =
@@ -423,12 +504,21 @@ enum ServiceRun<'a> {
     Configured,
     Sessions(&'a cluster::Cluster),
     Partition(&'a cluster::Cluster),
+    R2ProcessPublishedGap(&'a cluster::Cluster),
+    R2ProcessDelayedStop(&'a cluster::Cluster),
+    R2ProcessAppliedRestart(&'a cluster::Cluster),
+    R2ProcessReleaseBoth(&'a cluster::Cluster),
 }
 
 async fn run_services(run: ServiceRun<'_>) {
     let experiment = match run {
         ServiceRun::Configured => None,
-        ServiceRun::Sessions(c) | ServiceRun::Partition(c) => Some(c),
+        ServiceRun::Sessions(c)
+        | ServiceRun::Partition(c)
+        | ServiceRun::R2ProcessPublishedGap(c)
+        | ServiceRun::R2ProcessDelayedStop(c)
+        | ServiceRun::R2ProcessAppliedRestart(c)
+        | ServiceRun::R2ProcessReleaseBoth(c) => Some(c),
     };
     let (
         pool,
@@ -501,6 +591,24 @@ async fn run_services(run: ServiceRun<'_>) {
             rows.push(serde_json::json!({"ruleId":format!("load-{i}"),"resource":"user_card","action":"create","effect":"ALLOW","ownerScope":"all"}));
         }
     }
+    let payment_run = matches!(
+        run,
+        ServiceRun::R2ProcessPublishedGap(_)
+            | ServiceRun::R2ProcessDelayedStop(_)
+            | ServiceRun::R2ProcessAppliedRestart(_)
+            | ServiceRun::R2ProcessReleaseBoth(_)
+    );
+    if payment_run {
+        for (resource, action) in [("purchase", "pay"), ("sdk_business_operation", "read")] {
+            spec.resources.push(UnifiedInitialResource {
+                resource: resource.into(),
+                actions: vec![action.into()],
+            });
+            rules["rules"].as_array_mut().unwrap().push(serde_json::json!({
+                "ruleId":format!("sdk-{action}"),"resource":resource,"action":action,"effect":"ALLOW","ownerScope":"all"
+            }));
+        }
+    }
     spec.rule_content = rules.to_string();
     spec.resources.push(UnifiedInitialResource {
         resource: "identity_users".into(),
@@ -535,6 +643,25 @@ async fn run_services(run: ServiceRun<'_>) {
     let mut seed = [0u8; 32];
     seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let payments = if payment_run {
+        let identity = astral_types::unified_authorization::CandidateIdentity {
+            user_id: spec.admin_user_id,
+            identity_card_id: spec.admin_identity_card_id,
+            user_card_id: spec.admin_user_card_id,
+            tenant_id: spec.tenant_id,
+        };
+        Some(
+            crate::snapshot::sdk_policy::payment_process::Payments::prepare(
+                &pool,
+                identity,
+                seed,
+                authority.fingerprint(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let signing_seed = hex::encode(seed);
     let governance_public = hex::encode(
         ed25519_dalek::SigningKey::from_bytes(&seed)
@@ -785,6 +912,9 @@ async fn run_services(run: ServiceRun<'_>) {
     sqlx::query("ALTER TABLE unified_auth_identity_security_audit ADD CONSTRAINT ck_unified_identity_sec_output CHECK (OCTET_LENGTH(output_bytes) BETWEEN 1 AND 16384)")
         .execute(&pool).await.unwrap();
 
+    if let Some(p) = &payments {
+        temporary.write("payment-test-keys", &p.config());
+    }
     let mut trustgraph_variables = variables.clone();
     // Only the TrustGraph processes receive the rollback writer's signing key
     // file; Identity and Gateway never see it.
@@ -1141,6 +1271,94 @@ async fn run_services(run: ServiceRun<'_>) {
     );
 
     println!("CLUSTER {}", serde_json::json!({"event":"both_contexts"}));
+    if let Some((c, mode)) = match run {
+        ServiceRun::R2ProcessPublishedGap(c) => Some((c, cluster::R2ProcessMode::PublishedGap)),
+        ServiceRun::R2ProcessDelayedStop(c) => Some((c, cluster::R2ProcessMode::DelayedStop)),
+        ServiceRun::R2ProcessAppliedRestart(c) => Some((c, cluster::R2ProcessMode::AppliedRestart)),
+        ServiceRun::R2ProcessReleaseBoth(c) => Some((c, cluster::R2ProcessMode::ReleaseBoth)),
+        _ => None,
+    } {
+        let mut profile = token_profile("process-access", "gateway", 86400);
+        profile.secret = variables
+            .iter()
+            .find(|(k, _)| k == "JWT_ACCESS_SECRET")
+            .unwrap()
+            .1
+            .clone();
+        let token_id = astral_common::unified_gateway::UnifiedAccessVerifier::new(&profile)
+            .unwrap()
+            .verify(access)
+            .unwrap()
+            .claims()
+            .token_id
+            .to_string();
+        let mut log_redactions = (*redactions).clone();
+        for (key, value) in variables.iter().chain(trustgraph_variables.iter()) {
+            if !value.is_empty()
+                && (key.contains("SECRET")
+                    || key.contains("SEED")
+                    || key.contains("PASSWORD")
+                    || key.contains("HMAC")
+                    || key.ends_with("_URL")
+                    || key.ends_with("_URI"))
+            {
+                log_redactions.push(value.clone());
+            }
+        }
+        if let Some(dir) = env::var_os("CASE3B_R2_PROCESS_LOG_DIR") {
+            temporary.configure_log_export(PathBuf::from(dir), Arc::new(log_redactions.clone()));
+        }
+        let log_redactions = Arc::new(log_redactions);
+        let (batch, change, _, _, _) = deny_profile(&spec, rules, now, &pool).await;
+        let probe = cluster::Probe {
+            accepted_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            user: spec.admin_user_id,
+            rule: spec.rule_set_id,
+            c,
+            pool: &pool,
+            client: &client,
+            access,
+            urls: [&context, &second_context],
+            bases: [&base, &second_base],
+            members: [
+                (fence_node_one, fence_incarnation_one),
+                (fence_node_two, fence_incarnation_two),
+            ],
+            batch,
+            change,
+        };
+        probe
+            .r2_process(cluster::R2ProcessConfig {
+                mode,
+                payments: payments.as_ref().unwrap(),
+                token_id: &token_id,
+                services: cluster::R2ProcessServices {
+                    first: &mut trustgraph,
+                    second: &mut trustgraph_two,
+                    identity: &mut identity,
+                    identity_two: &mut identity_two,
+                    gateway: &mut gateway,
+                    gateway_two: &mut gateway_two,
+                },
+                temporary: &temporary,
+                restart_manifest: &fence_manifest_one_restart,
+                variables: &trustgraph_variables,
+                redactions: log_redactions,
+                fence_cluster,
+                fence_node_one,
+                fence_incarnation_one,
+                fence_incarnation_one_restart,
+                fence_node_two,
+                fence_incarnation_two,
+                trustgraph_addr,
+                trustgraph_two_addr,
+                gateway_addr,
+                gateway_two_addr,
+                spec: &spec,
+            })
+            .await;
+        return;
+    }
     if let ServiceRun::Partition(c) = run {
         let (batch, change, _, _, _) = deny_profile(&spec, rules, now, &pool).await;
         let mut probe = cluster::Probe {

@@ -56,6 +56,7 @@ impl GovernanceFenceNode {
             {
                 return Err(Error::Unknown);
             }
+            let member = member.clone();
             let recovered =
                 astral_db::unified_governance_fence::recover_published_plan_under_membership(
                     &mut membership,
@@ -72,15 +73,54 @@ impl GovernanceFenceNode {
                     recovered.plan(),
                     recovered.request_digest(),
                     notice,
+                    self.incarnation,
+                    self.runtime_generation().get(),
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
-            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            if authority.recovered_publication(
+                self.incarnation,
+                self.runtime_generation().get(),
+                notice,
+            ) && payload.phase == GovernanceFenceNoticePhase::Published
+            {
+                astral_db::unified_governance_fence::stage_replacement_receipt(
+                    &mut membership,
+                    recovered.plan(),
+                    recovered.request_digest(),
+                    &member,
+                    &self.signer,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
+                tx.commit().await.map_err(|_| Error::Unknown)?;
+            } else {
+                tx.rollback().await.map_err(|_| Error::Unknown)?;
+            }
             drop(connection);
             authority
                 .check_rollback_witness()
                 .await
                 .map_err(|_| Error::Unknown)?;
+            if authority.recovered_publication(
+                self.incarnation,
+                self.runtime_generation().get(),
+                notice,
+            ) && self
+                .fence
+                .operation_status(payload.batch_id, payload.batch_digest)
+                == Ok(policy_engine::unified_request_fence::LocalFenceOperation::Active)
+            {
+                // Broker settlement is local only. Never write APPLIED for
+                // an old participant or change the historical batch result.
+                if payload.phase != GovernanceFenceNoticePhase::Published {
+                    return Err(Error::Unknown);
+                }
+                self.fence
+                    .finish_after_external_reconciliation(payload.batch_id, payload.batch_digest)
+                    .map_err(|_| Error::Unknown)?;
+                metrics::counter!("astral_governance_replacement_settled_total").increment(1);
+            }
             if self
                 .fence
                 .operation_status(payload.batch_id, payload.batch_digest)

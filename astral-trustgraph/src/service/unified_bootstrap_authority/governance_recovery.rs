@@ -80,6 +80,7 @@ pub struct LockedCandidateNodeRecovery<'c, 'a, 'db> {
     content_commitment: [u8; 32],
     advanced_count: usize,
     completed: Vec<(AuthorizationId, [u8; 32])>,
+    replacements: Vec<(AuthorizationId, [u8; 32])>,
 }
 
 impl LockedCandidateNodeRecovery<'_, '_, '_> {
@@ -279,6 +280,7 @@ impl RecoveryRules {
 struct AdvancedRecovery {
     count: usize,
     completed: Vec<(AuthorizationId, [u8; 32])>,
+    replacements: Vec<(AuthorizationId, [u8; 32])>,
     content_commitment: [u8; 32],
 }
 
@@ -405,6 +407,7 @@ async fn verify_advanced_recovery(
         .map(|item| (item.phase(), item.plan().clone(), *item.request_digest()))
         .collect();
     let mut completed = Vec::new();
+    let mut replacements = Vec::new();
     let mut scope_proofs = Vec::new();
     for (phase, plan, request_digest) in &plans {
         let remaining = deadline
@@ -530,6 +533,8 @@ async fn verify_advanced_recovery(
                 scope_proofs.push((plan.batch_id(), commitment));
                 if ledger.all_historically_applied() {
                     completed.push((plan.batch_id(), *plan.batch_digest()));
+                } else {
+                    replacements.push((plan.batch_id(), *plan.batch_digest()));
                 }
             }
             ActiveFencePhase::Preparing => return Err(Error::Unknown),
@@ -574,6 +579,7 @@ async fn verify_advanced_recovery(
     Ok(AdvancedRecovery {
         count: plans.len(),
         completed,
+        replacements,
         content_commitment: commitment.finalize().into(),
     })
 }
@@ -679,6 +685,7 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
             content_commitment,
             advanced_count: advanced.count,
             completed: advanced.completed,
+            replacements: advanced.replacements,
         })
     }
     pub fn is_current(&self) -> bool {
@@ -1135,6 +1142,7 @@ impl UnifiedBootstrapSelfAuthority {
             .install_owned_candidate_service_lease(&ownership_observation, Duration::from_secs(4))
             .context("install_lease")?;
         let completion = verified.prepare_recovery_completion(&observed)?;
+        let replacements = verified.replacements;
         let completed = verified.completed;
         drop(locked);
         tx.rollback().await.map_err(|_| Error::Unknown)?;
@@ -1150,6 +1158,21 @@ impl UnifiedBootstrapSelfAuthority {
         }
         node.release_recovered_fences(&observed, &completion)
             .context("release_recovered")?;
+        // Replacement proofs only cover this exact locally installed snapshot.
+        // Keep the overlay until the signed original publication is rechecked.
+        if !replacements.is_empty()
+            && self
+                .recovered_publications
+                .set(super::RecoveredPublications {
+                    incarnation: node.incarnation(),
+                    generation: node.runtime_generation().get(),
+                    plans: replacements,
+                })
+                .is_err()
+        {
+            let _ = node.fence_isolate();
+            return Err(Error::Conflict.into());
+        }
         // Only after READY and the new incarnation's verified snapshot, retire
         // the local overlays whose original participants all signed APPLIED.
         // Missing proofs retain their scopes. Never mint an ack on restart.

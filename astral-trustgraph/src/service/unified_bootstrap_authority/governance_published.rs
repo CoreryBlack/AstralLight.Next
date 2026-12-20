@@ -28,6 +28,20 @@ pub enum FencePublishedStageError {
 }
 
 impl UnifiedBootstrapSelfAuthority {
+    pub(in crate::service) fn recovered_publication(
+        &self,
+        incarnation: AuthorizationId,
+        generation: u64,
+        notice: &UnifiedGovernanceFenceNotice,
+    ) -> bool {
+        let p = notice.payload();
+        self.recovered_publications.get().is_some_and(|recovered| {
+            recovered.incarnation == incarnation
+                && recovered.generation == generation
+                && recovered.plans.contains(&(p.batch_id, p.batch_digest))
+        })
+    }
+
     /// Historical settlement only. No installation, new APPLIED or requirement
     /// that a superseded version still be the current head.
     pub(in crate::service) async fn verify_completed_notice(
@@ -36,6 +50,8 @@ impl UnifiedBootstrapSelfAuthority {
         plan: &FencePlan,
         request_digest: &[u8; 32],
         notice: &UnifiedGovernanceFenceNotice,
+        incarnation: AuthorizationId,
+        generation: u64,
     ) -> Result<(), FencePublishedStageError> {
         use FencePublishedStageError as Error;
         let governance = self
@@ -57,7 +73,9 @@ impl UnifiedBootstrapSelfAuthority {
             )
             .await
             .map_err(|_| Error::Unknown)?;
-        if !ledger.all_historically_applied() {
+        if !ledger.all_historically_applied()
+            && !self.recovered_publication(incarnation, generation, notice)
+        {
             return Err(Error::Unknown);
         }
         let context = notice.context().map_err(|_| Error::Conflict)?;

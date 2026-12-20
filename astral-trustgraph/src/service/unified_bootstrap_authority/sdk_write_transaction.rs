@@ -75,6 +75,7 @@ pub struct UnifiedSdkWriteAttempt<'a> {
     ticket_intent: UnifiedSdkRecoveryTicketIntent,
     ticket_receipt: Option<UnifiedSdkRecoveryTicketReceipt>,
     attempted: bool,
+    pending_barrier: bool,
     commit_dispatched: bool,
     operation: Option<UnifiedSdkBusinessOperation>,
     response_deadline: Option<SdkCommitDeadline>,
@@ -153,6 +154,7 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             ticket_intent,
             ticket_receipt: None,
             attempted: false,
+            pending_barrier: false,
             commit_dispatched: false,
             operation: None,
             response_deadline: None,
@@ -161,6 +163,12 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
 
     pub fn commit_dispatched(&self) -> bool {
         self.commit_dispatched
+    }
+
+    /// True only for an observed unresolved source barrier. A timeout,
+    /// storage failure or ordinary policy denial never supplies this proof.
+    pub fn held_for_pending_barrier(&self) -> bool {
+        self.pending_barrier
     }
 
     /// Host-controlled recovery identity, available before the first dispatch.
@@ -296,6 +304,25 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             .map_err(|_| Error::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
         let prepared = async {
+            // The broker may not yet have delivered PREPARE to this receiver.
+            // Never infer order from wall time. Hold before policy or staging.
+            if let Some(pin) = &authority.governance_fence_verifier {
+                let order = pin.lock_sdk_write_order(&mut tx).await;
+                if !matches!(order, Ok(true)) {
+                    self.pending_barrier = matches!(order, Ok(false));
+                    let reason = if order.is_err() {
+                        "unavailable"
+                    } else {
+                        "unresolved"
+                    };
+                    metrics::counter!("astral_sdk_write_order_hold_total", "reason" => reason)
+                        .increment(1);
+                    tracing::warn!(reason, "SDK write held before policy evaluation");
+                    return Err(Error::Unknown);
+                }
+            } else if authority.distributed_governance_required {
+                return Err(Error::Unknown);
+            }
             self.ledger
                 .lock_recovery_ticket_in_transaction(
                     &mut tx,

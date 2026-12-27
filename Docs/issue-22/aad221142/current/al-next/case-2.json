@@ -1,0 +1,70 @@
+{
+  "case": "2",
+  "decision": {
+    "outcome": "refused",
+    "path": "/items/7",
+    "reason_code": "NoMatchingAllow",
+    "time": "2026-12-27T03:45:20Z"
+  },
+  "declared": {
+    "status": "not_applicable"
+  },
+  "evidence": {
+    "record_sha256": "fcc42dd869bd4dc6bb18a4875046fa0d23eea32df6985c7f755aa90051eb0262",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Source, binary and per-attempt hashes including failures and excluded setup events",
+        "sha256": "c232c060b371e7b39c19ed587d03731598a704ec9714da3360dafbb8f659e3fe",
+        "uri": "current/manifest.json"
+      },
+      {
+        "claim": "Source subset at the staged-write test revision",
+        "sha256": "84e24a82d4a13a46c23845b30c8790ab6873ece567cf5ce893f7c6e938ffefde",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Final local mandate tests and two test-only lint changes relative to that subset",
+        "sha256": "a8c97e40b7494601b0b8c4fbdfc703e82f4d8ed01bae72cc246891a7b8c782a1",
+        "uri": "local-final.patch"
+      },
+      {
+        "claim": "Separate synthetic response and closure records",
+        "sha256": "1e0e0ac6ee686dabb9ba869df1525ab829298129cefc95c27437b70258373c23",
+        "uri": "evidence/organization.json"
+      },
+      {
+        "claim": "72 network observations",
+        "sha256": "a02b8995975c5227fa83de1e06be03d60ee4e857850ebc060b0fe237f61543ca",
+        "uri": "evidence/network.jsonl"
+      },
+      {
+        "claim": "Independent original post-COMMIT readback",
+        "sha256": "713c8b3e12c6f4d8178068c5fbee70b637edc86beff16f5dd911941482a9d272",
+        "uri": "raw/auxiliary.jsonl"
+      },
+      {
+        "claim": "Original failed isolation assertion",
+        "sha256": "12fed7a83ad79af4b949e157a6457eff529e55b5dd816033351ef999fa88d3b1",
+        "uri": "raw/aad221142_a_1.log"
+      }
+    ],
+    "uri": "evidence/case2.jsonl"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "CoreryBlack local project test environment",
+    "release": "v0.3 local experimental with Issue 22 fixtures",
+    "revision": "b00d22e2cceb6d28c392a34406acf0356b73cb0d",
+    "served_revision": "Git tree of engine.tar.gz, based on 01baaf89 with uncommitted changes. Manifest distinguishes original, staged, offline models, diagnostic test patches, and final local test changes. No single published commit.",
+    "synthetic": true
+  },
+  "kind": "case",
+  "observation": {
+    "mechanism": "Three source-only purchase flows. Original approval refusal at row 3. Three separate approval-enabled controls, one from a fresh post-restart run. Original a_1 failed its isolation assertion after COMMIT. See the separate network evidence.",
+    "notes": "Evidence level: engine and adapted controls. See the run manifest and the retained failures. Local supplementary exercise."
+  },
+  "residual": "The diagnostic controls check the operation-specific outcome and do not satisfy the original global-isolation assertion. Grant issuance and the single test object are fixture assumptions.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

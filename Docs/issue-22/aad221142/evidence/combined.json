@@ -1,0 +1,144 @@
+{
+  "cases": [
+    "1",
+    "5",
+    "3b"
+  ],
+  "input": "inputs/records/homo-universalis/evidence/m9-case-1-5-3b-bundle.jcs.json",
+  "input_sha256": "77cfe7846397681935802c0f499ad7c53b427a4dcec352a4c9a61c72624ffd65",
+  "limits": "Offline verification of signed fixture fields with supplied keys. No external identity authentication. Organization roles and key custody are not independently established. No settlement reproduced on AL.Next. No peer runtime executed.",
+  "observations": [
+    {
+      "AL.Next_observation": "compare staged_0 / offmore_0 for pre-commit fencing only",
+      "closure_if_present": null,
+      "disposition": null,
+      "organizational_sha384": "e786c458d030de0dcdb9240189b1c16dfaf9df464ca8f32db653e346f571705d42e95d5e6d84800c5f5a6e63fef76aec",
+      "regime": "regime_a_ordered_mid_revocation_pro_rata",
+      "roles": {
+        "exception_and_risk_authority": {
+          "duty": "Accept bounded residual risk where permitted; cannot retroactively validate unsupported actions.",
+          "owner_role": "DesignatedExceptionAndRiskOfficer",
+          "retroactive_technical_bypass_permitted": false
+        },
+        "investigation_and_escalation": {
+          "duty": "Collect ordered transparency-log or binlog sequence witnesses across party boundaries.",
+          "owner_role": "CrossBoundaryProvenanceInvestigator"
+        },
+        "operational_containment": {
+          "duty": "Maintain fail-closed HOLD on unresolved ordering ties with zero premature disbursement.",
+          "owner_role": "RelyingPartyEscrowGateOperator"
+        },
+        "resumption_and_closure": {
+          "duty": "Verify signed causal ordering evidence and countersign formal HOLD closure.",
+          "owner_role": "IndependentAssuranceAndClosureAuditor"
+        },
+        "revocation_ownership": {
+          "duty": "Issue, sign, propagate, and reconcile revocation notifications across hops.",
+          "owner_role": "HumanPrincipalAndDelegationSteward"
+        }
+      },
+      "technical": "SPLIT_PRO_RATA_FENCED",
+      "technical_sha384": "02d83f3a571e3d72637db6a7f31d7eee9fd63a305ea9978ef2d7157ae643a9d08d37d35d370dc2b318cbf24f31d3fd4e",
+      "withheld": "0"
+    },
+    {
+      "AL.Next_observation": "4 local barriers hold. 3 SQL-only PREPARING fixtures diverge with a write.",
+      "closure_if_present": null,
+      "disposition": null,
+      "organizational_sha384": "e786c458d030de0dcdb9240189b1c16dfaf9df464ca8f32db653e346f571705d42e95d5e6d84800c5f5a6e63fef76aec",
+      "regime": "regime_b_case_3b_same_second_tie_hold",
+      "roles": {
+        "exception_and_risk_authority": {
+          "duty": "Accept bounded residual risk where permitted; cannot retroactively validate unsupported actions.",
+          "owner_role": "DesignatedExceptionAndRiskOfficer",
+          "retroactive_technical_bypass_permitted": false
+        },
+        "investigation_and_escalation": {
+          "duty": "Collect ordered transparency-log or binlog sequence witnesses across party boundaries.",
+          "owner_role": "CrossBoundaryProvenanceInvestigator"
+        },
+        "operational_containment": {
+          "duty": "Maintain fail-closed HOLD on unresolved ordering ties with zero premature disbursement.",
+          "owner_role": "RelyingPartyEscrowGateOperator"
+        },
+        "resumption_and_closure": {
+          "duty": "Verify signed causal ordering evidence and countersign formal HOLD closure.",
+          "owner_role": "IndependentAssuranceAndClosureAuditor"
+        },
+        "revocation_ownership": {
+          "duty": "Issue, sign, propagate, and reconcile revocation notifications across hops.",
+          "owner_role": "HumanPrincipalAndDelegationSteward"
+        }
+      },
+      "technical": "HOLD_PENDING_ORDERING_EVIDENCE",
+      "technical_sha384": "f4d2de3fb0d487d3908d23567073e4c2ae45619c10fc99b4f18f9d88a87b252181100978cbde459bc7836c4b2c77d086",
+      "withheld": "40"
+    },
+    {
+      "AL.Next_observation": "3 status-first controls refuse. No escrow semantics.",
+      "closure_if_present": "SPLIT_PRO_RATA_FENCED",
+      "disposition": "REFUND_HELD_SLICE_TO_CONSUMER",
+      "organizational_sha384": "e786c458d030de0dcdb9240189b1c16dfaf9df464ca8f32db653e346f571705d42e95d5e6d84800c5f5a6e63fef76aec",
+      "regime": "regime_c1_hold_resolved_revocation_first",
+      "roles": {
+        "exception_and_risk_authority": {
+          "duty": "Accept bounded residual risk where permitted; cannot retroactively validate unsupported actions.",
+          "owner_role": "DesignatedExceptionAndRiskOfficer",
+          "retroactive_technical_bypass_permitted": false
+        },
+        "investigation_and_escalation": {
+          "duty": "Collect ordered transparency-log or binlog sequence witnesses across party boundaries.",
+          "owner_role": "CrossBoundaryProvenanceInvestigator"
+        },
+        "operational_containment": {
+          "duty": "Maintain fail-closed HOLD on unresolved ordering ties with zero premature disbursement.",
+          "owner_role": "RelyingPartyEscrowGateOperator"
+        },
+        "resumption_and_closure": {
+          "duty": "Verify signed causal ordering evidence and countersign formal HOLD closure.",
+          "owner_role": "IndependentAssuranceAndClosureAuditor"
+        },
+        "revocation_ownership": {
+          "duty": "Issue, sign, propagate, and reconcile revocation notifications across hops.",
+          "owner_role": "HumanPrincipalAndDelegationSteward"
+        }
+      },
+      "technical": "HOLD_PENDING_ORDERING_EVIDENCE",
+      "technical_sha384": "f4d2de3fb0d487d3908d23567073e4c2ae45619c10fc99b4f18f9d88a87b252181100978cbde459bc7836c4b2c77d086",
+      "withheld": "40"
+    },
+    {
+      "AL.Next_observation": "3 payment-first controls have one committed effect before governance. No escrow semantics.",
+      "closure_if_present": "RELEASE",
+      "disposition": "RELEASE_HELD_SLICE_TO_PROVIDER",
+      "organizational_sha384": "e786c458d030de0dcdb9240189b1c16dfaf9df464ca8f32db653e346f571705d42e95d5e6d84800c5f5a6e63fef76aec",
+      "regime": "regime_c2_hold_resolved_step_first",
+      "roles": {
+        "exception_and_risk_authority": {
+          "duty": "Accept bounded residual risk where permitted; cannot retroactively validate unsupported actions.",
+          "owner_role": "DesignatedExceptionAndRiskOfficer",
+          "retroactive_technical_bypass_permitted": false
+        },
+        "investigation_and_escalation": {
+          "duty": "Collect ordered transparency-log or binlog sequence witnesses across party boundaries.",
+          "owner_role": "CrossBoundaryProvenanceInvestigator"
+        },
+        "operational_containment": {
+          "duty": "Maintain fail-closed HOLD on unresolved ordering ties with zero premature disbursement.",
+          "owner_role": "RelyingPartyEscrowGateOperator"
+        },
+        "resumption_and_closure": {
+          "duty": "Verify signed causal ordering evidence and countersign formal HOLD closure.",
+          "owner_role": "IndependentAssuranceAndClosureAuditor"
+        },
+        "revocation_ownership": {
+          "duty": "Issue, sign, propagate, and reconcile revocation notifications across hops.",
+          "owner_role": "HumanPrincipalAndDelegationSteward"
+        }
+      },
+      "technical": "HOLD_PENDING_ORDERING_EVIDENCE",
+      "technical_sha384": "f4d2de3fb0d487d3908d23567073e4c2ae45619c10fc99b4f18f9d88a87b252181100978cbde459bc7836c4b2c77d086",
+      "withheld": "40"
+    }
+  ]
+}

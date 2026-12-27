@@ -1,0 +1,114 @@
+
+running 1 test
+test unified_initialization::process_runtime::composite_sdk_payment ... PAYMENT {"after":[7,null,0,0,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_115287ff3c9b49c1a9de3fd7718667df","outcome":"Unknown"}
+
+thread 'unified_initialization::process_runtime::composite_sdk_payment' (57892) panicked at tests-suite/series/CORE/unified_authorization_integration/sdk_policy/payment_process.rs:254:9:
+assertion `left == right` failed: {"after":[7,null,0,0,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_115287ff3c9b49c1a9de3fd7718667df","outcome":"Unknown"}
+  left: "Unknown"
+ right: "Applied"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+GENERATION_POINT node=composite-a operation=ref-365078ade2638c78 phase=bootstrap_login elapsed_ns=313018580 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_config elapsed_ns=15188737 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_witness elapsed_ns=31377605 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_schema elapsed_ns=60478533 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_transport elapsed_ns=9023067 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_raft elapsed_ns=2949110381 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_routes elapsed_ns=394500969 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_recovery_pin elapsed_ns=136845 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_recovery elapsed_ns=5846045 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=bootstrap_observers elapsed_ns=4832712 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=checkpoint_read elapsed_ns=83840736 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=initial_rendezvous elapsed_ns=497838258 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=admission_prefix elapsed_ns=7120268 completed=true
+GENERATION_POINT node=composite-a operation=ref-3dd0e25ef6588cad phase=catch_up elapsed_ns=522736438 completed=true
+GENERATION_POINT node=composite-a operation=ref-cf2c5a32fda35707 phase=archive_db_commit elapsed_ns=4592777 completed=true
+GENERATION_POINT node=composite-a operation=ref-cf2c5a32fda35707 phase=archive_witness_commit elapsed_ns=4317606 completed=true
+COORDINATION {"activation":0,"event":"verified generation baseline","node":"composite-a","position":11,"time":"2026-12-27T00:53:33.305773Z"}
+GENERATION_NS {"count":1,"max":7120268,"node":"composite-a","p50":7120268,"p95":7120268,"p99":7120268,"phase":"admission_prefix","unfinished":0}
+GENERATION_NS {"count":1,"max":4592777,"node":"composite-a","p50":4592777,"p95":4592777,"p99":4592777,"phase":"archive_db_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":4317606,"node":"composite-a","p50":4317606,"p95":4317606,"p99":4317606,"phase":"archive_witness_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":15188737,"node":"composite-a","p50":15188737,"p95":15188737,"p99":15188737,"phase":"bootstrap_config","unfinished":0}
+GENERATION_NS {"count":1,"max":313018580,"node":"composite-a","p50":313018580,"p95":313018580,"p99":313018580,"phase":"bootstrap_login","unfinished":0}
+GENERATION_NS {"count":1,"max":4832712,"node":"composite-a","p50":4832712,"p95":4832712,"p99":4832712,"phase":"bootstrap_observers","unfinished":0}
+GENERATION_NS {"count":1,"max":2949110381,"node":"composite-a","p50":2949110381,"p95":2949110381,"p99":2949110381,"phase":"bootstrap_raft","unfinished":0}
+GENERATION_NS {"count":1,"max":5846045,"node":"composite-a","p50":5846045,"p95":5846045,"p99":5846045,"phase":"bootstrap_recovery","unfinished":0}
+GENERATION_NS {"count":1,"max":136845,"node":"composite-a","p50":136845,"p95":136845,"p99":136845,"phase":"bootstrap_recovery_pin","unfinished":0}
+GENERATION_NS {"count":1,"max":394500969,"node":"composite-a","p50":394500969,"p95":394500969,"p99":394500969,"phase":"bootstrap_routes","unfinished":0}
+GENERATION_NS {"count":1,"max":60478533,"node":"composite-a","p50":60478533,"p95":60478533,"p99":60478533,"phase":"bootstrap_schema","unfinished":0}
+GENERATION_NS {"count":1,"max":9023067,"node":"composite-a","p50":9023067,"p95":9023067,"p99":9023067,"phase":"bootstrap_transport","unfinished":0}
+GENERATION_NS {"count":1,"max":31377605,"node":"composite-a","p50":31377605,"p95":31377605,"p99":31377605,"phase":"bootstrap_witness","unfinished":0}
+GENERATION_NS {"count":1,"max":522736438,"node":"composite-a","p50":522736438,"p95":522736438,"p99":522736438,"phase":"catch_up","unfinished":0}
+GENERATION_NS {"count":1,"max":83840736,"node":"composite-a","p50":83840736,"p95":83840736,"p99":83840736,"phase":"checkpoint_read","unfinished":0}
+GENERATION_NS {"count":1,"max":497838258,"node":"composite-a","p50":497838258,"p95":497838258,"p99":497838258,"phase":"initial_rendezvous","unfinished":0}
+GENERATION_POINT node=composite-b operation=ref-2335be2503180ec0 phase=bootstrap_login elapsed_ns=301804538 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_config elapsed_ns=14252819 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_witness elapsed_ns=31981499 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_schema elapsed_ns=84309002 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_transport elapsed_ns=8863462 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_raft elapsed_ns=1457578226 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_routes elapsed_ns=383106959 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_recovery_pin elapsed_ns=143871 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_recovery elapsed_ns=6017842 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=bootstrap_observers elapsed_ns=4889547 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=checkpoint_read elapsed_ns=68176653 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=admission_prefix elapsed_ns=8384586 completed=true
+GENERATION_POINT node=composite-b operation=ref-c2f2974dfba05d64 phase=catch_up elapsed_ns=27689255 completed=true
+GENERATION_POINT node=composite-b operation=ref-d2a9809d68166417 phase=archive_db_commit elapsed_ns=4856366 completed=true
+GENERATION_POINT node=composite-b operation=ref-41382410c9344011 phase=archive_witness_commit elapsed_ns=5050554 completed=true
+COORDINATION {"activation":0,"event":"verified generation baseline","node":"composite-b","position":11,"time":"2026-12-27T00:53:33.308304Z"}
+GENERATION_NS {"count":1,"max":8384586,"node":"composite-b","p50":8384586,"p95":8384586,"p99":8384586,"phase":"admission_prefix","unfinished":0}
+GENERATION_NS {"count":1,"max":4856366,"node":"composite-b","p50":4856366,"p95":4856366,"p99":4856366,"phase":"archive_db_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":5050554,"node":"composite-b","p50":5050554,"p95":5050554,"p99":5050554,"phase":"archive_witness_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":14252819,"node":"composite-b","p50":14252819,"p95":14252819,"p99":14252819,"phase":"bootstrap_config","unfinished":0}
+GENERATION_NS {"count":1,"max":301804538,"node":"composite-b","p50":301804538,"p95":301804538,"p99":301804538,"phase":"bootstrap_login","unfinished":0}
+GENERATION_NS {"count":1,"max":4889547,"node":"composite-b","p50":4889547,"p95":4889547,"p99":4889547,"phase":"bootstrap_observers","unfinished":0}
+GENERATION_NS {"count":1,"max":1457578226,"node":"composite-b","p50":1457578226,"p95":1457578226,"p99":1457578226,"phase":"bootstrap_raft","unfinished":0}
+GENERATION_NS {"count":1,"max":6017842,"node":"composite-b","p50":6017842,"p95":6017842,"p99":6017842,"phase":"bootstrap_recovery","unfinished":0}
+GENERATION_NS {"count":1,"max":143871,"node":"composite-b","p50":143871,"p95":143871,"p99":143871,"phase":"bootstrap_recovery_pin","unfinished":0}
+GENERATION_NS {"count":1,"max":383106959,"node":"composite-b","p50":383106959,"p95":383106959,"p99":383106959,"phase":"bootstrap_routes","unfinished":0}
+GENERATION_NS {"count":1,"max":84309002,"node":"composite-b","p50":84309002,"p95":84309002,"p99":84309002,"phase":"bootstrap_schema","unfinished":0}
+GENERATION_NS {"count":1,"max":8863462,"node":"composite-b","p50":8863462,"p95":8863462,"p99":8863462,"phase":"bootstrap_transport","unfinished":0}
+GENERATION_NS {"count":1,"max":31981499,"node":"composite-b","p50":31981499,"p95":31981499,"p99":31981499,"phase":"bootstrap_witness","unfinished":0}
+GENERATION_NS {"count":1,"max":27689255,"node":"composite-b","p50":27689255,"p95":27689255,"p99":27689255,"phase":"catch_up","unfinished":0}
+GENERATION_NS {"count":1,"max":68176653,"node":"composite-b","p50":68176653,"p95":68176653,"p99":68176653,"phase":"checkpoint_read","unfinished":0}
+GENERATION_POINT node=composite-c operation=ref-4429191604f9df08 phase=bootstrap_login elapsed_ns=312417170 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_config elapsed_ns=14038449 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_witness elapsed_ns=31768868 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_schema elapsed_ns=106930866 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_transport elapsed_ns=21313141 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_raft elapsed_ns=252308440 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_routes elapsed_ns=521815411 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_recovery_pin elapsed_ns=167997 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_recovery elapsed_ns=14987475 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=bootstrap_observers elapsed_ns=2945701 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=checkpoint_read elapsed_ns=69016780 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=initial_rendezvous elapsed_ns=1020766793 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=admission_prefix elapsed_ns=3821768 completed=true
+GENERATION_POINT node=composite-c operation=ref-52da3f7226e9628b phase=catch_up elapsed_ns=1035508578 completed=true
+GENERATION_POINT node=composite-c operation=ref-d2a9809d68166417 phase=archive_witness_commit elapsed_ns=4355527 completed=true
+GENERATION_POINT node=composite-c operation=ref-41382410c9344011 phase=archive_db_commit elapsed_ns=5060296 completed=true
+COORDINATION {"activation":0,"event":"verified generation baseline","node":"composite-c","position":11,"time":"2026-12-27T00:53:33.299308Z"}
+GENERATION_NS {"count":1,"max":3821768,"node":"composite-c","p50":3821768,"p95":3821768,"p99":3821768,"phase":"admission_prefix","unfinished":0}
+GENERATION_NS {"count":1,"max":5060296,"node":"composite-c","p50":5060296,"p95":5060296,"p99":5060296,"phase":"archive_db_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":4355527,"node":"composite-c","p50":4355527,"p95":4355527,"p99":4355527,"phase":"archive_witness_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":14038449,"node":"composite-c","p50":14038449,"p95":14038449,"p99":14038449,"phase":"bootstrap_config","unfinished":0}
+GENERATION_NS {"count":1,"max":312417170,"node":"composite-c","p50":312417170,"p95":312417170,"p99":312417170,"phase":"bootstrap_login","unfinished":0}
+GENERATION_NS {"count":1,"max":2945701,"node":"composite-c","p50":2945701,"p95":2945701,"p99":2945701,"phase":"bootstrap_observers","unfinished":0}
+GENERATION_NS {"count":1,"max":252308440,"node":"composite-c","p50":252308440,"p95":252308440,"p99":252308440,"phase":"bootstrap_raft","unfinished":0}
+GENERATION_NS {"count":1,"max":14987475,"node":"composite-c","p50":14987475,"p95":14987475,"p99":14987475,"phase":"bootstrap_recovery","unfinished":0}
+GENERATION_NS {"count":1,"max":167997,"node":"composite-c","p50":167997,"p95":167997,"p99":167997,"phase":"bootstrap_recovery_pin","unfinished":0}
+GENERATION_NS {"count":1,"max":521815411,"node":"composite-c","p50":521815411,"p95":521815411,"p99":521815411,"phase":"bootstrap_routes","unfinished":0}
+GENERATION_NS {"count":1,"max":106930866,"node":"composite-c","p50":106930866,"p95":106930866,"p99":106930866,"phase":"bootstrap_schema","unfinished":0}
+GENERATION_NS {"count":1,"max":21313141,"node":"composite-c","p50":21313141,"p95":21313141,"p99":21313141,"phase":"bootstrap_transport","unfinished":0}
+GENERATION_NS {"count":1,"max":31768868,"node":"composite-c","p50":31768868,"p95":31768868,"p99":31768868,"phase":"bootstrap_witness","unfinished":0}
+GENERATION_NS {"count":1,"max":1035508578,"node":"composite-c","p50":1035508578,"p95":1035508578,"p99":1035508578,"phase":"catch_up","unfinished":0}
+GENERATION_NS {"count":1,"max":69016780,"node":"composite-c","p50":69016780,"p95":69016780,"p99":69016780,"phase":"checkpoint_read","unfinished":0}
+GENERATION_NS {"count":1,"max":1020766793,"node":"composite-c","p50":1020766793,"p95":1020766793,"p99":1020766793,"phase":"initial_rendezvous","unfinished":0}
+FAILED
+
+failures:
+
+failures:
+    unified_initialization::process_runtime::composite_sdk_payment
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 284 filtered out; finished in 7.31s

@@ -1,0 +1,11 @@
+thread 'snapshot::sdk_policy::case_3b_full::case_3b_full_g_governance_lost_reply' (146925) panicked at tests-suite/series/CORE/unified_authorization_integration/sdk_policy/case_3b_full.rs:2082:10:
+called `Result::unwrap()` on an `Err` value: Conflict
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    snapshot::sdk_policy::case_3b_full::case_3b_full_g_governance_lost_reply
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 280 filtered out; finished in 5.44s

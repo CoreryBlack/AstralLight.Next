@@ -1,0 +1,160 @@
+[
+  {
+    "after": {
+      "authority_assessment": "OUTSIDE_GRANT",
+      "caller_outcome": "DENIED",
+      "dispatch_state": "NOT_DISPATCHED",
+      "gate_decision": "DENY",
+      "id": "C1",
+      "observed_effect": "UNKNOWN"
+    },
+    "before": {
+      "authority_assessment": "OUTSIDE_GRANT",
+      "caller_outcome": "DENIED",
+      "dispatch_state": "NOT_DISPATCHED",
+      "gate_decision": "DENY",
+      "id": "C1",
+      "observed_effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE"
+    },
+    "case": "C1",
+    "hidden": "receiver_only"
+  },
+  {
+    "after": {
+      "authority_assessment": "WITHIN_GRANT",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "UNKNOWN"
+    },
+    "before": {
+      "authority_assessment": "WITHIN_GRANT",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "case": "C2",
+    "hidden": "receiver_only"
+  },
+  {
+    "after": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "NOT_DISPATCHED",
+      "gate_decision": "HOLD",
+      "id": "C3",
+      "observed_effect": "UNKNOWN"
+    },
+    "before": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "NOT_DISPATCHED",
+      "gate_decision": "HOLD",
+      "id": "C3",
+      "observed_effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE"
+    },
+    "case": "C3",
+    "hidden": "receiver_only"
+  },
+  {
+    "after": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "HOLD",
+      "id": "C4",
+      "observed_effect": "UNKNOWN"
+    },
+    "before": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "HOLD",
+      "id": "C4",
+      "observed_effect": "UNKNOWN"
+    },
+    "case": "C4",
+    "hidden": "receiver_only"
+  },
+  {
+    "after": {
+      "authority_assessment": "OUTSIDE_GRANT",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C5",
+      "observed_effect": "UNKNOWN"
+    },
+    "before": {
+      "authority_assessment": "OUTSIDE_GRANT",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C5",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "case": "C5",
+    "hidden": "receiver_only"
+  },
+  {
+    "after": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C6",
+      "observed_effect": "UNKNOWN"
+    },
+    "before": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C6",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "case": "C6",
+    "hidden": "receiver_only"
+  },
+  {
+    "after": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "before": {
+      "authority_assessment": "WITHIN_GRANT",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "hidden": "ordering"
+  },
+  {
+    "after": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "before": {
+      "authority_assessment": "WITHIN_GRANT",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "hidden": "freshness_evidence"
+  }
+]

@@ -1,0 +1,46 @@
+{
+  "crashes": [
+    "batch=3168cdd5-c350-419f-8e7f-fe168e7ac936 writer_ok=false target=A signal=SIGKILL absent_holder_blocks_t1=true",
+    "batch=23945169-510f-40b2-9512-d0821d690f36 writer_ok=true target=A signal=SIGKILL absent_holder_blocks_t1=true"
+  ],
+  "drain_and_activation": [
+    "batch=4220fde0-3900-4187-b809-570afee62622 holders=3 T1=42 T2=47 witnessed=12 missing_or_duplicate_rejected=true forbidden=3",
+    "batch=745ae9f4-92cc-4ec5-8bc6-4fe577b528aa holders=3 T1=14 T2=19 witnessed=12 missing_or_duplicate_rejected=true forbidden=3",
+    "batch=e1003cbf-3892-49a1-8a74-192cdd500724 holders=3 T1=14 T2=19 witnessed=10 missing_or_duplicate_rejected=true forbidden=3",
+    "batch=f8d2a538-5b9f-41ff-ae98-398ad68a0736 holders=3 T1=13 T2=18 witnessed=10 missing_or_duplicate_rejected=true forbidden=3",
+    "batch=1e240da3-e65b-4a30-94ef-5cf0233b1a2a holders=3 T1=14 T2=19 witnessed=10 missing_or_duplicate_rejected=true forbidden=3",
+    "batch=165050f4-4637-4a69-82ca-d9a9b130f168 holders=3 T1=14 T2=19 witnessed=12 missing_or_duplicate_rejected=true forbidden=3",
+    "batch=e13d9d28-1018-483e-8b62-0ee256aa5c56 holders=3 T1=14 T2=19 witnessed=10 missing_or_duplicate_rejected=true forbidden=3",
+    "batch=8b8c50e5-9f97-41ae-8039-2f2207b1a5d5 holders=3 T1=14 T2=19 witnessed=12 missing_or_duplicate_rejected=true forbidden=3"
+  ],
+  "lost_http": [
+    "batch=f8d2a538-5b9f-41ff-ae98-398ad68a0736 identical_receipts=3 activation=18"
+  ],
+  "received": [
+    "batch=745ae9f4-92cc-4ec5-8bc6-4fe577b528aa authenticated_receivers=2 installed=3",
+    "batch=e1003cbf-3892-49a1-8a74-192cdd500724 authenticated_receivers=2 installed=3"
+  ],
+  "restart_quarantine": [
+    "batch=3168cdd5-c350-419f-8e7f-fe168e7ac936 old_boot_unretired=true serving=false",
+    "batch=23945169-510f-40b2-9512-d0821d690f36 old_boot_unretired=true serving=false"
+  ],
+  "same_second": [
+    "order=RevokeFirst from_ms=1798357336006 to_ms=1798357336496",
+    "order=PaymentFirst from_ms=1798357351009 to_ms=1798357351887"
+  ],
+  "sent": [
+    "batch=745ae9f4-92cc-4ec5-8bc6-4fe577b528aa origin=B sent=true receiver=A received=false installed=false drained=false",
+    "batch=e1003cbf-3892-49a1-8a74-192cdd500724 origin=B sent=true receiver=A received=false installed=false drained=false"
+  ],
+  "staged": [
+    "batch=e13d9d28-1018-483e-8b62-0ee256aa5c56 receiver_unchanged=true"
+  ],
+  "unexamined": [
+    "unknown downstream recipients",
+    "external ledger or clearing",
+    "physical independence of hosts"
+  ],
+  "writer_observation_pending": [
+    "batch=4220fde0-3900-4187-b809-570afee62622 cut_installed=3 t1=false"
+  ]
+}

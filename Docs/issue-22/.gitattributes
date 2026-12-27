@@ -1,0 +1,13 @@
+# Preserve the exact bytes of records, signatures and their digest inputs.
+aad221142/** -text
+aad221419/** -text
+aad221501/** -text
+SHA256SUMS text eol=lf
+# These two SHA-256-pinned libtest transcripts include a terminal blank line.
+aad221142/raw/aad221142_end_1.log whitespace=-blank-at-eof
+aad221142/raw/aad221142_live_2.log whitespace=-blank-at-eof
+
+history/** text eol=lf
+verify/** text eol=lf
+aad331909208/** -text
+clock/** -text

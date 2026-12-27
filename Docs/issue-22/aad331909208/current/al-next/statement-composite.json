@@ -1,0 +1,46 @@
+{
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "6eecd8afded86a0e2bb64827d1a00f042dc0334dd311ba8b657027de3a31cffd",
+    "scope": "published_bundle",
+    "sources": [
+      {
+        "claim": "Local source subset",
+        "sha256": "7bdbbef6380b9758db0901b3524e604f4813feee2f56cdb3b7c9de5798728423"
+      },
+      {
+        "claim": "Run manifest with individual evidence hashes",
+        "sha256": "6eecd8afded86a0e2bb64827d1a00f042dc0334dd311ba8b657027de3a31cffd"
+      },
+      {
+        "claim": "Composite process outage and recovery including archive checks",
+        "sha256": "224343c0a89e5975c00fb5b89ba17ddc9e7055d4ee22d48bce7016c2cf1e8590",
+        "uri": "fresh/aad331909208_f_0.log"
+      },
+      {
+        "claim": "Diagnostic client, no positive payment pass",
+        "sha256": "d999eb7bff5798e1273cea1f9d5ca9b2c982bfb4149d7c2a40e5df3f9599750f",
+        "uri": "fresh/aad331909208_j_0.log"
+      }
+    ],
+    "uri": "run.json"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "Codex (local operator for CoreryBlack)",
+    "release": "v0.3 local experimental Linux debug",
+    "revision": "bd4ba467fd26c126ff4d536d9ac073af52f61efe",
+    "served_revision": "Git tree ID of the supplied workspace source subset (engine.tar.gz), not a commit. Base 01baaf8 plus local changes. See build manifest for executable digests.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "Three separate Linux processes on one host. Dual database pause, peer rebuild, revocation and asynchronous archive; see f_0.",
+    "notes": "96 reads in e_2. Baseline payment and restart fixtures query old SQL state. A separate issuer-aware diagnostic reached Unknown before a positive payment control. No three-node payment pass claimed."
+  },
+  "residual": "No independent physical domains. Retained local WAL. Some process tests failed and no causal proof for a completed payment during an unresolved change is available.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

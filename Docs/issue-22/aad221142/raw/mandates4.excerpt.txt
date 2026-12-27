@@ -1,0 +1,28 @@
+running 5 tests
+test confirm_denies_self_before_scope_grant ... ok
+test confirm_excludes_unrelated_tenant ... ok
+test confirm_missing_attribution_is_pending ... ok
+test confirm_requires_both_owner_scopes_wide ... ok
+test issue22::independent_mandates_do_not_confer_replay_or_cross_tenant_rights ... ISSUE22_MANDATE {"actions":["order-revocation","notify-holders","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"1","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["freeze-purchase","check-receiver","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"2","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["suspend-reliance","refresh-status","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"3","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["quarantine-restore","compare-witness","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"3a","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["maintain-hold","reconcile-attempt","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"3b","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["approve-exception","escalate","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"4","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["approve-subdelegation","review-hop","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"5","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["allocate-share","check-allocations","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"5a","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["authorize-reservation","reconcile-budget","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"5b","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["withdraw-grant","check-expiry","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"6","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["authorize-disclosure","minimize-report","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"7","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_MANDATE {"actions":["hear-contest","record-remedy","verify-correction","accept-residual","close-incident"],"allow":5,"board_card":36,"cards":[30,31,32,33,34],"case":"8","deny":79,"expired_card":35,"other_tenant":11,"tenant":10}
+ISSUE22_HANDOFF {"action":"approve-root-mandate","allow":1,"card":36,"case":"5","deny":13}
+ISSUE22_HANDOFF {"action":"acknowledge-notice","allow":1,"card":32,"case":"1","deny":13}
+ISSUE22_HANDOFF {"action":"assess-duplicate-risk","allow":1,"card":33,"case":"3b","deny":13}
+ISSUE22_HANDOFF {"action":"authorize-distinct-intervention","allow":1,"card":36,"case":"3b","deny":13}
+ISSUE22_HANDOFF {"action":"set-exception-policy","allow":1,"card":36,"case":"4","deny":13}
+ISSUE22_HANDOFF {"action":"authorize-reissue","allow":1,"card":36,"case":"8","deny":13}
+ISSUE22_BOARD_WITHDRAWN independent=2 board=0
+ISSUE22_WITHDRAWN approval=0 contest=0 escalation=1 verification=1
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s

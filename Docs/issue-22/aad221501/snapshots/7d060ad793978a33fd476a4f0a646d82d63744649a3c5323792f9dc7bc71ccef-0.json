@@ -1,0 +1,509 @@
+{
+  "business_replay": false,
+  "case": "3b",
+  "clock": "synthetic logical ticks, no mapping to UTC",
+  "cutoff_tick": 100,
+  "decision_tick": 101,
+  "finding_at_review": "UNKNOWN",
+  "journal_prefix": [
+    {
+      "backups": [
+        {
+          "identity_card_id": "0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c",
+          "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+          "user_card_id": "16161616-1616-1616-1616-161616161616",
+          "user_id": "02020202-0202-0202-0202-020202020202"
+        },
+        {
+          "identity_card_id": "0d0d0d0d-0d0d-0d0d-0d0d-0d0d0d0d0d0d",
+          "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+          "user_card_id": "17171717-1717-1717-1717-171717171717",
+          "user_id": "03030303-0303-0303-0303-030303030303"
+        }
+      ],
+      "closed_by": null,
+      "closer": {
+        "identity_card_id": "0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f",
+        "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+        "user_card_id": "19191919-1919-1919-1919-191919191919",
+        "user_id": "05050505-0505-0505-0505-050505050505"
+      },
+      "dispatch": [
+        146,
+        24,
+        46,
+        16,
+        235,
+        120,
+        202,
+        105,
+        22,
+        164,
+        129,
+        137,
+        150,
+        249,
+        212,
+        10,
+        176,
+        149,
+        114,
+        198,
+        211,
+        76,
+        66,
+        28,
+        43,
+        69,
+        58,
+        224,
+        155,
+        154,
+        5,
+        70
+      ],
+      "due": 105,
+      "escalated": false,
+      "head": [
+        236,
+        192,
+        141,
+        102,
+        23,
+        124,
+        87,
+        217,
+        200,
+        198,
+        149,
+        26,
+        225,
+        227,
+        67,
+        12,
+        58,
+        62,
+        63,
+        228,
+        25,
+        77,
+        90,
+        23,
+        116,
+        69,
+        219,
+        71,
+        235,
+        104,
+        138,
+        158
+      ],
+      "last": {
+        "actor": {
+          "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+          "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+          "user_card_id": "15151515-1515-1515-1515-151515151515",
+          "user_id": "01010101-0101-0101-0101-010101010101"
+        },
+        "cutoff": 100,
+        "decided": 101,
+        "dispatch": [
+          146,
+          24,
+          46,
+          16,
+          235,
+          120,
+          202,
+          105,
+          22,
+          164,
+          129,
+          137,
+          150,
+          249,
+          212,
+          10,
+          176,
+          149,
+          114,
+          198,
+          211,
+          76,
+          66,
+          28,
+          43,
+          69,
+          58,
+          224,
+          155,
+          154,
+          5,
+          70
+        ],
+        "event": {
+          "Designate": {
+            "backups": [
+              {
+                "identity_card_id": "0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c",
+                "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+                "user_card_id": "16161616-1616-1616-1616-161616161616",
+                "user_id": "02020202-0202-0202-0202-020202020202"
+              },
+              {
+                "identity_card_id": "0d0d0d0d-0d0d-0d0d-0d0d-0d0d0d0d0d0d",
+                "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+                "user_card_id": "17171717-1717-1717-1717-171717171717",
+                "user_id": "03030303-0303-0303-0303-030303030303"
+              }
+            ],
+            "closer": {
+              "identity_card_id": "0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f",
+              "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+              "user_card_id": "19191919-1919-1919-1919-191919191919",
+              "user_id": "05050505-0505-0505-0505-050505050505"
+            },
+            "due": 105,
+            "reviewer": {
+              "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+              "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+              "user_card_id": "15151515-1515-1515-1515-151515151515",
+              "user_id": "01010101-0101-0101-0101-010101010101"
+            },
+            "risk": {
+              "identity_card_id": "0e0e0e0e-0e0e-0e0e-0e0e-0e0e0e0e0e0e",
+              "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+              "user_card_id": "18181818-1818-1818-1818-181818181818",
+              "user_id": "04040404-0404-0404-0404-040404040404"
+            }
+          }
+        },
+        "previous": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "late": null,
+      "loss": null,
+      "offered": false,
+      "original": {
+        "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+        "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+        "user_card_id": "15151515-1515-1515-1515-151515151515",
+        "user_id": "01010101-0101-0101-0101-010101010101"
+      },
+      "overdue": false,
+      "owner": {
+        "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+        "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+        "user_card_id": "15151515-1515-1515-1515-151515151515",
+        "user_id": "01010101-0101-0101-0101-010101010101"
+      },
+      "position": 15,
+      "rationale": null,
+      "reporting_node": {
+        "boot": "46d9b28d-abf0-41b6-8c15-af1752777b78",
+        "node": 3
+      },
+      "residual": null,
+      "residual_due": null,
+      "reviews": 1,
+      "revision": 1,
+      "risk": {
+        "identity_card_id": "0e0e0e0e-0e0e-0e0e-0e0e-0e0e0e0e0e0e",
+        "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+        "user_card_id": "18181818-1818-1818-1818-181818181818",
+        "user_id": "04040404-0404-0404-0404-040404040404"
+      },
+      "verifier": null
+    }
+  ],
+  "late_evidence": null,
+  "operation": "op_f060ccd7438f424080202021f728aa4a",
+  "parent": null,
+  "projection": "retrospective synthetic review of a real dispatch; receiver report withheld from the first review",
+  "record": {
+    "backups": [
+      {
+        "identity_card_id": "0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c",
+        "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+        "user_card_id": "16161616-1616-1616-1616-161616161616",
+        "user_id": "02020202-0202-0202-0202-020202020202"
+      },
+      {
+        "identity_card_id": "0d0d0d0d-0d0d-0d0d-0d0d-0d0d0d0d0d0d",
+        "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+        "user_card_id": "17171717-1717-1717-1717-171717171717",
+        "user_id": "03030303-0303-0303-0303-030303030303"
+      }
+    ],
+    "closed_by": null,
+    "closer": {
+      "identity_card_id": "0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f",
+      "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+      "user_card_id": "19191919-1919-1919-1919-191919191919",
+      "user_id": "05050505-0505-0505-0505-050505050505"
+    },
+    "dispatch": [
+      146,
+      24,
+      46,
+      16,
+      235,
+      120,
+      202,
+      105,
+      22,
+      164,
+      129,
+      137,
+      150,
+      249,
+      212,
+      10,
+      176,
+      149,
+      114,
+      198,
+      211,
+      76,
+      66,
+      28,
+      43,
+      69,
+      58,
+      224,
+      155,
+      154,
+      5,
+      70
+    ],
+    "due": 105,
+    "escalated": false,
+    "head": [
+      236,
+      192,
+      141,
+      102,
+      23,
+      124,
+      87,
+      217,
+      200,
+      198,
+      149,
+      26,
+      225,
+      227,
+      67,
+      12,
+      58,
+      62,
+      63,
+      228,
+      25,
+      77,
+      90,
+      23,
+      116,
+      69,
+      219,
+      71,
+      235,
+      104,
+      138,
+      158
+    ],
+    "last": {
+      "actor": {
+        "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+        "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+        "user_card_id": "15151515-1515-1515-1515-151515151515",
+        "user_id": "01010101-0101-0101-0101-010101010101"
+      },
+      "cutoff": 100,
+      "decided": 101,
+      "dispatch": [
+        146,
+        24,
+        46,
+        16,
+        235,
+        120,
+        202,
+        105,
+        22,
+        164,
+        129,
+        137,
+        150,
+        249,
+        212,
+        10,
+        176,
+        149,
+        114,
+        198,
+        211,
+        76,
+        66,
+        28,
+        43,
+        69,
+        58,
+        224,
+        155,
+        154,
+        5,
+        70
+      ],
+      "event": {
+        "Designate": {
+          "backups": [
+            {
+              "identity_card_id": "0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c",
+              "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+              "user_card_id": "16161616-1616-1616-1616-161616161616",
+              "user_id": "02020202-0202-0202-0202-020202020202"
+            },
+            {
+              "identity_card_id": "0d0d0d0d-0d0d-0d0d-0d0d-0d0d0d0d0d0d",
+              "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+              "user_card_id": "17171717-1717-1717-1717-171717171717",
+              "user_id": "03030303-0303-0303-0303-030303030303"
+            }
+          ],
+          "closer": {
+            "identity_card_id": "0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f",
+            "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+            "user_card_id": "19191919-1919-1919-1919-191919191919",
+            "user_id": "05050505-0505-0505-0505-050505050505"
+          },
+          "due": 105,
+          "reviewer": {
+            "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+            "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+            "user_card_id": "15151515-1515-1515-1515-151515151515",
+            "user_id": "01010101-0101-0101-0101-010101010101"
+          },
+          "risk": {
+            "identity_card_id": "0e0e0e0e-0e0e-0e0e-0e0e-0e0e0e0e0e0e",
+            "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+            "user_card_id": "18181818-1818-1818-1818-181818181818",
+            "user_id": "04040404-0404-0404-0404-040404040404"
+          }
+        }
+      },
+      "previous": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "late": null,
+    "loss": null,
+    "offered": false,
+    "original": {
+      "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+      "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+      "user_card_id": "15151515-1515-1515-1515-151515151515",
+      "user_id": "01010101-0101-0101-0101-010101010101"
+    },
+    "overdue": false,
+    "owner": {
+      "identity_card_id": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+      "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+      "user_card_id": "15151515-1515-1515-1515-151515151515",
+      "user_id": "01010101-0101-0101-0101-010101010101"
+    },
+    "position": 15,
+    "rationale": null,
+    "reporting_node": {
+      "boot": "46d9b28d-abf0-41b6-8c15-af1752777b78",
+      "node": 3
+    },
+    "residual": null,
+    "residual_due": null,
+    "reviews": 1,
+    "revision": 1,
+    "risk": {
+      "identity_card_id": "0e0e0e0e-0e0e-0e0e-0e0e-0e0e0e0e0e0e",
+      "tenant_id": "4bd79ea6-eeb1-4247-a205-7e26e78d5484",
+      "user_card_id": "18181818-1818-1818-1818-181818181818",
+      "user_id": "04040404-0404-0404-0404-040404040404"
+    },
+    "verifier": null
+  },
+  "remaining_risk": null,
+  "review_closed": false,
+  "scope": [
+    "caller",
+    "case journal through cutoff"
+  ],
+  "technical": "HOLD",
+  "unchecked": [
+    "other receivers",
+    "unidentified downstream copies",
+    "real organizational mandate",
+    "missing holder drain at cutoff"
+  ]
+}

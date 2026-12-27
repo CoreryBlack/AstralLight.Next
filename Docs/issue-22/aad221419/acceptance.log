@@ -1,0 +1,42 @@
+aad221419  |  exp/isolated-main  |  Linux x86_64  |  1 host
+
+faults.log
+PASS  aad221419_offF_0  15.93s  unified_initialization::process_runtime::composite_sdk_propagation_window
+PASS  aad221419_offF_1  17.63s  unified_initialization::process_runtime::composite_case_3b_issue22_same_second_missing_order_evidence
+PASS  aad221419_offF_2  16.57s  unified_initialization::process_runtime::composite_sdk_commit_reply_lost
+PASS  aad221419_offF_3  15.91s  unified_initialization::process_runtime::composite_case_3b_full_g_governance_lost_reply
+PASS  aad221419_offF_4  15.20s  unified_initialization::process_runtime::composite_case_3b_issue22_same_second_status_first
+PASS  aad221419_offF_5  15.13s  unified_initialization::process_runtime::composite_case_3b_issue22_same_second_payment_first
+PASS  aad221419_offF_6  18.07s  unified_initialization::process_runtime::composite_sdk_staged_revocation
+PASS  aad221419_offF_7  15.40s  unified_initialization::process_runtime::composite_sdk_payment
+
+nodes.log
+PASS  aad221419_nodeF_0  22.15s  unified_initialization::process_runtime::composite_restart_and_governance
+PASS  aad221419_nodeF_1  35.59s  unified_initialization::process_runtime::composite_disputed_edits
+PASS  aad221419_nodeF_2  8.08s  unified_initialization::process_runtime::composite_rotations_require_issuer_activation
+PASS  aad221419_nodeF_3  15.73s  unified_initialization::process_runtime::composite_nodes_require_root_and_issuer_affinity
+PASS  aad221419_nodeF_4  9.28s  unified_initialization::process_runtime::real_services_start_with_only_unified_schema_and_enforce_session_state
+PASS  aad221419_nodeF_5  26.09s  unified_initialization::process_runtime::composite_source_partition_preserves_qualified_reads
+PASS  aad221419_nodeF_6  30.63s  unified_initialization::process_runtime::composite_offline_http
+
+grants.log
+PASS  aad221419_grantF_0  2.09s  snapshot::governance_grant::fenced_source_write_and_barrier_transition_commit_atomically
+PASS  aad221419_grantF_1  2.05s  snapshot::governance_grant::published_fence_recovers_after_restart_without_the_request_body
+PASS  aad221419_grantF_2  4.32s  snapshot::governance_grant::distributed_commit_lost_reply_isolates_if_reconcile_is_unavailable
+PASS  aad221419_grantF_3  1.51s  snapshot::governance_grant::distributed_commit_cancel_isolates_before_preflight_release
+PASS  aad221419_grantF_4  1.11s  snapshot::governance_grant::signed_prepare_stages_complete_membership_and_outbox_atomically
+
+controls.log
+PASS  aad221419_extraF_0  1.04s  snapshot::governance_version::two_node_ruleset_commit_reconciles_the_original_action_time
+PASS  aad221419_extraF_1  0.37s  snapshot::governance_version::atomic_fenced_ruleset_commit_reconciles_exact_source_version
+PASS  aad221419_extraF_10  1.10s  snapshot::sdk_policy::sdk_owned_transaction_lost_commit_reply_reconciles_without_replay
+PASS  aad221419_extraF_2  0.34s  snapshot::governance_version::witnessed_fenced_commit_keeps_node_isolated_until_recovery
+PASS  aad221419_extraF_3  0.34s  snapshot::governance_version::distributed_self_ruleset_preflight_preserves_strict_node_ack
+PASS  aad221419_extraF_4  0.22s  snapshot::governance_version::witnessed_fenced_invalid_commit_isolates_without_source_write
+PASS  aad221419_extraF_5  0.33s  snapshot::governance_version::witnessed_fenced_governance_stages_one_atomic_transaction
+PASS  aad221419_extraF_6  0.18s  snapshot::governance_version::self_ruleset_governance_retains_owned_preflight_through_response
+PASS  aad221419_extraF_7  31.65s  snapshot::governance_version::signed_version_change_denies_immediately_without_a_worker
+PASS  aad221419_extraF_8  1.06s  snapshot::sdk_policy::case_2::case_2_authorized_control
+PASS  aad221419_extraF_9  0.57s  snapshot::sdk_policy::case_3b_full::case_3b_full_g_payment_lost_reply
+
+31 passed, 0 failed, 0 skipped

@@ -1,0 +1,53 @@
+{
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "52158cfdd8be9e7138f2b382fb101429b651c237327d231fd1d535362cd4c7c3",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Run IDs, named tests, source and binary pins, prior attempts and local checks",
+        "sha256": "34d19d708598bb6b632bb65bafcd9ed81e7bb7096d018efad67d54e1e5e01ceb",
+        "uri": "manifest.json"
+      },
+      {
+        "claim": "Local Cargo source subset. Tree identifier in revision",
+        "sha256": "8d9ba8b44b598bdbe36ebf61874eaf5e383c386d8460be5340d14e7eeb9984cc",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Linux test harness and node digests compared after transfer",
+        "sha256": "1291b17a45faf4b8b71fd87b5c9a398b970c1b3c92468a68af0f396840974c49",
+        "uri": "raw/final.sha256"
+      },
+      {
+        "claim": "Matched HOLD projections with receiver facts withheld",
+        "sha256": "31283602229754144ecc4fc3a387a54892630532cbe6aa37a2bf059a681e4763",
+        "uri": "blinded.json"
+      },
+      {
+        "claim": "Detached RFC 3161 proof index and snapshot digests",
+        "sha256": "fe359198a511710b89000fa3e19d0d1b2641b7828ae45b1dda637f3e454dd39a",
+        "uri": "timestamps.json"
+      }
+    ],
+    "uri": "raw/offFinal.log"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "Project test environment",
+    "release": "v0.3 isolated Issue 22 supplement",
+    "revision": "e0cac8b2ba6c0f4c5d671c3121003858d1cac130",
+    "served_revision": "Uncommitted isolated tree. Revision identifies the bundled source subset. See manifest.json for the actual test and binary pins.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "An actual SDK host exited via SIGKILL before forwarding COMMIT or after the writer OK. Peers read the same pinned business writer, obtained one receipt and rejected altered input. A new boot remained quarantined. A live delayed owner subsequently completed the drain in a separate control.",
+    "notes": "P0-2 Interrupted receiver transaction. No end-to-end latency bound measured. Linux, one host, three OS processes. See raw logs for scope."
+  },
+  "residual": "A missing general marker is inconclusive. The negative observation covers only the already staged unique insert on the same writer. No guarantee about unobserved sinks or loss of all logs.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

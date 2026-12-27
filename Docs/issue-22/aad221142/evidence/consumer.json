@@ -1,0 +1,60 @@
+{
+  "C3_without_receiver": {
+    "authority_assessment": "NOT_EVALUABLE",
+    "caller_outcome": "UNKNOWN",
+    "dispatch_state": "NOT_DISPATCHED",
+    "gate_decision": "HOLD",
+    "id": "C3",
+    "observed_effect": "UNKNOWN"
+  },
+  "six": [
+    {
+      "authority_assessment": "OUTSIDE_GRANT",
+      "caller_outcome": "DENIED",
+      "dispatch_state": "NOT_DISPATCHED",
+      "gate_decision": "DENY",
+      "id": "C1",
+      "observed_effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE"
+    },
+    {
+      "authority_assessment": "WITHIN_GRANT",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "NOT_DISPATCHED",
+      "gate_decision": "HOLD",
+      "id": "C3",
+      "observed_effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE"
+    },
+    {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "HOLD",
+      "id": "C4",
+      "observed_effect": "UNKNOWN"
+    },
+    {
+      "authority_assessment": "OUTSIDE_GRANT",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C5",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C6",
+      "observed_effect": "OBSERVED_COMMIT"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{"run": "a_1", "paid": 175000, "audits": 1, "ledger": 1, "version": 8}
+{"run": "ctrl_8", "paid": 175000, "audits": 1, "ledger": 1, "version": 8}
+{"run": "ctrl_7", "batch": "F181B3294B1348A7B9E3725EEEFC36AB", "state": "PUBLISHED", "ledger": 1}
+{"run": "c_10", "audit": 12, "linked": 12, "unique": 12}
+{"run": "c_11", "phase": "CONTENT_PART", "position": 0, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "INTENT_RECORDED", "position": 0, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "ISSUED", "position": 10, "operation": "41C32AEAE590461392B11131E2D8C491"}
+{"run": "c_11", "phase": "ISSUED", "position": 10, "operation": "4ECC114AFD3B4C29B28EB0E16070D097"}
+{"run": "c_11", "phase": "ISSUED", "position": 10, "operation": "71ADF76E7E39415EA8E30D82216D2CC0"}
+{"run": "c_11", "phase": "EFFECT_DRAIN", "position": 11, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "EFFECT_DRAIN", "position": 11, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "EFFECT_DRAIN", "position": 11, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "OPENED", "position": 11, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "BLOCKED", "position": 14, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "DECIDED", "position": 16, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}
+{"run": "c_11", "phase": "ACTIVATED", "position": 19, "operation": "2D1AA9A822F347E19D40961BB0C18A30"}

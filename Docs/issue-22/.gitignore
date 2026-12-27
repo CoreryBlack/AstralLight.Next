@@ -1,0 +1,15 @@
+# Only named synthetic experiment artifacts may override repository log ignores.
+!/aad221142/raw/aad221142_end_1.log
+!/aad221142/raw/aad221142_live_2.log
+!/aad221419/acceptance.log
+!/aad221419/controls.log
+!/aad221419/faults.log
+!/aad221419/grants.log
+!/aad221419/nodes.log
+!/aad221501/raw/ctrlFin.log
+!/aad221501/raw/grantFin.log
+!/aad221501/raw/nodeFinal.log
+!/aad221501/raw/offF.log
+!/aad221501/raw/offFinal.log
+# Public TSA root certificate only.
+!/aad221501/tsa/cacert.pem

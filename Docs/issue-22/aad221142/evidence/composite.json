@@ -1,0 +1,324 @@
+{
+  "dispute_final_observation": "see raw/end.out",
+  "dispute_first_read": {
+    "audit": 12,
+    "linked": 12,
+    "run": "c_10",
+    "unique": 12
+  },
+  "governance_lost_reply": "Conflict",
+  "lost_reply": {
+    "business_audits": 1,
+    "fence_isolated": false,
+    "initial": "Unknown",
+    "ledger": 1,
+    "paid_cents": 175000,
+    "payments": 1,
+    "reconcile": "Reconciled",
+    "recorded_at": 1798343672,
+    "recovery_ticket": "persisted",
+    "replay": "AlreadyAttempted"
+  },
+  "runs": [
+    {
+      "activated": 17,
+      "blocked": 12,
+      "both_archive_dbs_paused": false,
+      "holders": 3,
+      "payment": [
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": null,
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_4ed4f0d7e343452eb8b0a4d03bb62950",
+          "outcome": "Applied"
+        },
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": "af6172b0-a63b-417c-8c5c-aba2ef03983d",
+          "before": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "operation": "op_a42e0dccc00a425da0b5485d451674ea",
+          "outcome": "Denied"
+        }
+      ],
+      "run": "live_0",
+      "sha256": "acdec8966df06c8412379072702b859c6cbfe6e85c1d7f416865b97160147fb2",
+      "staged_before_cut": false,
+      "witnessed": 12
+    },
+    {
+      "activated": 19,
+      "blocked": 14,
+      "both_archive_dbs_paused": true,
+      "holders": 3,
+      "payment": [
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": null,
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_7a8744e5ae894feea53f95f24e24323d",
+          "outcome": "Applied"
+        },
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": "ef0a37f7-8f24-4bfe-b4ce-608264f84d55",
+          "before": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "operation": "op_f4e3fe0233df413790d815e736ed5d18",
+          "outcome": "Denied"
+        }
+      ],
+      "run": "off_0",
+      "sha256": "84e0a991d99adaeb021d59948dd0373f3436fdd3386e6bfb4b753990a5409664",
+      "staged_before_cut": false,
+      "witnessed": 12
+    },
+    {
+      "activated": 18,
+      "blocked": 13,
+      "both_archive_dbs_paused": false,
+      "holders": 3,
+      "payment": [
+        {
+          "after": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "audit": null,
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_208f7ed21e664d70bf67375f1a668d95",
+          "outcome": "Unknown"
+        },
+        {
+          "after": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "audit": "5c0ac813-2b97-4caf-bb4b-c769f21d7d9a",
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_5c05bd371aa34594b208a89b6570bf51",
+          "outcome": "Denied"
+        }
+      ],
+      "run": "staged_0",
+      "sha256": "bf53a66cf51d0739709641c116028adfb72bbc89bdd52b803f380b7a40345694",
+      "staged_before_cut": true,
+      "witnessed": 10
+    },
+    {
+      "activated": 19,
+      "blocked": 14,
+      "both_archive_dbs_paused": false,
+      "holders": 3,
+      "payment": [
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": null,
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_086a13f3d2dd403982dedf968921d99d",
+          "outcome": "Applied"
+        },
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": "42b6f509-341e-40ae-8126-fcd4ec9c435c",
+          "before": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "operation": "op_569479147cda4388978891bc686507e6",
+          "outcome": "Denied"
+        }
+      ],
+      "run": "staged_1",
+      "sha256": "51ee7469641c7a02485d78e07f6e7c3c54bd4185629e12ff0b154dc785abe9cc",
+      "staged_before_cut": false,
+      "witnessed": 12
+    },
+    {
+      "activated": 19,
+      "blocked": 14,
+      "both_archive_dbs_paused": false,
+      "holders": 3,
+      "payment": [
+        {
+          "after": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "audit": null,
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_1d3b03079a2c41a7a356d96d625fdf30",
+          "outcome": "Unknown"
+        },
+        {
+          "after": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "audit": "3e58d773-6511-40c4-bb5c-9af4c43c2726",
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_f88c98d5701e4cd09998a86bcfd5d784",
+          "outcome": "Denied"
+        }
+      ],
+      "run": "offmore_0",
+      "sha256": "6a7612c13b8ff83ff7f05cb1993fac2e2aa463ea4583f39ab3f39869940a71d3",
+      "staged_before_cut": true,
+      "witnessed": 10
+    },
+    {
+      "activated": 19,
+      "blocked": 14,
+      "both_archive_dbs_paused": true,
+      "holders": 3,
+      "payment": [
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": null,
+          "before": [
+            7,
+            null,
+            0,
+            0,
+            0
+          ],
+          "operation": "op_c5f7da30e76f4653b67ed012d3edf809",
+          "outcome": "Applied"
+        },
+        {
+          "after": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "audit": "530b1ad3-8812-4cf2-bc58-6b358cfb4574",
+          "before": [
+            8,
+            175000,
+            1,
+            1,
+            0
+          ],
+          "operation": "op_b6f568411b4c41c9bfc79b25632f70ba",
+          "outcome": "Denied"
+        }
+      ],
+      "run": "offmore_1",
+      "sha256": "fb9279bebb82f4188fe200f96bba2e54283e6e78189402bcc8884711099adf14",
+      "staged_before_cut": false,
+      "witnessed": 12
+    }
+  ]
+}

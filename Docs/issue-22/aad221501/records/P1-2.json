@@ -1,0 +1,53 @@
+{
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "fe359198a511710b89000fa3e19d0d1b2641b7828ae45b1dda637f3e454dd39a",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Run IDs, named tests, source and binary pins, prior attempts and local checks",
+        "sha256": "34d19d708598bb6b632bb65bafcd9ed81e7bb7096d018efad67d54e1e5e01ceb",
+        "uri": "manifest.json"
+      },
+      {
+        "claim": "Local Cargo source subset. Tree identifier in revision",
+        "sha256": "8d9ba8b44b598bdbe36ebf61874eaf5e383c386d8460be5340d14e7eeb9984cc",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Linux test harness and node digests compared after transfer",
+        "sha256": "1291b17a45faf4b8b71fd87b5c9a398b970c1b3c92468a68af0f396840974c49",
+        "uri": "raw/final.sha256"
+      },
+      {
+        "claim": "Selected structured log lines from ten isolated three-process runs",
+        "sha256": "52158cfdd8be9e7138f2b382fb101429b651c237327d231fd1d535362cd4c7c3",
+        "uri": "raw/offFinal.log"
+      },
+      {
+        "claim": "Matched HOLD projections with receiver facts withheld",
+        "sha256": "31283602229754144ecc4fc3a387a54892630532cbe6aa37a2bf059a681e4763",
+        "uri": "blinded.json"
+      }
+    ],
+    "uri": "timestamps.json"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "Project test environment",
+    "release": "v0.3 isolated Issue 22 supplement",
+    "revision": "e0cac8b2ba6c0f4c5d671c3121003858d1cac130",
+    "served_revision": "Uncommitted isolated tree. Revision identifies the bundled source subset. See manifest.json for the actual test and binary pins.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "RFC 3161 responses cover two initial blinded projections and three successive snapshots of each recovery. Nonce, message imprint, certificate, changed bytes and mismatched query controls were verified offline.",
+    "notes": "P1-2 Independent issuance. No end-to-end latency bound measured. Linux, one host, three OS processes. See raw logs for scope."
+  },
+  "residual": "Only existence by issuance is attested under the supplied FreeTSA trust anchor. No proof of earlier availability, completeness, live revocation checking of TSA certificates or online time qualification.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

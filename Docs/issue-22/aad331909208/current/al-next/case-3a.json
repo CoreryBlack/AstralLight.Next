@@ -1,0 +1,37 @@
+{
+  "case": "3a",
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "2cc96c3c330dc0cc8e17a31e483715b3c08d457d03ee7e2c0346e30b2e0aa507",
+    "scope": "published_bundle",
+    "sources": [
+      {
+        "claim": "Local source subset",
+        "sha256": "7bdbbef6380b9758db0901b3524e604f4813feee2f56cdb3b7c9de5798728423"
+      },
+      {
+        "claim": "Run manifest with individual evidence hashes",
+        "sha256": "6eecd8afded86a0e2bb64827d1a00f042dc0334dd311ba8b657027de3a31cffd"
+      }
+    ],
+    "uri": "evidence/rollback.jsonl"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "Codex (local operator for CoreryBlack)",
+    "release": "v0.3 local experimental Linux debug",
+    "revision": "bd4ba467fd26c126ff4d536d9ac073af52f61efe",
+    "served_revision": "Git tree ID of the supplied workspace source subset (engine.tar.gz), not a commit. Base 01baaf8 plus local changes. See build manifest for executable digests.",
+    "synthetic": true
+  },
+  "kind": "case",
+  "observation": {
+    "mechanism": "Fixed request, grant and namespace; signed authority and witness fixture, restart, missing and untrusted state.",
+    "notes": "Seven precheck_Unknown, two matching_allow, two MatchingDeny. No decision-time effective or last independently confirmed version inferred from post-decision reads. seen_before is controller history."
+  },
+  "residual": "Joint V1 restore allowed. Cannot establish complete revocation delivery or a time bound. This tests the SQL rollback verifier, not rollback of the v0.3 Raft group.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

@@ -1,0 +1,46 @@
+{
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "fec6e4a9ec783049db5130e0330d3a07914f5e356154881d789c431db22e782f",
+    "scope": "published_bundle",
+    "sources": [
+      {
+        "claim": "Local source subset",
+        "sha256": "7bdbbef6380b9758db0901b3524e604f4813feee2f56cdb3b7c9de5798728423"
+      },
+      {
+        "claim": "Run manifest with individual evidence hashes",
+        "sha256": "6eecd8afded86a0e2bb64827d1a00f042dc0334dd311ba8b657027de3a31cffd"
+      },
+      {
+        "claim": "Post-run Table_map and Xid events, positions in orderlog.000003",
+        "sha256": "4fa4ff0b63910b9b5a5e987a186a84b9773f38f54301ac49183bab545f7d65c1",
+        "uri": "fresh/sequence.tsv"
+      },
+      {
+        "claim": "Fresh MySQL receiver and governance state, sampled after the tests",
+        "sha256": "efbe46790369dfaab172f490f36b5ef0763a4ae7cadaba7a0a273870023df5f5",
+        "uri": "fresh/receiver.jsonl"
+      }
+    ],
+    "uri": "evidence/ordering.jsonl"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "Codex (local operator for CoreryBlack)",
+    "release": "v0.3 local experimental Linux debug",
+    "revision": "bd4ba467fd26c126ff4d536d9ac073af52f61efe",
+    "served_revision": "Git tree ID of the supplied workspace source subset (engine.tar.gz), not a commit. Base 01baaf8 plus local changes. See build manifest for executable digests.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "One-member SDK fixtures. Xid offsets are post-run positions within orderlog.000003. Applied came from the failing caller assertion, gate and dispatch fields are unavailable there.",
+    "notes": "Three prepared-only tests expected Unknown but observed Applied and one payment. No governance commit. Separately, local fence installed in D produced Unknown, no dispatch and no observed payment three times."
+  },
+  "residual": "No successful reproduction of automatic HOLD in the delayed PREPARE arm. A synthetic equal-second input cannot prove simultaneous completed events. Not a live three-node SDK verdict.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

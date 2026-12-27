@@ -1,0 +1,52 @@
+{
+  "case": "3a",
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "76fc7038485e96aa98062d8d4aa7dc1e41aeeaab218a72076e65f8a1151c10d4",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Source, binary and per-attempt hashes including failures and excluded setup events",
+        "sha256": "c232c060b371e7b39c19ed587d03731598a704ec9714da3360dafbb8f659e3fe",
+        "uri": "current/manifest.json"
+      },
+      {
+        "claim": "Source subset at the staged-write test revision",
+        "sha256": "84e24a82d4a13a46c23845b30c8790ab6873ece567cf5ce893f7c6e938ffefde",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Final local mandate tests and two test-only lint changes relative to that subset",
+        "sha256": "a8c97e40b7494601b0b8c4fbdfc703e82f4d8ed01bae72cc246891a7b8c782a1",
+        "uri": "local-final.patch"
+      },
+      {
+        "claim": "Separate synthetic response and closure records",
+        "sha256": "1e0e0ac6ee686dabb9ba869df1525ab829298129cefc95c27437b70258373c23",
+        "uri": "evidence/organization.json"
+      }
+    ],
+    "uri": "evidence/rollback.jsonl"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "CoreryBlack local project test environment",
+    "release": "v0.3 local experimental with Issue 22 fixtures",
+    "revision": "b00d22e2cceb6d28c392a34406acf0356b73cb0d",
+    "served_revision": "Git tree of engine.tar.gz, based on 01baaf89 with uncommitted changes. Manifest distinguishes original, staged, offline models, diagnostic test patches, and final local test changes. No single published commit.",
+    "synthetic": true
+  },
+  "kind": "case",
+  "observation": {
+    "last_confirmed_version": "sha256:c8c00e98600824a3e3ac41d092c37198ab3cc4c09279f73581f8299990bf7542",
+    "mechanism": "Eleven fixed-request SQL verifier and witness probes. Seven precheck_Unknown, two MatchingDeny, two matching_allow. Joint V1 restore was allowed.",
+    "notes": "Namespace, retained state and last confirmed status refer only to probe 2, restriction. An actual rule version was not emitted. Presented status is not used as a substitute. See per-probe fields for restart and joint rollback.",
+    "retained_state": "present",
+    "status_namespace": "al.next/mysql/80157a1b55c39386d528039287fc65e750664a66e18a20d6f839da77f2545230"
+  },
+  "residual": "Both retained stores can lose V2 together. This is the legacy status probe, not a restore of the distributed decision log. No independent high-water proof outside the two stores.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

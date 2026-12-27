@@ -1,0 +1,473 @@
+
+running 1 test
+test unified_initialization::process_runtime::composite_disputed_edits ... DISPUTE winner=b88e9759-6df0-431b-b356-9339b711b674 activated=38 satisfied=1 superseded=1
+REVIEW_AUDITS target=198acaf3-d741-4f6f-bf4a-2b2568c83c90 unique=12 linked=12
+GENERATION_POINT node=composite-a operation=95702742-e5de-4a50-a756-010f1fbabe2e phase=bootstrap_login elapsed_ns=311891407 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_config elapsed_ns=15382674 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_witness elapsed_ns=33219589 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_schema elapsed_ns=57868125 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_transport elapsed_ns=9584591 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_raft elapsed_ns=3225776453 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_routes elapsed_ns=281143215 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_recovery_pin elapsed_ns=187700 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=bootstrap_observers elapsed_ns=4673882 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=checkpoint_read elapsed_ns=53883208 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=verification_wait elapsed_ns=384367380 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=initial_rendezvous elapsed_ns=1003319636 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=admission_prefix elapsed_ns=4554445 completed=true
+GENERATION_POINT node=composite-a operation=1762e412-ae04-47f0-bd28-62e591c80188 phase=catch_up elapsed_ns=1022413881 completed=true
+GENERATION_POINT node=composite-a operation=d8061925-a913-4b22-8f5d-7d9ffc5f329c phase=archive_db_commit elapsed_ns=6488558 completed=true
+GENERATION_POINT node=composite-a operation=d8061925-a913-4b22-8f5d-7d9ffc5f329c phase=archive_witness_commit elapsed_ns=5759981 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=intake_to_close elapsed_ns=502327 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=wal_sync elapsed_ns=1154281 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=ingress_wal elapsed_ns=2931502 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=content_custody elapsed_ns=10692439 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=publish_confirm elapsed_ns=24013601 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=16125484 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=confirm_commit elapsed_ns=2356707 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=23528192 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=cut_install elapsed_ns=95014 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=fanout elapsed_ns=36776268 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=6654082 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=10973582 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=drain elapsed_ns=32878708 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=21146468 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=21173687 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=9315373 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=9456273 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=wait_for_drain elapsed_ns=59914044 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=try_commit elapsed_ns=9490022 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=owner_recheck elapsed_ns=566584 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=finalize_commit elapsed_ns=10646939 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=apply elapsed_ns=8759200 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=3259150 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=4198097 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=activate elapsed_ns=154718 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=3025891 completed=true
+GENERATION_POINT node=composite-a operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=3396603 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=intake_to_close elapsed_ns=429041 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=wal_sync elapsed_ns=2005191 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=ingress_wal elapsed_ns=4570049 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=priority_send elapsed_ns=4663497 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=priority_cut elapsed_ns=126921 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=content_sync elapsed_ns=4167153 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=content_custody elapsed_ns=13864553 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=publish_confirm elapsed_ns=28928560 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=11576910 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=7055197 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=confirm_commit elapsed_ns=11911377 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=cut_install elapsed_ns=115770 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=content_load elapsed_ns=686136 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=fanout elapsed_ns=51369132 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=cut_install elapsed_ns=38619 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=2870537 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=8972249 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=drain elapsed_ns=50364441 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=content_load elapsed_ns=6357186 completed=true
+GENERATION_POINT node=composite-a operation=195ec9b6-9625-4baf-a100-2f6079e42919 phase=read_audit_wal elapsed_ns=3848069 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=19645988 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=wait_for_drain elapsed_ns=61464236 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=41180443 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=publish_confirm elapsed_ns=24090676 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=confirm_commit elapsed_ns=5016336 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=8410345 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=11664110 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=try_commit elapsed_ns=32902414 completed=false
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=drain elapsed_ns=56509116 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=t0_to_t1 elapsed_ns=163328549 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=21613529 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=20121657 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=11473307 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=9388804 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=7575932 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=6088883 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=local_cut_to_t1 elapsed_ns=179376857 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=7999233 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=11523076 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=8199322 completed=true
+GENERATION_POINT node=composite-a operation=35981e11-47ed-4987-a6f7-c5f74d41a37a phase=read_audit_wal elapsed_ns=1249357 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=6459589 completed=true
+GENERATION_POINT node=composite-a operation=3b743fed-8bc0-4a7c-a212-559c2f24d9de phase=read_audit_wal elapsed_ns=1895154 completed=true
+GENERATION_POINT node=composite-a operation=1014a985-15d1-470c-81bf-5dc47587d2d0 phase=archive_witness_commit elapsed_ns=6159515 completed=true
+GENERATION_POINT node=composite-a operation=9ee63e49-ad30-44d3-a73e-1accc8bb2b08 phase=read_audit_wal elapsed_ns=2981743 completed=true
+GENERATION_POINT node=composite-a operation=1014a985-15d1-470c-81bf-5dc47587d2d0 phase=archive_db_commit elapsed_ns=9561994 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=intake_to_close elapsed_ns=565018 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=wal_sync elapsed_ns=1005144 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=ingress_wal elapsed_ns=3368506 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=priority_send elapsed_ns=4305199 completed=true
+GENERATION_POINT node=composite-a operation=f4dad123-b1bc-4d42-be81-adf4bfc1ac44 phase=archive_witness_commit elapsed_ns=6318050 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=content_custody elapsed_ns=12733904 completed=true
+GENERATION_POINT node=composite-a operation=f4dad123-b1bc-4d42-be81-adf4bfc1ac44 phase=archive_db_commit elapsed_ns=19748922 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=publish_confirm elapsed_ns=18702534 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=confirm_commit elapsed_ns=10074095 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=8595347 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=8776928 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=cut_install elapsed_ns=135832 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=fanout elapsed_ns=43006369 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=drain elapsed_ns=28089554 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=18933677 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=23414648 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=t0_to_t1 elapsed_ns=97896496 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=wait_for_drain elapsed_ns=47113302 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=11258735 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=10560613 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=5426092 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=7869973 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=try_commit elapsed_ns=23117404 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=owner_recheck elapsed_ns=81584 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=finalize_commit elapsed_ns=11855498 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=apply elapsed_ns=7864457 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=4692605 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=8547887 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=disposition elapsed_ns=181181 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=t1_to_t2 elapsed_ns=25329575663 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=disposition elapsed_ns=100559 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=t1_to_t2 elapsed_ns=25300849164 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=activate elapsed_ns=51103 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=t1_to_t2 elapsed_ns=94394206 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=7858843 completed=true
+GENERATION_POINT node=composite-a operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=12325218 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=5350379 completed=true
+GENERATION_POINT node=composite-a operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=9446557 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=3912166 completed=true
+GENERATION_POINT node=composite-a operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=6526806 completed=true
+GENERATION_POINT node=composite-a operation=6039f631-2b42-4714-aea0-91a22b41d9f9 phase=read_audit_wal elapsed_ns=1455743 completed=true
+GENERATION_POINT node=composite-a operation=665e0404-46d1-4d9e-ad6c-0b3c2f6c7f72 phase=read_audit_wal elapsed_ns=1477042 completed=true
+GENERATION_POINT node=composite-a operation=665e0404-46d1-4d9e-ad6c-0b3c2f6c7f72 phase=archive_witness_commit elapsed_ns=3829950 completed=true
+GENERATION_POINT node=composite-a operation=665e0404-46d1-4d9e-ad6c-0b3c2f6c7f72 phase=archive_db_commit elapsed_ns=5189111 completed=true
+GENERATION_POINT node=composite-a operation=b7b2beb0-813e-4e20-be01-312b3ea6c2e3 phase=read_audit_wal elapsed_ns=1263697 completed=true
+GENERATION_POINT node=composite-a operation=08032a36-1cd2-457a-8072-a340c6951bd6 phase=read_audit_wal elapsed_ns=1659605 completed=true
+GENERATION_POINT node=composite-a operation=08032a36-1cd2-457a-8072-a340c6951bd6 phase=archive_witness_commit elapsed_ns=3807545 completed=true
+GENERATION_POINT node=composite-a operation=08032a36-1cd2-457a-8072-a340c6951bd6 phase=archive_db_commit elapsed_ns=5234726 completed=true
+COORDINATION {"activation":0,"event":"verified generation baseline","node":"composite-a","position":10,"time":"2026-12-27T03:55:43.497862Z"}
+GENERATION_NS {"count":2,"max":154718,"node":"composite-a","p50":51103,"p95":154718,"p99":154718,"phase":"activate","unfinished":0}
+GENERATION_NS {"count":1,"max":4554445,"node":"composite-a","p50":4554445,"p95":4554445,"p99":4554445,"phase":"admission_prefix","unfinished":0}
+GENERATION_NS {"count":2,"max":8759200,"node":"composite-a","p50":7864457,"p95":8759200,"p99":8759200,"phase":"apply","unfinished":0}
+GENERATION_NS {"count":28,"max":23528192,"node":"composite-a","p50":8972249,"p95":23414648,"p99":23528192,"phase":"archive_db_commit","unfinished":0}
+GENERATION_NS {"count":28,"max":41180443,"node":"composite-a","p50":7858843,"p95":21613529,"p99":41180443,"phase":"archive_witness_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":15382674,"node":"composite-a","p50":15382674,"p95":15382674,"p99":15382674,"phase":"bootstrap_config","unfinished":0}
+GENERATION_NS {"count":1,"max":311891407,"node":"composite-a","p50":311891407,"p95":311891407,"p99":311891407,"phase":"bootstrap_login","unfinished":0}
+GENERATION_NS {"count":1,"max":4673882,"node":"composite-a","p50":4673882,"p95":4673882,"p99":4673882,"phase":"bootstrap_observers","unfinished":0}
+GENERATION_NS {"count":1,"max":3225776453,"node":"composite-a","p50":3225776453,"p95":3225776453,"p99":3225776453,"phase":"bootstrap_raft","unfinished":0}
+GENERATION_NS {"count":1,"max":187700,"node":"composite-a","p50":187700,"p95":187700,"p99":187700,"phase":"bootstrap_recovery_pin","unfinished":0}
+GENERATION_NS {"count":1,"max":281143215,"node":"composite-a","p50":281143215,"p95":281143215,"p99":281143215,"phase":"bootstrap_routes","unfinished":0}
+GENERATION_NS {"count":1,"max":57868125,"node":"composite-a","p50":57868125,"p95":57868125,"p99":57868125,"phase":"bootstrap_schema","unfinished":0}
+GENERATION_NS {"count":1,"max":9584591,"node":"composite-a","p50":9584591,"p95":9584591,"p99":9584591,"phase":"bootstrap_transport","unfinished":0}
+GENERATION_NS {"count":1,"max":33219589,"node":"composite-a","p50":33219589,"p95":33219589,"p99":33219589,"phase":"bootstrap_witness","unfinished":0}
+GENERATION_NS {"count":1,"max":1022413881,"node":"composite-a","p50":1022413881,"p95":1022413881,"p99":1022413881,"phase":"catch_up","unfinished":0}
+GENERATION_NS {"count":1,"max":53883208,"node":"composite-a","p50":53883208,"p95":53883208,"p99":53883208,"phase":"checkpoint_read","unfinished":0}
+GENERATION_NS {"count":4,"max":11911377,"node":"composite-a","p50":5016336,"p95":11911377,"p99":11911377,"phase":"confirm_commit","unfinished":0}
+GENERATION_NS {"count":3,"max":13864553,"node":"composite-a","p50":12733904,"p95":13864553,"p99":13864553,"phase":"content_custody","unfinished":0}
+GENERATION_NS {"count":2,"max":6357186,"node":"composite-a","p50":686136,"p95":6357186,"p99":6357186,"phase":"content_load","unfinished":0}
+GENERATION_NS {"count":1,"max":4167153,"node":"composite-a","p50":4167153,"p95":4167153,"p99":4167153,"phase":"content_sync","unfinished":0}
+GENERATION_NS {"count":4,"max":135832,"node":"composite-a","p50":95014,"p95":135832,"p99":135832,"phase":"cut_install","unfinished":0}
+GENERATION_NS {"count":2,"max":181181,"node":"composite-a","p50":100559,"p95":181181,"p99":181181,"phase":"disposition","unfinished":0}
+GENERATION_NS {"count":4,"max":56509116,"node":"composite-a","p50":32878708,"p95":56509116,"p99":56509116,"phase":"drain","unfinished":0}
+GENERATION_NS {"count":3,"max":51369132,"node":"composite-a","p50":43006369,"p95":51369132,"p99":51369132,"phase":"fanout","unfinished":0}
+GENERATION_NS {"count":2,"max":11855498,"node":"composite-a","p50":10646939,"p95":11855498,"p99":11855498,"phase":"finalize_commit","unfinished":0}
+GENERATION_NS {"count":3,"max":4570049,"node":"composite-a","p50":3368506,"p95":4570049,"p99":4570049,"phase":"ingress_wal","unfinished":0}
+GENERATION_NS {"count":1,"max":1003319636,"node":"composite-a","p50":1003319636,"p95":1003319636,"p99":1003319636,"phase":"initial_rendezvous","unfinished":0}
+GENERATION_NS {"count":3,"max":565018,"node":"composite-a","p50":502327,"p95":565018,"p99":565018,"phase":"intake_to_close","unfinished":0}
+GENERATION_NS {"count":1,"max":179376857,"node":"composite-a","p50":179376857,"p95":179376857,"p99":179376857,"phase":"local_cut_to_t1","unfinished":0}
+GENERATION_NS {"count":2,"max":566584,"node":"composite-a","p50":81584,"p95":566584,"p99":566584,"phase":"owner_recheck","unfinished":0}
+GENERATION_NS {"count":1,"max":126921,"node":"composite-a","p50":126921,"p95":126921,"p99":126921,"phase":"priority_cut","unfinished":0}
+GENERATION_NS {"count":2,"max":4663497,"node":"composite-a","p50":4305199,"p95":4663497,"p99":4663497,"phase":"priority_send","unfinished":0}
+GENERATION_NS {"count":4,"max":28928560,"node":"composite-a","p50":24013601,"p95":28928560,"p99":28928560,"phase":"publish_confirm","unfinished":0}
+GENERATION_NS {"count":8,"max":3848069,"node":"composite-a","p50":1477042,"p95":3848069,"p99":3848069,"phase":"read_audit_wal","unfinished":0}
+GENERATION_NS {"count":2,"max":163328549,"node":"composite-a","p50":97896496,"p95":163328549,"p99":163328549,"phase":"t0_to_t1","unfinished":0}
+GENERATION_NS {"count":3,"max":25329575663,"node":"composite-a","p50":25300849164,"p95":25329575663,"p99":25329575663,"phase":"t1_to_t2","unfinished":0}
+GENERATION_NS {"count":2,"max":23117404,"node":"composite-a","p50":9490022,"p95":23117404,"p99":23117404,"phase":"try_commit","unfinished":1}
+GENERATION_NS {"count":1,"max":384367380,"node":"composite-a","p50":384367380,"p95":384367380,"p99":384367380,"phase":"verification_wait","unfinished":0}
+GENERATION_NS {"count":3,"max":61464236,"node":"composite-a","p50":59914044,"p95":61464236,"p99":61464236,"phase":"wait_for_drain","unfinished":0}
+GENERATION_NS {"count":3,"max":2005191,"node":"composite-a","p50":1154281,"p95":2005191,"p99":2005191,"phase":"wal_sync","unfinished":0}
+GENERATION_POINT node=composite-b operation=94d847cb-b4f6-4bd1-b3b3-15833468723c phase=bootstrap_login elapsed_ns=336976104 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_config elapsed_ns=15736430 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_witness elapsed_ns=36278268 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_schema elapsed_ns=77155075 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_transport elapsed_ns=15815572 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_raft elapsed_ns=2268451917 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_routes elapsed_ns=235051053 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_recovery_pin elapsed_ns=185591 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=bootstrap_observers elapsed_ns=6699501 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=checkpoint_read elapsed_ns=51810139 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=verification_wait elapsed_ns=322033925 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=admission_prefix elapsed_ns=7840049 completed=true
+GENERATION_POINT node=composite-b operation=69b78599-d3af-41c6-ac2e-86c65424d306 phase=catch_up elapsed_ns=27540592 completed=true
+GENERATION_POINT node=composite-b operation=349655bd-d1e3-42e1-aca5-3fe3ca4bb101 phase=archive_witness_commit elapsed_ns=5847686 completed=true
+GENERATION_POINT node=composite-b operation=9bd0a707-4dab-4d31-b7f0-580f3b87035e phase=archive_db_commit elapsed_ns=5279432 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=content_sync elapsed_ns=1863113 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=publish_confirm elapsed_ns=10981486 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=confirm_commit elapsed_ns=1024773 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=15424122 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=10835281 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=cut_install elapsed_ns=145004 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=content_load elapsed_ns=708402 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=9284843 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=12831838 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=9839760 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=5747592 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=drain elapsed_ns=51234413 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=3100911 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=7096937 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=apply elapsed_ns=6737427 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=activate elapsed_ns=197996 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=3427540 completed=true
+GENERATION_POINT node=composite-b operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=6286845 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=intake_to_close elapsed_ns=486345 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=wal_sync elapsed_ns=1921394 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=ingress_wal elapsed_ns=4657073 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=priority_send elapsed_ns=3649684 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=priority_cut elapsed_ns=1292141 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=content_sync elapsed_ns=10977982 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=11810747 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=content_custody elapsed_ns=24353067 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=publish_confirm elapsed_ns=33604206 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=14890369 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=confirm_commit elapsed_ns=3147681 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=14790223 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=cut_install elapsed_ns=28741 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=12904579 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=content_load elapsed_ns=972849 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=publish_confirm elapsed_ns=14704901 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=confirm_commit elapsed_ns=3456060 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=cut_install elapsed_ns=3407023 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=fanout elapsed_ns=87602164 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=17698366 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=23545290 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=drain elapsed_ns=54232864 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=30852504 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=12902237 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=11843428 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=11318392 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=8650502 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=drain elapsed_ns=68473984 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=local_cut_to_t1 elapsed_ns=169510744 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=8084319 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=wait_for_drain elapsed_ns=96611615 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=t0_to_t1 elapsed_ns=198561197 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=18182168 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=7511847 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=6776298 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=8661712 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=7650696 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=try_commit elapsed_ns=27066573 completed=false
+GENERATION_POINT node=composite-b operation=195ec9b6-9625-4baf-a100-2f6079e42919 phase=archive_db_commit elapsed_ns=6920389 completed=true
+GENERATION_POINT node=composite-b operation=07c76475-ac3f-4ad7-9bb5-bfb190883100 phase=read_audit_wal elapsed_ns=1620037 completed=true
+GENERATION_POINT node=composite-b operation=35981e11-47ed-4987-a6f7-c5f74d41a37a phase=archive_witness_commit elapsed_ns=7022039 completed=true
+GENERATION_POINT node=composite-b operation=1014a985-15d1-470c-81bf-5dc47587d2d0 phase=read_audit_wal elapsed_ns=1915984 completed=true
+GENERATION_POINT node=composite-b operation=07c76475-ac3f-4ad7-9bb5-bfb190883100 phase=archive_db_commit elapsed_ns=8995460 completed=true
+GENERATION_POINT node=composite-b operation=3b743fed-8bc0-4a7c-a212-559c2f24d9de phase=archive_witness_commit elapsed_ns=5006311 completed=true
+GENERATION_POINT node=composite-b operation=9ee63e49-ad30-44d3-a73e-1accc8bb2b08 phase=archive_db_commit elapsed_ns=4202736 completed=true
+GENERATION_POINT node=composite-b operation=f4dad123-b1bc-4d42-be81-adf4bfc1ac44 phase=read_audit_wal elapsed_ns=1728153 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=priority_cut elapsed_ns=132322 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=content_sync elapsed_ns=3757168 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=8708017 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=3012154 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=publish_confirm elapsed_ns=15132536 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=confirm_commit elapsed_ns=2262824 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=7604088 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=cut_install elapsed_ns=42679 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=content_load elapsed_ns=7533550 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=8436119 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=7850803 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=6126363 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=8890244 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=drain elapsed_ns=55842738 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=local_cut_to_t1 elapsed_ns=93900596 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=9188953 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=4838130 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=7120445 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=5956612 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=apply elapsed_ns=5896696 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=disposition elapsed_ns=866946 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=t1_to_t2 elapsed_ns=25313799554 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=disposition elapsed_ns=128678 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=t1_to_t2 elapsed_ns=25299770811 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=activate elapsed_ns=137514 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=t1_to_t2 elapsed_ns=92402000 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=8745321 completed=true
+GENERATION_POINT node=composite-b operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=7985106 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=6677365 completed=true
+GENERATION_POINT node=composite-b operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=9602965 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=5356885 completed=true
+GENERATION_POINT node=composite-b operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=7647770 completed=true
+GENERATION_POINT node=composite-b operation=6039f631-2b42-4714-aea0-91a22b41d9f9 phase=archive_db_commit elapsed_ns=4855629 completed=true
+GENERATION_POINT node=composite-b operation=aff10fc7-13c8-4e32-832e-45b71b8c10fa phase=read_audit_wal elapsed_ns=1345779 completed=true
+GENERATION_POINT node=composite-b operation=aff10fc7-13c8-4e32-832e-45b71b8c10fa phase=archive_witness_commit elapsed_ns=3554826 completed=true
+GENERATION_POINT node=composite-b operation=b7b2beb0-813e-4e20-be01-312b3ea6c2e3 phase=archive_db_commit elapsed_ns=5821987 completed=true
+COORDINATION {"activation":0,"event":"verified generation baseline","node":"composite-b","position":10,"time":"2026-12-27T03:55:43.508346Z"}
+GENERATION_NS {"count":2,"max":197996,"node":"composite-b","p50":137514,"p95":197996,"p99":197996,"phase":"activate","unfinished":0}
+GENERATION_NS {"count":1,"max":7840049,"node":"composite-b","p50":7840049,"p95":7840049,"p99":7840049,"phase":"admission_prefix","unfinished":0}
+GENERATION_NS {"count":2,"max":6737427,"node":"composite-b","p50":5896696,"p95":6737427,"p99":6737427,"phase":"apply","unfinished":0}
+GENERATION_NS {"count":27,"max":23545290,"node":"composite-b","p50":7650696,"p95":18182168,"p99":23545290,"phase":"archive_db_commit","unfinished":0}
+GENERATION_NS {"count":27,"max":30852504,"node":"composite-b","p50":7985106,"p95":17698366,"p99":30852504,"phase":"archive_witness_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":15736430,"node":"composite-b","p50":15736430,"p95":15736430,"p99":15736430,"phase":"bootstrap_config","unfinished":0}
+GENERATION_NS {"count":1,"max":336976104,"node":"composite-b","p50":336976104,"p95":336976104,"p99":336976104,"phase":"bootstrap_login","unfinished":0}
+GENERATION_NS {"count":1,"max":6699501,"node":"composite-b","p50":6699501,"p95":6699501,"p99":6699501,"phase":"bootstrap_observers","unfinished":0}
+GENERATION_NS {"count":1,"max":2268451917,"node":"composite-b","p50":2268451917,"p95":2268451917,"p99":2268451917,"phase":"bootstrap_raft","unfinished":0}
+GENERATION_NS {"count":1,"max":185591,"node":"composite-b","p50":185591,"p95":185591,"p99":185591,"phase":"bootstrap_recovery_pin","unfinished":0}
+GENERATION_NS {"count":1,"max":235051053,"node":"composite-b","p50":235051053,"p95":235051053,"p99":235051053,"phase":"bootstrap_routes","unfinished":0}
+GENERATION_NS {"count":1,"max":77155075,"node":"composite-b","p50":77155075,"p95":77155075,"p99":77155075,"phase":"bootstrap_schema","unfinished":0}
+GENERATION_NS {"count":1,"max":15815572,"node":"composite-b","p50":15815572,"p95":15815572,"p99":15815572,"phase":"bootstrap_transport","unfinished":0}
+GENERATION_NS {"count":1,"max":36278268,"node":"composite-b","p50":36278268,"p95":36278268,"p99":36278268,"phase":"bootstrap_witness","unfinished":0}
+GENERATION_NS {"count":1,"max":27540592,"node":"composite-b","p50":27540592,"p95":27540592,"p99":27540592,"phase":"catch_up","unfinished":0}
+GENERATION_NS {"count":1,"max":51810139,"node":"composite-b","p50":51810139,"p95":51810139,"p99":51810139,"phase":"checkpoint_read","unfinished":0}
+GENERATION_NS {"count":4,"max":3456060,"node":"composite-b","p50":2262824,"p95":3456060,"p99":3456060,"phase":"confirm_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":24353067,"node":"composite-b","p50":24353067,"p95":24353067,"p99":24353067,"phase":"content_custody","unfinished":0}
+GENERATION_NS {"count":3,"max":7533550,"node":"composite-b","p50":972849,"p95":7533550,"p99":7533550,"phase":"content_load","unfinished":0}
+GENERATION_NS {"count":3,"max":10977982,"node":"composite-b","p50":3757168,"p95":10977982,"p99":10977982,"phase":"content_sync","unfinished":0}
+GENERATION_NS {"count":4,"max":3407023,"node":"composite-b","p50":42679,"p95":3407023,"p99":3407023,"phase":"cut_install","unfinished":0}
+GENERATION_NS {"count":2,"max":866946,"node":"composite-b","p50":128678,"p95":866946,"p99":866946,"phase":"disposition","unfinished":0}
+GENERATION_NS {"count":4,"max":68473984,"node":"composite-b","p50":54232864,"p95":68473984,"p99":68473984,"phase":"drain","unfinished":0}
+GENERATION_NS {"count":1,"max":87602164,"node":"composite-b","p50":87602164,"p95":87602164,"p99":87602164,"phase":"fanout","unfinished":0}
+GENERATION_NS {"count":1,"max":4657073,"node":"composite-b","p50":4657073,"p95":4657073,"p99":4657073,"phase":"ingress_wal","unfinished":0}
+GENERATION_NS {"count":1,"max":486345,"node":"composite-b","p50":486345,"p95":486345,"p99":486345,"phase":"intake_to_close","unfinished":0}
+GENERATION_NS {"count":2,"max":169510744,"node":"composite-b","p50":93900596,"p95":169510744,"p99":169510744,"phase":"local_cut_to_t1","unfinished":0}
+GENERATION_NS {"count":2,"max":1292141,"node":"composite-b","p50":132322,"p95":1292141,"p99":1292141,"phase":"priority_cut","unfinished":0}
+GENERATION_NS {"count":1,"max":3649684,"node":"composite-b","p50":3649684,"p95":3649684,"p99":3649684,"phase":"priority_send","unfinished":0}
+GENERATION_NS {"count":4,"max":33604206,"node":"composite-b","p50":14704901,"p95":33604206,"p99":33604206,"phase":"publish_confirm","unfinished":0}
+GENERATION_NS {"count":4,"max":1915984,"node":"composite-b","p50":1620037,"p95":1915984,"p99":1915984,"phase":"read_audit_wal","unfinished":0}
+GENERATION_NS {"count":1,"max":198561197,"node":"composite-b","p50":198561197,"p95":198561197,"p99":198561197,"phase":"t0_to_t1","unfinished":0}
+GENERATION_NS {"count":3,"max":25313799554,"node":"composite-b","p50":25299770811,"p95":25313799554,"p99":25313799554,"phase":"t1_to_t2","unfinished":0}
+GENERATION_NS {"count":0,"max":null,"node":"composite-b","p50":null,"p95":null,"p99":null,"phase":"try_commit","unfinished":1}
+GENERATION_NS {"count":1,"max":322033925,"node":"composite-b","p50":322033925,"p95":322033925,"p99":322033925,"phase":"verification_wait","unfinished":0}
+GENERATION_NS {"count":1,"max":96611615,"node":"composite-b","p50":96611615,"p95":96611615,"p99":96611615,"phase":"wait_for_drain","unfinished":0}
+GENERATION_NS {"count":1,"max":1921394,"node":"composite-b","p50":1921394,"p95":1921394,"p99":1921394,"phase":"wal_sync","unfinished":0}
+GENERATION_POINT node=composite-c operation=b83d5d9c-2b18-4591-b4e0-78f6130b86cd phase=bootstrap_login elapsed_ns=323507059 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_config elapsed_ns=15618545 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_witness elapsed_ns=35138175 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_schema elapsed_ns=79630294 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_transport elapsed_ns=11750812 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_raft elapsed_ns=1944890791 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_routes elapsed_ns=251269777 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_recovery_pin elapsed_ns=200716 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=bootstrap_observers elapsed_ns=7619228 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=checkpoint_read elapsed_ns=52639865 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=initial_rendezvous elapsed_ns=651713219 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=admission_prefix elapsed_ns=7814031 completed=true
+GENERATION_POINT node=composite-c operation=1cf25bb9-6fd1-4b5a-9c2e-5b5754473f73 phase=catch_up elapsed_ns=678488336 completed=true
+GENERATION_POINT node=composite-c operation=349655bd-d1e3-42e1-aca5-3fe3ca4bb101 phase=archive_db_commit elapsed_ns=7853079 completed=true
+GENERATION_POINT node=composite-c operation=9bd0a707-4dab-4d31-b7f0-580f3b87035e phase=archive_witness_commit elapsed_ns=4021016 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=content_sync elapsed_ns=1746561 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=publish_confirm elapsed_ns=7180840 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=confirm_commit elapsed_ns=2363041 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=7655844 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=9266251 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=cut_install elapsed_ns=234939 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=content_load elapsed_ns=435710 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=8622165 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=12861090 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=14687376 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=11681011 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=drain elapsed_ns=61375713 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=3843226 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=3742781 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=apply elapsed_ns=5432145 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=activate elapsed_ns=197053 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_db_commit elapsed_ns=4220120 completed=true
+GENERATION_POINT node=composite-c operation=8abd43cf-ea1b-4170-b408-2a3a4a912e39 phase=archive_witness_commit elapsed_ns=5706208 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=priority_cut elapsed_ns=999454 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=content_sync elapsed_ns=3646665 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=priority_cut elapsed_ns=99786 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=7130493 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=content_sync elapsed_ns=8168917 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=22547159 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=publish_confirm elapsed_ns=17478390 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=confirm_commit elapsed_ns=14488951 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=cut_install elapsed_ns=57086 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=9023930 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=25263976 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=content_load elapsed_ns=2282447 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=7310044 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=publish_confirm elapsed_ns=17010442 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=8497652 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=confirm_commit elapsed_ns=3963358 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=cut_install elapsed_ns=58910 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=8384451 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=21091265 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=drain elapsed_ns=76859635 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=local_cut_to_t1 elapsed_ns=130754132 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=content_load elapsed_ns=6862537 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=22112957 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=21045139 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=10492664 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=7486290 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=drain elapsed_ns=43660582 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=local_cut_to_t1 elapsed_ns=178280787 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=23012842 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=18561267 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=6775936 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=12108170 completed=true
+GENERATION_POINT node=composite-c operation=195ec9b6-9625-4baf-a100-2f6079e42919 phase=archive_witness_commit elapsed_ns=8186255 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=10968199 completed=true
+GENERATION_POINT node=composite-c operation=35981e11-47ed-4987-a6f7-c5f74d41a37a phase=archive_db_commit elapsed_ns=9976359 completed=true
+GENERATION_POINT node=composite-c operation=07c76475-ac3f-4ad7-9bb5-bfb190883100 phase=archive_witness_commit elapsed_ns=3508402 completed=true
+GENERATION_POINT node=composite-c operation=3b743fed-8bc0-4a7c-a212-559c2f24d9de phase=archive_db_commit elapsed_ns=6988816 completed=true
+GENERATION_POINT node=composite-c operation=9ee63e49-ad30-44d3-a73e-1accc8bb2b08 phase=archive_witness_commit elapsed_ns=4393553 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=priority_cut elapsed_ns=135420 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=content_sync elapsed_ns=4897767 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=publish_confirm elapsed_ns=8661027 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=11027639 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=confirm_commit elapsed_ns=4552640 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=13055553 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=6966383 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=cut_install elapsed_ns=25256 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=content_load elapsed_ns=8753604 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=26457157 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=20426979 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=drain elapsed_ns=54761267 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=local_cut_to_t1 elapsed_ns=92365662 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=18694693 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=7621153 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=6679491 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=3872690 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=4605794 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=3531007 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=apply elapsed_ns=5627832 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=disposition elapsed_ns=1215185 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=t1_to_t2 elapsed_ns=25349492705 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=disposition elapsed_ns=94701 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=t1_to_t2 elapsed_ns=25305807624 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=activate elapsed_ns=154328 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=t1_to_t2 elapsed_ns=90468417 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_witness_commit elapsed_ns=12754034 completed=true
+GENERATION_POINT node=composite-c operation=0c3dd71a-b941-406f-9093-2ec08e4c68ea phase=archive_db_commit elapsed_ns=9537178 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_db_commit elapsed_ns=5029263 completed=true
+GENERATION_POINT node=composite-c operation=b88e9759-6df0-431b-b356-9339b711b674 phase=archive_witness_commit elapsed_ns=5570741 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_db_commit elapsed_ns=5720762 completed=true
+GENERATION_POINT node=composite-c operation=e647399f-2cc4-4903-9619-287ccd609ac0 phase=archive_witness_commit elapsed_ns=4657383 completed=true
+GENERATION_POINT node=composite-c operation=6039f631-2b42-4714-aea0-91a22b41d9f9 phase=archive_witness_commit elapsed_ns=4404254 completed=true
+GENERATION_POINT node=composite-c operation=aff10fc7-13c8-4e32-832e-45b71b8c10fa phase=archive_db_commit elapsed_ns=4513515 completed=true
+GENERATION_POINT node=composite-c operation=b7b2beb0-813e-4e20-be01-312b3ea6c2e3 phase=archive_witness_commit elapsed_ns=3115516 completed=true
+COORDINATION {"activation":0,"event":"verified generation baseline","node":"composite-c","position":10,"time":"2026-12-27T03:55:43.505647Z"}
+GENERATION_NS {"count":2,"max":197053,"node":"composite-c","p50":154328,"p95":197053,"p99":197053,"phase":"activate","unfinished":0}
+GENERATION_NS {"count":1,"max":7814031,"node":"composite-c","p50":7814031,"p95":7814031,"p99":7814031,"phase":"admission_prefix","unfinished":0}
+GENERATION_NS {"count":2,"max":5627832,"node":"composite-c","p50":5432145,"p95":5627832,"p99":5627832,"phase":"apply","unfinished":0}
+GENERATION_NS {"count":27,"max":22547159,"node":"composite-c","p50":9023930,"p95":22112957,"p99":22547159,"phase":"archive_db_commit","unfinished":0}
+GENERATION_NS {"count":27,"max":26457157,"node":"composite-c","p50":7310044,"p95":25263976,"p99":26457157,"phase":"archive_witness_commit","unfinished":0}
+GENERATION_NS {"count":1,"max":15618545,"node":"composite-c","p50":15618545,"p95":15618545,"p99":15618545,"phase":"bootstrap_config","unfinished":0}
+GENERATION_NS {"count":1,"max":323507059,"node":"composite-c","p50":323507059,"p95":323507059,"p99":323507059,"phase":"bootstrap_login","unfinished":0}
+GENERATION_NS {"count":1,"max":7619228,"node":"composite-c","p50":7619228,"p95":7619228,"p99":7619228,"phase":"bootstrap_observers","unfinished":0}
+GENERATION_NS {"count":1,"max":1944890791,"node":"composite-c","p50":1944890791,"p95":1944890791,"p99":1944890791,"phase":"bootstrap_raft","unfinished":0}
+GENERATION_NS {"count":1,"max":200716,"node":"composite-c","p50":200716,"p95":200716,"p99":200716,"phase":"bootstrap_recovery_pin","unfinished":0}
+GENERATION_NS {"count":1,"max":251269777,"node":"composite-c","p50":251269777,"p95":251269777,"p99":251269777,"phase":"bootstrap_routes","unfinished":0}
+GENERATION_NS {"count":1,"max":79630294,"node":"composite-c","p50":79630294,"p95":79630294,"p99":79630294,"phase":"bootstrap_schema","unfinished":0}
+GENERATION_NS {"count":1,"max":11750812,"node":"composite-c","p50":11750812,"p95":11750812,"p99":11750812,"phase":"bootstrap_transport","unfinished":0}
+GENERATION_NS {"count":1,"max":35138175,"node":"composite-c","p50":35138175,"p95":35138175,"p99":35138175,"phase":"bootstrap_witness","unfinished":0}
+GENERATION_NS {"count":1,"max":678488336,"node":"composite-c","p50":678488336,"p95":678488336,"p99":678488336,"phase":"catch_up","unfinished":0}
+GENERATION_NS {"count":1,"max":52639865,"node":"composite-c","p50":52639865,"p95":52639865,"p99":52639865,"phase":"checkpoint_read","unfinished":0}
+GENERATION_NS {"count":4,"max":14488951,"node":"composite-c","p50":3963358,"p95":14488951,"p99":14488951,"phase":"confirm_commit","unfinished":0}
+GENERATION_NS {"count":4,"max":8753604,"node":"composite-c","p50":2282447,"p95":8753604,"p99":8753604,"phase":"content_load","unfinished":0}
+GENERATION_NS {"count":4,"max":8168917,"node":"composite-c","p50":3646665,"p95":8168917,"p99":8168917,"phase":"content_sync","unfinished":0}
+GENERATION_NS {"count":4,"max":234939,"node":"composite-c","p50":57086,"p95":234939,"p99":234939,"phase":"cut_install","unfinished":0}
+GENERATION_NS {"count":2,"max":1215185,"node":"composite-c","p50":94701,"p95":1215185,"p99":1215185,"phase":"disposition","unfinished":0}
+GENERATION_NS {"count":4,"max":76859635,"node":"composite-c","p50":54761267,"p95":76859635,"p99":76859635,"phase":"drain","unfinished":0}
+GENERATION_NS {"count":1,"max":651713219,"node":"composite-c","p50":651713219,"p95":651713219,"p99":651713219,"phase":"initial_rendezvous","unfinished":0}
+GENERATION_NS {"count":3,"max":178280787,"node":"composite-c","p50":130754132,"p95":178280787,"p99":178280787,"phase":"local_cut_to_t1","unfinished":0}
+GENERATION_NS {"count":3,"max":999454,"node":"composite-c","p50":135420,"p95":999454,"p99":999454,"phase":"priority_cut","unfinished":0}
+GENERATION_NS {"count":4,"max":17478390,"node":"composite-c","p50":8661027,"p95":17478390,"p99":17478390,"phase":"publish_confirm","unfinished":0}
+GENERATION_NS {"count":3,"max":25349492705,"node":"composite-c","p50":25305807624,"p95":25349492705,"p99":25349492705,"phase":"t1_to_t2","unfinished":0}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 35.61s
+

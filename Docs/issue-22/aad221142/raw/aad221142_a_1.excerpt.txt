@@ -1,0 +1,13 @@
+thread 'snapshot::sdk_policy::case_2::case_2_authorized_control' (127522) panicked at tests-suite/series/CORE/unified_authorization_integration/sdk_policy.rs:1767:9:
+assertion `left == right` failed
+  left: Ok(false)
+ right: Ok(true)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    snapshot::sdk_policy::case_2::case_2_authorized_control
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 279 filtered out; finished in 0.60s

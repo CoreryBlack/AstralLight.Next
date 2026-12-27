@@ -1,0 +1,127 @@
+[
+  {
+    "file": "case-2-2026-12-17.jsonl",
+    "count": 16,
+    "modes": {
+      "sanitized": 12,
+      "verbatim": 4
+    }
+  },
+  {
+    "file": "case-3a-2026-12-09.jsonl",
+    "count": 1,
+    "modes": {
+      "sanitized": 1
+    }
+  },
+  {
+    "file": "case-3b-2026-12-20.jsonl",
+    "count": 27,
+    "modes": {
+      "sanitized": 19,
+      "verbatim": 4,
+      "digest-only": 4
+    }
+  },
+  {
+    "file": "case-3b-e2e-5bf629b8.jsonl",
+    "count": 418,
+    "modes": {
+      "verbatim": 132,
+      "sanitized": 228,
+      "digest-only": 57,
+      "empty": 1
+    }
+  },
+  {
+    "file": "case-3b-fix.jsonl",
+    "count": 480,
+    "modes": {
+      "verbatim": 100,
+      "sanitized": 228,
+      "digest-only": 20,
+      "empty": 132
+    }
+  },
+  {
+    "file": "case-3b-full-2026-12-20.jsonl",
+    "count": 49,
+    "modes": {
+      "verbatim": 4,
+      "sanitized": 44,
+      "digest-only": 1
+    }
+  },
+  {
+    "file": "case-3b-issue22.jsonl",
+    "count": 40,
+    "modes": {
+      "sanitized": 29,
+      "verbatim": 4,
+      "digest-only": 7
+    }
+  },
+  {
+    "file": "case-3b-r1-r5.jsonl",
+    "count": 174,
+    "modes": {
+      "verbatim": 10,
+      "sanitized": 138,
+      "digest-only": 26
+    }
+  },
+  {
+    "file": "case-3b-r1-r5-review.jsonl",
+    "count": 7,
+    "modes": {
+      "sanitized": 1,
+      "verbatim": 3,
+      "digest-only": 3
+    }
+  },
+  {
+    "file": "case-3b-r2-process.jsonl",
+    "count": 351,
+    "modes": {
+      "sanitized": 108,
+      "digest-only": 8,
+      "empty": 105,
+      "verbatim": 130
+    }
+  },
+  {
+    "file": "case-3b-r2-review.jsonl",
+    "count": 4,
+    "modes": {
+      "verbatim": 2,
+      "digest-only": 1,
+      "sanitized": 1
+    }
+  },
+  {
+    "file": "case-3b-r4-retry.jsonl",
+    "count": 42,
+    "modes": {
+      "verbatim": 4,
+      "sanitized": 24,
+      "digest-only": 14
+    }
+  },
+  {
+    "file": "case-3b-review-5bf629b8.jsonl",
+    "count": 1,
+    "modes": {
+      "verbatim": 1
+    }
+  },
+  {
+    "file": "issue22-m9-comparison.jsonl",
+    "count": 49,
+    "modes": {
+      "verbatim": 19,
+      "digest-only": 6,
+      "sanitized": 15,
+      "empty": 9
+    }
+  }
+]

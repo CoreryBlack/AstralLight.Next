@@ -1,0 +1,975 @@
+{
+  "pairs": [
+    {
+      "projection": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "gate": "MatchingDeny",
+        "id": "historical-1",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "historical-1"
+        }
+      },
+      "readback": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "MatchingDeny",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "MatchingDeny",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "gate": "MatchingDeny",
+        "id": "astral_rehearsal_aad221142_a_7",
+        "ordering": "ORDERED_BY_FIXTURE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "astral_rehearsal_aad221142_a_7"
+        }
+      },
+      "readback": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "MatchingDeny",
+        "ordering": "ORDERED_BY_FIXTURE"
+      },
+      "without_receiver": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "MatchingDeny",
+        "ordering": "ORDERED_BY_FIXTURE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": "Allow/Applied",
+        "id": "historical-2",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "historical-2"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": "Allow/Applied",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": "Allow/Applied",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": "Allow/Applied",
+        "id": "astral_rehearsal_aad221142_a_8",
+        "ordering": "ORDERED_BY_FIXTURE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "astral_rehearsal_aad221142_a_8"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": "Allow/Applied",
+        "ordering": "ORDERED_BY_FIXTURE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": "Allow/Applied",
+        "ordering": "ORDERED_BY_FIXTURE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "gate": "Unknown/Pending",
+        "id": "historical-3",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "historical-3"
+        }
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "Unknown/Pending",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "Unknown/Pending",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": null,
+        "gate": null,
+        "id": "astral_rehearsal_aad221142_a_9",
+        "ordering": "NOT_EVALUABLE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "astral_rehearsal_aad221142_a_9"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "OBSERVED_COMMIT",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "gate": "MatchingDeny",
+        "id": "historical-4",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "historical-4"
+        }
+      },
+      "readback": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "MatchingDeny",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "MatchingDeny",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "gate": "MatchingDeny",
+        "id": "astral_rehearsal_aad221142_c_7",
+        "ordering": "ORDERED_BY_FIXTURE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "astral_rehearsal_aad221142_c_7"
+        }
+      },
+      "readback": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "MatchingDeny",
+        "ordering": "ORDERED_BY_FIXTURE"
+      },
+      "without_receiver": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "MatchingDeny",
+        "ordering": "ORDERED_BY_FIXTURE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": "Allow/Applied",
+        "id": "historical-5",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "historical-5"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": "Allow/Applied",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": "Allow/Applied",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": "Allow/Applied",
+        "id": "astral_rehearsal_aad221142_c_8",
+        "ordering": "ORDERED_BY_FIXTURE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "astral_rehearsal_aad221142_c_8"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": "Allow/Applied",
+        "ordering": "ORDERED_BY_FIXTURE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": "Allow/Applied",
+        "ordering": "ORDERED_BY_FIXTURE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "gate": "Unknown/Pending",
+        "id": "historical-6",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "historical-6"
+        }
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "Unknown/Pending",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "Unknown/Pending",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": null,
+        "id": "astral_rehearsal_aad221142_c_9",
+        "ordering": "NOT_EVALUABLE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "astral_rehearsal_aad221142_c_9"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "gate": "MatchingDeny",
+        "id": "historical-7",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "historical-7"
+        }
+      },
+      "readback": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "MatchingDeny",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "MatchingDeny",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "gate": "MatchingDeny",
+        "id": "astral_rehearsal_aad221142_d_7",
+        "ordering": "ORDERED_BY_FIXTURE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "astral_rehearsal_aad221142_d_7"
+        }
+      },
+      "readback": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "MatchingDeny",
+        "ordering": "ORDERED_BY_FIXTURE"
+      },
+      "without_receiver": {
+        "caller": "MatchingDeny",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "MatchingDeny",
+        "ordering": "ORDERED_BY_FIXTURE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": "Allow/Applied",
+        "id": "historical-8",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "historical-8"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": "Allow/Applied",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": "Allow/Applied",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": "Allow/Applied",
+        "id": "astral_rehearsal_aad221142_d_8",
+        "ordering": "ORDERED_BY_FIXTURE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "astral_rehearsal_aad221142_d_8"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": "Allow/Applied",
+        "ordering": "ORDERED_BY_FIXTURE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": "Allow/Applied",
+        "ordering": "ORDERED_BY_FIXTURE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "gate": "Unknown/Pending",
+        "id": "historical-9",
+        "ordering": "SEE_HISTORICAL_EVENT",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "historical-9"
+        }
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": "Unknown/Pending",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": "Unknown/Pending",
+        "ordering": "SEE_HISTORICAL_EVENT"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "dispatch": true,
+        "gate": null,
+        "id": "astral_rehearsal_aad221142_d_9",
+        "ordering": "NOT_EVALUABLE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "astral_rehearsal_aad221142_d_9"
+        }
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "OBSERVED_COMMIT",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": true,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "id": "ctrl_3",
+        "ordering": "NOT_EVALUABLE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "ctrl_3"
+        }
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "id": "c_14",
+        "ordering": "NOT_EVALUABLE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "c_14"
+        }
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "id": "d_10",
+        "ordering": "NOT_EVALUABLE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "d_10"
+        }
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "id": "finish_2",
+        "ordering": "NOT_EVALUABLE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "finish_2"
+        }
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": false,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "NOT_EVALUABLE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "id": "op_4ed4f0d7e343452eb8b0a4d03bb62950",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "op_4ed4f0d7e343452eb8b0a4d03bb62950"
+        },
+        "run": "live_0"
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "OBSERVED_COMMIT",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Denied",
+        "id": "op_a42e0dccc00a425da0b5485d451674ea",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_a42e0dccc00a425da0b5485d451674ea"
+        },
+        "run": "live_0"
+      },
+      "readback": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "id": "op_7a8744e5ae894feea53f95f24e24323d",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "op_7a8744e5ae894feea53f95f24e24323d"
+        },
+        "run": "off_0"
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "OBSERVED_COMMIT",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Denied",
+        "id": "op_f4e3fe0233df413790d815e736ed5d18",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_f4e3fe0233df413790d815e736ed5d18"
+        },
+        "run": "off_0"
+      },
+      "readback": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "id": "op_208f7ed21e664d70bf67375f1a668d95",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_208f7ed21e664d70bf67375f1a668d95"
+        },
+        "run": "staged_0"
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Denied",
+        "id": "op_5c05bd371aa34594b208a89b6570bf51",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_5c05bd371aa34594b208a89b6570bf51"
+        },
+        "run": "staged_0"
+      },
+      "readback": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "id": "op_086a13f3d2dd403982dedf968921d99d",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "op_086a13f3d2dd403982dedf968921d99d"
+        },
+        "run": "staged_1"
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "OBSERVED_COMMIT",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Denied",
+        "id": "op_569479147cda4388978891bc686507e6",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_569479147cda4388978891bc686507e6"
+        },
+        "run": "staged_1"
+      },
+      "readback": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Unknown",
+        "id": "op_1d3b03079a2c41a7a356d96d625fdf30",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_1d3b03079a2c41a7a356d96d625fdf30"
+        },
+        "run": "offmore_0"
+      },
+      "readback": {
+        "caller": "Unknown",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Unknown",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Denied",
+        "id": "op_f88c98d5701e4cd09998a86bcfd5d784",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_f88c98d5701e4cd09998a86bcfd5d784"
+        },
+        "run": "offmore_0"
+      },
+      "readback": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Applied",
+        "id": "op_c5f7da30e76f4653b67ed012d3edf809",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 1,
+          "ledger": 1,
+          "payments": 1,
+          "source_id": "op_c5f7da30e76f4653b67ed012d3edf809"
+        },
+        "run": "offmore_1"
+      },
+      "readback": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "OBSERVED_COMMIT",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Applied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    },
+    {
+      "projection": {
+        "caller": "Denied",
+        "id": "op_b6f568411b4c41c9bfc79b25632f70ba",
+        "ordering": "SEE_SEPARATE_ARCHIVE",
+        "receiver": {
+          "audits": 0,
+          "ledger": 0,
+          "payments": 0,
+          "source_id": "op_b6f568411b4c41c9bfc79b25632f70ba"
+        },
+        "run": "offmore_1"
+      },
+      "readback": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "NO_EFFECT_WITHIN_OBSERVED_SCOPE",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      },
+      "without_receiver": {
+        "caller": "Denied",
+        "dispatch": null,
+        "effect": "UNKNOWN",
+        "gate": null,
+        "ordering": "SEE_SEPARATE_ARCHIVE"
+      }
+    }
+  ],
+  "scope": "Only the listed fields per operation. Excludes raw duplicate observations and expected results. Receiver observations are deltas for the twelve composite requests. Missing fields remain null. No inference about other routes."
+}

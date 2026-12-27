@@ -1,0 +1,323 @@
+{
+  "archived_schema_records": 16,
+  "base": "01baaf89d5f3bd13895edb1095085f3aa870cada",
+  "cargo": {
+    "failed": 0,
+    "groups": 119,
+    "ignored": 450,
+    "passed": 4588
+  },
+  "sha256": {
+    "Cargo.lock": "ac7bcdacd4e4d7e4ae472a71c0166b50bf1b00f5e8bc80353d5b2b2aef899336",
+    "Cargo.toml": "fc72c411e271b8e9955d0c38a4f405d0725f84a5f346c633dd6d580d9da16891",
+    "blinded.json": "31283602229754144ecc4fc3a387a54892630532cbe6aa37a2bf059a681e4763",
+    "case-record.schema.json": "92f699650ff870b2abf624712b863f354e8a71450bacef7af364f1ff21b88f25",
+    "coverage.json": "9e29544be3760f300ebc11490f67b35febaefcc0bd923e983d566ecbdf508dd0",
+    "engine.tar.gz": "8d9ba8b44b598bdbe36ebf61874eaf5e383c386d8460be5340d14e7eeb9984cc",
+    "history/issue22-aad221419/evidence.sha256": "f0edd94c4430ca4dd08e6b5e4eb92996c283e611286fbd3ad29e05191cf1e688",
+    "history/issue22-sdk-1142/index.json": "e6339f0eaf8247c9dcd339bd07f085f5eef613e22ac6defabcd4e48f0d9923c8",
+    "history/issue22-sdk-1142/manifest.json": "c232c060b371e7b39c19ed587d03731598a704ec9714da3360dafbb8f659e3fe",
+    "raw/cases.sha256": "43e5851359dfa7f226d4c589cf1ea32c43e9e4a66017870f2a5434c72b5a0274",
+    "raw/clock.log": "5e95f1008d53c4b342b57357f3b277ead2a09e01c78eb89d8fc2365630dd138d",
+    "raw/cross-build.log": "23e0a14e37a29de62df26347d0c1065f3d3ae167298f676ef7b1849fa3aee7f8",
+    "raw/ctrlFin.log": "eed248a2a23c918203299fbea27a7e9a4e4a319607cf377b4215f58676f3aa5d",
+    "raw/final-gates.log": "7b7a093a73289c717f20f6dafba70b1a6a6843919e89c35b53a3d29a25169a4c",
+    "raw/final.sha256": "1291b17a45faf4b8b71fd87b5c9a398b970c1b3c92468a68af0f396840974c49",
+    "raw/full.sha256": "448b26be696c9b2dc31bad5c6363f6bae86e7b762e94d97554862443b45480e9",
+    "raw/gatecheck.log": "24470000ea6818e60c702f3db47db0b8f78f6f2cfaee1e5edd9b7d7449080f8f",
+    "raw/gateclippy.log": "64bfe3699f9b63bae49a644f62449c32362abed0a8bf0e1b72ec5ee62cc96ca9",
+    "raw/gatetestlint.log": "d2d6d3f4ceff0e33f40f5eeae237b5c70e51c0a8d1db77f1fb8a65b9dfaa6c1f",
+    "raw/grant-preflight.log": "1f1c9af0e6b582c08af6c2ad8e7c3a11c0cb7a7be8bfb08d085fdf9170162182",
+    "raw/grantFin.log": "c808682a091848401c1f1b4b9aec4fac07d580fb75ae7393995070377aac87fe",
+    "raw/node-attempt1.log": "002796dc758681e4aca0f5388d937ab778fd0325fce8098ea491003184ce4b32",
+    "raw/node-preflight.log": "30edd122473c0aa2c61f03582a01b6c696434e0df27acb2086ec204413a007ed",
+    "raw/nodeFinal.log": "b8d12ead2bb7b7dd3ca5b679e086159eb6e9f014df28a990ef8f4206d983e6e0",
+    "raw/offCase.log": "680e91d14bec73212b9428f99a9af31cb12ddd3935c99eacb45a61738ce1f043",
+    "raw/offF.log": "23aafa25ebebc51eb582b62bd7150526b363cf1cebbf2795d3707fa97c75ad82",
+    "raw/offFinal.log": "52158cfdd8be9e7138f2b382fb101429b651c237327d231fd1d535362cd4c7c3",
+    "raw/offTry.log": "3726553bdbaf25cb77c83a1c2ee6937e5547e68b120b2e443f9daf0ae0fbaaea",
+    "raw/received.log": "86cab6c9d2e02551aa1c876f6f61621e0de2ad3dee4b0217a7bd2844b5640ccf",
+    "raw/roles.log": "0a1c895ef1379c963ccbc5d97e94d8041b1b450d04012a2b10fbd2f042a66775",
+    "raw/workspace.log": "cd99c8d88dcc682baa319e16b51ad150b0161a2d82a85b7f6b5faa658a71280e",
+    "revision": "2d2f8aaacdf70cc2d44c2625cdb3e513b358908971048c7f3224db6a4cdeb947",
+    "runner/Cargo.lock": "867dacc5f197c0b33bd0d97a6de4bd3d835820d2d90961a05882d73214652eae",
+    "runner/Cargo.toml": "cc36857cdacc26ffa17c9a89aad86793f0ca60ca573c6ae2b0ebcd47ca5de0cc",
+    "runner/ddl/primary.sql": "df868130889c4c77d0a6e41420466c789c573c37b8d5fdb040caedf6defd0f3b",
+    "runner/ddl/witness.sql": "17d362b36da995d2f5f49ac2774ce5a087cb8d852f14d3f7e3b2f56ab8e6b18e",
+    "runner/src/main.rs": "92e57b01b9a9dfca849d75366341092b58c98539271b1c7d064932a22f3ac7f5",
+    "snapshots/7d060ad793978a33fd476a4f0a646d82d63744649a3c5323792f9dc7bc71ccef-0.json": "1492523cdd1186efedd83a53324d31b5208e426921536bf8682b6de2f616cd96",
+    "snapshots/7d060ad793978a33fd476a4f0a646d82d63744649a3c5323792f9dc7bc71ccef-1.json": "3c63749a52e162c21903db24ce051958ff5bf7aa84ee5843da74c59c0bfc5f2c",
+    "snapshots/7d060ad793978a33fd476a4f0a646d82d63744649a3c5323792f9dc7bc71ccef-2.json": "71b9acfef45a8fe0f894563311decb388709d33fad2addc91254f7e0495c8dc0",
+    "snapshots/8b949c20323769852bff9327164b92c3cc1f89f4b5088f4447194bf01e2f9150-0.json": "c953368d80d1ad5697fcedcd8db665ce19312ea9833a656f4d43c07c7cd56156",
+    "snapshots/8b949c20323769852bff9327164b92c3cc1f89f4b5088f4447194bf01e2f9150-1.json": "98fa35bb30dee2f52efa0c2d7ab6d5dc8aae7a3dbad284d45f32fbb3b0e21a26",
+    "snapshots/8b949c20323769852bff9327164b92c3cc1f89f4b5088f4447194bf01e2f9150-2.json": "7949d62836af8f9c823f4846aba311d735efc1dad928976b41d35ea5ff84acc7",
+    "snapshots/blind-d1d60e5067147ee73fca056b13ea49608d8287ec926813ac4db8f8a59d39e561.json": "934e1522b86f37db24314efe05cd991616dab6f55142beebee73e919fb2e3945",
+    "snapshots/blind-e14decef804ae7dc5cfc4c085727cb7dfe69a1e159e47ee9d36711a7e394c5d9.json": "91df0770d591d366f73d39e5b801e43b7063c7c2fe71746814d2c4c2cfdc8470",
+    "snapshots/d0caca8e020cc353cac54a85d64d52b95e2fef9e762517605a63a1efaf28a023-0.json": "502c0b643ef0b45c2ccdf2ab07f1500965f4da7e69b44b9c29e5b49411403867",
+    "snapshots/d0caca8e020cc353cac54a85d64d52b95e2fef9e762517605a63a1efaf28a023-1.json": "422e7950cdb138b0a8ccb244f56852a922a8477f4a9ce04c937333e4f8c21a35",
+    "snapshots/d0caca8e020cc353cac54a85d64d52b95e2fef9e762517605a63a1efaf28a023-2.json": "f7e56869b43e31a58b418275a31c5195409079cf8e5c0c1e211670e6602e8219",
+    "sources.sha256": "db10f96e8a376fa0a4db666b051caba4a70fc73fe3f9cbe47b49f6ad9fe61ede",
+    "src/main.rs": "47bdc74c0776e0260592ff90ef4b98956007985912865d944cdf9cfc6cb873b2",
+    "src/records.rs": "7a15b0566abfc64d068ef86a94a169485fa4be9fac3c4d0e16a30e3f576f9e32",
+    "timestamps.json": "fe359198a511710b89000fa3e19d0d1b2641b7828ae45b1dda637f3e454dd39a",
+    "tsa/1492523cdd1186efedd83a53324d31b5208e426921536bf8682b6de2f616cd96.tsq": "5ea195d88b4035d1586735b15917e09856fda0632238dac751a8cf248ba2c648",
+    "tsa/1492523cdd1186efedd83a53324d31b5208e426921536bf8682b6de2f616cd96.tsr": "369764c0050298affaeb1ec647cbf0ea8036b24fbe6bd42555b55e67f85ac09a",
+    "tsa/3c63749a52e162c21903db24ce051958ff5bf7aa84ee5843da74c59c0bfc5f2c.tsq": "db519b939330868aeaeffbd612a895b52a60b7dd6d9e399fca602fbbb3300808",
+    "tsa/3c63749a52e162c21903db24ce051958ff5bf7aa84ee5843da74c59c0bfc5f2c.tsr": "26ff7a7eb823c0d19c6e4234732c07ec95a46229cab8a62a68e3cc1742784628",
+    "tsa/422e7950cdb138b0a8ccb244f56852a922a8477f4a9ce04c937333e4f8c21a35.tsq": "e112194610bcbcb6e70b921c3fe0030d3e4d3416ebffc0491ea45fb7e239ff6b",
+    "tsa/422e7950cdb138b0a8ccb244f56852a922a8477f4a9ce04c937333e4f8c21a35.tsr": "17120a441c835756d7a7289a2b97a0f1d1135ccc09be517cdc9af490d7c3ce0a",
+    "tsa/502c0b643ef0b45c2ccdf2ab07f1500965f4da7e69b44b9c29e5b49411403867.tsq": "2ca33dce0558bd425fc9feecaa68dcf3f22f39a1977fc2849cd4d421fb77306a",
+    "tsa/502c0b643ef0b45c2ccdf2ab07f1500965f4da7e69b44b9c29e5b49411403867.tsr": "5bc6e90487b4c92aefa46d8de1434fd70d45410d7a74d33226441abd57234100",
+    "tsa/71b9acfef45a8fe0f894563311decb388709d33fad2addc91254f7e0495c8dc0.tsq": "ea902de7dd4619c020bb67521a4eb411d93950e995a4aba8aa286e9e81c821f9",
+    "tsa/71b9acfef45a8fe0f894563311decb388709d33fad2addc91254f7e0495c8dc0.tsr": "35a465d6c7e3f20de8f2fdf803e554ea3f44bee3f944abff4914a61275f80454",
+    "tsa/7949d62836af8f9c823f4846aba311d735efc1dad928976b41d35ea5ff84acc7.tsq": "da4d8b18197972be0e7001b2bddbb5178ebfd21132d9968b73e82244146eb7d4",
+    "tsa/7949d62836af8f9c823f4846aba311d735efc1dad928976b41d35ea5ff84acc7.tsr": "078c29a5baac62e1485515a25241eb630927855e1d7f677b4476ae610748af5b",
+    "tsa/91df0770d591d366f73d39e5b801e43b7063c7c2fe71746814d2c4c2cfdc8470.tsq": "42a50b7a5a5d06fa15d17cd9e9b536259e434b7850602351ef23660e3e334cb6",
+    "tsa/91df0770d591d366f73d39e5b801e43b7063c7c2fe71746814d2c4c2cfdc8470.tsr": "df660a62d392e301a0d19764599f7c0753e8b3806afc3397478bb9a3cbb7e7d9",
+    "tsa/934e1522b86f37db24314efe05cd991616dab6f55142beebee73e919fb2e3945.tsq": "057b4fc7fe89ce989d5d5db52019a107b9e849370958d6d7ffb0deac406a16c7",
+    "tsa/934e1522b86f37db24314efe05cd991616dab6f55142beebee73e919fb2e3945.tsr": "5a385298000faa1f8a35352dd49a15f6aeaa05eed85717de712447c98a592488",
+    "tsa/98fa35bb30dee2f52efa0c2d7ab6d5dc8aae7a3dbad284d45f32fbb3b0e21a26.tsq": "74523e102ace3bed0d433e9db43111ac993d9cab6234b5e3b19afc79ea312989",
+    "tsa/98fa35bb30dee2f52efa0c2d7ab6d5dc8aae7a3dbad284d45f32fbb3b0e21a26.tsr": "a9d7bda0ea9d030598adde6620d4133a5699c4363d9b8c57357987cddd66d916",
+    "tsa/c953368d80d1ad5697fcedcd8db665ce19312ea9833a656f4d43c07c7cd56156.tsq": "cdb906002017b4d324385b90277ebebbeac77bf5d015f0f872fbc5f5b3c09be2",
+    "tsa/c953368d80d1ad5697fcedcd8db665ce19312ea9833a656f4d43c07c7cd56156.tsr": "5750dbbb412662060a30ca7dbc08c914a91b8da6e296b1c77b2c0af8a5b66d14",
+    "tsa/cacert.pem": "2151b61137ffa86bf664691ba67e7da0b19f98c758e3d228d5d8ebf27e044438",
+    "tsa/f7e56869b43e31a58b418275a31c5195409079cf8e5c0c1e211670e6602e8219.tsq": "03847b0dcd573a29ce8d888750d1d2902bffeb0e9686bd465d78659c5c694ccf",
+    "tsa/f7e56869b43e31a58b418275a31c5195409079cf8e5c0c1e211670e6602e8219.tsr": "1a976bb0dafac81177c998e688802e789bf9cab91b3e98b2245b8df8d5490489",
+    "tsa/tsa.crt": "8bfb0305bb64e2571ca507552ef3245cb1c2fee8728e0ff8689225081ea13467"
+  },
+  "source_tree": "e0cac8b2ba6c0f4c5d671c3121003858d1cac130",
+  "taskId": "aad221501",
+  "tests": [
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_sdk_crash_before_commit",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_0.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 14.71s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_sdk_crash_after_commit",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_1.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 24.32s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_sdk_commit_reply_lost",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_2.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 16.15s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_sdk_propagation_window",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_3.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 16.65s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_case_3b_issue22_same_second_missing_order_evidence",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_4.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 15.62s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_case_3b_full_g_governance_lost_reply",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_5.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 15.18s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_case_3b_issue22_same_second_status_first",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_6.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 16.97s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_case_3b_issue22_same_second_payment_first",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_7.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 15.20s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_sdk_staged_revocation",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_8.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 14.84s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_sdk_payment",
+      "raw": "raw/offFinal.log",
+      "run": "aad221501_offFinal_9.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 15.46s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "unified_initialization::process_runtime::composite_restart_and_governance",
+      "raw": "raw/nodeFinal.log",
+      "run": "aad221501_nodeFresh_0.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 17.26s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "unified_initialization::process_runtime::composite_disputed_edits",
+      "raw": "raw/nodeFinal.log",
+      "run": "aad221501_nodeFresh_1.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 33.23s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "unified_initialization::process_runtime::composite_rotations_require_issuer_activation",
+      "raw": "raw/nodeFinal.log",
+      "run": "aad221501_nodeFresh_2.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 8.72s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "unified_initialization::process_runtime::composite_nodes_require_root_and_issuer_affinity",
+      "raw": "raw/nodeFinal.log",
+      "run": "aad221501_nodeFresh_3.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 14.84s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "unified_initialization::process_runtime::real_services_start_with_only_unified_schema_and_enforce_session_state",
+      "raw": "raw/nodeFinal.log",
+      "run": "aad221501_nodeFresh_4.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 9.20s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "unified_initialization::process_runtime::composite_source_partition_preserves_qualified_reads",
+      "raw": "raw/nodeFinal.log",
+      "run": "aad221501_nodeFresh_5.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 25.35s"
+    },
+    {
+      "authorization_and_witness_paused": true,
+      "name": "unified_initialization::process_runtime::composite_offline_http",
+      "raw": "raw/nodeFinal.log",
+      "run": "aad221501_nodeFresh_6.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 30.65s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_grant::fenced_source_write_and_barrier_transition_commit_atomically",
+      "raw": "raw/grantFin.log",
+      "run": "aad221501_grantA_0.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 1.87s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_grant::published_fence_recovers_after_restart_without_the_request_body",
+      "raw": "raw/grantFin.log",
+      "run": "aad221501_grantB_0.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 1.87s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_grant::distributed_commit_lost_reply_isolates_if_reconcile_is_unavailable",
+      "raw": "raw/grantFin.log",
+      "run": "aad221501_grantB_1.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 4.23s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_grant::distributed_commit_cancel_isolates_before_preflight_release",
+      "raw": "raw/grantFin.log",
+      "run": "aad221501_grantB_2.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 1.28s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_grant::signed_prepare_stages_complete_membership_and_outbox_atomically",
+      "raw": "raw/grantFin.log",
+      "run": "aad221501_grantB_3.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 1.02s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::two_node_ruleset_commit_reconciles_the_original_action_time",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_0.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.33s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::atomic_fenced_ruleset_commit_reconciles_exact_source_version",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_1.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.48s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::sdk_policy::sdk_owned_transaction_lost_commit_reply_reconciles_without_replay",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_10.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 1.25s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::witnessed_fenced_commit_keeps_node_isolated_until_recovery",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_2.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.37s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::distributed_self_ruleset_preflight_preserves_strict_node_ack",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_3.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.39s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::witnessed_fenced_invalid_commit_isolates_without_source_write",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_4.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.27s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::witnessed_fenced_governance_stages_one_atomic_transaction",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_5.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.37s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::self_ruleset_governance_retains_owned_preflight_through_response",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_6.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.22s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::governance_version::signed_version_change_denies_immediately_without_a_worker",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_7.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 31.66s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::sdk_policy::case_2::case_2_authorized_control",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_8.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 1.13s"
+    },
+    {
+      "authorization_and_witness_paused": false,
+      "name": "snapshot::sdk_policy::case_3b_full::case_3b_full_g_payment_lost_reply",
+      "raw": "raw/ctrlFin.log",
+      "run": "aad221501_ctrlFin_9.log",
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 280 filtered out; finished in 0.62s"
+    }
+  ]
+}

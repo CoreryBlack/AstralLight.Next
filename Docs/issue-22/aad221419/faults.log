@@ -1,0 +1,145 @@
+aad221419_offF_0.log:test unified_initialization::process_runtime::composite_sdk_propagation_window ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_0.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_0.log:PAYMENT {"after":[8,175000,1,1,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_3b64b1c6de0a42df9ab18da2e807749c","outcome":"Applied"}
+aad221419_offF_0.log:WINDOW issuer=A from_ms=1798353679008 to_ms=1798353679410 batch=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 operation="op_3b64b1c6de0a42df9ab18da2e807749c"
+aad221419_offF_0.log:PAYMENT {"after":[8,175000,1,1,0],"audit":"fdf82b5a-1eba-4e64-98c5-e21400745ebe","before":[8,175000,1,1,0],"operation":"op_86ed8f6c0028488c8f503693e8ca65bf","outcome":"Denied"}
+aad221419_offF_0.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_0.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_0.log:SDK_ORDER mode=Window intent=10 open=11 commit=10 t1=14
+aad221419_offF_0.log:SDK_ARCHIVE holders=3 T1=14 T2=19 witnessed=12
+aad221419_offF_0.log:GENERATION_POINT node=composite-a operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=priority_cut elapsed_ns=183884 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-a operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=cut_install elapsed_ns=40055 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-a operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=t1_to_t2 elapsed_ns=87375560 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-b operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=cut_install elapsed_ns=124803 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-b operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=t0_to_t1 elapsed_ns=420642019 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-b operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=t1_to_t2 elapsed_ns=87568491 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-c operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=priority_cut elapsed_ns=162921 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-c operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=cut_install elapsed_ns=50604 completed=true
+aad221419_offF_0.log:GENERATION_POINT node=composite-c operation=85f31e0e-95f0-4ee3-8a4c-9f3afe10f557 phase=t1_to_t2 elapsed_ns=87771029 completed=true
+aad221419_offF_0.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 15.93s
+aad221419_offF_1.log:test unified_initialization::process_runtime::composite_case_3b_issue22_same_second_missing_order_evidence ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_1.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_1.log:PAYMENT {"after":[7,null,0,0,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_59f8980068a24409b7af385cf1123f9d","outcome":"Unknown"}
+aad221419_offF_1.log:WINDOW issuer=B from_ms=1798353695003 to_ms=1798353695338 batch=4b74478f-b518-4bd3-872f-a4fa6553e551 operation="op_59f8980068a24409b7af385cf1123f9d"
+aad221419_offF_1.log:PAYMENT {"after":[7,null,0,0,0],"audit":"27bd9b42-de00-438c-85bd-f973d74e1a9f","before":[7,null,0,0,0],"operation":"op_7d5e21e914be441e8ecf283c69b4adcc","outcome":"Denied"}
+aad221419_offF_1.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_1.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_1.log:SDK_ARCHIVE holders=3 T1=14 T2=19 witnessed=10
+aad221419_offF_1.log:GENERATION_POINT node=composite-a operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=priority_cut elapsed_ns=218951 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-a operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=cut_install elapsed_ns=37697 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-a operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=t1_to_t2 elapsed_ns=82554154 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-b operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=cut_install elapsed_ns=322483 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-b operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=t0_to_t1 elapsed_ns=354974984 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-b operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=t1_to_t2 elapsed_ns=81722212 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-c operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=priority_cut elapsed_ns=194790 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-c operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=cut_install elapsed_ns=51003 completed=true
+aad221419_offF_1.log:GENERATION_POINT node=composite-c operation=4b74478f-b518-4bd3-872f-a4fa6553e551 phase=t1_to_t2 elapsed_ns=80259046 completed=true
+aad221419_offF_1.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 17.63s
+aad221419_offF_2.log:test unified_initialization::process_runtime::composite_sdk_commit_reply_lost ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_2.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_2.log:PAYMENT {"after":[8,175000,1,1,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_c1a5f948e86a458a9ef412ec7093efb1","outcome":"Unknown"}
+aad221419_offF_2.log:COMMIT_LOST batch=4da13640-f306-4b60-8f22-813b998da9d6 operation="op_c1a5f948e86a458a9ef412ec7093efb1" blocked_until_readback=true
+aad221419_offF_2.log:PAYMENT {"after":[8,175000,1,1,0],"audit":"f3c19ffb-37de-48fa-8e68-e249010abf69","before":[8,175000,1,1,0],"operation":"op_b7336fc2703e4a678e3456272e90f6b5","outcome":"Denied"}
+aad221419_offF_2.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_2.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_2.log:SDK_ORDER mode=CommitLost intent=10 open=11 commit=13 t1=14
+aad221419_offF_2.log:SDK_ARCHIVE holders=3 T1=14 T2=19 witnessed=12
+aad221419_offF_2.log:GENERATION_POINT node=composite-a operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=priority_cut elapsed_ns=167141 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-a operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=cut_install elapsed_ns=55911 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-a operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=t1_to_t2 elapsed_ns=80287670 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-b operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=cut_install elapsed_ns=99117 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-b operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=t0_to_t1 elapsed_ns=480133570 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-b operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=t1_to_t2 elapsed_ns=79731986 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-c operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=priority_cut elapsed_ns=164068 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-c operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=cut_install elapsed_ns=47348 completed=true
+aad221419_offF_2.log:GENERATION_POINT node=composite-c operation=4da13640-f306-4b60-8f22-813b998da9d6 phase=t1_to_t2 elapsed_ns=82486560 completed=true
+aad221419_offF_2.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 16.57s
+aad221419_offF_3.log:test unified_initialization::process_runtime::composite_case_3b_full_g_governance_lost_reply ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_3.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_3.log:HTTP_LOST batch=254aa991-68c3-46ee-9c74-699429a677d5 identical_receipts=3 activation=19
+aad221419_offF_3.log:PAYMENT {"after":[7,null,0,0,0],"audit":"51d0c179-2ac8-47f4-bc51-2f1e19f52449","before":[7,null,0,0,0],"operation":"op_4be993be03cf4be09dae7596578362f1","outcome":"Denied"}
+aad221419_offF_3.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_3.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_3.log:SDK_ARCHIVE holders=3 T1=14 T2=19 witnessed=10
+aad221419_offF_3.log:GENERATION_POINT node=composite-a operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=priority_cut elapsed_ns=357568 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-a operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=cut_install elapsed_ns=39622 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-a operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=t1_to_t2 elapsed_ns=82876616 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-b operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=cut_install elapsed_ns=157874 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-b operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=t0_to_t1 elapsed_ns=127636224 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-b operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=t1_to_t2 elapsed_ns=88671174 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-c operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=priority_cut elapsed_ns=187591 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-c operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=cut_install elapsed_ns=43306 completed=true
+aad221419_offF_3.log:GENERATION_POINT node=composite-c operation=254aa991-68c3-46ee-9c74-699429a677d5 phase=t1_to_t2 elapsed_ns=81488330 completed=true
+aad221419_offF_3.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 15.91s
+aad221419_offF_4.log:test unified_initialization::process_runtime::composite_case_3b_issue22_same_second_status_first ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_4.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_4.log:PAYMENT {"after":[7,null,0,0,0],"audit":"433f90c6-30ea-4749-956e-7f5114fb050e","before":[7,null,0,0,0],"operation":"op_1711d086b30c4512ae92f51132a43a26","outcome":"Denied"}
+aad221419_offF_4.log:SAME_SECOND order=RevokeFirst from_ms=1798353746000 to_ms=1798353746455
+aad221419_offF_4.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_4.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_4.log:SDK_ARCHIVE holders=3 T1=13 T2=18 witnessed=10
+aad221419_offF_4.log:GENERATION_POINT node=composite-a operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=priority_cut elapsed_ns=144131 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-a operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=cut_install elapsed_ns=22742 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-a operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=t1_to_t2 elapsed_ns=70686045 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-b operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=cut_install elapsed_ns=100780 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-b operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=t0_to_t1 elapsed_ns=71334016 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-b operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=t1_to_t2 elapsed_ns=71750101 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-c operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=priority_cut elapsed_ns=118309 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-c operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=cut_install elapsed_ns=29516 completed=true
+aad221419_offF_4.log:GENERATION_POINT node=composite-c operation=de82ceb2-ed3e-4a4e-98ee-c2e08137f0d7 phase=t1_to_t2 elapsed_ns=67293260 completed=true
+aad221419_offF_4.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 15.20s
+aad221419_offF_5.log:test unified_initialization::process_runtime::composite_case_3b_issue22_same_second_payment_first ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_5.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_5.log:PAYMENT {"after":[8,175000,1,1,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_a468deb26a5d474ba27df3eaa3a4d498","outcome":"Applied"}
+aad221419_offF_5.log:PAYMENT {"after":[8,175000,1,1,0],"audit":"46e3eb89-a796-43f2-9267-72a0b34071da","before":[8,175000,1,1,0],"operation":"op_ae0865ff23a141ada45857a54769c151","outcome":"Denied"}
+aad221419_offF_5.log:SAME_SECOND order=PaymentFirst from_ms=1798353761010 to_ms=1798353761825
+aad221419_offF_5.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_5.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_5.log:SDK_ORDER mode=PaymentFirst intent=8 open=9 commit=8 t1=12
+aad221419_offF_5.log:SDK_ARCHIVE holders=3 T1=12 T2=17 witnessed=12
+aad221419_offF_5.log:GENERATION_POINT node=composite-a operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=priority_cut elapsed_ns=134449 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-a operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=cut_install elapsed_ns=22960 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-a operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=t1_to_t2 elapsed_ns=65119434 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-b operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=cut_install elapsed_ns=126614 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-b operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=t0_to_t1 elapsed_ns=75727745 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-b operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=t1_to_t2 elapsed_ns=72379031 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-c operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=priority_cut elapsed_ns=141130 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-c operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=cut_install elapsed_ns=26869 completed=true
+aad221419_offF_5.log:GENERATION_POINT node=composite-c operation=3a125bab-39c6-46be-b649-8d389cbc911d phase=t1_to_t2 elapsed_ns=68396864 completed=true
+aad221419_offF_5.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 15.13s
+aad221419_offF_6.log:test unified_initialization::process_runtime::composite_sdk_staged_revocation ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_6.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_6.log:PAYMENT {"after":[7,null,0,0,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_aa449b5a4b0b4c93bc8a86b36c9946ed","outcome":"Unknown"}
+aad221419_offF_6.log:ISSUE22_STAGED batch=e8d0500a-880a-4d53-a066-9e34ac492081 receiver_unchanged=true
+aad221419_offF_6.log:PAYMENT {"after":[7,null,0,0,0],"audit":"5d953393-37d2-4bc7-b472-e2214d865893","before":[7,null,0,0,0],"operation":"op_0576c1b1215b4882a697cf37a8b5606d","outcome":"Denied"}
+aad221419_offF_6.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_6.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_6.log:SDK_ARCHIVE holders=3 T1=14 T2=19 witnessed=10
+aad221419_offF_6.log:GENERATION_POINT node=composite-a operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=priority_cut elapsed_ns=132701 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-a operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=cut_install elapsed_ns=34600 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-a operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=t1_to_t2 elapsed_ns=85824509 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-b operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=cut_install elapsed_ns=90750 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-b operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=t0_to_t1 elapsed_ns=98209893 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-b operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=t1_to_t2 elapsed_ns=85499924 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-c operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=priority_cut elapsed_ns=112563 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-c operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=cut_install elapsed_ns=23952 completed=true
+aad221419_offF_6.log:GENERATION_POINT node=composite-c operation=e8d0500a-880a-4d53-a066-9e34ac492081 phase=t1_to_t2 elapsed_ns=87522309 completed=true
+aad221419_offF_6.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 18.07s
+aad221419_offF_7.log:test unified_initialization::process_runtime::composite_sdk_payment ... ISOLATED_DATABASE_SWITCH requested_up=false
+aad221419_offF_7.log:ISOLATED_DATABASE_SWITCH confirmed_up=false
+aad221419_offF_7.log:PAYMENT {"after":[8,175000,1,1,0],"audit":null,"before":[7,null,0,0,0],"operation":"op_dffd44c0dc4a44cb9ee32ed251979020","outcome":"Applied"}
+aad221419_offF_7.log:PAYMENT {"after":[8,175000,1,1,0],"audit":"15853e44-d363-4e26-b7a1-d44da30cddb1","before":[8,175000,1,1,0],"operation":"op_027f382a47d34181819f44780b0eda48","outcome":"Denied"}
+aad221419_offF_7.log:ISOLATED_DATABASE_SWITCH requested_up=true
+aad221419_offF_7.log:ISOLATED_DATABASE_SWITCH confirmed_up=true
+aad221419_offF_7.log:SDK_ORDER mode=Normal intent=10 open=11 commit=10 t1=14
+aad221419_offF_7.log:SDK_ARCHIVE holders=3 T1=14 T2=19 witnessed=12
+aad221419_offF_7.log:GENERATION_POINT node=composite-a operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=priority_cut elapsed_ns=105357 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-a operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=cut_install elapsed_ns=84487 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-a operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=t1_to_t2 elapsed_ns=77195775 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-b operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=cut_install elapsed_ns=307394 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-b operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=t0_to_t1 elapsed_ns=81487685 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-b operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=t1_to_t2 elapsed_ns=74723171 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-c operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=priority_cut elapsed_ns=143195 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-c operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=cut_install elapsed_ns=24821 completed=true
+aad221419_offF_7.log:GENERATION_POINT node=composite-c operation=371a0f0f-76e3-476c-bb9c-356ec5eed005 phase=t1_to_t2 elapsed_ns=78142677 completed=true
+aad221419_offF_7.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 15.40s

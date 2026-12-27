@@ -45,7 +45,6 @@ use ed25519_dalek::{Signer, SigningKey};
 use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
 use policy_engine::UnifiedMutationProbeDecision;
 use serde_json::{json, Value};
-use sqlx::mysql::MySqlPoolOptions;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -111,20 +110,6 @@ struct ServiceCtx {
     service: Arc<UnifiedBootstrapSelfAuthority>,
     db: UnifiedDatabaseAuthority,
     anchors: Vec<PublicationBootstrapAnchor>,
-}
-
-fn clone_config(config: &UnifiedBootstrapAuthorityConfig) -> UnifiedBootstrapAuthorityConfig {
-    UnifiedBootstrapAuthorityConfig {
-        database: config.database.clone(),
-        gateway_secret: config.gateway_secret.clone(),
-        signing_seed: config.signing_seed,
-        route: config.route.clone(),
-        registry_generation: config.registry_generation,
-        registry_hash: config.registry_hash,
-        anchors: config.anchors.clone(),
-        limits: config.limits,
-        max_gateway_skew_ms: config.max_gateway_skew_ms,
-    }
 }
 
 fn build_service(
@@ -367,6 +352,10 @@ async fn prepare_fenced(
         .prepare_distributed_governance(trusted, plan, context)
         .await
         .unwrap();
+    acknowledge_prepare(node, pool, plan).await;
+}
+
+async fn acknowledge_prepare(node: &GovernanceFenceNode, pool: &MySqlPool, plan: &FencePlan) {
     let wire: Vec<u8> = sqlx::query_scalar(
         "SELECT wire_bytes FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=1",
     )
@@ -876,7 +865,7 @@ fn order_b3b(status: i64, payment: i64, sequence: Option<(u64, u64)>) -> &'stati
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "fresh isolated MySQL and witness schema"]
 async fn case_3b_full_f_double_read() {
     let pool = isolated_pool().await;
@@ -887,7 +876,7 @@ async fn case_3b_full_f_double_read() {
         .unwrap();
     let (membership, node_id, incarnation) = one_member(&pool).await;
     let config = h.fault_config.take().unwrap();
-    let config_t = clone_config(&config);
+    let key = governance_key(config.signing_seed);
     let ctx = build_service(&pool, config, fence.clone(), Some(&membership), None);
     let batch = build_pay_deny_batch(&pool, &h).await;
     let (_headers, trusted) = bind_governance(&ctx.service, &h.context, &h.secret, &batch).await;
@@ -908,108 +897,48 @@ async fn case_3b_full_f_double_read() {
     });
     let recorder = DoubleReadRecorder(gate.clone());
     let guard = metrics::set_default_local_recorder(&recorder);
-    let membership_t = membership.clone();
-    let fence_t = fence.clone();
-    let plan_t = plan.clone();
-    let batch_id = batch.batch;
-    let body_t = batch.body.clone();
-    let base_ctx_t = h.context.clone();
-    let secret_t = h.secret.clone();
-    let gate_t = gate.clone();
-    let coordinator = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
-            gate_t.trigger.notified().await;
-            let url = std::env::var("ASTRAL_UNIFIED_TEST_DATABASE_URL").unwrap();
-            let pool_t = MySqlPoolOptions::new()
-                .max_connections(8)
-                .acquire_timeout(Duration::from_secs(25))
-                .connect(&url)
-                .await
-                .unwrap();
-            let seed_t = config_t.signing_seed;
-            let ctx_t = build_service(&pool_t, config_t, fence_t.clone(), Some(&membership_t), None);
-            let node_t = make_node(TestNodeConfig {
-pool: &pool_t,
-db: &ctx_t.db,
-membership: &membership_t,
-node_id,
-incarnation,
-generation: NonZeroU64::MIN,
-seed: [51; 32],
-governance_key: governance_key(seed_t),
-fence: fence_t.clone()
-});
-            let gb = GovBatch {
-                batch: batch_id,
-                body: body_t,
-                rule: batch_id,
-
-            };
-            let (_h, trusted) = bind_governance(&ctx_t.service, &base_ctx_t, &secret_t, &gb).await;
-            let wire: Vec<u8> = sqlx::query_scalar(
-                "SELECT wire_bytes FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=1",
-            )
-            .bind(batch_id.as_bytes().as_slice())
-            .fetch_one(&pool_t)
+    // Keep the original signed request and its authority instance across
+    // PREPARE and COMMIT. A second issuance changes the plan's identity.
+    let node = make_node(TestNodeConfig {
+        pool: &pool,
+        db: &ctx.db,
+        membership: &membership,
+        node_id,
+        incarnation,
+        generation: NonZeroU64::MIN,
+        seed: [51; 32],
+        governance_key: key,
+        fence: fence.clone(),
+    });
+    let reader = ctx.service.clone();
+    let pool_t = pool.clone();
+    let coordinator = tokio::spawn(async move {
+        timeout(Duration::from_secs(30), gate.trigger.notified())
             .await
             .unwrap();
-            let notice = UnifiedGovernanceFenceNotice::decode(&wire).unwrap();
-            let prepared = node_t
-                .prepare_message(&wire, Some(&notice.message_id().to_string()), CAPTURE_DEADLINE)
-                .await
-                .unwrap();
-            node_t
-                .persist_ack(&prepared, CAPTURE_DEADLINE)
-                .await
-                .unwrap();
-            let permit = fence_t.evaluation_permit_for_plan(&plan_t).unwrap();
-            let intent = ctx_t.service.prepare_fenced_commit(&trusted, &plan_t).unwrap();
-            ctx_t
-                .service
-                .commit_atomic_prepared_fenced_governance(
-                    &intent,
-                    &trusted,
-                    &plan_t,
-                    &permit,
-                    CAPTURE_DEADLINE,
-                )
-                .await
-                .unwrap();
-            let request_digest = trusted.request().gateway().context().body_digest;
-            apply_published_and_release(
-                &ctx_t,
-                &node_t,
-                [51; 32],
-                &fence_t,
-                &pool_t,
-                &plan_t,
-                request_digest,
-            )
-            .await;
-            gate_t.finish();
-        });
+        acknowledge_prepare(&node, &pool_t, &plan).await;
+        commit_atomic(&ctx.service, &trusted, &plan, &fence).await;
+        apply_published_and_release(
+            &ctx,
+            &node,
+            [51; 32],
+            &fence,
+            &pool_t,
+            &plan,
+            trusted.request().gateway().context().body_digest,
+        )
+        .await;
+        gate.finish();
     });
-    let probe = ctx
-        .service
-        .probe_sdk_write(&h.admission, &write)
-        .await
-        .unwrap();
+    let probe = reader.probe_sdk_write(&h.admission, &write).await.unwrap();
     drop(guard);
-    coordinator.join().unwrap();
+    coordinator.await.unwrap();
     let decision = probe_label(probe.decision());
     assert!(
         decision.starts_with("Rejected(Pending"),
         "decision {decision}"
     );
-    let post = ctx
-        .service
-        .probe_sdk_write(&h.admission, &write)
-        .await
-        .unwrap();
+    let post = reader.probe_sdk_write(&h.admission, &write).await.unwrap();
     let post_label = probe_label(post.decision());
     assert!(
         post_label.starts_with("Rejected(Deny"),

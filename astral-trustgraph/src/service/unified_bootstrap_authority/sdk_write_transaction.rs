@@ -12,6 +12,7 @@ use astral_db::unified_sdk_business_operation::{
     UnifiedSdkOriginalBusinessOperation, UnifiedSdkRecoveryTicketIntent,
     UnifiedSdkRecoveryTicketReceipt,
 };
+use astral_db::unified_sdk_mapping::SdkActor;
 use astral_sdk_contracts::UnifiedWriteContext;
 use policy_engine::UnifiedPolicyDecision;
 use sqlx::Connection;
@@ -305,16 +306,20 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             .map_err(|_| Error::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
         let prepared = async {
+            // Acquire the actor before the ticket count's first consistent
+            // read. Under REPEATABLE READ a wait for an earlier governance
+            // commit must not leave us evaluating a pre-wait snapshot.
+            // Distributed actors come from the admitted in-memory root.
+            let mut actor = authority
+                .sdk_actor(&mut tx, bound.gateway())
+                .await
+                .map_err(|_| Error::Unknown)?;
             self.ledger
                 .lock_recovery_ticket_in_transaction(
-                    &mut tx,
+                    actor.transaction(),
                     &self.ticket_intent,
                     self.ticket_receipt.as_ref().ok_or(Error::Unknown)?,
                 )
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let mut actor = authority
-                .sdk_actor(&mut tx, bound.gateway())
                 .await
                 .map_err(|_| Error::Unknown)?;
             let mut mappings = admission

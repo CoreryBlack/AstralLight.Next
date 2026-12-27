@@ -19,9 +19,7 @@ use super::{
     UnifiedBootstrapSelfAuthority,
 };
 
-mod relay;
 mod store;
-pub(crate) use relay::GovernanceDelivery;
 
 const MAX_ATTEMPTS: u64 = 8;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
@@ -275,11 +273,10 @@ impl UnifiedBootstrapSelfAuthority {
     ) -> Result<FenceDeliveryState, FenceDeliveryError> {
         validate_timeout(timeout)?;
         let started = Instant::now();
-        let result = tokio::time::timeout(timeout, async {
-            store::claim(self, attempt).await?;
-            phase(attempt, started, "claim_committed");
-            self.send_claimed_notice(attempt, transport, started).await
-        })
+        let result = tokio::time::timeout(
+            timeout,
+            self.send_claimed_notice(attempt, transport, started, store::SendStart::Claim),
+        )
         .await
         .unwrap_or(Err(FenceDeliveryError::Unknown));
         report("dispatch", started, &result);
@@ -298,7 +295,7 @@ impl UnifiedBootstrapSelfAuthority {
         let started = Instant::now();
         let result = tokio::time::timeout(
             timeout,
-            self.send_claimed_notice(attempt, transport, started),
+            self.send_claimed_notice(attempt, transport, started, store::SendStart::Resume),
         )
         .await
         .unwrap_or(Err(FenceDeliveryError::Unknown));
@@ -311,8 +308,9 @@ impl UnifiedBootstrapSelfAuthority {
         attempt: &FenceDeliveryAttempt,
         transport: &T,
         started: Instant,
+        start: store::SendStart,
     ) -> Result<FenceDeliveryState, FenceDeliveryError> {
-        let (wire, lease_deadline) = store::begin_send(self, attempt).await?;
+        let (wire, lease_deadline) = store::begin_send(self, attempt, start).await?;
         phase(attempt, started, "sending_committed");
         let publish_deadline = Instant::now()
             .checked_add(PUBLISH_BUDGET)

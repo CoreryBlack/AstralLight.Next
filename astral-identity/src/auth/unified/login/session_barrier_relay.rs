@@ -21,15 +21,12 @@ use astral_types::unified_authorization::{
     AuthorizationId, FenceMembership, SignedSessionFenceAdmission, SignedSessionFencePlan,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, MySql, Row, Transaction};
+use sqlx::{MySql, Row, Transaction};
 use tokio::{sync::watch, task::JoinHandle};
 
 use super::{
-    database_time,
-    session_fence_lifecycle::{
-        CredentialRevokeFenceCommitRequest, LogoutFenceCommitRequest, SwitchFenceCommitRequest,
-    },
-    UnifiedLoginError, UnifiedLoginService,
+    database_time, session_fence_lifecycle::CredentialRevokeFenceCommitRequest, UnifiedLoginError,
+    UnifiedLoginService,
 };
 
 const MAX_ATTEMPTS: u64 = 8;
@@ -147,14 +144,16 @@ impl UnifiedLoginService {
         transport: &T,
     ) -> Result<Option<SessionBarrierPublishOutcome>, SessionBarrierRelayError> {
         use SessionBarrierRelayError as Error;
-        let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-        connection.close_on_drop();
+        let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+            .await
+            .map_err(|_| Error::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
         let claimed = self
             .claim_next_session_barrier_notice(&mut tx, authorities)
             .await?;
         if claimed.is_none() {
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             return Ok(None);
         }
         let claimed = claimed.unwrap();
@@ -163,6 +162,7 @@ impl UnifiedLoginService {
             .await
             .map_err(|_| Error::Unknown)?;
         tx.commit().await.map_err(|_| Error::Unknown)?;
+        connection.release();
         let outcome = transport.publish_canonical(&claimed.pending.wire).await;
         self.settle_session_barrier_notice(authorities, &claimed, outcome)
             .await?;
@@ -356,8 +356,9 @@ impl UnifiedLoginService {
     ) -> Result<(), SessionBarrierRelayError> {
         use SessionBarrierRelayError as Error;
         let pending = &claimed.pending;
-        let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-        connection.close_on_drop();
+        let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+            .await
+            .map_err(|_| Error::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
         self.authority
             .verify_in_tx(&mut tx)
@@ -460,15 +461,15 @@ impl UnifiedLoginService {
             .verify_in_tx(&mut tx)
             .await
             .map_err(|_| Error::Unknown)?;
-        tx.commit().await.map_err(|_| Error::Unknown)
+        tx.commit().await.map_err(|_| Error::Unknown)?;
+        connection.release();
+        Ok(())
     }
 
-    /// Execute one complete fenced logout lifecycle. Unknown outcomes keep the
-    /// exact operation for reconciliation and never retry the source write.
-    pub async fn fenced_logout_session(
+    pub(crate) async fn fenced_change_factor(
         &self,
         authority: &crate::auth::unified::session_barrier_authority::SessionBarrierAuthorityPins,
-        operation: AuthorizationId,
+        change: &super::FactorChange,
         refresh_token: &str,
         context: &astral_mq::unified_session_fence::SessionFenceContext,
     ) -> Result<(), UnifiedLoginError> {
@@ -476,6 +477,7 @@ impl UnifiedLoginService {
         use crate::auth::unified::login::session_fence_reconcile::RefreshFenceReconcileAuthorities;
         use crate::auth::unified::login::session_fence_source::RefreshFencedSourceError;
 
+        let operation = change.operation;
         let (Some(authorities), Some(signer)) =
             (authority.authorities.as_ref(), authority.signer.as_ref())
         else {
@@ -490,66 +492,19 @@ impl UnifiedLoginService {
             },
             signer,
         };
+        let intake = super::generation::Issuance::start()?;
         let prepare = self
-            .prepare_logout_fence(coordinator, operation, refresh_token, context)
+            .prepare_family_fence(coordinator, operation, refresh_token, context, Some(change))
             .await
             .map_err(|_| UnifiedLoginError::Unknown)?;
+        let registration = self.register_lifecycle(&prepare, intake).await?;
         let receipts = self
             .wait_lifecycle_fenced(coordinator.recovery, &prepare, RELAY_TIMEOUT)
             .await
             .map_err(|_| UnifiedLoginError::Unknown)?;
-        self.commit_logout_fence(
-            coordinator,
-            LogoutFenceCommitRequest {
-                prepare: &prepare,
-                refresh_token,
-                context,
-                node_receipts: &receipts,
-            },
-            RELAY_TIMEOUT,
-        )
-        .await
-        .map_err(|error| match error {
-            RefreshFencedSourceError::Conflict => UnifiedLoginError::Conflict,
-            _ => UnifiedLoginError::Unknown,
-        })
-    }
-
-    /// Execute one complete fenced credential revocation lifecycle.
-    pub async fn fenced_revoke_credential(
-        &self,
-        authority: &crate::auth::unified::session_barrier_authority::SessionBarrierAuthorityPins,
-        operation: AuthorizationId,
-        refresh_token: &str,
-        context: &astral_mq::unified_session_fence::SessionFenceContext,
-    ) -> Result<(), UnifiedLoginError> {
-        use crate::auth::unified::login::session_fence_coordinator::RefreshFenceCoordinatorAuthorities;
-        use crate::auth::unified::login::session_fence_reconcile::RefreshFenceReconcileAuthorities;
-        use crate::auth::unified::login::session_fence_source::RefreshFencedSourceError;
-
-        let (Some(authorities), Some(signer)) =
-            (authority.authorities.as_ref(), authority.signer.as_ref())
-        else {
-            return Err(UnifiedLoginError::Unknown);
-        };
-        let coordinator = RefreshFenceCoordinatorAuthorities {
-            recovery: RefreshFenceReconcileAuthorities {
-                membership: &authorities.membership,
-                governance_fence: &authorities.governance_fence,
-                governance_admission: &authorities.governance_admission,
-                session_fence: &authorities.session_fence,
-            },
-            signer,
-        };
-        let prepare = self
-            .prepare_credential_revoke_fence(coordinator, operation, refresh_token, context)
-            .await
-            .map_err(|_| UnifiedLoginError::Unknown)?;
-        let receipts = self
-            .wait_lifecycle_fenced(coordinator.recovery, &prepare, RELAY_TIMEOUT)
-            .await
-            .map_err(|_| UnifiedLoginError::Unknown)?;
-        self.commit_credential_revoke_fence(
+        self.decide_lifecycle(&prepare, refresh_token, registration.deadline)
+            .await?;
+        self.commit_family_fence(
             coordinator,
             CredentialRevokeFenceCommitRequest {
                 prepare: &prepare,
@@ -558,77 +513,14 @@ impl UnifiedLoginService {
                 node_receipts: &receipts,
             },
             RELAY_TIMEOUT,
+            Some(change),
         )
         .await
         .map_err(|error| match error {
             RefreshFencedSourceError::Conflict => UnifiedLoginError::Conflict,
             _ => UnifiedLoginError::Unknown,
-        })
-    }
-
-    /// Execute one complete fenced switch lifecycle while the caller awaits.
-    /// A timeout returns Unknown with the original operation; callers reconcile
-    /// the same operation and token and never replay blindly.
-    pub async fn fenced_switch_session(
-        &self,
-        authority: &crate::auth::unified::session_barrier_authority::SessionBarrierAuthorityPins,
-        operation: AuthorizationId,
-        refresh_token: &str,
-        target_card: AuthorizationId,
-        target_tenant: AuthorizationId,
-        context: &astral_mq::unified_session_fence::SessionFenceContext,
-    ) -> Result<crate::auth::unified::IssuedUnifiedSession, UnifiedLoginError> {
-        use crate::auth::unified::login::session_fence_coordinator::RefreshFenceCoordinatorAuthorities;
-        use crate::auth::unified::login::session_fence_reconcile::RefreshFenceReconcileAuthorities;
-        use crate::auth::unified::login::session_fence_source::RefreshFencedSourceError;
-
-        let (Some(authorities), Some(signer)) =
-            (authority.authorities.as_ref(), authority.signer.as_ref())
-        else {
-            return Err(UnifiedLoginError::Unknown);
-        };
-        let coordinator = RefreshFenceCoordinatorAuthorities {
-            recovery: RefreshFenceReconcileAuthorities {
-                membership: &authorities.membership,
-                governance_fence: &authorities.governance_fence,
-                governance_admission: &authorities.governance_admission,
-                session_fence: &authorities.session_fence,
-            },
-            signer,
-        };
-        let recovery = &coordinator.recovery;
-        let prepare = self
-            .prepare_switch_fence(
-                coordinator,
-                operation,
-                refresh_token,
-                target_card,
-                target_tenant,
-                context,
-            )
-            .await
-            .map_err(|_| UnifiedLoginError::Unknown)?;
-        let receipts = self
-            .wait_lifecycle_fenced(*recovery, &prepare, RELAY_TIMEOUT)
-            .await
-            .map_err(|_| UnifiedLoginError::Unknown)?;
-        self.commit_switch_fence(
-            coordinator,
-            SwitchFenceCommitRequest {
-                prepare: &prepare,
-                refresh_token,
-                target_card,
-                target_tenant,
-                context,
-                node_receipts: &receipts,
-            },
-            RELAY_TIMEOUT,
-        )
-        .await
-        .map_err(|error| match error {
-            RefreshFencedSourceError::Conflict => UnifiedLoginError::Conflict,
-            _ => UnifiedLoginError::Unknown,
-        })
+        })?;
+        self.complete_lifecycle(&prepare, registration).await
     }
 }
 
@@ -723,6 +615,7 @@ impl<T: SessionBarrierTransport> SessionBarrierRelayWorker<T> {
         service: Arc<UnifiedLoginService>,
         authorities: SessionBarrierRelayAuthorities,
         transport: Arc<T>,
+        session_delivery: Arc<tokio::sync::Notify>,
     ) -> Result<Self, SessionBarrierRelayError> {
         let authorities = Arc::new(authorities);
         let preflight = service
@@ -737,6 +630,7 @@ impl<T: SessionBarrierTransport> SessionBarrierRelayWorker<T> {
             Arc::clone(&service),
             Arc::clone(&authorities),
             Arc::clone(&transport),
+            session_delivery,
             stop_rx,
             state_tx.clone(),
         ));
@@ -788,6 +682,7 @@ async fn run_relay<T: SessionBarrierTransport>(
     service: Arc<UnifiedLoginService>,
     authorities: Arc<SessionBarrierRelayAuthorities>,
     transport: Arc<T>,
+    session_delivery: Arc<tokio::sync::Notify>,
     mut stop: watch::Receiver<bool>,
     state: watch::Sender<SessionBarrierRelayState>,
 ) -> Result<(), String> {
@@ -798,9 +693,33 @@ async fn run_relay<T: SessionBarrierTransport>(
             return Ok(());
         }
         state.send_replace(SessionBarrierRelayState::Running);
-        let result = service
-            .run_session_barrier_relay_once(&authorities, transport.as_ref())
-            .await;
+        // Startup already performed a full locked pass. Another replica
+        // may have drained the outbox while this wake was in flight. Only
+        // skip an empty tick, never grant ownership from a non-locking read.
+        let result = match tokio::time::timeout(
+            RELAY_TIMEOUT,
+            sqlx::query_scalar::<_, i64>(
+                "SELECT CAST(EXISTS(SELECT 1 FROM unified_auth_sf_outbox o \
+                 JOIN unified_auth_sf_barrier b ON b.operation_id=o.operation_id \
+                 WHERE b.cluster_id=? AND o.delivery_state IN \
+                 ('PENDING','SENDING','IN_DOUBT','QUARANTINED')) AS SIGNED)",
+            )
+            .bind(authorities.membership.cluster_id().as_bytes().as_slice())
+            .fetch_one(&service.pool),
+        )
+        .await
+        {
+            Ok(Ok(0)) => Ok(SessionBarrierRelayTick::default()),
+            Ok(Ok(1)) => {
+                service
+                    .run_session_barrier_relay_once(&authorities, transport.as_ref())
+                    .await
+            }
+            _ => Err(SessionBarrierRelayError::Unknown),
+        };
+        let outstanding = result.as_ref().is_ok_and(|tick| {
+            tick.retry_scheduled > 0 || tick.blocked > 0 || tick.discovered >= MAX_MESSAGES_PER_TICK
+        });
         let next = match result {
             Ok(tick) if tick.blocked == 0 => SessionBarrierRelayState::Running,
             Ok(_) => SessionBarrierRelayState::Blocked,
@@ -818,7 +737,9 @@ async fn run_relay<T: SessionBarrierTransport>(
                 state.send_replace(SessionBarrierRelayState::Stopped);
                 return Ok(());
             },
-            _ = &mut delay => {},
+            _ = service.relay_ready.notified()=>{},
+            _ = session_delivery.notified()=>{},
+            _ = &mut delay,if outstanding => {},
         }
     }
 }

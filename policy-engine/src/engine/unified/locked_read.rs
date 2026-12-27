@@ -88,7 +88,8 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedLockedRead {
 
     async fn evaluate_by_engine(&self, engine: &PolicyEngine, repository: &R) -> Self::Output {
         let original = &self.allow.validity;
-        if original.remaining().is_none() {
+        if !super::request_scope::owns(original.phase.as_ref()) || original.remaining().is_none() {
+            super::request_scope::invalidate_on_change(&UnifiedPendingReason::Changed);
             return Err(UnifiedPendingReason::Changed);
         }
         let current = recheck_allow(
@@ -101,6 +102,7 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedLockedRead {
         )
         .await?;
         if current.evidence.observed_at >= original.valid_until || original.remaining().is_none() {
+            super::request_scope::invalidate_on_change(&UnifiedPendingReason::Changed);
             return Err(UnifiedPendingReason::Changed);
         }
         Ok(())

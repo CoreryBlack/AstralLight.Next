@@ -1,6 +1,6 @@
 //! Explicit, one-shot creation of the current unified authorization schema.
 //!
-//! This command accepts only a database with no existing `unified_auth_*`
+//! This command accepts only a database with no existing `memory_*` or `unified_auth_*`
 //! objects. It creates schema structure only; it never migrates data, creates
 //! an administrator, or enables service startup by itself.
 
@@ -47,18 +47,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let existing: i64 = query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.TABLES \
-         WHERE TABLE_SCHEMA=DATABASE() AND LEFT(LOWER(TABLE_NAME),13)='unified_auth_'",
+         WHERE TABLE_SCHEMA=DATABASE() AND ((LEFT(LOWER(TABLE_NAME),13)='unified_auth_' OR LEFT(LOWER(TABLE_NAME),7)='memory_') OR LOWER(TABLE_NAME) IN ('alert_rule','notification_channel','monitor_alert_history','monitor_activity_log','monitor_metric_snapshot','monitor_operation','monitor_separation'))",
     )
     .fetch_one(&mut *connection)
     .await?;
     if existing != 0 {
         return Err(invalid_input(
-            "unified_auth_* objects already exist; use a fresh database",
+            "memory_* or unified_auth_* objects already exist; use a fresh database",
         ));
     }
 
     raw_sql(FRESH_SCHEMA).execute(&mut *connection).await?;
+    raw_sql(include_str!("../../fresh-schema/monitor.sql"))
+        .execute(&mut *connection)
+        .await?;
+    raw_sql(include_str!("../../fresh-schema/monitor_operation.sql"))
+        .execute(&mut *connection)
+        .await?;
     connection.close().await?;
+    astral_db::validate_monitor_schema_contract(&pool).await?;
     pool.close().await;
     eprintln!(
         "Created the unified authorization schema in database {}. Governed initial data setup remains separate.",

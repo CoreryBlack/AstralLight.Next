@@ -51,6 +51,12 @@ fn mapping() -> UnifiedSdkMappedTarget {
 }
 
 fn gateway(body: &[u8]) -> VerifiedUnifiedGatewayContext {
+    let path =
+        if serde_json::from_slice::<astral_sdk_contracts::UnifiedSdkWriteExecution>(body).is_ok() {
+            UNIFIED_SDK_WRITE_EXECUTION_PATH
+        } else {
+            UNIFIED_SDK_READ_EXECUTION_PATH
+        };
     let now = now_ms().unwrap();
     let context = UnifiedGatewayContext {
         identity: CandidateIdentity {
@@ -68,7 +74,7 @@ fn gateway(body: &[u8]) -> VerifiedUnifiedGatewayContext {
         token_digest: random(),
         audience: "trustgraph".into(),
         method: "POST".into(),
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH.into(),
+        path_and_query: path.into(),
         body_digest: unified_gateway_body_digest(body),
         operation_id: None,
         issued_at_ms: now as i64,
@@ -76,7 +82,7 @@ fn gateway(body: &[u8]) -> VerifiedUnifiedGatewayContext {
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: path,
         body,
         operation_id: None,
     };
@@ -345,7 +351,14 @@ async fn platform_owner_client_performs_fresh_authenticated_round_trips() {
     assert_ne!(observed_nonces[0], observed_nonces[1]);
     assert_ne!(observed_nonces[0], request.nonce);
 
-    let body = serde_json::to_vec(&signed).unwrap();
+    let body = serde_json::to_vec(
+        &astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(
+            &app,
+            signed.request.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let gateway = gateway(&body);
     let envelope = client.verify_gateway_request(&gateway, &body).unwrap();
     let bound = client
@@ -359,12 +372,12 @@ async fn platform_owner_client_performs_fresh_authenticated_round_trips() {
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
     let envelope = client
-        .verify_gateway_http_request(&transport_secret, &headers, &actual, 30_000)
+        .verify_gateway_http_read_execution_request(&transport_secret, &headers, &actual, 30_000)
         .unwrap();
     let transport_deadline = envelope.gateway().local_transport_deadline().unwrap();
     assert!(transport_deadline > std::time::Instant::now());
@@ -384,13 +397,25 @@ async fn platform_owner_client_performs_fresh_authenticated_round_trips() {
         id(10).to_string().parse().unwrap(),
     );
     assert!(matches!(
-        client.verify_gateway_http_request(&transport_secret, &forged_headers, &actual, 30_000),
+        client.verify_gateway_http_read_execution_request(
+            &transport_secret,
+            &forged_headers,
+            &actual,
+            30_000
+        ),
         Err(UnifiedTargetOwnerClientError::InvalidRequest)
     ));
     let mut changed_session = request.clone();
     changed_session.session_token_id = id(10).to_string();
     let wrong_session = SignedUnifiedAuthorizationRequest::sign(&app, changed_session).unwrap();
-    let wrong_body = serde_json::to_vec(&wrong_session).unwrap();
+    let wrong_body = serde_json::to_vec(
+        &astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(
+            &app,
+            wrong_session.request,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let wrong_gateway = self::gateway(&wrong_body);
     assert!(matches!(
         client.verify_gateway_request(&wrong_gateway, &wrong_body),
@@ -507,7 +532,9 @@ async fn platform_owner_client_rejects_compressed_responses_before_decoding() {
 #[tokio::test]
 #[ignore = "requires explicitly guarded, run-owned MySQL 8 with the current unified schema"]
 async fn isolated_sdk_admission_claims_nonce_before_contacting_owner() {
-    use astral_common::unified_gateway::{verify_unified_sdk_envelope, UnifiedSdkEnvelopeInput};
+    use astral_common::unified_gateway::{
+        verify_unified_sdk_read_execution, UnifiedSdkEnvelopeInput,
+    };
     use astral_db::{
         unified_sdk_replay::{UnifiedSdkReplayIntent, UnifiedSdkReplayStore},
         UnifiedDatabaseAuthority,
@@ -575,21 +602,32 @@ async fn isolated_sdk_admission_claims_nonce_before_contacting_owner() {
     let admission = UnifiedSdkAdmission::new(client, replay, secret.to_vec(), 30_000).unwrap();
 
     let signed = SignedUnifiedAuthorizationRequest::sign(&app, request()).unwrap();
-    let body = serde_json::to_vec(&signed).unwrap();
+    let body = serde_json::to_vec(
+        &astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(
+            &app,
+            signed.request.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let gateway = self::gateway(&body);
     let headers = encode_unified_gateway_headers(&secret, gateway.context()).unwrap();
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
-    let candidate = admission.begin(&headers, &actual, mapping()).await.unwrap();
+    let (envelope, receipt) = admission.reserve_read(&headers, &actual).await.unwrap();
+    let candidate = admission
+        .finish(envelope, mapping(), receipt)
+        .await
+        .unwrap();
     assert_eq!(candidate.bound().kind(), UnifiedRequestKind::Read);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        admission.begin(&headers, &actual, mapping()).await,
+        admission.reserve_read(&headers, &actual).await,
         Err(UnifiedSdkAdmissionError::Replay)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -601,25 +639,33 @@ async fn isolated_sdk_admission_claims_nonce_before_contacting_owner() {
     // Owner failure never releases the claimed nonce; replay is rejected
     // before another lookup even if the owner subsequently recovers.
     let signed = SignedUnifiedAuthorizationRequest::sign(&app, request()).unwrap();
-    let body = serde_json::to_vec(&signed).unwrap();
+    let body = serde_json::to_vec(
+        &astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(
+            &app,
+            signed.request.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let gateway = self::gateway(&body);
     let headers = encode_unified_gateway_headers(&secret, gateway.context()).unwrap();
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
     changed.store(true, Ordering::SeqCst);
+    let (envelope, receipt) = admission.reserve_read(&headers, &actual).await.unwrap();
     assert!(matches!(
-        admission.begin(&headers, &actual, mapping()).await,
+        admission.finish(envelope, mapping(), receipt).await,
         Err(UnifiedSdkAdmissionError::Unavailable)
     ));
     let observed_calls = calls.load(Ordering::SeqCst);
     changed.store(false, Ordering::SeqCst);
     assert!(matches!(
-        admission.begin(&headers, &actual, mapping()).await,
+        admission.reserve_read(&headers, &actual).await,
         Err(UnifiedSdkAdmissionError::Replay)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), observed_calls);
@@ -627,19 +673,26 @@ async fn isolated_sdk_admission_claims_nonce_before_contacting_owner() {
     // A retained intent cannot be reconciled against forged Gateway headers,
     // and a missing claim stays UNKNOWN without consulting the owner.
     let signed = SignedUnifiedAuthorizationRequest::sign(&app, request()).unwrap();
-    let body = serde_json::to_vec(&signed).unwrap();
+    let body = serde_json::to_vec(
+        &astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(
+            &app,
+            signed.request.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let gateway = self::gateway(&body);
     let headers = encode_unified_gateway_headers(&secret, gateway.context()).unwrap();
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
     let manifest = manifest();
     let app_public = app.verifying_key();
-    let envelope = verify_unified_sdk_envelope(UnifiedSdkEnvelopeInput {
+    let envelope = verify_unified_sdk_read_execution(UnifiedSdkEnvelopeInput {
         gateway: &gateway,
         body: &body,
         manifest: &manifest,
@@ -653,17 +706,12 @@ async fn isolated_sdk_admission_claims_nonce_before_contacting_owner() {
         "x-gateway-context-user-id",
         id(10).to_string().parse().unwrap(),
     );
-    let intent = match admission
-        .reconcile_unknown(intent, &forged, &actual, mapping())
-        .await
-    {
+    let intent = match admission.reconcile_read(intent, &forged, &actual).await {
         Err(UnifiedSdkAdmissionError::Unknown(intent)) => intent,
         _ => panic!("forged context did not retain UNKNOWN"),
     };
     assert!(matches!(
-        admission
-            .reconcile_unknown(intent, &headers, &actual, mapping())
-            .await,
+        admission.reconcile_read(intent, &headers, &actual).await,
         Err(UnifiedSdkAdmissionError::Unknown(_))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), observed_calls);

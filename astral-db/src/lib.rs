@@ -1,9 +1,9 @@
 //! AstralLight 数据库访问层
 //!
-//! Provides the strict V6 [`policy_engine::RuleRepository`] implementation and
+//! Provides projection diagnostics and
 //! durable source, projection, session and audit repositories.
 //!
-//! # 数据库迁移
+//! # 历史测试库只读校验
 //!
 //! ```
 //! use astral_db::connect_and_validate_schema;
@@ -21,7 +21,7 @@
 //!
 //! # 服务连接池扩容
 //!
-//! 高并发服务（trustgraph）使用
+//! 历史集成测试使用
 //! [`connect_and_validate_schema_with_pool_options`] 以可配置的
 //! `max_connections` / `acquire_timeout` 构建服务池；启动校验契约与
 //! [`connect_and_validate_schema`] 完全一致。
@@ -46,6 +46,12 @@ mod commit_fault_proxy;
 mod unified_sdk_test_support;
 
 mod authorization_projection_repository;
+mod authorization_read_surface;
+pub use authorization_read_surface::AuthorizationReadSurface;
+mod projection_evidence_reader;
+pub use projection_evidence_reader::OrgAuthorityRead;
+#[cfg(test)]
+pub use projection_evidence_reader::ProjectionEvidenceReader;
 mod authorization_snapshot;
 mod auxiliary_authorization_mirror;
 mod cache_epoch;
@@ -53,10 +59,13 @@ mod cross_city_repository;
 mod cross_city_runtime_repository;
 mod cross_city_transport_repository;
 mod eligibility;
-pub mod evidence_cache;
+#[cfg(test)]
+mod evidence_cache_experiment;
 pub mod grant_ledger;
 mod grant_repository;
-mod integration_identity_mapping;
+// Historical permanent bindings are used only by the offline E4/M5 fixtures.
+#[cfg(any(test, feature = "test-support"))]
+pub mod integration_identity_mapping;
 pub mod invalidation_inbox_repository;
 pub mod local_message_repository;
 pub mod local_projection_bus;
@@ -75,6 +84,7 @@ pub mod unified_rollback_witness;
 /// 测试支撑门控出口：契约级内存租约存储仅在 test 或 test-support 下可见。
 #[cfg(any(test, feature = "test-support"))]
 pub use mq_idempotency_repository::testing;
+pub mod generation_archive;
 pub mod org_scope_repository;
 mod permission_query;
 mod projection;
@@ -85,6 +95,8 @@ mod resource_ownership;
 mod session_state_repository;
 mod sod_check;
 mod unified_authority;
+mod unified_connection;
+pub use unified_connection::UnifiedConnection;
 pub mod unified_credential_fence_schema;
 mod unified_credential_operation_schema;
 pub use unified_authority::{UnifiedAuthorityError, UnifiedDatabaseAuthority};
@@ -102,7 +114,6 @@ pub mod unified_governance_write;
 pub mod unified_identity_creation_schema;
 pub mod unified_identity_security_schema;
 pub mod unified_initialization;
-pub mod unified_partition_lease;
 pub mod unified_policy_snapshot;
 pub mod unified_publication;
 mod unified_schema_check;
@@ -135,17 +146,7 @@ pub use cross_city_repository::*;
 pub use cross_city_runtime_repository::*;
 pub use cross_city_transport_repository::*;
 pub use eligibility::*;
-pub use evidence_cache::*;
 pub use grant_repository::*;
-pub use integration_identity_mapping::{
-    create_integration_identity_mapping, read_integration_identity_mapping,
-    record_integration_admission_audit, set_integration_identity_mapping_status,
-    validate_integration_mapping_schema, CreateIntegrationIdentityMapping,
-    IntegrationAdmissionAudit, IntegrationIdentityKey, IntegrationIdentityMapping,
-    IntegrationIdentityMappingError, IntegrationIdentityMappingStatus,
-    SetIntegrationIdentityMappingStatus, MAX_INTEGRATION_IDENTITY_APP_ID_BYTES,
-    MAX_INTEGRATION_IDENTITY_COMPONENT_BYTES, MAX_INTEGRATION_IDENTITY_OPERATION_ID_BYTES,
-};
 pub use invalidation_inbox_repository::*;
 pub use local_message_repository::*;
 pub use local_projection_bus::{
@@ -260,10 +261,10 @@ async fn observe_service_pool_connection(
 /// 池（默认 80，处于 MySQL 服务端 max_connections=151 预算内）与更快的
 /// acquire 失败反馈（默认 5s）运行。
 ///
-/// 校验契约保持逐字一致的原因：历史迁移栅栏 preflight 的实现细节在 `migration`
+/// 校验契约保持逐字一致的原因：历史库列和索引检查 的实现细节在 `migration`
 /// 模块内部（不导出），此处不复制第二份会漂移的校验实现，而是复用
 /// [`connect_and_validate_schema`] 在其专用小池（5 连接）上完成全部启动校验
-/// （历史迁移 preflight + schema 契约），校验池用后即弃；服务池以扩容参数
+/// （历史库列和索引检查 + schema 契约），校验池用后即弃；服务池以扩容参数
 /// 惰性建立（`min_connections` 保持 sqlx 默认 0，物理连接按需打开），并对其
 /// 本体复跑 [`validate_schema_contract`]，证明扩容池的会话契约下 schema 契约
 /// 依然成立。两段校验都只在启动期执行，不构成运行期成本。
@@ -387,3 +388,23 @@ mod tests {
         assert!(error.to_string().contains("acquire_timeout"));
     }
 }
+
+pub mod memory_v1_apply;
+pub mod memory_v1_apply_facts;
+pub mod memory_v1_apply_plan;
+pub mod memory_v1_apply_records;
+pub mod memory_v1_candidate_loader;
+pub mod memory_v1_schema;
+pub use memory_v1_apply::{
+    apply_memory_v1_deny_message, apply_memory_v1_deny_observation,
+    apply_memory_v1_mutation_message, claim_memory_v1_apply_lease,
+    initialize_memory_v1_apply_progress, read_memory_v1_apply_progress,
+    reconcile_memory_v1_unknown_commit, release_memory_v1_apply_lease, renew_memory_v1_apply_lease,
+    MemoryV1AppliedOperation, MemoryV1ApplyDenial, MemoryV1ApplyDenialReason,
+    MemoryV1ApplyDenyObservationRequest, MemoryV1ApplyDenyRequest, MemoryV1ApplyError,
+    MemoryV1ApplyFenceToken, MemoryV1ApplyFrameKind, MemoryV1ApplyIdentity, MemoryV1ApplyLease,
+    MemoryV1ApplyLeaseClaim, MemoryV1ApplyLeaseRenew, MemoryV1ApplyOutcome,
+    MemoryV1ApplyPredecessor, MemoryV1ApplyProgressInit, MemoryV1ApplyProgressRow,
+    MemoryV1ApplyReceipt, MemoryV1ApplyReconciliation, MemoryV1ApplyReconciliationInput,
+    MemoryV1ApplyRequest, MemoryV1ApplyVerifiedFrameContent,
+};

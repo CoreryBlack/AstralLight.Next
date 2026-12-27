@@ -46,7 +46,12 @@ pub(super) async fn start_holding_commit_response(
             let (client_read, mut client_write) = client.into_split();
             let (mut server_read, server_write) = server.into_split();
             let commit_sent = Arc::new(AtomicBool::new(false));
-            let forward = forward_client(client_read, server_write, Arc::clone(&commit_sent));
+            let forward = forward_client(
+                client_read,
+                server_write,
+                Arc::clone(&commit_sent),
+                CommitPoint::First,
+            );
             let response = async {
                 loop {
                     let bytes = packet(&mut server_read).await?;
@@ -86,9 +91,10 @@ pub(super) async fn start_holding_commit_response(
 async fn holding_proxy_rejects_non_loopback_upstream() {
     let remote = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 1));
     assert!(start_holding_commit_response(remote).await.is_err());
+    assert!(lose_sensitive_audit_reply(remote).await.is_err());
 }
 
-async fn packet<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+pub(crate) async fn packet<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header).await?;
     let length =
@@ -100,19 +106,61 @@ async fn packet<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn forward_client<R, W>(
-    mut reader: R,
-    mut writer: W,
+#[derive(Clone, Copy)]
+pub(crate) enum CommitPoint {
+    First,
+    AfterStatement(&'static [u8]),
+}
+
+pub(crate) async fn forward_client<R, W>(
+    reader: R,
+    writer: W,
     commit_sent: Arc<AtomicBool>,
+    point: CommitPoint,
 ) -> io::Result<bool>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    forward_until(reader, writer, commit_sent, point, None).await
+}
+
+pub(crate) async fn forward_until<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: R,
+    mut writer: W,
+    commit_sent: Arc<AtomicBool>,
+    point: CommitPoint,
+    stop: Option<tokio::sync::watch::Sender<bool>>,
+) -> io::Result<bool> {
+    let mut sensitive = false;
     loop {
         let bytes = packet(&mut reader).await?;
-        if bytes.get(4..) == Some(b"\x03COMMIT".as_slice()) {
-            commit_sent.store(true, Ordering::SeqCst);
+        // The read-only evidence snapshot also commits. Arm the fault only
+        // for the fresh test connection preparing the sensitive audit INSERT.
+        // The test independently verifies the exact row after the lost reply.
+        match bytes.get(4..) {
+            Some(b"\x03COMMIT") => {
+                if matches!(point, CommitPoint::First) || sensitive {
+                    if let Some(stop) = &stop {
+                        assert!(!stop.send_replace(true), "duplicate pending COMMIT");
+                        // This COMMIT never reaches the writer. Keep the exact
+                        // insertion locked until the SDK process really exits.
+                        let mut eof = [0; 1];
+                        return match reader.read(&mut eof).await {
+                            Ok(0) | Err(_) => Ok(false),
+                            Ok(_) => Err(io::Error::other("unexpected second command")),
+                        };
+                    }
+                    commit_sent.store(true, Ordering::SeqCst);
+                }
+                sensitive = false;
+            }
+            Some(b"\x03ROLLBACK") => sensitive = false,
+            Some([0x16 | 0x03, statement @ ..]) if matches!(point, CommitPoint::AfterStatement(prefix) if statement.starts_with(prefix)) =>
+            {
+                sensitive = true;
+            }
+            _ => {}
         }
         writer.write_all(&bytes).await?;
     }
@@ -136,6 +184,34 @@ pub(super) async fn start_skipping_closed_connections(
     upstream: SocketAddr,
     forward_commit_response: bool,
     max_closed: usize,
+) -> io::Result<(SocketAddr, JoinHandle<io::Result<bool>>)> {
+    start_at(
+        upstream,
+        forward_commit_response,
+        max_closed,
+        CommitPoint::First,
+    )
+    .await
+}
+
+/// Fault only the audit writer's COMMIT, never a prior read-only snapshot.
+pub(super) async fn lose_sensitive_audit_reply(
+    upstream: SocketAddr,
+) -> io::Result<(SocketAddr, JoinHandle<io::Result<bool>>)> {
+    start_at(
+        upstream,
+        false,
+        2,
+        CommitPoint::AfterStatement(b"INSERT INTO unified_auth_sensitive_read_audit "),
+    )
+    .await
+}
+
+async fn start_at(
+    upstream: SocketAddr,
+    forward_commit_response: bool,
+    max_closed: usize,
+    point: CommitPoint,
 ) -> io::Result<(SocketAddr, JoinHandle<io::Result<bool>>)> {
     if !upstream.ip().is_loopback() {
         return Err(io::Error::new(
@@ -163,7 +239,7 @@ pub(super) async fn start_skipping_closed_connections(
             let commit_sent = Arc::new(AtomicBool::new(false));
             let request_flag = Arc::clone(&commit_sent);
             let response_flag = Arc::clone(&commit_sent);
-            let to_server = forward_client(client_read, server_write, request_flag);
+            let to_server = forward_client(client_read, server_write, request_flag, point);
             let to_client = async move {
                 loop {
                     let bytes = packet(&mut server_read).await?;

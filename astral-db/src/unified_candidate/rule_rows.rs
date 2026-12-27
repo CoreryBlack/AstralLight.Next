@@ -80,11 +80,11 @@ pub(super) async fn capture(
         rule_set_ids.insert(binding.rule_set_id);
         let rows = sqlx::query(
             "SELECT LEFT(confirmation_id, 17) AS confirmation_id, LEFT(binding_id, 17) AS binding_id, \
-             LEFT(rule_set_id, 17) AS rule_set_id, LEFT(observed_version, 256) AS observed_version, \
+             LEFT(rule_set_id, 17) AS rule_set_id, LEFT(version_bytes, 256) AS version_bytes, \
              LEFT(confirmer_user_id, 17) AS confirmer_user_id, LEFT(scope_bytes, 65537) AS scope_bytes, \
              LEFT(operation_id, 256) AS operation_id, LEFT(confirmed_at_bytes, 256) AS confirmed_at_bytes, \
              revoked_at, LEFT(revoked_by, 17) AS revoked_by \
-             FROM unified_auth_binding_confirmation WHERE binding_id = ? \
+             FROM memory_binding_confirmation WHERE binding_id = ? \
              ORDER BY confirmation_id LIMIT ?",
         )
         .bind(binding.binding_id.as_bytes().as_slice())
@@ -102,7 +102,7 @@ pub(super) async fn capture(
                 rule_set_id: id(row.try_get("rule_set_id")?)?,
                 observed_version: bounded_bytes(
                     &row,
-                    "observed_version",
+                    "version_bytes",
                     MAX_VERSION_BYTES,
                     &mut remaining,
                 )?,
@@ -143,8 +143,8 @@ fn version_sql(read: RuleVersionRead) -> &'static str {
         RuleVersionRead::Full => "SELECT LEFT(rule_set_id, 17) AS rule_set_id, LEFT(version_bytes, 256) AS version_bytes, \
                  LEFT(content_bytes, 16777217) AS content_bytes, LEFT(timestamp_bytes, 256) AS timestamp_bytes, \
                  LEFT(hash_input_bytes, 16778241) AS hash_input_bytes, LEFT(hash_bytes, 33) AS hash_bytes \
-                 FROM unified_auth_rule_set_version WHERE rule_set_id = ? AND version_bytes = ?",
-        RuleVersionRead::Metadata => "SELECT LEFT(rule_set_id, 17) AS rule_set_id, LEFT(version_bytes, 256) AS version_bytes, LEFT(timestamp_bytes, 256) AS timestamp_bytes, LEFT(hash_bytes, 33) AS hash_bytes FROM unified_auth_rule_set_version WHERE rule_set_id = ? AND version_bytes = ?",
+                 FROM memory_rule_set_version WHERE rule_set_id = ? AND version_bytes = ?",
+        RuleVersionRead::Metadata => "SELECT LEFT(rule_set_id, 17) AS rule_set_id, LEFT(version_bytes, 256) AS version_bytes, LEFT(timestamp_bytes, 256) AS timestamp_bytes, LEFT(hash_bytes, 33) AS hash_bytes FROM memory_rule_set_version WHERE rule_set_id = ? AND version_bytes = ?",
     }
 }
 
@@ -162,8 +162,8 @@ pub(super) async fn capture_rule_sets(
     for rule_set_id in rule_set_ids {
         let row = sqlx::query(
             "SELECT LEFT(rule_set_id, 17) AS rule_set_id, LEFT(owner_tenant_id, 17) AS owner_tenant_id, \
-             LEFT(current_version, 256) AS current_version, LEFT(rule_set_state, 17) AS rule_set_state, generation \
-             FROM unified_auth_rule_set WHERE rule_set_id = ? AND owner_tenant_id = ?",
+             LEFT(current_version_bytes, 256) AS current_version_bytes, LEFT(status, 17) AS status, generation \
+             FROM memory_rule_set WHERE rule_set_id = ? AND owner_tenant_id = ?",
         )
         .bind(rule_set_id.as_bytes().as_slice())
         .bind(tenant_id.as_bytes().as_slice())
@@ -177,11 +177,11 @@ pub(super) async fn capture_rule_sets(
                         owner_tenant_id: id(row.try_get("owner_tenant_id")?)?,
                         current_version: bounded_bytes(
                             &row,
-                            "current_version",
+                            "current_version_bytes",
                             MAX_VERSION_BYTES,
                             remaining,
                         )?,
-                        state: rule_set_state(&row.try_get::<Vec<u8>, _>("rule_set_state")?)?,
+                        state: rule_set_state(&row.try_get::<Vec<u8>, _>("status")?)?,
                     },
                     generation(row.try_get("generation")?)?,
                 ))
@@ -254,7 +254,7 @@ pub(super) async fn capture_rule_sets(
                  LEFT(version_bytes, 256) AS version_bytes, LEFT(confirmer_user_id, 17) AS confirmer_user_id, \
                  LEFT(affected_scope_bytes, 65537) AS affected_scope_bytes, LEFT(operation_id, 256) AS operation_id, \
                  LEFT(confirmed_at_bytes, 256) AS confirmed_at_bytes, revoked_at, LEFT(revoked_by, 17) AS revoked_by \
-                 FROM unified_auth_rule_set_change_confirmation WHERE rule_set_id = ? \
+                 FROM memory_rule_set_change_confirmation WHERE rule_set_id = ? \
                  ORDER BY confirmation_id LIMIT ?",
             )
             .bind(rule_set_id.as_bytes().as_slice())
@@ -314,7 +314,7 @@ mod tests {
     fn metadata_sql_projects_only_the_bounded_version_header() {
         let sql = version_sql(RuleVersionRead::Metadata);
         assert_eq!(sql.split_whitespace().collect::<Vec<_>>().join(" "),
-            "SELECT LEFT(rule_set_id, 17) AS rule_set_id, LEFT(version_bytes, 256) AS version_bytes, LEFT(timestamp_bytes, 256) AS timestamp_bytes, LEFT(hash_bytes, 33) AS hash_bytes FROM unified_auth_rule_set_version WHERE rule_set_id = ? AND version_bytes = ?");
+            "SELECT LEFT(rule_set_id, 17) AS rule_set_id, LEFT(version_bytes, 256) AS version_bytes, LEFT(timestamp_bytes, 256) AS timestamp_bytes, LEFT(hash_bytes, 33) AS hash_bytes FROM memory_rule_set_version WHERE rule_set_id = ? AND version_bytes = ?");
         let full = version_sql(RuleVersionRead::Full);
         assert!(full.contains("content_bytes") && full.contains("hash_input_bytes"));
     }

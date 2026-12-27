@@ -106,10 +106,7 @@ impl Pair {
         .unwrap()
     }
     async fn approve(&self, sdk: &SdkClient, b: &SignedUnifiedWriteBundle) -> String {
-        match sdk
-            .execute_unified_business_write(b, PURCHASE, b"if-match:7", &self.bearer)
-            .await
-        {
+        match dispatch_from_independent_host(sdk, b, PURCHASE, b"if-match:7", &self.bearer).await {
             Err(SdkWriteExecutionError::Unknown) => "Unknown".into(),
             Err(SdkWriteExecutionError::Denied { audit_id }) => {
                 let id: AuthorizationId = audit_id.parse().unwrap();

@@ -27,6 +27,7 @@ async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
     let owner = authority();
     let member = FenceMember::new(
         id(),
+        id(),
         SigningKey::from_bytes(&[11; 32]).verifying_key().to_bytes(),
     )
     .unwrap();
@@ -51,7 +52,7 @@ async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
     .await
     .unwrap();
     let registry = registry.registry.as_ref().unwrap();
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(32, 32).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(32, 32).unwrap());
     let verifier =
         Arc::new(GovernanceFenceVerifier::new(owner.fingerprint(), membership.clone()).unwrap());
     let service = UnifiedBootstrapSelfAuthority::new(
@@ -113,12 +114,12 @@ async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
         .unwrap();
     assert!(locked.is_current());
     assert!(locked
-        .install_candidate_service_lease(Duration::ZERO)
+        .install_fixture_recovery_window(Duration::ZERO)
         .is_err());
     locked
-        .install_candidate_service_lease(Duration::from_secs(5))
+        .install_fixture_recovery_window(Duration::from_secs(5))
         .unwrap();
-    // Candidate lease installation must not itself grant service admission.
+    // The startup window must not itself grant service admission.
     assert!(fence.is_isolated().unwrap());
     assert!(matches!(
         fence.observe(&[LocalFenceScope::Tenant {
@@ -160,7 +161,7 @@ async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
     .unwrap();
     // An isolated node must not sign an empty durable recovery set while it
     // still holds an unrelated local operation whose outcome is unverified.
-    let extra_fence = Arc::new(LocalRequestFence::new_with_required_service_lease(32, 32).unwrap());
+    let extra_fence = Arc::new(LocalRequestFence::new_generation_bound(32, 32).unwrap());
     let extra_batch = astral_types::unified_authorization::GovernanceBatch::prepare(
         id(),
         vec![crate::synthetic_governance_change(f.identity, id(), 1)],
@@ -244,8 +245,7 @@ async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
         .unwrap();
     assert!(locked.is_current());
     assert!(fence.is_isolated().unwrap());
-    let foreign_fence =
-        Arc::new(LocalRequestFence::new_with_required_service_lease(32, 32).unwrap());
+    let foreign_fence = Arc::new(LocalRequestFence::new_generation_bound(32, 32).unwrap());
     let foreign_node = GovernanceFenceNode::new(GovernanceFenceNodeConfig {
         pool: pool.clone(),
         database: owner.clone(),
@@ -272,12 +272,12 @@ async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
     assert_ne!(verified.content_commitment(), &[0; 32]);
     assert!(verified.is_current());
     verified
-        .install_candidate_service_lease(Duration::from_secs(5))
+        .install_fixture_recovery_window(Duration::from_secs(5))
         .unwrap();
     fence.isolate().unwrap();
     assert!(!verified.is_current());
     assert!(verified
-        .install_candidate_service_lease(Duration::from_secs(5))
+        .install_fixture_recovery_window(Duration::from_secs(5))
         .is_err());
     drop(locked);
     tx.rollback().await.unwrap();
@@ -333,7 +333,7 @@ async fn recovery_scope_proof_stays_isolated_and_detects_changed_boundaries() {
     .await
     .unwrap();
     let m = &admission.material;
-    sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at,action_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)")
         .bind(batch.batch_id().as_bytes().as_slice()).bind(membership.cluster_id().as_bytes().as_slice())
         .bind(batch.digest().as_slice()).bind(plan.digest().as_slice()).bind(1u64).bind(membership.digest().as_slice())
         .bind(1u16).bind(1u16).bind(f.identity.user_id.as_bytes().as_slice()).bind(f.identity.identity_card_id.as_bytes().as_slice())

@@ -19,11 +19,11 @@ mod source;
 mod verify;
 
 const TABLES: &[&str] = &[
-    "unified_auth_user",
-    "unified_auth_identity_card",
+    "memory_user",
+    "memory_identity_card",
     "unified_auth_credential",
-    "unified_auth_tenant",
-    "unified_auth_user_card",
+    "memory_tenant",
+    "memory_user_card",
     "unified_auth_session_family",
     "unified_auth_session",
     "unified_auth_access_token",
@@ -34,11 +34,11 @@ const TABLES: &[&str] = &[
     "unified_auth_session_rotation",
     "unified_auth_session_rotation_outbox",
     "unified_auth_session_fence_inbox",
-    "unified_auth_rule_set",
-    "unified_auth_rule_set_version",
-    "unified_auth_card_rule_set_binding",
-    "unified_auth_binding_confirmation",
-    "unified_auth_rule_set_change_confirmation",
+    "memory_rule_set",
+    "memory_rule_set_version",
+    "memory_card_rule_set_binding",
+    "memory_binding_confirmation",
+    "memory_rule_set_change_confirmation",
     "unified_auth_tenant_tree_head",
     "unified_auth_registry_head",
     "unified_auth_resource",
@@ -49,13 +49,16 @@ const TABLES: &[&str] = &[
     "unified_auth_deny_audit",
     "unified_auth_mutation_outbox",
     "unified_auth_rollback_head",
-    "unified_auth_partition_lease",
+    "unified_auth_replica_inventory",
     "unified_auth_atomic_scope_head",
     "unified_auth_atomic_scope_commit",
     "unified_auth_witnessed_governance",
     "unified_auth_publication_bootstrap",
 ];
 const RETIRED_PROJECTION_TABLES: &[&str] = &[
+    "unified_auth_partition_lease",
+    "unified_auth_replica_startup",
+    "unified_auth_replica_admission",
     "unified_auth_publication_record",
     "unified_auth_publication_event",
     "unified_auth_publication_head",
@@ -233,7 +236,7 @@ async fn checked_time(tx: &mut Transaction<'_, MySql>) -> Result<i64, Error> {
 }
 
 async fn check_schema(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS BINARY) AS TABLE_NAME,CAST(ENGINE AS BINARY) AS ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LEFT(LOWER(TABLE_NAME),13)='unified_auth_' AND TABLE_TYPE='BASE TABLE'")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS BINARY) AS TABLE_NAME,CAST(ENGINE AS BINARY) AS ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND (LEFT(LOWER(TABLE_NAME),13)='unified_auth_' OR LEFT(LOWER(TABLE_NAME),7)='memory_') AND TABLE_TYPE='BASE TABLE'")
         .fetch_all(&mut **tx)
         .await
         .map_err(|_| Error::Unknown)?;
@@ -257,7 +260,7 @@ async fn check_schema(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
 }
 
 async fn check_empty_namespace(tx: &mut Transaction<'_, MySql>) -> Result<(), Error> {
-    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS BINARY) AS TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LEFT(LOWER(TABLE_NAME),13)='unified_auth_' AND TABLE_TYPE='BASE TABLE'")
+    let rows = sqlx::query("SELECT CAST(TABLE_NAME AS BINARY) AS TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND (LEFT(LOWER(TABLE_NAME),13)='unified_auth_' OR LEFT(LOWER(TABLE_NAME),7)='memory_') AND TABLE_TYPE='BASE TABLE'")
         .fetch_all(&mut **tx).await.map_err(|error| {
             tracing::warn!(reason = %error, "cannot inspect initialization tables");
             Error::Unknown

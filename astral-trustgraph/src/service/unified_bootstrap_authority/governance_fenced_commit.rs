@@ -88,6 +88,7 @@ impl UncommittedFencedGovernance {
                 plan,
                 &self.permit,
                 &self.preflight,
+                None,
             )
             .is_ok()
     }
@@ -99,13 +100,18 @@ fn recheck_owned_commit(
     plan: &FencePlan,
     permit: &LocalFenceEvaluationPermit,
     preflight: &UnifiedGovernancePreflight,
+    observed_at: Option<i64>,
 ) -> Result<(), FencedCommitStageError> {
-    let observations = preflight
-        .local_observations()
-        .ok_or(FencedCommitStageError::Unknown)?;
-    fence
-        .recheck_drain_for_owned_commit(drain, plan, permit, &observations)
-        .map_err(|_| FencedCommitStageError::Unknown)
+    policy_engine::UnifiedMutationCandidate::frozen_write_current(
+        preflight.retained_actions(),
+        fence,
+        drain,
+        plan,
+        permit,
+        observed_at,
+    )
+    .then_some(())
+    .ok_or(FencedCommitStageError::Unknown)
 }
 
 impl UnifiedBootstrapSelfAuthority {
@@ -154,7 +160,15 @@ impl UnifiedBootstrapSelfAuthority {
         if now < staged.recorded_at()
             || now >= staged.valid_until
             || Instant::now() >= trusted.gateway_deadline
-            || !staged.preflight.is_current_at(now)
+            || recheck_owned_commit(
+                &staged.local_fence,
+                &staged.drain,
+                plan,
+                &staged.permit,
+                &staged.preflight,
+                Some(now),
+            )
+            .is_err()
             || !staged.is_locally_current(plan)
             || staged
                 .witness_reservation
@@ -259,6 +273,34 @@ impl UnifiedBootstrapSelfAuthority {
         .unwrap_or(Err(FencedCommitStageError::Unknown))
     }
 
+    pub(super) fn governance_engine_for_permit(
+        &self,
+        scope: &mut LockedGovernanceScope<'_, '_>,
+        trusted: &TrustedUnifiedGovernanceRequest,
+        permit: &LocalFenceEvaluationPermit,
+    ) -> Result<policy_engine::PolicyEngine, FencedCommitStageError> {
+        use FencedCommitStageError as Error;
+        let local = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
+        let mut request_digests = Vec::new();
+        for requirement in trusted.request().requirements().requirements() {
+            if scope
+                .requirement_applies(trusted.request(), requirement)
+                .map_err(|_| Error::Unknown)?
+            {
+                let action = scope
+                    .action(trusted.request(), requirement)
+                    .map_err(|_| Error::Unknown)?;
+                request_digests.push(*action.binding_digest());
+            }
+        }
+        let engine = self
+            .policy_engine()
+            .map_err(|_| Error::Unknown)?
+            .with_unified_local_fence_permit(Arc::clone(local), permit, &request_digests)
+            .map_err(|_| Error::Unknown)?;
+        Ok(engine)
+    }
+
     async fn stage_fenced_governance_inner(
         &self,
         scope: &mut LockedGovernanceScope<'_, '_>,
@@ -289,60 +331,29 @@ impl UnifiedBootstrapSelfAuthority {
         let drain = local
             .drain_evidence_for_permit(permit, plan)
             .map_err(|_| Error::Unknown)?;
-        let mut request_digests = Vec::new();
-        for requirement in trusted.request().requirements().requirements() {
-            if scope
-                .requirement_applies(trusted.request(), requirement)
-                .map_err(|_| Error::Unknown)?
-            {
-                let action = scope
-                    .action(trusted.request(), requirement)
-                    .map_err(|_| Error::Unknown)?;
-                request_digests.push(*action.binding_digest());
-            }
-        }
-        let engine = self
-            .policy_engine()
-            .map_err(|_| Error::Unknown)?
-            .with_unified_local_fence_permit(Arc::clone(local), permit, &request_digests)
-            .map_err(|_| Error::Unknown)?;
-        let preflight = self
-            .preflight_governance_with_engine(scope, trusted, &engine)
-            .await
-            .map_err(|_| Error::Unknown)?;
-        let admission = self
-            .sign_governance_admission_with_engine(scope, trusted, &preflight, &engine)
-            .await
-            .map_err(|_| Error::Unknown)?;
-        recheck_owned_commit(local, &drain, plan, permit, &preflight)?;
+        let engine = self.governance_engine_for_permit(scope, trusted, permit)?;
+        // Keep the source locks across policy and the final all-FENCED gate.
         let governance = self
             .governance_admission_verifier()
             .map_err(|_| Error::Unknown)?;
         let request_digest = trusted.request().gateway().context().body_digest;
-        let all_fenced = lock_all_fenced_from_store(
-            scope.transaction(),
-            &self.database,
-            plan,
-            &request_digest,
-            distributed,
-            &governance,
-            self.limits.timeout,
-        )
-        .await
-        .map_err(|_| Error::Unknown)?;
-        let revision = all_fenced.cluster_revision().get();
-        if revision >= u64::MAX - 1 || all_fenced.plan_digest() != plan.digest() {
-            return Err(Error::Conflict);
-        }
-        // Row locks belong to the transaction and remain held after the guard
-        // is dropped; source locks were taken before the cluster locks.
-        drop(all_fenced);
-        recheck_owned_commit(local, &drain, plan, permit, &preflight)?;
+        governance_phase!("preflight");
+        let preflight = self
+            .preflight_governance_with_engine(scope, trusted, &engine)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        governance_phase!("admission");
+        let admission = self
+            .sign_governance_admission_with_engine(scope, trusted, &preflight, &engine)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        recheck_owned_commit(local, &drain, plan, permit, &preflight, None)?;
         let options = AtomicGovernanceWriteOptions::new(
             &self.signer,
             self.limits.max_bindings,
             self.limits.timeout,
         );
+        governance_phase!("atomic_write");
         let mut atomic = match source_stage {
             SourceStage::Atomic => {
                 stage_atomic_governance(
@@ -378,15 +389,22 @@ impl UnifiedBootstrapSelfAuthority {
                 .await
             }
         }
-        .map_err(|_| Error::Unknown)?;
+        .map_err(|error| {tracing::warn!(target:"astral::governance_progress",?error,"governance staged write failed");Error::Unknown})?;
         let recorded_at = atomic.recorded_at();
         if atomic.plan().batch_id() != plan.batch_id()
             || atomic.plan().batch_digest() != plan.batch_digest()
         {
             return Err(Error::Conflict);
         }
-        let now = scope
-            .database_time(&self.database, self.limits.timeout)
+        governance_phase!("clock_check");
+        // The independently rebuilt ledger includes an endpoint-checked
+        // writer clock sample. Use it for this pre-publication check.
+        let now = self
+            .verify_atomic_governance_commit(
+                scope.transaction(),
+                trusted.request().batch(),
+                &governance,
+            )
             .await
             .map_err(|_| Error::Unknown)?;
         if now < recorded_at
@@ -395,13 +413,32 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Conflict);
         }
-        recheck_owned_commit(local, &drain, plan, permit, &preflight)?;
+        recheck_owned_commit(local, &drain, plan, permit, &preflight, Some(now))?;
         let tx = scope.transaction();
-        // The all-FENCED locks still belong to this source transaction.
         // Check the exact signed versions, then advance the barrier once.
-        self.verify_atomic_governance_commit(tx, trusted.request().batch(), &governance)
-            .await
-            .map_err(|_| Error::Unknown)?;
+        // No staged source row is visible outside this transaction. Pin the
+        // exact signed membership and histories before advancing PUBLISHED,
+        // retaining those locks until commit. On any mismatch roll back all.
+        governance_phase!("lock_fenced");
+        let all_fenced = lock_all_fenced_from_store(
+            tx,
+            &self.database,
+            plan,
+            &request_digest,
+            distributed,
+            &governance,
+            self.limits.timeout,
+        )
+        .await
+        .map_err(|_| Error::Unknown)?;
+        let revision = all_fenced.cluster_revision().get();
+        if revision >= u64::MAX - 1 || all_fenced.plan_digest() != plan.digest() {
+            return Err(Error::Conflict);
+        }
+        // Row locks belong to the transaction and remain held after the guard
+        // is dropped; source locks were taken before the cluster locks.
+        drop(all_fenced);
+        governance_phase!("stage_published");
         self.stage_published_notice(
             tx,
             plan,
@@ -412,6 +449,7 @@ impl UnifiedBootstrapSelfAuthority {
         )
         .await
         .map_err(|_| Error::Unknown)?;
+        governance_phase!("clock_recheck");
         let later = scope
             .database_time(&self.database, self.limits.timeout)
             .await
@@ -419,11 +457,10 @@ impl UnifiedBootstrapSelfAuthority {
         if later < now
             || later >= admission.material.valid_until
             || Instant::now() >= trusted.gateway_deadline
-            || !preflight.is_current_at(later)
         {
             return Err(Error::Conflict);
         }
-        recheck_owned_commit(local, &drain, plan, permit, &preflight)?;
+        recheck_owned_commit(local, &drain, plan, permit, &preflight, Some(later))?;
         Ok(UncommittedFencedGovernance {
             atomic,
             plan_digest: *plan.digest(),

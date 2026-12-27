@@ -1,5 +1,5 @@
-//! TCP forwarding for a single TrustGraph process. Pause both directions,
-//! including new connections, while leaving its HTTP and MySQL paths intact.
+//! Hold only the server-to-client stream carrying the selected business
+//! notice. The other connections, including votes and priority cuts, stay live.
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
@@ -18,7 +18,7 @@ use tokio::{
 struct Traffic {
     streams: Vec<Vec<u8>>,
     held: usize,
-    trigger: Option<watch::Sender<bool>>,
+    trigger: Option<(&'static [u8], watch::Sender<bool>)>,
 }
 
 pub(super) struct Gate {
@@ -101,8 +101,12 @@ impl Gate {
         self.pause.send(blocked).unwrap()
     }
 
+    pub(super) fn pause_on_prepare(&self) {
+        self.traffic.lock().unwrap().trigger = Some((br#""phase":"PREPARE""#, self.pause.clone()));
+    }
     pub(super) fn pause_on_publish(&self) {
-        self.traffic.lock().unwrap().trigger = Some(self.pause.clone());
+        self.traffic.lock().unwrap().trigger =
+            Some((br#""phase":"PUBLISHED""#, self.pause.clone()));
     }
 
     pub(super) fn held(&self) -> usize {
@@ -137,6 +141,7 @@ async fn forward(
     capture: Option<(Arc<Mutex<Traffic>>, usize)>,
 ) -> std::io::Result<()> {
     let mut buf = [0; 16384];
+    let mut selected = false;
     loop {
         let n = input.read(&mut buf).await?;
         if n == 0 {
@@ -145,26 +150,31 @@ async fn forward(
         if let Some((state, index)) = &capture {
             let mut t = state.lock().unwrap();
             let stream = &mut t.streams[*index];
-            assert!(stream.len() + n <= 2 * 1024 * 1024);
+            // Keep a bounded window of AMQP bytes per connection. This
+            // also covers fragmented markers crossing a TCP read boundary.
+            if stream.len() + n > 2 * 1024 * 1024 {
+                stream.drain(..1024 * 1024);
+            }
             stream.extend_from_slice(&buf[..n]);
-            // Inspect a rolling byte window so splitting a frame across TCP reads
-            // cannot bypass the pause. The canonical notice is verified separately.
-            let marker = br#""phase":"PUBLISHED""#;
-            if stream[stream.len().saturating_sub(n + marker.len())..]
-                .windows(marker.len())
-                .any(|w| w == marker)
-            {
-                if let Some(pause) = t.trigger.take() {
+            if let Some((marker, _)) = &t.trigger {
+                let stream = &t.streams[*index];
+                if stream[stream.len().saturating_sub(n + marker.len())..]
+                    .windows(marker.len())
+                    .any(|w| w == *marker)
+                {
+                    let (_, pause) = t.trigger.take().unwrap();
+                    selected = true;
                     pause.send(true).unwrap();
                 }
             }
-            if *blocked.borrow() {
-                t.held += n
+            if selected && *blocked.borrow() {
+                t.held += n;
             }
         }
-        if blocked.wait_for(|stop| !*stop).await.is_err() {
+        if selected && blocked.wait_for(|stop| !*stop).await.is_err() {
             return Ok(());
         }
+        selected = false;
         output.write_all(&buf[..n]).await?;
     }
 }

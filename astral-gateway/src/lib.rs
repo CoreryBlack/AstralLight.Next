@@ -5,10 +5,6 @@
 The isolated SDK router helpers are unavailable in a normal Gateway build.
 
 ```compile_fail
-use astral_gateway::unified_sdk_router_for_test;
-```
-
-```compile_fail
 use astral_gateway::unified_sdk_business_routers_for_test;
 ```
 
@@ -21,6 +17,8 @@ let _ = UnifiedLoginGateway::credential_revocation_router_for_test;
 "#
 )]
 
+mod hosted;
+pub use hosted::GatewayTarget;
 pub mod runtime;
 pub mod unified_governance;
 pub mod unified_login;
@@ -31,10 +29,6 @@ pub mod unified_self_read;
 mod unified_forward_tests;
 
 pub use runtime::{middleware, observability, proxy, rate_limit};
-pub use runtime::{
-    run, run_unified_with_extensions_and_shutdown, run_unified_with_sdk_and_shutdown,
-    run_with_listen_addr, run_with_listen_addr_and_shutdown, UnifiedGatewayExtensions,
-};
 
 /// Explicitly injected SDK business transport. The default runtime does not
 /// mount this router. The host must review TLS, rate limits, registration,
@@ -47,15 +41,9 @@ impl CandidateUnifiedSdkBusinessGateway {
     pub fn new(
         profile: &astral_common::config::JwtTokenProfile,
         secret: Vec<u8>,
-        upstream: &str,
-        allow_insecure_loopback: bool,
+        authority: impl Into<GatewayTarget>,
     ) -> Result<Self, &'static str> {
-        let url =
-            reqwest::Url::parse(upstream).map_err(|_| "invalid candidate SDK Gateway upstream")?;
-        if url.scheme() == "http" && !allow_insecure_loopback {
-            return Err("cleartext SDK Gateway upstream requires explicit loopback opt-in");
-        }
-        let gateway = unified_sdk::UnifiedSdkGateway::new(profile, secret, upstream)
+        let gateway = unified_sdk::UnifiedSdkGateway::new(profile, secret, authority)
             .map_err(|_| "invalid candidate SDK Gateway configuration")?;
         Ok(Self {
             gateway: std::sync::Arc::new(gateway),
@@ -72,18 +60,6 @@ impl CandidateUnifiedSdkBusinessGateway {
     }
 }
 
-/// Isolated-test assembly only. This does not register a production route.
-#[cfg(feature = "test-support")]
-pub fn unified_sdk_router_for_test(
-    profile: &astral_common::config::JwtTokenProfile,
-    secret: Vec<u8>,
-    upstream: &str,
-) -> Result<axum::Router, &'static str> {
-    let gateway = unified_sdk::UnifiedSdkGateway::new(profile, secret, upstream)
-        .map_err(|_| "invalid candidate SDK Gateway configuration")?;
-    Ok(std::sync::Arc::new(gateway).router())
-}
-
 /// Explicit isolated-test assembly for SDK execution and recovery. It does
 /// not enable either route in the runtime or prove the business owner.
 #[cfg(feature = "test-support")]
@@ -92,5 +68,10 @@ pub fn unified_sdk_business_routers_for_test(
     secret: Vec<u8>,
     upstream: &str,
 ) -> Result<axum::Router, &'static str> {
-    Ok(CandidateUnifiedSdkBusinessGateway::new(profile, secret, upstream, true)?.router())
+    Ok(CandidateUnifiedSdkBusinessGateway::new(
+        profile,
+        secret,
+        GatewayTarget::loopback_fixture(upstream)?,
+    )?
+    .router())
 }

@@ -25,6 +25,19 @@ impl UnifiedLoginService {
         refresh_token: &str,
         context: &SessionFenceContext,
     ) -> Result<(), UnifiedLoginError> {
+        if astral_generation::request_control().is_some() {
+            return self
+                .live_change(
+                    operation,
+                    refresh_token,
+                    astral_generation::Change::Session,
+                    None,
+                    true,
+                )
+                .await?
+                .map_or(Ok(()), |_| Err(UnifiedLoginError::Unknown));
+        }
+
         if operation.as_bytes() == &[0; 16] {
             return Err(UnifiedLoginError::InvalidInput);
         }
@@ -109,7 +122,7 @@ impl UnifiedLoginService {
             tx.rollback().await.map_err(unknown)?;
             return Err(error);
         }
-        tx.commit().await.map_err(unknown)?;
+        self.commit_rotation(tx).await.map_err(unknown)?;
         drop(connection);
         self.verify_logout(operation, refresh, context).await
     }

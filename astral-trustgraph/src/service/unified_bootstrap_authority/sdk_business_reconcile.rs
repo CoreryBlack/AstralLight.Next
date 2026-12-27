@@ -20,7 +20,6 @@ use astral_db::{
     unified_sensitive_read_audit::{
         reconcile_sensitive_read_audit, stage_sensitive_read_audit, SensitiveReadAuditInput,
     },
-    unified_session_candidate::lock_access_session_candidate,
 };
 use astral_sdk_contracts::UnifiedSdkBusinessRecoveryRequest;
 use astral_types::unified_authorization::AuthorizationId;
@@ -137,7 +136,7 @@ impl UnifiedBootstrapSelfAuthority {
             || actual.method != "POST"
             || actual.path_and_query != UNIFIED_SDK_BUSINESS_RECOVERY_PATH
             || actual.operation_id.is_some()
-            || ledger.writer_fingerprint() != self.database.fingerprint()
+            || ledger.writer_fingerprint() != self.sdk_database().fingerprint()
         {
             return Err(Error::Invalid);
         }
@@ -213,7 +212,11 @@ impl UnifiedBootstrapSelfAuthority {
             .filter(|remaining| !remaining.is_zero())
             .ok_or(Error::Unavailable)?;
         let result = tokio::time::timeout(available, async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unavailable)?;
+            let mut connection = self
+                .sdk_pool()
+                .acquire()
+                .await
+                .map_err(|_| Error::Unavailable)?;
             connection.close_on_drop();
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 .execute(&mut *connection)
@@ -221,20 +224,11 @@ impl UnifiedBootstrapSelfAuthority {
                 .map_err(|_| Error::Unavailable)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unavailable)?;
             let staged = async {
-                let mut session = lock_access_session_candidate(
-                    &mut tx,
-                    &self.database,
-                    &gateway,
-                    gateway.context().issued_at_ms / 1_000,
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(|_| Error::Unavailable)?;
-                let valid_until = session.dependency().dependency.valid_until;
-                let mut actor = session
-                    .lock_actor_policy_scope(&self.database, self.limits.timeout)
+                let mut actor = self
+                    .sdk_actor(&mut tx, &gateway)
                     .await
                     .map_err(|_| Error::Unavailable)?;
+                let valid_until = actor.until;
                 if actor.actor() != original.actor()
                     || actor.token() != gateway.candidate_token_session()
                 {
@@ -289,7 +283,7 @@ impl UnifiedBootstrapSelfAuthority {
                 output_hash.update(observation.observed_at.to_be_bytes());
                 let audit = stage_sensitive_read_audit(
                     actor.transaction(),
-                    &self.database,
+                    self.sdk_database(),
                     SensitiveReadAuditInput {
                         audit_id,
                         actor: gateway.context().identity,
@@ -345,7 +339,7 @@ impl UnifiedBootstrapSelfAuthority {
                     return Err(error);
                 }
             };
-            self.database
+            self.sdk_database()
                 .verify_in_tx(&mut tx)
                 .await
                 .map_err(|_| Error::AuditUnknown(audit_id))?;
@@ -362,15 +356,23 @@ impl UnifiedBootstrapSelfAuthority {
                 .await
                 .map_err(|_| Error::AuditUnknown(audit_id))?;
             drop(connection);
-            reconcile_sensitive_read_audit(&self.pool, &self.database, &audit, self.limits.timeout)
-                .await
-                .map_err(|_| Error::AuditUnknown(audit_id))?;
+            reconcile_sensitive_read_audit(
+                self.sdk_pool(),
+                self.sdk_database(),
+                &audit,
+                self.limits.timeout,
+            )
+            .await
+            .map_err(|_| Error::AuditUnknown(audit_id))?;
             if Instant::now() >= session_deadline
                 || Instant::now() >= gateway_deadline
                 || validity.remaining().is_none()
             {
                 return Err(Error::AuditUnknown(audit_id));
             }
+            super::sdk_effect::confirm(self, &original)
+                .await
+                .map_err(|_| Error::Unavailable)?;
             Ok(FreshSdkRecoveryObservation {
                 observation,
                 validity,
@@ -385,3 +387,5 @@ impl UnifiedBootstrapSelfAuthority {
         result
     }
 }
+
+use astral_db::unified_sdk_mapping::SdkActor;

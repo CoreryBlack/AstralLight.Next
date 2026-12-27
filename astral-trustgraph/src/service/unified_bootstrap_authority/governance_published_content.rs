@@ -13,6 +13,7 @@ use astral_db::unified_content_mirror::{
     capture_session_plan_content, ContentMirrorLimits, SessionPlanContentObservation,
 };
 use astral_db::unified_governance_admission::UnifiedGovernanceAdmissionVerifier;
+use astral_db::UnifiedConnection;
 use astral_mq::unified_session_fence::SessionFenceContext;
 use astral_types::unified_authorization::{
     AuthorizationId, FenceMembership, FencePlan, FenceScope, FenceScopes, GovernanceBatch,
@@ -22,7 +23,6 @@ use policy_engine::unified_request_fence::{
     LocalDrainEvidence, LocalRequestFence, LocalSessionDrainEvidence, LocalSessionFencePlan,
 };
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
 
 use super::UnifiedBootstrapSelfAuthority;
 
@@ -49,7 +49,6 @@ impl FenceContentBounds {
 /// acknowledgement, a serving permit or a proof of writer completeness.
 pub struct FenceContentAppliedCandidate {
     installed: Vec<super::shared_rules::Installed>,
-    signed_scopes: Vec<PublicationScope>,
     authority_instance: AuthorizationId,
     plan: FencePlan,
     notice_id: AuthorizationId,
@@ -88,56 +87,13 @@ impl FenceContentAppliedCandidate {
             && authority
                 .local_request_fence
                 .as_ref()
-                .is_some_and(|fence| fence.recheck_drain_evidence(drain, &self.plan).is_ok())
-    }
-
-    /// Re-read the exact signed set after waiting for peers. The caller
-    /// brackets this with witnesses and authenticated notice / APPLIED checks.
-    /// Do not apply the same delta twice or issue a fresh content deadline.
-    pub(in crate::service) async fn recheck_installed_scopes(
-        &self,
-        authority: &UnifiedBootstrapSelfAuthority,
-        drain: &LocalDrainEvidence,
-        expected: &[u8; 32],
-    ) -> Result<(), FenceContentApplyError> {
-        use FenceContentApplyError as Error;
-        if &self.content_commitment != expected || !self.is_current_with_drain(authority, drain) {
-            return Err(Error::Unknown);
-        }
-        let verifier = authority
-            .governance_admission_verifier()
-            .map_err(|_| Error::Conflict)?;
-        let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| Error::Unknown)?;
-        let current = authority
-            .read_current_publication_scopes(
-                &mut connection,
-                &verifier,
-                &self.signed_scopes,
-                self.deadline,
-            )
-            .await?;
-        drop(connection);
-        if current_scope_commitment(&self.plan, &current, Some(self.plan.batch_id()))? != *expected
-            || Instant::now() >= self.deadline
-            || !self.installed.iter().all(|entry| entry.current())
-        {
-            return Err(Error::Unknown);
-        }
-        Ok(())
+                .is_some_and(|fence| fence.confirm_delivery_drain(drain, &self.plan).is_ok())
     }
 
     pub(crate) fn content_commitment(
         &self,
         authority: &UnifiedBootstrapSelfAuthority,
     ) -> Option<[u8; 32]> {
-        if !self.is_locally_current(authority) {
-            return None;
-        }
         self.is_locally_current(authority)
             .then_some(self.content_commitment)
     }
@@ -237,7 +193,7 @@ impl UnifiedBootstrapSelfAuthority {
         };
         let result = tokio::time::timeout(timeout, async {
             fence
-                .recheck_session_drain_evidence(local, &local_plan)
+                .confirm_session_delivery_drain(local, &local_plan)
                 .map_err(|_| Error::Unknown)?;
             let content = capture_session_plan_content(
                 &self.pool,
@@ -249,7 +205,7 @@ impl UnifiedBootstrapSelfAuthority {
             .await
             .map_err(|_| Error::Unknown)?;
             fence
-                .recheck_session_drain_evidence(local, &local_plan)
+                .confirm_session_delivery_drain(local, &local_plan)
                 .map_err(|_| Error::Unknown)?;
             if !content.is_current(material) || Instant::now() >= deadline {
                 return Err(Error::Unknown);
@@ -275,6 +231,7 @@ impl UnifiedBootstrapSelfAuthority {
             AuthorizationId,
             [u8; 32],
             Vec<astral_types::unified_authorization::SignedRuleDelta>,
+            Vec<PublicationScope>,
         ),
         FenceContentApplyError,
     > {
@@ -284,14 +241,24 @@ impl UnifiedBootstrapSelfAuthority {
                     .reconcile_fence_published(plan, batch, request_digest, context)
                     .await
                     .map_err(|_| FenceContentApplyError::Unknown)?;
-                (receipt.message_id(), *receipt.wire_digest(), receipt.deltas)
+                (
+                    receipt.message_id(),
+                    *receipt.wire_digest(),
+                    receipt.deltas,
+                    receipt.scopes,
+                )
             }
             None => {
                 let receipt = self
                     .recover_fence_published(plan, request_digest, context)
                     .await
                     .map_err(|_| FenceContentApplyError::Unknown)?;
-                (receipt.message_id(), *receipt.wire_digest(), receipt.deltas)
+                (
+                    receipt.message_id(),
+                    *receipt.wire_digest(),
+                    receipt.deltas,
+                    receipt.scopes,
+                )
             }
         };
         Ok(identity)
@@ -302,16 +269,13 @@ impl UnifiedBootstrapSelfAuthority {
     // for verified resident rules. Do not retain a connection across peer I/O.
     async fn read_current_publication_scopes(
         &self,
-        connection: &mut sqlx::MySqlConnection,
+        connection: &mut UnifiedConnection,
         verifier: &UnifiedGovernanceAdmissionVerifier,
         scopes: &[PublicationScope],
         deadline: Instant,
     ) -> Result<Vec<AtomicScopeCurrentObservation>, FenceContentApplyError> {
         use FenceContentApplyError as Error;
-        let mut tx = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            .await
-            .map_err(|_| Error::Unknown)?;
+        let mut tx = connection.snapshot().await.map_err(|_| Error::Unknown)?;
         let checked = super::governance_recovery::verify_anchored_current(
             self,
             &mut tx,
@@ -364,50 +328,23 @@ impl UnifiedBootstrapSelfAuthority {
                 .filter(|v| !v.is_zero())
                 .ok_or(Error::Unknown)
         };
-        let result = tokio::time::timeout(timeout, async {
+        let result = tokio::time::timeout(remaining()?, async {
             let local = fence.drain_active_plan(plan).map_err(|_| Error::Unknown)?;
-            let (first_id, first_digest, _) = self
+            let (first_id, first_digest, _, scopes) = self
                 .publication_identity(plan, batch, request_digest, context)
                 .await
                 .inspect_err(|error| {
                     tracing::error!(?error, "governance publication identity failed")
                 })?;
             fence
-                .recheck_drain_evidence(&local, plan)
+                .confirm_delivery_drain(&local, plan)
                 .map_err(|_| Error::Unknown)?;
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *connection)
+            let mut connection = UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| Error::Unknown)?;
-            // The ledger verifier takes row locks with SELECT ... FOR UPDATE.
-            // Keep this transaction mutation-free and roll it back below, but
-            // MySQL cannot run those locking reads in a READ ONLY transaction.
-            let mut tx = connection
-                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT")
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let fence_verifier = self
-                .governance_fence_verifier
-                .as_ref()
-                .ok_or(Error::Conflict)?;
-            let recovered =
-                astral_db::unified_governance_fence::recover_published_fence_ledger_in_transaction(
-                    &mut tx,
-                    &self.database,
-                    plan,
-                    request_digest,
-                    fence_verifier,
-                    &verifier,
-                    remaining()?,
-                )
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let scopes = recovered
-                .signed_scopes_in_transaction(&mut tx, &verifier)
-                .await
-                .map_err(|_| Error::Unknown)?;
+            // The atomic observation already reconstructed and verified all
+            // scope signatures in the locked ledger transaction. The following
+            // read checks their current heads in a fresh snapshot.
             let signed_fence_scopes =
                 FenceScopes::recover(scopes.iter().copied().map(|scope| match scope.kind {
                     PublicationScopeKind::CardBindings => FenceScope::Card {
@@ -422,31 +359,47 @@ impl UnifiedBootstrapSelfAuthority {
             if signed_fence_scopes != *plan.scopes() {
                 return Err(Error::Unknown);
             }
-            tx.rollback().await.map_err(|_| Error::Unknown)?;
             let checked = self
                 .read_current_publication_scopes(&mut connection, &verifier, &scopes, deadline)
                 .await?;
-            drop(connection);
+            connection.release();
             let content_commitment =
                 current_scope_commitment(plan, &checked, Some(plan.batch_id()))?;
-            let last = self
-                .publication_identity(plan, batch, request_digest, context)
-                .await
-                .inspect_err(|error| {
-                    tracing::error!(?error, "governance publication identity failed")
-                })?;
-            if (first_id, first_digest) != (last.0, last.1)
-                || fence.recheck_drain_evidence(&local, plan).is_err()
+            // Prepare only a non-serving candidate while reconciling the
+            // second signed observation. No local fence is released here.
+            let (last, prepared) = tokio::join!(
+                self.publication_identity(plan, batch, request_digest, context),
+                async {
+                    match self.replica_stage.get() {
+                        Some(stage) => stage.applied(plan.batch_id(), self, &checked).await,
+                        None => true,
+                    }
+                }
+            );
+            let last = last.inspect_err(|error| {
+                tracing::error!(?error, "governance publication identity failed")
+            })?;
+            if !prepared
+                || (first_id, first_digest) != (last.0, last.1)
+                || last.3 != scopes
+                || fence.confirm_delivery_drain(&local, plan).is_err()
                 || Instant::now() >= deadline
             {
                 return Err(Error::Unknown);
             }
             // All database reads have finished. Keep the exact local drain
-            // through lock acquisition and the in-place install. A failed
+            // through the atomic install. A failed
             // post-check leaves the fence held and replay is idempotent.
             self.check_rollback_witness()
                 .await
                 .map_err(|_| Error::Unknown)?;
+            if let Some(stage) = self.replica_stage.get() {
+                if !stage.covers(plan.batch_id(), &checked)
+                    || fence.confirm_delivery_drain(&local, plan).is_err()
+                {
+                    return Err(Error::Unknown);
+                }
+            }
             let installed = self
                 .shared_rules
                 .install(
@@ -454,12 +407,11 @@ impl UnifiedBootstrapSelfAuthority {
                     last.2,
                     super::shared_rules::InstallMode::Publish,
                     deadline,
-                    || fence.recheck_drain_evidence(&local, plan).is_ok(),
+                    || fence.confirm_delivery_drain(&local, plan).is_ok(),
                 )
                 .await?;
             let candidate = FenceContentAppliedCandidate {
                 installed,
-                signed_scopes: scopes,
                 authority_instance: self.instance_id,
                 plan: plan.clone(),
                 notice_id: last.0,

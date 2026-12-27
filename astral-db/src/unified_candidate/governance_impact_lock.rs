@@ -24,6 +24,7 @@ pub struct LockedGovernanceImpactCandidates<'a, 'db> {
     transaction: &'a mut Transaction<'db, MySql>,
     steps: Vec<GovernanceImpactStepCandidate>,
     observed_at: i64,
+    checked_at: i64,
 }
 
 impl<'db> LockedGovernanceImpactCandidates<'_, 'db> {
@@ -38,6 +39,11 @@ impl<'db> LockedGovernanceImpactCandidates<'_, 'db> {
     /// clock or a proof that the observations remain valid until commit.
     pub(crate) fn observed_at(&self) -> i64 {
         self.observed_at
+    }
+
+    /// Writer time and endpoint checked after the complete ordered lock set.
+    pub(crate) fn checked_at(&self) -> i64 {
+        self.checked_at
     }
 }
 
@@ -120,10 +126,12 @@ pub(super) async fn lock<'a, 'db>(
         .record(started.elapsed().as_secs_f64());
     metrics::counter!("astral_unified_governance_impact_lock_total", "outcome" => outcome)
         .increment(1);
+    let (steps, checked_at) = result?;
     Ok(LockedGovernanceImpactCandidates {
         transaction,
-        steps: result?,
+        steps,
         observed_at,
+        checked_at,
     })
 }
 
@@ -132,12 +140,28 @@ async fn lock_inner(
     authority: &UnifiedDatabaseAuthority,
     batch: &GovernanceBatch,
     observed_at: i64,
-) -> Result<Vec<GovernanceImpactStepCandidate>, GovernanceBindingLockError> {
+) -> Result<(Vec<GovernanceImpactStepCandidate>, i64), GovernanceBindingLockError> {
     authority.verify_in_tx(transaction).await.map_err(unknown)?;
+    let rows = lock_rows(transaction, batch, observed_at).await?;
+    let checked_at = authority
+        .verified_time(transaction)
+        .await
+        .map_err(unknown)?;
+    if checked_at < observed_at {
+        return Err(GovernanceBindingLockError::Conflict);
+    }
+    Ok((rows, checked_at))
+}
+
+pub(super) async fn lock_rows(
+    transaction: &mut Transaction<'_, MySql>,
+    batch: &GovernanceBatch,
+    observed_at: i64,
+) -> Result<Vec<GovernanceImpactStepCandidate>, GovernanceBindingLockError> {
     let sets: BTreeSet<_> = batch
         .changes()
         .iter()
-        .map(|change| change.draft().expected_rule_set.rule_set_id)
+        .flat_map(|change| change.draft().rule_sets().iter().map(|h| h.rule_set_id))
         .collect();
     let mut full_sets = BTreeSet::new();
     let mut created = BTreeSet::new();
@@ -146,18 +170,28 @@ async fn lock_inner(
             GovernanceAction::BindRuleSet { binding, .. } => {
                 created.insert(binding.binding_id);
             }
-            GovernanceAction::ReplaceRuleSetVersion { .. } => {
-                full_sets.insert(change.draft().expected_rule_set.rule_set_id);
+            GovernanceAction::SetUserCardState { .. }
+            | GovernanceAction::RetireRuleSet
+            | GovernanceAction::ReplaceRuleSetVersion { .. } => {
+                full_sets.extend(change.draft().rule_sets().iter().map(|h| h.rule_set_id));
             }
-            GovernanceAction::UnbindRuleSet { .. } => {}
+            GovernanceAction::ConfirmBinding { .. }
+            | GovernanceAction::RevokeConfirmation { .. }
+            | GovernanceAction::UnbindRuleSet { .. } => {}
         }
     }
     let mut removed = BTreeMap::<_, BTreeSet<_>>::new();
     for change in batch.changes() {
-        if let GovernanceAction::UnbindRuleSet { binding_before, .. } = &change.draft().action {
+        if let GovernanceAction::ConfirmBinding {
+            binding: binding_before,
+            ..
+        }
+        | GovernanceAction::RevokeConfirmation { binding_before, .. }
+        | GovernanceAction::UnbindRuleSet { binding_before, .. } = &change.draft().action
+        {
             if !created.contains(&binding_before.binding_id) {
                 removed
-                    .entry(change.draft().expected_rule_set.rule_set_id)
+                    .entry(binding_before.rule_set_id)
                     .or_default()
                     .insert(binding_before.binding_id);
             }
@@ -170,7 +204,7 @@ async fn lock_inner(
             .checked_sub(total)
             .ok_or(GovernanceBindingLockError::BudgetExceeded)?;
         let (coverage, rows) = if full_sets.contains(&rule_set_id) {
-            let rows = sqlx::query("SELECT LEFT(b.binding_id,17) AS binding_id, LEFT(b.rule_set_id,17) AS rule_set_id, LEFT(b.user_card_id,17) AS binding_card_id, b.valid_from, b.valid_until, LEFT(b.owner_scope,25) AS owner_scope, LEFT(b.tenant_scope,25) AS tenant_scope, b.removed_at, LEFT(b.removed_by,17) AS removed_by, LEFT(c.user_card_id,17) AS card_id, LEFT(c.user_id,17) AS user_id, LEFT(c.tenant_id,17) AS tenant_id FROM unified_auth_card_rule_set_binding b LEFT JOIN unified_auth_user_card c ON c.user_card_id=b.user_card_id WHERE b.rule_set_id=? AND (b.removed_at IS NULL OR b.removed_at<=0 OR b.removed_at>? OR b.removed_by IS NULL OR b.removed_by=X'00000000000000000000000000000000') ORDER BY b.binding_id LIMIT ? FOR UPDATE")
+            let rows = sqlx::query("SELECT LEFT(b.binding_id,17) AS binding_id, LEFT(b.rule_set_id,17) AS rule_set_id, LEFT(b.user_card_id,17) AS binding_card_id, b.valid_from, b.valid_until, LEFT(b.owner_scope,25) AS owner_scope, LEFT(b.tenant_scope,25) AS tenant_scope, b.removed_at, LEFT(b.removed_by,17) AS removed_by, LEFT(c.user_card_id,17) AS card_id, LEFT(c.user_id,17) AS user_id, LEFT(c.tenant_id,17) AS tenant_id FROM memory_card_rule_set_binding b LEFT JOIN memory_user_card c ON c.user_card_id=b.user_card_id WHERE b.rule_set_id=? AND (b.removed_at IS NULL OR b.removed_at<=0 OR b.removed_at>? OR b.removed_by IS NULL OR b.removed_by=X'00000000000000000000000000000000') ORDER BY b.binding_id LIMIT ? FOR UPDATE")
             .bind(rule_set_id.as_bytes().as_slice()).bind(observed_at).bind((remaining + 1) as i64)
             .fetch_all(&mut **transaction).await.map_err(unknown)?;
             (ImpactCoverageCandidate::FullRuleSet, rows)
@@ -178,7 +212,7 @@ async fn lock_inner(
             let mut rows = Vec::new();
             if let Some(binding_ids) = removed.get(&rule_set_id) {
                 for binding_id in binding_ids {
-                    let row = sqlx::query("SELECT LEFT(b.binding_id,17) AS binding_id, LEFT(b.rule_set_id,17) AS rule_set_id, LEFT(b.user_card_id,17) AS binding_card_id, b.valid_from, b.valid_until, LEFT(b.owner_scope,25) AS owner_scope, LEFT(b.tenant_scope,25) AS tenant_scope, b.removed_at, LEFT(b.removed_by,17) AS removed_by, LEFT(c.user_card_id,17) AS card_id, LEFT(c.user_id,17) AS user_id, LEFT(c.tenant_id,17) AS tenant_id FROM unified_auth_card_rule_set_binding b LEFT JOIN unified_auth_user_card c ON c.user_card_id=b.user_card_id WHERE b.rule_set_id=? AND b.binding_id=? FOR UPDATE")
+                    let row = sqlx::query("SELECT LEFT(b.binding_id,17) AS binding_id, LEFT(b.rule_set_id,17) AS rule_set_id, LEFT(b.user_card_id,17) AS binding_card_id, b.valid_from, b.valid_until, LEFT(b.owner_scope,25) AS owner_scope, LEFT(b.tenant_scope,25) AS tenant_scope, b.removed_at, LEFT(b.removed_by,17) AS removed_by, LEFT(c.user_card_id,17) AS card_id, LEFT(c.user_id,17) AS user_id, LEFT(c.tenant_id,17) AS tenant_id FROM memory_card_rule_set_binding b LEFT JOIN memory_user_card c ON c.user_card_id=b.user_card_id WHERE b.rule_set_id=? AND b.binding_id=? FOR UPDATE")
                         .bind(rule_set_id.as_bytes().as_slice()).bind(binding_id.as_bytes().as_slice())
                         .fetch_optional(&mut **transaction).await.map_err(unknown)?
                         .ok_or(GovernanceBindingLockError::Conflict)?;
@@ -208,6 +242,44 @@ async fn lock_inner(
             | ImpactSequenceError::Incomplete
             | ImpactSequenceError::Conflict => GovernanceBindingLockError::Conflict,
         })?;
-    authority.verify_in_tx(transaction).await.map_err(unknown)?;
     Ok(steps)
+}
+
+/// One exclusive borrow, one immutable batch and one outer timeout. The caller
+/// has already checked the writer on this transaction. Recheck the endpoint
+/// and time after the ordered locks, before any source writes.
+pub(crate) async fn lock_batch_rows<'a, 'db>(
+    tx: &'a mut Transaction<'db, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    batch: &GovernanceBatch,
+    observed_at: i64,
+) -> Result<
+    (
+        Vec<policy_engine::unified_governance::BindingStepCandidate>,
+        Vec<policy_engine::unified_governance::RuleSetVersionCandidate>,
+        LockedGovernanceImpactCandidates<'a, 'db>,
+    ),
+    GovernanceBindingLockError,
+> {
+    if observed_at <= 0 {
+        return Err(GovernanceBindingLockError::InvalidRequest);
+    }
+    let bindings = super::governance_lock::lock_rows(tx, batch, observed_at).await?;
+    let (_, versions) = super::governance_rule_set_lock::lock_rows(tx, batch).await?;
+    super::governance_confirmation_lock::lock_rows(tx, batch, observed_at).await?;
+    let steps = lock_rows(tx, batch, observed_at).await?;
+    let checked_at = authority.verified_time(tx).await.map_err(unknown)?;
+    if checked_at < observed_at {
+        return Err(GovernanceBindingLockError::Conflict);
+    }
+    Ok((
+        bindings,
+        versions,
+        LockedGovernanceImpactCandidates {
+            transaction: tx,
+            steps,
+            observed_at,
+            checked_at,
+        },
+    ))
 }

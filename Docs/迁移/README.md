@@ -1,6 +1,14 @@
 # Rust 迁移与运维
 
-本目录仅保留 Rust 后端迁移、schema、ORG_SCOPE 和验证边界相关资料。
+## 新库初始化
+
+**BREAKING CHANGE**　本构建起删除 `astral-migrate`、`apply_migrations`、`school_tenant_cutover_report`、V4 数据库导入和 V6 迁移目录。停止使用旧基准建库脚本。新环境将 `ASTRAL_UNIFIED_DATABASE_URL` 指向独立空库，使用 `cargo run --locked -p astral-db --bin astral-unified-fresh-schema`。该命令只建表，初始治理、见证和节点准入仍需单独完成。
+
+初始化与测试 Compose 依次使用[统一授权](../../astral-db/fresh-schema/unified_authorization.sql)、[监控](../../astral-db/fresh-schema/monitor.sql)和[监控操作](../../astral-db/fresh-schema/monitor_operation.sql)。[见证库](../../astral-db/fresh-schema/unified_authorization_witness.sql)与主库隔离。创建中断时停止启动并核对已创建对象，重新使用独立空库。回退时恢复原构建与配套数据库，禁止向当前库混装旧表。
+
+[保留业务定义](../../astral-db/historical-business/)与 [V4 业务参考](../sql/paused_business.sql.disabled)仅记录尚未替换的业务与历史依赖，部分外键指向已退役对象。构建和启动均不执行这些文件。历史集成测试需要原有隔离夹具，旧库只读校验无法通过时停止。没有数据迁移、自动删表或旧授权回退。
+
+## 设计与历史资料
 
 - [SDK 身份映射迁移与恢复](SDK身份映射迁移与恢复_V1.0.md)
 - [主线统一授权迁移方案（草案）](主线统一授权迁移方案_V0.1.md)：新分布式双卡模型的迁移前置、独立 SQL 草案、失败对账和恢复；当前代码和真实依赖验证未完成，不构成采用或执行授权。

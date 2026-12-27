@@ -37,483 +37,12 @@ pub struct RevokeSessionRequest {
 // Canonical `auth_device_session` row type is shared with
 // `session_repository` to keep one sqlx mapping.
 
-/// 会话路由
+/// Only the retained administrative revoke operation remains on this surface.
 pub fn session_routes() -> Router<AppState> {
-    session_routes_without_unified()
-        .route("/sessions/logout", post(logout))
-        .route("/sessions/refresh", post(refresh_token))
-}
-
-pub(crate) fn session_routes_without_unified() -> Router<AppState> {
     Router::new().route("/sessions/revoke", post(revoke_session))
 }
-
-/// POST /api/v1/auth/sessions/refresh — rotate the access/refresh pair.
-///
-/// 对齐 Java TokenServiceImpl.resolveRefreshSession()：
-/// 1. 查找设备会话 → 2. 检查 family 有效性 → 3. 检查过期 → 4. 签发新 token → 5. 更新会话
 fn is_platform_user(principal_kind: &str) -> bool {
     principal_kind == PrincipalKind::PlatformUser.as_str()
-}
-
-async fn refresh_token(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<ApiResponse<LoginResponse>>, AppError> {
-    let raw_refresh = bearer_token(&headers)
-        .ok_or_else(|| AppError::from(AstralError::Auth("REFRESH_BEARER_REQUIRED".into())))?;
-    let (claims, token_use) = decode_v2_token(raw_refresh, &state.config).map_err(|reason| {
-        AppError::from(AstralError::Auth(format!(
-            "Invalid refresh token: {reason}"
-        )))
-    })?;
-    if token_use != TokenUse::Refresh {
-        return Err(AppError::from(AstralError::Auth(
-            "REFRESH_TOKEN_REQUIRED".into(),
-        )));
-    }
-    let session_id = claims
-        .sid
-        .ok_or_else(|| AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into())))?;
-    let family_id = claims
-        .family_id
-        .ok_or_else(|| AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into())))?;
-    let user_id = claims
-        .sub
-        .parse::<i64>()
-        .map_err(|_| AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into())))?;
-    let refresh_hash = sha256_hash(raw_refresh);
-    // Reject stale APP_USER and other non-platform principals before any refresh
-    // lookup or rotation can occur.
-    if !is_platform_user(&claims.principal_kind) {
-        return Err(AppError::from(AstralError::Auth(
-            "PRINCIPAL_KIND_INVALID".into(),
-        )));
-    }
-    let session = match session_repo::load_active_refresh_session(&state.db, &refresh_hash)
-        .await?
-        .filter(|row| {
-            row.session_id == session_id
-                && row.family_id == family_id
-                && row.user_id == user_id
-                && row.session_version == claims.session_version.unwrap_or_default()
-                && row.session_epoch == claims.sev.unwrap_or_default()
-        }) {
-        Some(session) => session,
-        None => {
-            // A validly signed refresh token that still names an active session
-            // but no longer matches its durable hash is a reuse signal. Revoke
-            // the family before returning the failure so a stolen rotated token
-            // cannot leave the replacement credential usable.
-            if let Some(current) =
-                session_repo::load_active_session_context(&state.db, session_id, user_id, family_id)
-                    .await?
-            {
-                if current.refresh_token_hash != refresh_hash {
-                    if let Err(error) =
-                        revoke_token_family(&state, current.family_id, "TOKEN_REUSE_DETECTED").await
-                    {
-                        return Err(AppError::from(AstralError::Auth(format!(
-                            "TOKEN_REUSE_DETECTED; failed to revoke family: {error}"
-                        ))));
-                    }
-                    return Err(AppError::from(AstralError::Auth(
-                        "Token reuse detected. All sessions have been revoked.".into(),
-                    )));
-                }
-            }
-            return Err(AppError::from(AstralError::Auth(
-                "Invalid refresh session".into(),
-            )));
-        }
-    };
-    if session
-        .credential_version
-        .is_none_or(|version| version <= 0)
-    {
-        return Err(AppError::from(AstralError::Auth(
-            "CREDENTIAL_REVISION_REQUIRED".into(),
-        )));
-    }
-    refresh_token_from_session(&state, session, raw_refresh).await
-}
-
-async fn refresh_token_from_session(
-    state: &AppState,
-    session: DeviceSessionRow,
-    raw_refresh: &str,
-) -> Result<Json<ApiResponse<LoginResponse>>, AppError> {
-    let now = utc_db_now();
-    let refresh_hash = sha256_hash(raw_refresh);
-
-    // Step 2: 检查 Token Family 有效性（platform_v4: family_id 是 BIGINT FK）
-    match check_family_valid(&state.db, session.family_id).await {
-        Ok(FamilyStatus::Revoked) => {
-            // Token 被盗：已撤销的 family 中出现 refresh 尝试 → 撤销该会话及 family
-            tracing::warn!(
-                user_id = %session.user_id,
-                family_id = %session.family_id,
-                "refresh token reuse detected: family already revoked"
-            );
-            if let Err(e) =
-                revoke_token_family(state, session.family_id, "TOKEN_REUSE_DETECTED").await
-            {
-                return Err(AppError::from(AstralError::Auth(format!(
-                    "TOKEN_REUSE_DETECTED; failed to revoke token family: {e}"
-                ))));
-            }
-            return Err(AppError::from(AstralError::Auth(
-                "Token reuse detected. All sessions have been revoked.".into(),
-            )));
-        }
-        Ok(FamilyStatus::Expired) => {
-            return Err(AppError::from(AstralError::Auth(
-                "Token family expired. Please login again.".into(),
-            )));
-        }
-        Ok(FamilyStatus::Active) => {}
-        Ok(FamilyStatus::NotFound) => {
-            // A session without a verifiable family cannot safely mint a replacement token.
-            // This also rejects legacy/corrupt family_id=0 rows; only sessions with a
-            // persisted, active family retain refresh compatibility.
-            tracing::warn!(family_id = %session.family_id, "refresh refused: token family not found");
-            return Err(AppError::from(AstralError::Auth(
-                "Token family not found. Please login again.".into(),
-            )));
-        }
-        Ok(FamilyStatus::Unknown(status)) => {
-            // Fail closed: new/invalid family states must never be treated as ACTIVE.
-            tracing::warn!(family_id = %session.family_id, status = %status, "refresh refused: unknown token family status");
-            return Err(AppError::from(AstralError::Auth(
-                "Token family status is not refreshable. Please login again.".into(),
-            )));
-        }
-        Err(e) => {
-            // Family state is security-critical: do not issue a new access token when
-            // its database lookup is unavailable.
-            tracing::error!(family_id = %session.family_id, error = %e, "check_family_valid failed, refusing refresh");
-            return Err(AppError::from(e));
-        }
-    }
-
-    // Step 3: 检查过期
-    if session
-        .refresh_expires_at
-        .map(|expires_at| expires_at <= now)
-        .unwrap_or(true)
-    {
-        tracing::warn!(session_id = %session.session_id, "refresh failed: token expired");
-        return Err(AppError::from(AstralError::Auth(
-            "Refresh token expired".into(),
-        )));
-    }
-
-    // Step 4: 查询用户信息（JOIN identity_card + platform_user）
-    // identity_card 只提供身份事实；组织 scope 随后从 selected user_card 读取。
-    let user = sqlx::query_as::<_, (i64, i64, String, Option<i64>, Option<String>)>(
-        "SELECT ic.card_id, ic.user_id, ic.status, ic.token_version, \
-                DATE_FORMAT(ic.expires_at, '%Y-%m-%dT%H:%i:%sZ') AS expires_at \
-         FROM identity_card ic \
-         INNER JOIN platform_user u ON u.user_id = ic.user_id AND u.deleted_at IS NULL \
-         WHERE ic.user_id = ? AND u.status = 'ACTIVE' AND ic.status = 'ACTIVE' \
-           AND (ic.expires_at IS NULL OR ic.expires_at >= UTC_TIMESTAMP()) \
-         ORDER BY ic.card_id ASC LIMIT 1",
-    )
-    .bind(session.user_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AstralError::Database(format!("Query user failed: {e}")))?
-    .ok_or_else(|| AstralError::Auth("User not found".into()))?;
-
-    let id_card = astral_types::IdentityCard {
-        card_id: Some(user.0),
-        user_id: user.1,
-        status: user.2,
-        token_version: user.3,
-        expires_at: user.4,
-        disabled_reason: None,
-        last_used_at: None,
-        created_at: None,
-        updated_at: None,
-    };
-
-    // Platform sessions require the persisted user card. Identity and organization
-    // scope are reloaded and validated before rotating any credential.
-    let user_card_for_jwt = match session.current_user_card_id {
-        Some(target_card_id) => {
-            let uc = sqlx::query_as::<
-                _,
-                (
-                    i64,
-                    Option<i64>,
-                    String,
-                    Option<i64>,
-                    Option<i64>,
-                    Option<i32>,
-                    Option<bool>,
-                    Option<i64>,
-                ),
-            >(
-                "SELECT uc.card_id, uc.domain_id, uc.card_type, uc.template_id, uc.tenant_id, \
-                                uc.priority, uc.is_primary, uc.level_id \
-                         FROM user_card uc \
-                         INNER JOIN tenant t ON t.tenant_id = uc.tenant_id AND t.status = 'ACTIVE' \
-                         INNER JOIN tenant_domain_map tdm ON tdm.tenant_id = uc.tenant_id \
-                           AND tdm.domain_id = uc.domain_id AND tdm.status = 'ACTIVE' \
-                         WHERE uc.card_id = ? AND uc.user_id = ? AND uc.card_status = 'ACTIVE' \
-                           AND uc.tenant_id > 0 AND uc.domain_id > 0 \
-                           AND uc.card_type != 'LEVEL_TEMPLATE_CARD' \
-                           AND (uc.valid_from IS NULL OR uc.valid_from <= UTC_TIMESTAMP()) \
-                           AND (uc.valid_until IS NULL OR uc.valid_until >= UTC_TIMESTAMP())",
-            )
-            .bind(target_card_id)
-            .bind(session.user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AstralError::Database(format!("Query user_card failed: {e}")))?;
-            match uc {
-                Some((
-                    card_id,
-                    domain_id,
-                    card_type,
-                    template_id,
-                    tenant_id,
-                    priority,
-                    is_primary,
-                    level_id,
-                )) => {
-                    // 签发资格权威校验：identity / user_card 重读后统一走资格服务，
-                    // tenant/domain ACTIVE 与时间窗口在签发前强制校验（fail-closed）。
-                    // 组织事实仍来自 user_card 行本身（JWT claims 不变），资格结果仅作门禁。
-                    if let Err(error) =
-                        astral_db::CardEligibilityService::verify_platform_card_pair(
-                            &state.db,
-                            &astral_types::PlatformCardPairRequest {
-                                user_id: session.user_id,
-                                identity_card_id: user.0,
-                                user_card_id: card_id,
-                            },
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            session_id = %session.session_id,
-                            target_card_id,
-                            user_id = %session.user_id,
-                            error = %error,
-                            "refresh refused: platform card pair not eligible"
-                        );
-                        return Err(AppError::from(map_eligibility_error(error, |_| {
-                            AstralError::Auth("USER_CARD_SCOPE_REQUIRED".into())
-                        })));
-                    }
-                    Some(astral_types::UserCard {
-                        card_id: Some(card_id),
-                        user_id: Some(user.1),
-                        domain_id,
-                        card_type,
-                        card_status: "ACTIVE".to_string(),
-                        template_id,
-                        level_id,
-                        priority,
-                        is_primary,
-                        valid_from: None,
-                        valid_until: None,
-                        created_at: None,
-                        updated_at: None,
-                        tenant_id,
-                    })
-                }
-                None => {
-                    tracing::warn!(
-                        session_id = %session.session_id,
-                        target_card_id,
-                        user_id = %session.user_id,
-                        "refresh refused: persisted user card no longer available"
-                    );
-                    return Err(AppError::from(AstralError::Auth(
-                        "CARD_SELECTION_REQUIRED: persisted user card no longer available".into(),
-                    )));
-                }
-            }
-        }
-        None => {
-            tracing::warn!(
-                session_id = %session.session_id,
-                user_id = %session.user_id,
-                "refresh refused: no user card bound to platform session"
-            );
-            return Err(AppError::from(AstralError::Auth(
-                "CARD_SELECTION_REQUIRED: no user card bound to session".into(),
-            )));
-        }
-    };
-
-    let next_session_version = session.session_version.checked_add(1).ok_or_else(|| {
-        AstralError::Auth("Session version exhausted. Please login again.".into())
-    })?;
-    let next_session_epoch = session
-        .session_epoch
-        .checked_add(1)
-        .ok_or_else(|| AstralError::Auth("Session epoch exhausted. Please login again.".into()))?;
-    let current_credential_version: Option<i64> = sqlx::query_scalar(
-        "SELECT credential_version FROM user_local_credential WHERE user_id = ? AND status = 'ACTIVE' LIMIT 1",
-    )
-    .bind(session.user_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|error| AstralError::Database(format!("Verify refresh credential revision failed: {error}")))?;
-    if current_credential_version
-        .is_none_or(|version| version <= 0 || session.credential_version != Some(version))
-    {
-        return Err(AppError::from(AstralError::Auth(
-            "CREDENTIAL_REVISION_MISMATCH".into(),
-        )));
-    }
-
-    let new_expiry = now + Duration::seconds(state.config.jwt.refresh.expiry_seconds);
-    let session_context = SessionContext {
-        session_id: session.session_id,
-        session_version: next_session_version,
-        session_epoch: next_session_epoch,
-        family_id: session.family_id,
-    };
-    let access_card = user_card_for_jwt
-        .as_ref()
-        .ok_or_else(|| AppError::from(AstralError::Auth("USER_CARD_CONTEXT_REQUIRED".into())))?;
-    let token_result = issue_access_token(
-        &state.config.jwt,
-        &id_card,
-        access_card,
-        session_context,
-        None,
-    )?;
-    let new_refresh_result =
-        issue_refresh_token(&state.config.jwt, session.user_id, session_context)?;
-    let new_refresh_hash = sha256_hash(&new_refresh_result.token);
-    let new_access_token = token_result.token.clone();
-    let expires_in = token_result.expires_in;
-
-    // Step 6: 原子轮换 refresh token。旧 hash 必须仍是当前值；并发请求中只有一个
-    // UPDATE 能影响一行，失败者按 token reuse 处理并撤销整个 family。
-    // 会话轮换的 autocommit source 栅栏：hub 已装则 fail-closed 取得（不可得即
-    // 拒绝轮换），await 窗口前武装取消栅栏——窗口内取消/掉线 → sticky
-    // uncertain_source；结果判定后 proven 释放（CAS 未命中 0 行未发生 mutation，
-    // 同样 proven）。栅栏只围本条 SQL，不覆盖其前后的已验证本地加速登记。
-    let rotation_guard = source_writer_guard::begin_source_write()?;
-    let rotation = source_writer_guard::fenced_source_write(
-        rotation_guard,
-        sqlx::query(
-            "UPDATE auth_device_session SET refresh_token_hash = ?, refresh_expires_at = ?, \
-             session_state = 'ACTIVE', session_version = ?, session_epoch = ?, \
-             last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP \
-             WHERE session_id = ? AND user_id = ? AND refresh_token_hash = ? \
-               AND status = 'ACTIVE' AND session_state = 'ACTIVE' \
-               AND session_version = ? AND session_epoch = ?",
-        )
-        .bind(&new_refresh_hash)
-        .bind(new_expiry)
-        .bind(next_session_version)
-        .bind(next_session_epoch)
-        .bind(session.session_id)
-        .bind(session.user_id)
-        .bind(&refresh_hash)
-        .bind(session.session_version)
-        .bind(session.session_epoch)
-        .execute(&state.db),
-    )
-    .await
-    .map_err(|e| AstralError::Database(format!("Rotate refresh token failed: {e}")))?;
-
-    if !rotation_succeeded(rotation.rows_affected()) {
-        tracing::warn!(
-            session_id = %session.session_id,
-            family_id = %session.family_id,
-            "refresh token reuse detected during atomic rotation"
-        );
-        revoke_token_family(state, session.family_id, "TOKEN_REUSE_DETECTED")
-            .await
-            .map_err(|e| {
-                AstralError::Auth(format!(
-                    "TOKEN_REUSE_DETECTED; failed to revoke token family: {e}"
-                ))
-            })?;
-        return Err(AppError::from(AstralError::Auth(
-            "Token reuse detected. All sessions have been revoked.".into(),
-        )));
-    }
-
-    // The old access proof is closed only after the refresh-session CAS is
-    // proven successful. A failed or unknown CAS therefore cannot partially
-    // revoke the still-current credential.
-    delete_session_projections_before_epoch(state, session.session_id, next_session_epoch)
-        .await
-        .map_err(AppError::from)?;
-
-    // Credential tracking is security-critical: durable JTI proof in
-    // auth_session_jti_index is authoritative. Failure revokes the durable family
-    // so a rotated refresh state cannot survive without a trackable access token.
-    if let Err(projection_error) = store_session_grant_projection(
-        state,
-        &token_result,
-        SessionGrant::active(
-            &token_result,
-            session.user_id,
-            session.session_id,
-            id_card.card_id,
-            user_card_for_jwt.as_ref().and_then(|card| card.card_id),
-            user_card_for_jwt.as_ref().and_then(|card| card.tenant_id),
-            user_card_for_jwt.as_ref().and_then(|card| card.domain_id),
-            next_session_version,
-            next_session_epoch,
-            session.family_id,
-        ),
-    )
-    .await
-    {
-        if let Err(revoke_error) =
-            revoke_token_family(state, session.family_id, "ACCESS_TRACKING_UNAVAILABLE").await
-        {
-            tracing::error!(
-                family_id = %session.family_id,
-                %projection_error,
-                %revoke_error,
-                "access tracking failed and family revocation failed"
-            );
-        }
-        return Err(AppError::from(projection_error));
-    }
-
-    // The CAS above is the only refresh-token state transition.
-
-    tracing::info!(user_id = %id_card.user_id, "token refreshed");
-
-    let expires_in_millis = expires_in * 1000;
-    let refresh_expires_in_millis = state.config.jwt.refresh.expiry_seconds * 1000;
-
-    let resp = LoginResponse {
-        access_token: new_access_token,
-        refresh_token: new_refresh_result.token,
-        token_type: "Bearer".into(),
-        expires_in_millis,
-        refresh_expires_in_millis,
-        user: None,
-        current_card: None,
-        available_cards: None,
-        permissions: None,
-        roles: Some(vec!["USER".into()]),
-        enterprises: None,
-        session: Some(serde_json::json!({
-            "sessionId": session.session_id,
-            "familyId": session.family_id,
-            "sessionVersion": next_session_version,
-            "sessionEpoch": next_session_epoch,
-            "sessionState": "ACTIVE",
-            "currentUserCardId": user_card_for_jwt.as_ref().and_then(|card| card.card_id),
-        })),
-    };
-
-    Ok(Json(ApiResponse::success(resp)))
 }
 
 async fn revoke_session(
@@ -521,7 +50,7 @@ async fn revoke_session(
     headers: HeaderMap,
     Json(req): Json<RevokeSessionRequest>,
 ) -> Result<Json<ApiResponse<EmptyResponse>>, AppError> {
-    let raw = logout_bearer_credential(&headers)?;
+    let raw = revocation_bearer_credential(&headers)?;
     let (claims, token_use) = decode_v2_token(raw, &state.config)
         .map_err(|reason| AppError::from(AstralError::Auth(reason.into())))?;
     if !is_platform_user(&claims.principal_kind) {
@@ -591,61 +120,6 @@ async fn revoke_session(
     Ok(Json(ApiResponse::success(EmptyResponse)))
 }
 
-async fn logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<ApiResponse<String>>, AppError> {
-    let raw = logout_bearer_credential(&headers)?;
-    let (claims, token_use) = decode_v2_token(raw, &state.config)
-        .map_err(|reason| AppError::from(AstralError::Auth(reason.into())))?;
-    if !is_platform_user(&claims.principal_kind) {
-        return Err(AppError::from(AstralError::Auth(
-            "PRINCIPAL_KIND_INVALID".into(),
-        )));
-    }
-    match token_use {
-        TokenUse::Access => {
-            let user_id = claims
-                .sub
-                .parse::<i64>()
-                .map_err(|_| AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into())))?;
-            let session_id = claims.sid.ok_or_else(|| {
-                AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into()))
-            })?;
-            revoke_access_jti_transaction(&state, user_id, session_id, &claims.jti, "LOGOUT")
-                .await
-                .map_err(AppError::from)?;
-        }
-        TokenUse::Refresh => {
-            let user_id = claims
-                .sub
-                .parse::<i64>()
-                .map_err(|_| AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into())))?;
-            let session_id = claims.sid.ok_or_else(|| {
-                AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into()))
-            })?;
-            let family_id = claims.family_id.ok_or_else(|| {
-                AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into()))
-            })?;
-            let session_version = claims.session_version.ok_or_else(|| {
-                AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into()))
-            })?;
-            let session_epoch = claims.sev.ok_or_else(|| {
-                AppError::from(AstralError::Auth("SESSION_CONTEXT_INVALID".into()))
-            })?;
-            let session_context = RefreshSessionContext {
-                session_id,
-                user_id,
-                family_id,
-                session_version,
-                session_epoch,
-            };
-            revoke_logout_refresh(&state, raw, session_context).await?;
-        }
-    }
-    Ok(Json(ApiResponse::success("Logged out".into())))
-}
-
 #[derive(Debug, Clone, Copy)]
 struct RefreshSessionContext {
     session_id: i64,
@@ -706,7 +180,7 @@ async fn load_current_refresh_session_or_revoke_reuse(
 
 /// logout/revoke 共用的凭证前置门：Authorization 头缺失或非 Bearer 形态
 /// 直接拒绝，任何数据库或 token 解码都不会被触碰。
-fn logout_bearer_credential(headers: &HeaderMap) -> Result<&str, AppError> {
+fn revocation_bearer_credential(headers: &HeaderMap) -> Result<&str, AppError> {
     bearer_token(headers).ok_or_else(|| AppError::from(AstralError::Auth("BEARER_REQUIRED".into())))
 }
 
@@ -717,35 +191,6 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::trim)
         .filter(|value| !value.is_empty())
-}
-
-async fn revoke_logout_refresh(
-    state: &AppState,
-    refresh_token: &str,
-    context: RefreshSessionContext,
-) -> Result<(), AppError> {
-    let refresh_hash = sha256_hash(refresh_token);
-    let session = load_current_refresh_session_or_revoke_reuse(
-        state,
-        context,
-        &refresh_hash,
-        "Invalid refresh token",
-    )
-    .await?;
-    let operation_id = stable_revocation_operation_id(
-        "session",
-        &format!("{}:{refresh_hash}", session.session_id),
-        "LOGOUT",
-    );
-    revoke_session_transaction(
-        state,
-        session.session_id,
-        &refresh_hash,
-        operation_id,
-        "LOGOUT",
-    )
-    .await
-    .map_err(AppError::from)
 }
 
 const MAX_REVOCATION_SNAPSHOT_JTIS: usize = 4096;
@@ -1387,10 +832,6 @@ fn utc_db_now() -> PrimitiveDateTime {
     PrimitiveDateTime::new(now.date(), now.time())
 }
 
-fn rotation_succeeded(rows_affected: u64) -> bool {
-    rows_affected == 1
-}
-
 fn family_status(status: &str) -> FamilyStatus {
     match status {
         "ACTIVE" => FamilyStatus::Active,
@@ -1469,16 +910,6 @@ pub(crate) async fn revoke_all_sessions_for_user(
         reason,
     )
     .await
-}
-
-/// Create a family with the same UTC DATETIME expiry used by its sessions.
-pub async fn create_token_family_with_expiry(
-    db: &sqlx::MySqlPool,
-    family_key: &str,
-    user_id: i64,
-    expires_at: PrimitiveDateTime,
-) -> Result<i64, AstralError> {
-    session_repo::create_token_family_with_expiry(db, family_key, user_id, expires_at).await
 }
 
 /// Store the durable access proof for a newly issued credential.
@@ -3750,7 +3181,7 @@ mod tests {
         assert!(stale_refresh_body.contains("session_epoch"));
         assert!(stale_refresh_body.contains("current.refresh_token_hash != refresh_hash"));
         assert!(stale_refresh_body.contains("TOKEN_REUSE_DETECTED"));
-        assert!(source.contains("revoke_logout_refresh(&state, raw"));
+        assert!(source.contains("load_current_refresh_session_or_revoke_reuse("));
         let replay_body = source
             .split("async fn replay_or_recover_switch_operation(")
             .nth(1)
@@ -3937,17 +3368,17 @@ mod tests {
         // The handler-level gate (not a duplicate bearer_token unit check):
         // anything but a non-empty Bearer credential is BEARER_REQUIRED and
         // no later stage (db lookup, token decode, revocation) is reached.
-        assert!(logout_bearer_credential(&HeaderMap::new()).is_err());
+        assert!(revocation_bearer_credential(&HeaderMap::new()).is_err());
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
-        assert!(logout_bearer_credential(&headers).is_err());
+        assert!(revocation_bearer_credential(&headers).is_err());
         headers.insert("authorization", "Bearer ".parse().unwrap());
-        assert!(logout_bearer_credential(&headers).is_err());
+        assert!(revocation_bearer_credential(&headers).is_err());
         headers.insert("authorization", "Bearer token-1".parse().unwrap());
-        let credential = logout_bearer_credential(&headers).expect("valid bearer");
+        let credential = revocation_bearer_credential(&headers).expect("valid bearer");
         assert_eq!(credential, "token-1");
         // The rejection carries the contract error, not a generic failure.
-        let error = logout_bearer_credential(&HeaderMap::new()).unwrap_err();
+        let error = revocation_bearer_credential(&HeaderMap::new()).unwrap_err();
         assert!(error.to_string().contains("BEARER_REQUIRED"));
     }
 
@@ -3973,13 +3404,6 @@ mod tests {
             matches!(family_status("SUSPENDED"), FamilyStatus::Unknown(status) if status == "SUSPENDED")
         );
         assert!(!matches!(family_status("SUSPENDED"), FamilyStatus::Active));
-    }
-
-    #[test]
-    fn refresh_rotation_requires_exactly_one_row() {
-        assert!(rotation_succeeded(1));
-        assert!(!rotation_succeeded(0));
-        assert!(!rotation_succeeded(2));
     }
 
     #[tokio::test]

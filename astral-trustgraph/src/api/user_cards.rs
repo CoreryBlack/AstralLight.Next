@@ -284,7 +284,6 @@ pub fn user_card_routes() -> Router<AppState> {
     Router::new()
         .route("/user-cards", get(list_user_cards))
         .route("/user-cards", post(create_user_card))
-        .route("/user-cards/{id}", get(get_user_card))
         .route("/user-cards/{id}", put(update_user_card))
         .route("/user-cards/{id}", delete(delete_user_card))
         .route("/user-cards/{id}/restore", put(restore_user_card))
@@ -327,21 +326,6 @@ async fn list_user_cards(
         page.page,
         page.effective_size(),
     ))))
-}
-
-/// GET /main/api/v1/user-cards/{id} — 查询（校验管理范围）
-async fn get_user_card(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Result<Json<ApiResponse<UserCardDto>>, AppError> {
-    let row = state
-        .user_card_repository
-        .get_card(id)
-        .await?
-        .ok_or_else(|| AppError(AstralError::NotFound(format!("user_card {id}"))))?;
-    require_card_scope(&state, &headers, &row).await?;
-    Ok(Json(ApiResponse::success(UserCardDto::from(row))))
 }
 
 /// POST /main/api/v1/user-cards — 创建（目标 tenant/domain 必须处于管理范围）

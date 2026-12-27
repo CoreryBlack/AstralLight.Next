@@ -40,15 +40,9 @@ async fn start(
     node: &NodeIdentity,
 ) -> (CredentialFenceWorker, Arc<RevokedSessionSet>) {
     let denied = Arc::new(RevokedSessionSet::new(64));
-    let worker = CredentialFenceWorker::start(
-        f.pool.clone(),
-        test_authority(),
-        connection,
-        node.clone(),
-        denied.clone(),
-    )
-    .await
-    .unwrap();
+    let worker = CredentialFenceWorker::start(&f.service, connection, node.clone(), denied.clone())
+        .await
+        .unwrap();
     (worker, denied)
 }
 async fn issue(f: &Fixture) -> (String, AuthorizationId) {
@@ -307,24 +301,14 @@ async fn credential_fence_expired_sending_is_never_republished() {
     .fetch_one(&mut *held)
     .await
     .unwrap();
-    let locked = CredentialFenceWorker::start(
-        f.pool.clone(),
-        test_authority(),
-        connection.clone(),
-        node.clone(),
-        denied.clone(),
-    )
-    .await;
+    let locked =
+        CredentialFenceWorker::start(&f.service, connection.clone(), node.clone(), denied.clone())
+            .await;
     assert!(matches!(locked, Err(ref reason) if reason.contains("unknown")));
     held.rollback().await.unwrap();
-    let result = CredentialFenceWorker::start(
-        f.pool.clone(),
-        test_authority(),
-        connection.clone(),
-        node.clone(),
-        denied.clone(),
-    )
-    .await;
+    let result =
+        CredentialFenceWorker::start(&f.service, connection.clone(), node.clone(), denied.clone())
+            .await;
     assert!(matches!(result, Err(ref reason) if reason.contains("reconciliation")));
     assert!(denied.is_empty());
     let state: Vec<u8> = sqlx::query_scalar(

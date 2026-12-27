@@ -24,6 +24,7 @@ pub enum SessionFenceKind {
     Refresh,
     CardSwitch,
     CredentialRevoke,
+    UserFactorChange,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -193,7 +194,7 @@ impl SessionFenceMaterial {
                     && self.credential_id.is_none()
                     && self.affected_families.is_empty()
             }
-            SessionFenceKind::CredentialRevoke => {
+            SessionFenceKind::CredentialRevoke | SessionFenceKind::UserFactorChange => {
                 session_unchanged
                     && self.previous_user_card_id == self.target_user_card_id
                     && self.previous_tenant_id == self.target_tenant_id
@@ -310,7 +311,7 @@ impl SessionFenceMaterial {
                 SessionFenceScope::new(SessionFenceScopeKind::Session, self.session_id)?,
                 SessionFenceScope::new(SessionFenceScopeKind::SessionFamily, self.family_id)?,
             ]),
-            SessionFenceKind::CredentialRevoke => self
+            SessionFenceKind::CredentialRevoke | SessionFenceKind::UserFactorChange => self
                 .affected_families
                 .iter()
                 .map(|family| SessionFenceScope::new(SessionFenceScopeKind::SessionFamily, *family))
@@ -329,6 +330,7 @@ impl SessionFenceMaterial {
             SessionFenceKind::Refresh => 2,
             SessionFenceKind::CardSwitch => 3,
             SessionFenceKind::CredentialRevoke => 4,
+            SessionFenceKind::UserFactorChange => 5,
         }]);
         hash.update(self.user_id.as_bytes());
         hash.update(self.identity_card_id.as_bytes());
@@ -380,6 +382,7 @@ impl SessionFenceMaterial {
             SessionFenceKind::Refresh => 2,
             SessionFenceKind::CardSwitch => 3,
             SessionFenceKind::CredentialRevoke => 4,
+            SessionFenceKind::UserFactorChange => 5,
         });
         for id in [
             self.user_id,
@@ -461,6 +464,7 @@ impl SessionFenceMaterial {
             2 => SessionFenceKind::Refresh,
             3 => SessionFenceKind::CardSwitch,
             4 => SessionFenceKind::CredentialRevoke,
+            5 => SessionFenceKind::UserFactorChange,
             _ => return Err(SessionFenceError::Invalid),
         };
         let user_id = id(&mut offset)?;

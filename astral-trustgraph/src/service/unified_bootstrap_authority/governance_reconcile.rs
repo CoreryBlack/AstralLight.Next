@@ -1,6 +1,6 @@
 //! Actor-bound reconciliation of one atomically committed governance batch.
 
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 
 use astral_db::{
     unified_governance_reconcile::{
@@ -71,63 +71,6 @@ impl UnifiedBootstrapSelfAuthority {
         metrics::counter!("astral_unified_governance_reconcile_total", "outcome" => outcome)
             .increment(1);
         result
-    }
-
-    /// Keep the actor's request observation through response emission. If its
-    /// own completed mutation closed the local overlay, reconcile that exact
-    /// operation before registering a fresh observation.
-    pub(super) async fn reconcile_governance_for_http(
-        &self,
-        trusted: &TrustedUnifiedGovernanceRequest,
-    ) -> Result<
-        (
-            SignedGovernanceLedgerReceipt,
-            Option<super::guarded_response::LocalResponseFence>,
-        ),
-        UnifiedGovernanceReconcileError,
-    > {
-        use UnifiedGovernanceReconcileError as Error;
-        let mut receipt = None;
-        let local = match &self.local_request_fence {
-            Some(fence) => {
-                let scopes = super::guarded_response::gateway_actor_scopes(
-                    trusted.request().gateway().context(),
-                );
-                let observation = match fence.observe(&scopes) {
-                    Ok(observation) => observation,
-                    Err(_) => {
-                        let (reconciled, deadline) =
-                            self.reconcile_governance_timed(trusted).await?;
-                        self.close_local_fence_after_publication(trusted.request().batch())?;
-                        if Instant::now() >= deadline {
-                            return Err(Error::Unknown);
-                        }
-                        receipt = Some((reconciled, deadline));
-                        fence.observe(&scopes).map_err(|_| Error::Unknown)?
-                    }
-                };
-                Some((Arc::clone(fence), observation))
-            }
-            None => None,
-        };
-        let (receipt, deadline) = match receipt {
-            Some(receipt) => receipt,
-            None => self.reconcile_governance_timed(trusted).await?,
-        };
-        self.close_local_fence_after_publication(trusted.request().batch())?;
-        if Instant::now() >= deadline
-            || local
-                .as_ref()
-                .is_some_and(|(fence, observation)| fence.recheck(observation).is_err())
-        {
-            return Err(Error::Unknown);
-        }
-        Ok((
-            receipt,
-            local.map(|(fence, observation)| {
-                super::guarded_response::LocalResponseFence::new(fence, observation, deadline)
-            }),
-        ))
     }
 
     async fn reconcile_governance_inner(

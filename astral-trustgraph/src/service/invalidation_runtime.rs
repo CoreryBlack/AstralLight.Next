@@ -6,7 +6,7 @@
 //! 1. **有界 MQ bootstrap**：fire-and-forget 的「无限重试 + pending 永驻
 //!    keepalive 任务」替换为有限 `MQ_BOOTSTRAP_MAX_ATTEMPTS` 次尝试 + capped
 //!    backoff；每次尝试持有 owned 连接，失败/放弃必须 close（未知连接结果绝不
-//!    留活连接）；连接成功后由 [`RabbitMqRuntime`] 持有到 `run_with_listen_addr`
+//!    留活连接）；连接成功后由 [`RabbitMqRuntime`] 持有到 `run_hosted`
 //!    作用域结束（bind 失败 / 正常关闭 / 错误路径全部 RAII 覆盖），keepalive
 //!    任务被所有权本身取代（不再 spawn `pending()` 任务）。
 //! 2. **失效 fanout runtime**（仅 `ASTRAL_INVALIDATION_FANOUT_ENABLED=true`
@@ -578,7 +578,7 @@ pub async fn close_owned_connection(connection: Arc<lapin::Connection>, reason: 
 }
 
 /// 成功 bootstrap 后的 Rabbit MQ runtime：连接与确认通道由本结构持有到
-/// `run_with_listen_addr` 作用域结束。正常 drain 显式有界 close；提前返回或
+/// `run_hosted` 作用域结束。正常 drain 显式有界 close；提前返回或
 /// shutdown future 被取消时，Drop 拉低 liveness 并提交有界 close reaper。
 /// 全局 producer/consumer 可能仍持有 channel Arc，但显式关闭 connection 才是
 /// 网络侧收口；Drop 本身不作为关闭证明。连接以 `Arc` 持有（lapin 4 无 Clone），
@@ -1692,118 +1692,51 @@ mod tests {
         assert!(!status.relay_active && !status.inbox_active);
     }
 
-    // ── source guards：runtime.rs 必须保持接线契约（行尾归一化 + 截掉测试
-    // 模块，与 runtime.rs 既有守卫的 production_source 约定一致）──
-
-    fn runtime_source() -> &'static str {
-        static NORMALIZED: OnceLock<String> = OnceLock::new();
-        NORMALIZED.get_or_init(|| {
-            include_str!("../runtime.rs")
-                .replace("\r\n", "\n")
-                .replace("#[cfg(test)]\nmod unified_route_registry_tests;\n", "")
-                .split("\n#[cfg(test)]\nmod tests {")
-                .next()
-                .expect("production source must precede tests")
-                .to_string()
-        })
-    }
-
-    fn runtime_mq_block() -> &'static str {
-        static BLOCK: OnceLock<String> = OnceLock::new();
-        BLOCK.get_or_init(|| {
-            let source = runtime_source();
-            let start = source
-                .find("let audit_replay_worker: Option<AuditReplayWorkerHandle>")
-                .expect("MQ bootstrap block must remain");
-            let end = source[start..]
-                .find("// 将 /main/api/v1 下的所有路由合并到一个子路由")
-                .map(|offset| start + offset)
-                .expect("MQ bootstrap block must have a stable end marker");
-            source[start..end].to_string()
-        })
-    }
-
     #[test]
-    fn runtime_uses_durable_idempotency_db_and_bounded_bootstrap() {
-        let source = runtime_source();
-        let mq_block = runtime_mq_block();
-        // DB 幂等后端是默认要求；Redis compat 保持 default-off，新 runtime 禁止回退。
-        assert!(source.contains("init_idempotency_db("));
+    fn distributed_runtime_installs_fences_before_serving_and_drains_owned_workers() {
+        let source = include_str!("../unified_runtime.rs");
+        let bootstrap = source.find("cluster.acquire_recovery()").unwrap();
+        let verify = source.find(".verify_runtime_schema()").unwrap();
+        let replica = source.find(".replica_router(").unwrap();
+        assert!(!source.contains("Endpoint::Listen"));
+        let bind = source.find("tokio::pin!(replica_worker)").unwrap();
+        let serve = source.find("serve_hosted(ready,").unwrap();
+        assert!(bootstrap < replica && replica < bind && bind < serve);
+        let control = source.find(".open_control(").unwrap();
+        let isolate = source.find("control.owner().fence().isolate()").unwrap();
+        let fence = source.find(".record_recovery_completed(").unwrap();
+        let owner = source.find("Control::attach(").unwrap();
+        assert!(bootstrap < fence && fence < owner && owner < replica);
+        assert!(source.contains("result = &mut replica_worker"));
         assert!(
-            !source.contains("init_idempotency_redis("),
-            "the Redis compat idempotency path must not come back on the runtime"
+            !source.contains("bootstrap_session_fence")
+                && !source.contains("rollback_guard_middleware")
         );
-        // fire-and-forget 无限重试与 pending 永驻 keepalive 任务必须消失
-        // （MQ bootstrap 块内；shutdown_signal 的非 unix 分支另有合法 pending）。
-        assert!(mq_block.contains("bootstrap_mq_with_bounded_retry("));
-        assert!(mq_block.contains("MQ_BOOTSTRAP_MAX_ATTEMPTS"));
-        assert!(
-            !mq_block.contains("std::future::pending::<()>()"),
-            "the pending-forever keepalive task must stay replaced by RAII ownership"
-        );
-        assert!(
-            !source.contains("Keep the connection and channel alive"),
-            "the old keepalive-task comment/ownership must not come back"
-        );
-        assert!(
-            !source.contains("retrying with backoff"),
-            "the unbounded retry loop must not come back"
-        );
-        // 未知/失败的连接尝试必须关闭 owned 连接。
-        assert!(source.contains("close_owned_connection("));
-        assert!(source.contains("MqConnectionAttempt for RabbitMqBootstrapAttempt"));
-    }
-
-    #[test]
-    fn runtime_freezes_fanout_flag_before_any_worker_and_gates_install() {
-        let source = runtime_source();
-        assert!(source.contains(ENV_INVALIDATION_FANOUT_ENABLED));
-        assert!(source.contains("parse_invalidation_fanout_enabled"));
-        let flag_freeze = source
-            .find("parse_invalidation_fanout_enabled")
-            .expect("fanout flag freeze must remain");
-        let db_connect = source
-            .find("let db = connect_and_validate_schema_with_pool_options(")
-            .expect("DB connect must remain on the startup path");
-        assert!(
-            flag_freeze < db_connect,
-            "the fanout flag must be frozen before any worker can start"
-        );
-        // 旗标判定恰好两处：NodeIdentity 启动门 + Rabbit 传输分支的 fanout
-        // 装配门。Local 传输的 LocalBus supervisor 由 runtime.rs 无条件装配
-        //（hub 健康监督是 Local 默认必需品，绝不依赖本旗标——见 runtime.rs
-        // 的 local_transport_supervision_is_unconditional 守卫）。
-        assert_eq!(
-            source.matches("if invalidation_fanout_enabled {").count(),
-            2,
-            "identity gate + rabbit transport-branch install gate must stay"
-        );
-        assert!(source.contains("let local_fanout = {"));
-        assert!(source.contains("let rabbit_fanout = if invalidation_fanout_enabled {"));
-        assert_eq!(
-            source.matches("start_invalidation_fanout_runtime(").count(),
-            1,
-            "the full fanout runtime is only started for the Rabbit branch"
-        );
-    }
-
-    #[test]
-    fn runtime_shuts_fan_down_first_and_rolls_back_on_bootstrap_failure() {
-        let source = runtime_source();
-        // 正常关闭：fanout 最后启动 → 最先有界关闭（在既有 worker 关闭序列之前）。
-        let fanout_shutdown = source
-            .find("invalidation_fanout_runtime.take()")
-            .expect("normal shutdown must consume the fanout runtime");
-        let worker_shutdown = source
-            .find("let worker_result = if let Some(worker) = audit_replay_worker")
-            .expect("existing worker shutdown sequence must remain");
-        assert!(
-            fanout_shutdown < worker_shutdown,
-            "the fanout runtime started last must shut down first"
-        );
-        // bootstrap / fanout 启动失败：按启动逆序回滚已启动 worker 后拒绝启动。
-        assert!(source.contains("rollback_started_workers_after_mq_bootstrap_failure("));
-        assert!(source.contains("MQ_BOOTSTRAP_EXHAUSTED"));
-        assert!(source.contains("INVALIDATION_FANOUT_START_FAILED"));
+        let drained = source.find("let departure = if served.is_ok()").unwrap();
+        let depart = source.find("control.depart()").unwrap();
+        let controller = include_str!("../../../astral-generation/src/control.rs");
+        let departure = controller
+            .split_once("pub async fn depart(")
+            .unwrap()
+            .1
+            .split_once("pub async fn decide(")
+            .unwrap()
+            .0;
+        let joined = departure.find("self.ingress.drain().await?").unwrap();
+        let exit = departure.find("self.cluster.depart().await").unwrap();
+        assert!(departure[..joined].contains("!self.owner.drained()"));
+        assert!(departure[joined..exit].contains("!self.owner.drained()"));
+        let startup = &source[..bind];
+        let flush = startup.find("cluster.flush_archive(").unwrap();
+        let offline_stop = startup.find("pins.fence.isolate()").unwrap();
+        let offline_shutdown = startup.find("cluster.shutdown()").unwrap();
+        assert!(offline_stop < flush && flush < offline_shutdown);
+        assert!(!startup.contains("control.depart()"));
+        let shutdown = serve + source[serve..].find("cluster.shutdown()").unwrap();
+        assert!(verify < control && control < bootstrap && serve < isolate && isolate < drained);
+        assert!(drained < depart && depart < shutdown);
+        assert!(!source.contains("lease_worker"));
+        assert!(!source.contains("init_idempotency_redis("));
+        assert!(!source.contains("install_projection_hub_for_fanout("));
     }
 }

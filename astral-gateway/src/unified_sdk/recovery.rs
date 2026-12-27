@@ -1,21 +1,13 @@
 //! Explicit candidate Gateway forwarding for a historical SDK observation.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
-use astral_common::unified_gateway::{
-    encode_unified_gateway_headers, unified_gateway_body_digest, UnifiedGatewayContext,
-};
+use astral_common::unified_gateway::{unified_gateway_body_digest, UnifiedGatewayContext};
 use astral_sdk_contracts::{UnifiedSdkBusinessRecoveryRequest, UNIFIED_SDK_BUSINESS_RECOVERY_PATH};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
-    http::{
-        header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE},
-        Method, StatusCode,
-    },
+    http::{header::AUTHORIZATION, Method, StatusCode},
     response::Response,
     routing::post,
     Router,
@@ -77,13 +69,10 @@ async fn forward_recovery(
     if lookup.validate().is_err() {
         return status(StatusCode::BAD_REQUEST);
     }
-    let Some(issued_at_ms) = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|now| i64::try_from(now.as_millis()).ok())
-    else {
+    let Some(time) = crate::hosted::request_time() else {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     };
+    let issued_at_ms = time.issued;
     let claims = verified.claims();
     let token = verified.candidate_token_session();
     let context = UnifiedGatewayContext {
@@ -102,18 +91,18 @@ async fn forward_recovery(
         operation_id: None,
         issued_at_ms,
     };
-    let headers = match encode_unified_gateway_headers(&gateway.secret, &context) {
+    let headers = match gateway.authority.signed(&gateway.secret, context) {
         Ok(value) => value,
         Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
     let upstream = match gateway
-        .client
-        .post(gateway.recovery_upstream.clone())
-        .headers(headers)
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT_ENCODING, "identity")
-        .body(body)
-        .send()
+        .authority
+        .send(
+            axum::http::Method::POST,
+            axum::http::Uri::from_static(astral_sdk_contracts::UNIFIED_SDK_BUSINESS_RECOVERY_PATH),
+            headers,
+            body,
+        )
         .await
     {
         Ok(value) => value,

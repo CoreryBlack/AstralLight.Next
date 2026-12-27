@@ -5,19 +5,7 @@
 //! optional conjunction of simple predicates. It rejects OR, joins, subqueries,
 //! comments, quoted literals, statement tails (ORDER/GROUP/LIMIT/etc.) and all
 //! other SQL. Use a SQL parser or a query-specific explicitly grouped predicate
-//! for broader SQL. Missing tenant scope fails closed unless a separate explicit
-//! global authorization capability is supplied.
-
-use astral_types::{GlobalAccessRequirement, PolicyContext, ResourceOwnershipScope};
-use policy_engine::{PolicyEngine, RuleRepository};
-
-#[cfg(test)]
-use astral_types::{
-    BindingLayer, CanonicalGrant, GrantEffect, GrantId, GrantProvenance, GrantRevision,
-    GrantSourceKind, GrantState, GrantValidity, PublishedAggregateManifestSummary,
-    PublishedCardAuthorization, PublishedCardAuthorizationGate, PublishedEvidenceGateStatus,
-    TenantScope, VerifiedPublishedGrantRecord,
-};
+//! for broader SQL. Missing tenant scope fails closed.
 
 const MAX_SQL_BYTES: usize = 4096;
 const MAX_TOKENS: usize = 512;
@@ -26,7 +14,6 @@ const MAX_TOKENS: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TenantScopeQueryError {
     ScopeRequired,
-    GlobalAuthorizationRequired,
     UnsupportedSql,
     InvalidAlias,
     InvalidScopeId,
@@ -35,8 +22,7 @@ pub enum TenantScopeQueryError {
 impl std::fmt::Display for TenantScopeQueryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Self::ScopeRequired => "a positive tenant scope or explicit global authorization is required",
-            Self::GlobalAuthorizationRequired => "global authorization must come from an ALLOW decision for a resolver-classified global resource",
+            Self::ScopeRequired => "a positive tenant scope is required",
             Self::UnsupportedSql => "SQL is outside the restricted single-table SELECT grammar",
             Self::InvalidAlias => "query alias is invalid or does not name the selected table",
             Self::InvalidScopeId => "tenant, domain and user scope IDs must be positive",
@@ -47,38 +33,6 @@ impl std::fmt::Display for TenantScopeQueryError {
 
 impl std::error::Error for TenantScopeQueryError {}
 
-/// Capability token for an explicitly authorized, resolver-classified global query.
-#[derive(Debug, PartialEq, Eq)]
-pub struct AuthorizedGlobalScope {
-    resource: String,
-}
-
-impl AuthorizedGlobalScope {
-    pub async fn evaluate_and_authorize<R: RuleRepository>(
-        context: &PolicyContext,
-        engine: &PolicyEngine,
-        repository: &R,
-    ) -> Result<Self, TenantScopeQueryError> {
-        if context.resource_ownership_scope != ResourceOwnershipScope::Global
-            || context.global_access_requirement == GlobalAccessRequirement::Unspecified
-            || context.resource.is_none()
-            || context.target_id.is_none_or(|id| id <= 0)
-            || context.resource_tenant_id.is_some()
-            || context.resource_domain_id.is_some()
-            || context.resource_owner_id.is_some()
-        {
-            return Err(TenantScopeQueryError::GlobalAuthorizationRequired);
-        }
-        let decision = engine.evaluate(context, repository).await;
-        if !decision.allowed {
-            return Err(TenantScopeQueryError::GlobalAuthorizationRequired);
-        }
-        Ok(Self {
-            resource: context.resource.clone().expect("checked above"),
-        })
-    }
-}
-
 /// Restricted parameterized tenant-scope SELECT builder.
 /// Invalid scope or unsupported SQL returns an explicit validation error.
 #[derive(Debug, Clone)]
@@ -88,9 +42,6 @@ pub struct TenantScopedQuery {
     domain_id: Option<i64>,
     user_id: Option<i64>,
     table_alias: String,
-    authorized_global: bool,
-    authorized_resource: Option<String>,
-    target_resource: Option<String>,
 }
 
 impl TenantScopedQuery {
@@ -102,9 +53,6 @@ impl TenantScopedQuery {
             domain_id: None,
             user_id: None,
             table_alias: String::new(),
-            authorized_global: false,
-            authorized_resource: None,
-            target_resource: None,
         }
     }
 
@@ -129,18 +77,6 @@ impl TenantScopedQuery {
         self
     }
 
-    /// Supply a separate policy-ALLOW capability for a resolver-classified global target.
-    pub fn with_authorized_global_scope(
-        mut self,
-        resource: &str,
-        authorization: &AuthorizedGlobalScope,
-    ) -> Self {
-        self.authorized_global = true;
-        self.authorized_resource = Some(authorization.resource.clone());
-        self.target_resource = Some(resource.to_owned());
-        self
-    }
-
     /// Apply the supported policy scope fields to this query.
     pub fn with_filter(mut self, filter: &impl DataFrameScopeFilter) -> Self {
         if let Some(value) = filter.tenant_id() {
@@ -158,17 +94,8 @@ impl TenantScopedQuery {
     /// Validate SQL and return the query and appended scope bind values.
     /// Existing placeholders in `base_sql` remain the caller's responsibility.
     pub fn try_build(&self) -> Result<(String, Vec<String>), TenantScopeQueryError> {
-        if self.tenant_id.is_none()
-            && (!self.authorized_global
-                || self.authorized_resource.as_deref() != self.target_resource.as_deref())
-        {
-            return Err(if self.authorized_global {
-                TenantScopeQueryError::GlobalAuthorizationRequired
-            } else {
-                TenantScopeQueryError::ScopeRequired
-            });
-        }
-        if self.tenant_id.is_some_and(|value| value <= 0)
+        let tenant_id = self.tenant_id.ok_or(TenantScopeQueryError::ScopeRequired)?;
+        if tenant_id <= 0
             || self.domain_id.is_some_and(|value| value <= 0)
             || self.user_id.is_some_and(|value| value <= 0)
         {
@@ -176,11 +103,6 @@ impl TenantScopedQuery {
         }
 
         let parsed = parse_restricted_select(&self.base_sql)?;
-        if self.tenant_id.is_none()
-            && self.authorized_resource.as_deref() != Some(parsed.table_name.as_str())
-        {
-            return Err(TenantScopeQueryError::GlobalAuthorizationRequired);
-        }
         let table_alias = if self.table_alias.is_empty() {
             parsed.table_alias.as_str()
         } else if is_identifier(&self.table_alias)
@@ -193,12 +115,8 @@ impl TenantScopedQuery {
             return Err(TenantScopeQueryError::InvalidAlias);
         };
         let prefix = format!("{table_alias}.");
-        let mut clauses = Vec::new();
-        let mut params = Vec::new();
-        if let Some(value) = self.tenant_id {
-            clauses.push(format!("{prefix}tenant_id = ?"));
-            params.push(value.to_string());
-        }
+        let mut clauses = vec![format!("{prefix}tenant_id = ?")];
+        let mut params = vec![tenant_id.to_string()];
         if let Some(value) = self.domain_id {
             clauses.push(format!("{prefix}domain_id = ?"));
             params.push(value.to_string());
@@ -208,9 +126,7 @@ impl TenantScopedQuery {
             params.push(value.to_string());
         }
 
-        let sql = if clauses.is_empty() {
-            self.base_sql.trim().to_owned()
-        } else if parsed.has_where {
+        let sql = if parsed.has_where {
             format!("{} AND {}", self.base_sql.trim(), clauses.join(" AND "))
         } else {
             format!("{} WHERE {}", self.base_sql.trim(), clauses.join(" AND "))
@@ -305,7 +221,6 @@ impl Parser {
 }
 
 struct ParsedSelect {
-    table_name: String,
     table_alias: String,
     has_where: bool,
 }
@@ -337,12 +252,11 @@ fn parse_restricted_select(sql: &str) -> Result<ParsedSelect, TenantScopeQueryEr
         return Err(TenantScopeQueryError::UnsupportedSql);
     }
     let first_table_part = parser.next_word()?;
-    let (table_name, mut table_alias) = if parser.peek() == Some(&Token::Dot) {
+    let mut table_alias = if parser.peek() == Some(&Token::Dot) {
         parser.take();
-        let table_part = parser.next_word()?;
-        (format!("{first_table_part}.{table_part}"), table_part)
+        parser.next_word()?
     } else {
-        (first_table_part.clone(), first_table_part)
+        first_table_part
     };
     if parser.eat_keyword("AS")
         || matches!(parser.peek(), Some(Token::Word(word)) if !is_reserved_word(word))
@@ -360,7 +274,6 @@ fn parse_restricted_select(sql: &str) -> Result<ParsedSelect, TenantScopeQueryEr
         return Err(TenantScopeQueryError::UnsupportedSql);
     }
     Ok(ParsedSelect {
-        table_name,
         table_alias,
         has_where,
     })
@@ -529,146 +442,6 @@ mod tests {
         }
     }
 
-    struct AllowGlobalRepository;
-
-    #[async_trait::async_trait]
-    impl RuleRepository for AllowGlobalRepository {
-        async fn check_card_active(
-            &self,
-            _ctx: &PolicyContext,
-        ) -> Result<bool, astral_types::PolicyError> {
-            Ok(true)
-        }
-
-        async fn is_active_global_admin(
-            &self,
-            _user_id: i64,
-        ) -> Result<bool, astral_types::PolicyError> {
-            Ok(false)
-        }
-
-        async fn load_published_card_authorization(
-            &self,
-            scope: &astral_types::PublishedCardEvidenceScope,
-        ) -> Result<Option<std::sync::Arc<PublishedCardAuthorization>>, astral_types::PolicyError>
-        {
-            let grant = CanonicalGrant {
-                grant_id: GrantId::parse("550e8400-e29b-41d4-a716-446655440000")
-                    .expect("fixture grant id is valid"),
-                revision: GrantRevision::new(1).expect("fixture revision is positive"),
-                state: GrantState::Active,
-                source_kind: GrantSourceKind::Direct,
-                binding_layer: BindingLayer::None,
-                tenant: TenantScope::new(scope.tenant_id, None)
-                    .expect("fixture evidence tenant is positive"),
-                card_id: scope.card_id,
-                user_id: scope.user_filter.unwrap_or(1),
-                resource: "global_resource".into(),
-                action: "read".into(),
-                effect: GrantEffect::Allow,
-                validity: GrantValidity::perpetual(),
-                provenance: GrantProvenance {
-                    source_id: "user-card-1".into(),
-                    source_entry: Some("permission-1".into()),
-                    binding_id: None,
-                    delegation_id: None,
-                    operation_id: "operation-1".into(),
-                    event_id: Some("event-1".into()),
-                    actor_user_id: None,
-                },
-            };
-            let compiler_version = astral_types::AUTHORIZATION_COMPILER_VERSION.to_owned();
-            let semantic_hash = "a".repeat(64);
-            let dependency_hash = "b".repeat(64);
-            let manifest_digest = "c".repeat(64);
-            let manifest = PublishedAggregateManifestSummary {
-                seal: astral_types::PublicationSeal::from_unix_seconds(1_700_000_000)
-                    .expect("fixture seal is in range"),
-                tenant_id: scope.tenant_id,
-                card_id: scope.card_id,
-                aggregate_type: "CARD".into(),
-                aggregate_id: scope.card_id,
-                manifest_id: 1,
-                generation: 1,
-                source_generation: 1,
-                projected_generation: 1,
-                revoke_fence: 0,
-                cas_version: 1,
-                semantic_hash_hex: semantic_hash.clone(),
-                dependency_hash_hex: dependency_hash.clone(),
-                manifest_digest_hex: manifest_digest,
-                compiler_version: compiler_version.clone(),
-                event_id: "event-1".into(),
-                operation_id: "operation-1".into(),
-                parent_manifest_id: None,
-                segment_count: 1,
-                declared_grant_row_count: 1,
-            };
-            let record = VerifiedPublishedGrantRecord {
-                aggregate_type: "CARD".into(),
-                aggregate_id: scope.card_id,
-                publication_generation: 1,
-                revoke_fence: 0,
-                manifest_id: 1,
-                event_id: "event-1".into(),
-                operation_id: "operation-1".into(),
-                semantic_hash_hex: semantic_hash,
-                dependency_hash_hex: dependency_hash,
-                compiler_version,
-                segment_ordinal: 0,
-                position_in_segment: 0,
-                grant: grant.clone(),
-                accepted_into_effective_set: true,
-                unaccepted_reason: None,
-            };
-            Ok(Some(std::sync::Arc::new(PublishedCardAuthorization {
-                tenant_id: scope.tenant_id,
-                card_id: scope.card_id,
-                read_unix_seconds: 1_700_000_000,
-                gate: PublishedCardAuthorizationGate {
-                    status: PublishedEvidenceGateStatus::Ready,
-                    aggregate_manifest_count: 1,
-                    verified_record_count: 1,
-                    effective_grant_count: 1,
-                    not_in_effective_count: 0,
-                    equivalent_duplicate_collapsed_count: 0,
-                },
-                manifests: vec![manifest],
-                records: vec![record],
-                effective_grants: vec![grant],
-            })))
-        }
-
-        async fn load_org_authorization(
-            &self,
-            _ctx: &PolicyContext,
-        ) -> Result<policy_engine::OrgAuthorityRead, astral_types::PolicyError> {
-            // This fixture models an authoritative owner that has established
-            // the tenant is not under durable ORG_SCOPE management.
-            Ok(policy_engine::OrgAuthorityRead::Unmanaged)
-        }
-    }
-
-    async fn authorized_global_scope() -> AuthorizedGlobalScope {
-        let context = PolicyContext::builder()
-            .user_id(Some(1))
-            .card_id(Some(1))
-            .tenant_id(Some(10))
-            .action("read".into())
-            .resource(Some("global_resource".into()))
-            .target_id(Some(1))
-            .resource_ownership_scope(ResourceOwnershipScope::Global)
-            .global_access_requirement(GlobalAccessRequirement::PolicyEvidence)
-            .build();
-        AuthorizedGlobalScope::evaluate_and_authorize(
-            &context,
-            &PolicyEngine::new(),
-            &AllowGlobalRepository,
-        )
-        .await
-        .unwrap()
-    }
-
     #[tokio::test]
     async fn scopes_select_and_conjoins_existing_predicate() {
         let (sql, params) = TenantScopedQuery::new("SELECT * FROM resources WHERE deleted = 0")
@@ -712,35 +485,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_global_authorization_is_separate_from_missing_scope() {
-        let query = TenantScopedQuery::new("SELECT id FROM global_resource")
-            .with_authorized_global_scope("global_resource", &authorized_global_scope().await);
-        assert_eq!(
-            query.try_build().unwrap(),
-            ("SELECT id FROM global_resource".into(), vec![])
-        );
-
-        let denied_context = PolicyContext::builder()
-            .user_id(Some(1))
-            .card_id(Some(1))
-            .action("write".into())
-            .resource(Some("global_resource".into()))
-            .target_id(Some(1))
-            .resource_ownership_scope(ResourceOwnershipScope::Global)
-            .global_access_requirement(GlobalAccessRequirement::PolicyEvidence)
-            .build();
-        assert_eq!(
-            AuthorizedGlobalScope::evaluate_and_authorize(
-                &denied_context,
-                &PolicyEngine::new(),
-                &AllowGlobalRepository
-            )
-            .await,
-            Err(TenantScopeQueryError::GlobalAuthorizationRequired)
-        );
-    }
-
-    #[tokio::test]
     async fn rejects_or_sql_tails_joins_comments_and_multiple_statements() {
         for sql in [
             "SELECT * FROM resources WHERE tenant_id = 1 OR 1 = 1",
@@ -779,30 +523,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_filter_requires_tenant_unless_explicit_global_capability_exists() {
+    async fn policy_filter_always_requires_tenant() {
         let query = TenantScopedQuery::new("SELECT id FROM resources").with_filter(&Filter {
             domain: Some(3),
             ..Default::default()
         });
         assert_eq!(query.try_build(), Err(TenantScopeQueryError::ScopeRequired));
-        let query =
-            query.with_authorized_global_scope("global_resource", &authorized_global_scope().await);
         assert_eq!(
-            query.try_build(),
-            Err(TenantScopeQueryError::GlobalAuthorizationRequired)
-        );
-        let query = TenantScopedQuery::new("SELECT id FROM global_resource")
-            .with_filter(&Filter {
-                domain: Some(3),
-                ..Default::default()
-            })
-            .with_authorized_global_scope("global_resource", &authorized_global_scope().await);
-        assert_eq!(
-            query.try_build().unwrap(),
-            (
-                "SELECT id FROM global_resource WHERE global_resource.domain_id = ?".into(),
-                vec!["3".into()]
-            )
+            TenantScopedQuery::new("SELECT id FROM global_resource").try_build(),
+            Err(TenantScopeQueryError::ScopeRequired)
         );
     }
 }

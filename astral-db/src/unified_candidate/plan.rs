@@ -35,6 +35,7 @@ fn incomplete(coverage: CaptureCoverage) -> CardCandidatePlan {
 /// permission survives into a later observation, even for the same rule-set ID.
 pub(crate) struct CapturedRules<'a> {
     source: &'a CardCandidateCapture,
+    verified: Option<&'a im::OrdMap<AuthorizationId, IntegrityCheckedRuleSetVersion>>,
     versions:
         BTreeMap<AuthorizationId, std::sync::OnceLock<Option<IntegrityCheckedRuleSetVersion>>>,
 }
@@ -43,11 +44,25 @@ impl CardCandidateCapture {
     pub(crate) fn captured_rules(&self) -> CapturedRules<'_> {
         CapturedRules {
             source: self,
+            verified: None,
             versions: self
                 .bindings
                 .iter()
                 .map(|b| (b.rule_set_id, std::sync::OnceLock::new()))
                 .collect(),
+        }
+    }
+
+    /// The caller owns an immutable published image whose versions were
+    /// verified at installation. Missing versions fail closed.
+    pub(crate) fn captured_rules_with_versions<'a>(
+        &'a self,
+        verified: &'a im::OrdMap<AuthorizationId, IntegrityCheckedRuleSetVersion>,
+    ) -> CapturedRules<'a> {
+        CapturedRules {
+            source: self,
+            verified: Some(verified),
+            versions: BTreeMap::new(),
         }
     }
 
@@ -70,6 +85,9 @@ impl<'a> CapturedRules<'a> {
     }
 
     pub(crate) fn version(&self, id: &AuthorizationId) -> Option<&IntegrityCheckedRuleSetVersion> {
+        if let Some(verified) = self.verified {
+            return verified.get(id);
+        }
         self.versions
             .get(id)?
             .get_or_init(|| {
@@ -592,6 +610,40 @@ mod tests {
             .dependency_candidate([1; 32], &session, TargetDependency::TypeOnly, None, 10)
             .unwrap();
         assert_eq!(first.coverage, CaptureCoverage::Unknown);
+        // A published immutable image can reuse its install-time commitments
+        // and checked versions without changing the dependency observation.
+        let source_hash = candidate.source_facts_hash().unwrap();
+        let versions = im::OrdMap::from_iter([(
+            id(6),
+            candidate.captured_rules().version(&id(6)).unwrap().clone(),
+        )]);
+        let prepared = candidate
+            .captured_rules_with_versions(&versions)
+            .dependency_candidate_with_hash(
+                [1; 32],
+                &session,
+                TargetDependency::TypeOnly,
+                None,
+                10,
+                Some(source_hash),
+            )
+            .unwrap();
+        assert_eq!(
+            compare_candidate_dependencies(&first.snapshot, &prepared.snapshot, 10, 10, None),
+            CandidateFreshness::Unchanged,
+        );
+        let missing = im::OrdMap::new();
+        assert!(candidate
+            .captured_rules_with_versions(&missing)
+            .dependency_candidate_with_hash(
+                [1; 32],
+                &session,
+                TargetDependency::TypeOnly,
+                None,
+                10,
+                Some(source_hash),
+            )
+            .is_err());
         candidate
             .rules
             .binding_confirmations

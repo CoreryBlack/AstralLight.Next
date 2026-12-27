@@ -331,7 +331,16 @@ pub struct SignedSdkMappingAdmission {
 }
 
 /// Only deployment-owned configuration may select this key and database.
+pub type ReplicaProvider = std::sync::Arc<
+    dyn Fn(
+            &astral_common::unified_gateway::VerifiedUnifiedGatewayContext,
+        ) -> Option<
+            std::sync::Arc<crate::unified_rollback_request_guard::replica::PublishedReplica>,
+        > + Send
+        + Sync,
+>;
 pub struct SdkMappingAdmissionVerifier {
+    pub(super) replica: Option<ReplicaProvider>,
     authority: UnifiedDatabaseAuthority,
     key: VerifyingKey,
 }
@@ -365,6 +374,10 @@ impl VerifiedSdkMapping {
 }
 
 impl SdkMappingAdmissionVerifier {
+    pub fn with_replica(mut self, provider: ReplicaProvider) -> Self {
+        self.replica = Some(provider);
+        self
+    }
     pub(super) fn authority(&self) -> &UnifiedDatabaseAuthority {
         &self.authority
     }
@@ -382,7 +395,11 @@ impl SdkMappingAdmissionVerifier {
         if key.is_weak() {
             return Err(SdkMappingAdmissionError::Invalid);
         }
-        Ok(Self { authority, key })
+        Ok(Self {
+            authority,
+            key,
+            replica: None,
+        })
     }
 
     pub fn verify(

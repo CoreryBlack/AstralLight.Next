@@ -49,12 +49,22 @@ impl RuleSetDetailCandidate {
 
 /// Read the response once. Rechecks compare the exact authenticated head and
 /// the metadata commitment, including the confirmation set, without the body.
+#[derive(Clone)]
 pub struct PublishedRuleSetDetail {
     detail: RuleSetDetailCandidate,
     head: PublicationBoundary,
     observed_at: i64,
 }
 impl PublishedRuleSetDetail {
+    pub(crate) fn at(&self, observed_at: i64) -> Result<Self, Error> {
+        if observed_at < self.observed_at {
+            return Err(Error::Conflict);
+        }
+        let mut detail = self.clone();
+        detail.observed_at = observed_at;
+        Ok(detail)
+    }
+
     pub fn boundary(&self) -> &PublicationBoundary {
         &self.head
     }
@@ -94,7 +104,25 @@ impl PublishedRuleSetDetail {
             RuleVersionRead::Full,
         )
         .await?;
+        Self::from_verified_source(head, source, observed_at)
+    }
+
+    pub(crate) fn from_verified_source(
+        head: PublicationBoundary,
+        source: super::RuleSetCandidateCapture,
+        observed_at: i64,
+    ) -> Result<Self, Error> {
+        let scope = head.scope;
+        if scope.kind != PublicationScopeKind::SharedRuleSet
+            || source.generation != Some(head.source_generation)
+            || super::shared_rule_set_hash(scope.aggregate_id, &source) != head.artifact_hash
+        {
+            return Err(Error::Conflict);
+        }
         let set = source.rule_set.ok_or(Error::Conflict)?;
+        if set.owner_tenant_id != scope.tenant_id || set.rule_set_id != scope.aggregate_id {
+            return Err(Error::Conflict);
+        }
         let v = source.current_version.ok_or(Error::Conflict)?;
         if set.current_version != v.version
             || v.rule_set_id != scope.aggregate_id
@@ -258,14 +286,14 @@ pub(super) async fn lock_rule_set_read_target<'a, 'db>(
     let (detail, observed_at) = tokio::time::timeout(timeout, async {
             authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
             let now = crate::unified_authority::database_time(tx).await.map_err(|_| Error::Unknown)?;
-            let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id, LEFT(current_version,256) AS current_version, LEFT(rule_set_state,17) AS rule_set_state, generation FROM unified_auth_rule_set WHERE rule_set_id=? FOR SHARE")
+            let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id, LEFT(current_version_bytes,256) AS current_version_bytes, LEFT(status,17) AS status, generation FROM memory_rule_set WHERE rule_set_id=? FOR SHARE")
                 .bind(rule_set_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?
                 .ok_or(Error::Conflict)?;
             let tenant = id(row.try_get("owner_tenant_id").map_err(|_| Error::Unknown)?)
                 .map_err(|_| Error::Conflict)?;
             if tenant != tenant_id { return Err(Error::Conflict); }
-            let version: Vec<u8> = row.try_get("current_version").map_err(|_| Error::Unknown)?;
-            let state: Vec<u8> = row.try_get("rule_set_state").map_err(|_| Error::Unknown)?;
+            let version: Vec<u8> = row.try_get("current_version_bytes").map_err(|_| Error::Unknown)?;
+            let state: Vec<u8> = row.try_get("status").map_err(|_| Error::Unknown)?;
             let state = match state.as_slice() {
                 b"ACTIVE" => RuleSetState::Active,
                 b"RETIRED" => RuleSetState::Retired,
@@ -274,7 +302,7 @@ pub(super) async fn lock_rule_set_read_target<'a, 'db>(
             let revision = generation(row.try_get("generation").map_err(|_| Error::Unknown)?)
                 .map_err(|_| Error::Conflict)?;
             if version.is_empty() || version.len() > 255 { return Err(Error::Conflict); }
-            let row = sqlx::query("SELECT LEFT(version_bytes,256) AS version_bytes, LEFT(content_bytes,65537) AS content_bytes, LEFT(timestamp_bytes,256) AS timestamp_bytes, LEFT(hash_input_bytes,66561) AS hash_input_bytes, LEFT(hash_bytes,33) AS hash_bytes FROM unified_auth_rule_set_version WHERE rule_set_id=? AND version_bytes=? FOR SHARE")
+            let row = sqlx::query("SELECT LEFT(version_bytes,256) AS version_bytes, LEFT(content_bytes,65537) AS content_bytes, LEFT(timestamp_bytes,256) AS timestamp_bytes, LEFT(hash_input_bytes,66561) AS hash_input_bytes, LEFT(hash_bytes,33) AS hash_bytes FROM memory_rule_set_version WHERE rule_set_id=? AND version_bytes=? FOR SHARE")
                 .bind(rule_set_id.as_bytes().as_slice()).bind(&version)
                 .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Conflict)?;
             let stored_version: Vec<u8> = row.try_get("version_bytes").map_err(|_| Error::Unknown)?;

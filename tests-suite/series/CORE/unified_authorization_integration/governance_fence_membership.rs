@@ -21,231 +21,8 @@ use astral_types::unified_authorization::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 
-#[tokio::test]
-#[ignore = "requires explicitly guarded isolated MySQL writer"]
-async fn one_mysql_session_owns_each_node_until_released() {
-    use astral_trustgraph::service::unified_governance_fence_node::{
-        GovernanceFenceNode, GovernanceFenceNodeConfig, GovernanceFenceNodeError,
-        GovernanceFenceNodeOwnership,
-    };
-    use policy_engine::unified_request_fence::{LocalRequestFence, MAX_LOCAL_SERVICE_LEASE};
-    use std::time::Instant;
-
-    let pool = isolated_pool().await;
-    let authority = UnifiedDatabaseAuthority::new(
-        env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID")
-            .unwrap()
-            .parse()
-            .unwrap(),
-        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
-    )
-    .unwrap();
-    let node_key = SigningKey::from_bytes(&[11; 32]);
-    let governance_key = SigningKey::from_bytes(&[12; 32]);
-    let node_id = id();
-    let membership = FenceMembership::prepare(
-        id(),
-        authority.fingerprint(),
-        NonZeroU64::MIN,
-        [FenceMember::new(node_id, node_key.verifying_key().to_bytes()).unwrap()],
-    )
-    .unwrap();
-    let first_fence = Arc::new(LocalRequestFence::new_with_required_service_lease(8, 8).unwrap());
-    let second_fence = Arc::new(LocalRequestFence::new_with_required_service_lease(8, 8).unwrap());
-    let make_node = |fence, incarnation| {
-        GovernanceFenceNode::new_owned(GovernanceFenceNodeConfig {
-            pool: pool.clone(),
-            database: authority.clone(),
-            membership: membership.clone(),
-            node: node_id,
-            incarnation,
-            generation: NonZeroU64::MIN,
-            signing_seed: [11; 32],
-            governance_key: governance_key.verifying_key().to_bytes(),
-            fence,
-        })
-        .unwrap()
-    };
-    let first = make_node(Arc::clone(&first_fence), id());
-    let second = make_node(Arc::clone(&second_fence), id());
-    assert!(matches!(
-        GovernanceFenceNode::new_owned(GovernanceFenceNodeConfig {
-            pool: pool.clone(),
-            database: authority.clone(),
-            membership: membership.clone(),
-            node: node_id,
-            incarnation: id(),
-            generation: NonZeroU64::MIN,
-            signing_seed: [11; 32],
-            governance_key: governance_key.verifying_key().to_bytes(),
-            fence: Arc::new(LocalRequestFence::new(8, 8).unwrap()),
-        }),
-        Err(GovernanceFenceNodeError::Invalid)
-    ));
-    let started = Instant::now();
-    let ownership = Arc::new(
-        GovernanceFenceNodeOwnership::acquire(&first, Duration::from_secs(20))
-            .await
-            .unwrap(),
-    );
-    assert!(started.elapsed() >= MAX_LOCAL_SERVICE_LEASE);
-    assert!(first_fence.is_isolated().unwrap());
-    let observation = ownership
-        .observe(&first, Duration::from_secs(3))
-        .await
-        .unwrap();
-    assert!(matches!(
-        ownership.observe(&second, Duration::from_secs(3)).await,
-        Err(GovernanceFenceNodeError::Unknown)
-    ));
-    assert!(matches!(
-        GovernanceFenceNodeOwnership::acquire(&second, Duration::from_secs(20)).await,
-        Err(GovernanceFenceNodeError::Unknown)
-    ));
-    assert!(second_fence.is_isolated().unwrap());
-    drop(observation);
-    drop(ownership);
-    assert!(first_fence.is_isolated().unwrap());
-}
-
-/// Exercises an actual process death and MySQL session release. This is only
-/// the ownership handoff, not a READY, APPLIED or cross-host failover proof.
-#[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires explicitly guarded isolated MySQL writer"]
-async fn node_ownership_handoff_waits_after_process_death() {
-    use astral_trustgraph::service::unified_governance_fence_node::{
-        GovernanceFenceNode, GovernanceFenceNodeOwnership,
-    };
-    use policy_engine::unified_request_fence::{LocalRequestFence, MAX_LOCAL_SERVICE_LEASE};
-    use std::{
-        io::{BufRead, BufReader, Write},
-        process::{Child, Command, Stdio},
-        sync::mpsc,
-        time::Instant,
-    };
-
-    struct ChildGuard(Option<Child>);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
-    const CHILD: &str = "ASTRAL_TEST_NODE_OWNERSHIP_CHILD";
-    const CLUSTER: &str = "ASTRAL_TEST_NODE_OWNERSHIP_CLUSTER";
-    const NODE: &str = "ASTRAL_TEST_NODE_OWNERSHIP_NODE";
-    const READY: &str = "ASTRAL_TEST_NODE_OWNERSHIP_ACQUIRED";
-    let child_mode = env::var_os(CHILD).is_some();
-    let cluster = if child_mode {
-        env::var(CLUSTER).unwrap().parse().unwrap()
-    } else {
-        id()
-    };
-    let node_id = if child_mode {
-        env::var(NODE).unwrap().parse().unwrap()
-    } else {
-        id()
-    };
-    let pool = isolated_pool().await;
-    let authority = UnifiedDatabaseAuthority::new(
-        env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID")
-            .unwrap()
-            .parse()
-            .unwrap(),
-        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
-    )
-    .unwrap();
-    let node_key = SigningKey::from_bytes(&[11; 32]);
-    let governance_key = SigningKey::from_bytes(&[12; 32]);
-    let membership = FenceMembership::prepare(
-        cluster,
-        authority.fingerprint(),
-        NonZeroU64::MIN,
-        [FenceMember::new(node_id, node_key.verifying_key().to_bytes()).unwrap()],
-    )
-    .unwrap();
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(8, 8).unwrap());
-    let node = GovernanceFenceNode::new_owned(GovernanceFenceNodeConfig {
-        pool,
-        database: authority,
-        membership,
-        node: node_id,
-        incarnation: id(),
-        generation: NonZeroU64::MIN,
-        signing_seed: [11; 32],
-        governance_key: governance_key.verifying_key().to_bytes(),
-        fence: Arc::clone(&fence),
-    })
-    .unwrap();
-
-    if child_mode {
-        let _owner = GovernanceFenceNodeOwnership::acquire(&node, Duration::from_secs(20))
-            .await
-            .unwrap();
-        println!("{READY}");
-        std::io::stdout().flush().unwrap();
-        tokio::time::sleep(Duration::from_secs(45)).await;
-        panic!("parent did not terminate ownership fixture");
-    }
-
-    let mut child = ChildGuard(Some(
-        Command::new(env::current_exe().unwrap())
-            .arg("node_ownership_handoff_waits_after_process_death")
-            .args(["--ignored", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .env(CLUSTER, cluster.to_string())
-            .env(NODE, node_id.to_string())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
-    let output = child.0.as_mut().unwrap().stdout.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        for line in BufReader::new(output).lines().map_while(Result::ok) {
-            if line.contains(READY) {
-                let _ = ready_tx.send(());
-                break;
-            }
-        }
-    });
-    ready_rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("child did not acquire ownership");
-    assert!(
-        GovernanceFenceNodeOwnership::acquire(&node, Duration::from_secs(20))
-            .await
-            .is_err()
-    );
-    child.0.as_mut().unwrap().kill().unwrap();
-    let status = child.0.as_mut().unwrap().wait().unwrap();
-    child.0.take();
-    assert!(!status.success());
-    let retry_until = Instant::now() + Duration::from_secs(10);
-    let owner = loop {
-        let started = Instant::now();
-        match GovernanceFenceNodeOwnership::acquire(&node, Duration::from_secs(20)).await {
-            Ok(owner) => {
-                assert!(started.elapsed() >= MAX_LOCAL_SERVICE_LEASE);
-                break owner;
-            }
-            Err(_) if Instant::now() < retry_until => {
-                tokio::time::sleep(Duration::from_millis(100)).await
-            }
-            Err(error) => panic!("ownership remained unavailable after process death: {error:?}"),
-        }
-    };
-    assert!(fence.is_isolated().unwrap());
-    Arc::new(owner)
-        .observe(&node, Duration::from_secs(3))
-        .await
-        .unwrap();
-}
-
+// Single ownership, stale boot and handoff are exercised by the decision
+// book and astral-generation/src/cluster/consensus.rs against independent WALs.
 #[tokio::test]
 #[ignore = "requires an isolated MySQL database initialized with the unified schema"]
 async fn locked_membership_retains_isolated_nodes_and_rejects_a_smaller_pin() {
@@ -260,10 +37,12 @@ async fn locked_membership_retains_isolated_nodes_and_rejects_a_smaller_pin() {
     .unwrap();
     let first = FenceMember::new(
         id(),
+        id(),
         SigningKey::from_bytes(&[11; 32]).verifying_key().to_bytes(),
     )
     .unwrap();
     let second = FenceMember::new(
+        id(),
         id(),
         SigningKey::from_bytes(&[12; 32]).verifying_key().to_bytes(),
     )
@@ -374,7 +153,7 @@ async fn signed_fenced_ack_is_staged_only_for_the_current_incarnation() {
         id(),
         authority.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(node_id, node_signer.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(node_id, node_id, node_signer.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let actor = actor();
@@ -435,7 +214,7 @@ async fn signed_fenced_ack_is_staged_only_for_the_current_incarnation() {
         .bind(membership.cluster_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice())
         .bind(node_signer.verifying_key().to_bytes().as_slice()).bind(incarnation.as_bytes().as_slice()).bind([24_u8; 32].as_slice()).execute(&mut *tx).await.unwrap();
     let m = &admission.material;
-    sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at,action_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)")
         .bind(batch.batch_id().as_bytes().as_slice()).bind(membership.cluster_id().as_bytes().as_slice())
         .bind(batch.digest().as_slice()).bind(plan.digest().as_slice()).bind(1_u64).bind(membership.digest().as_slice())
         .bind(1_u16).bind(1_u16).bind(actor.user_id.as_bytes().as_slice()).bind(actor.identity_card_id.as_bytes().as_slice())
@@ -451,87 +230,46 @@ async fn signed_fenced_ack_is_staged_only_for_the_current_incarnation() {
     // them so reconciliation can use an independent writer connection.
     tx.commit().await.unwrap();
     {
-        use astral_trustgraph::service::unified_governance_fence_node::GovernanceFenceNode;
         use policy_engine::unified_request_fence::{
             LocalFenceScope, LocalGovernanceFencePlan, LocalRequestFence,
         };
-        // A READY database row alone cannot renew a node which missed this
-        // active barrier. Installing its exact local plan permits the bounded
-        // candidate renewal, without claiming external service readiness.
-        for installed in [false, true] {
-            let fence =
-                Arc::new(LocalRequestFence::new_with_required_service_lease(16, 16).unwrap());
-            let checkpoint = fence.recovery_checkpoint().unwrap();
-            fence
-                .install_recovery_service_lease(
-                    &checkpoint,
-                    std::time::Instant::now(),
-                    Duration::from_secs(4),
-                )
-                .unwrap();
-            fence.record_externally_reconciled(&checkpoint).unwrap();
-            if installed {
-                let local = LocalGovernanceFencePlan::from_fence_plan(&plan).unwrap();
-                fence
-                    .begin(local.operation(), *local.digest(), local.scopes())
-                    .unwrap();
-            }
-            let epoch = fence.service_lease_epoch().unwrap();
-            let node = GovernanceFenceNode::new(GovernanceFenceNodeConfig {
-                pool: pool.clone(),
-                database: authority.clone(),
-                membership: membership.clone(),
-                node: node_id,
-                incarnation,
-                generation: NonZeroU64::MIN,
-                signing_seed: [11; 32],
-                governance_key: governance_signer.verifying_key().to_bytes(),
-                fence: Arc::clone(&fence),
-            })
+        let fence = Arc::new(LocalRequestFence::new_generation_bound(16, 16).unwrap());
+        let local = LocalGovernanceFencePlan::from_fence_plan(&plan).unwrap();
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        assert!(fence.record_externally_reconciled(&checkpoint).is_err());
+        fence
+            .install_recovery_window(
+                &checkpoint,
+                std::time::Instant::now(),
+                Duration::from_secs(4),
+            )
             .unwrap();
-            let outcome = node
-                .renew_candidate_service_lease(
-                    &epoch,
-                    Duration::from_secs(5),
-                    Duration::from_secs(4),
-                )
-                .await;
-            if installed {
-                assert!(outcome.is_ok());
-                assert!(fence.service_lease_epoch_is_current(&epoch));
-                assert!(fence
-                    .observe(&[LocalFenceScope::Card {
-                        tenant: actor.tenant_id,
-                        card: target_card,
-                    }])
-                    .is_err());
-                assert!(fence
-                    .observe(&[LocalFenceScope::Card {
-                        tenant: actor.tenant_id,
-                        card: id(),
-                    }])
-                    .is_ok());
-                sqlx::query("UPDATE unified_auth_gf_member SET node_state='ISOLATED',reconciled_digest=NULL WHERE cluster_id=? AND node_id=?")
-                    .bind(membership.cluster_id().as_bytes().as_slice())
-                    .bind(node_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
-                assert!(node
-                    .renew_candidate_service_lease(
-                        &epoch,
-                        Duration::from_secs(5),
-                        Duration::from_secs(4),
-                    )
-                    .await
-                    .is_err());
-                assert!(fence.is_isolated().unwrap());
-                sqlx::query("UPDATE unified_auth_gf_member SET node_state='READY',reconciled_digest=? WHERE cluster_id=? AND node_id=?")
-                    .bind([24u8; 32].as_slice()).bind(membership.cluster_id().as_bytes().as_slice())
-                    .bind(node_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
-            } else {
-                assert!(outcome.is_err());
-                assert!(fence.is_isolated().unwrap());
-                assert!(!fence.service_lease_epoch_is_current(&epoch));
-            }
-        }
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        let owner = fence
+            .bind_generation(Arc::new(|| {
+                Some(std::time::Instant::now() + Duration::from_secs(5))
+            }))
+            .unwrap();
+        owner
+            .hold(local.operation(), *local.digest(), local.scopes())
+            .unwrap();
+        assert!(fence
+            .observe(&[LocalFenceScope::Card {
+                tenant: actor.tenant_id,
+                card: target_card
+            }])
+            .is_err());
+        assert!(fence
+            .observe(&[LocalFenceScope::Card {
+                tenant: actor.tenant_id,
+                card: id()
+            }])
+            .is_ok());
+        fence.isolate().unwrap();
+        assert!(owner
+            .conclude(local.operation(), *local.digest(), true)
+            .is_err());
+        assert!(fence.is_isolated().unwrap());
     }
     {
         use astral_db::unified_governance_fence::{
@@ -822,6 +560,55 @@ async fn signed_fenced_ack_is_staged_only_for_the_current_incarnation() {
     assert_eq!(receipt.node_id(), node_id);
     assert_eq!(receipt.incarnation_id(), incarnation);
     assert_eq!(receipt.evidence_digest(), &signed.material.evidence_digest);
+
+    // The coordinator can advance between the last node COMMIT and its
+    // receipt read. Never stage after PREPARING or infer ACK from a phase.
+    for (state, generation, readable) in [
+        ("COMMITTED", 2_u64, true),
+        ("PUBLISHED", 3, true),
+        ("PUBLISHED", 2, false),
+        ("COMMITTED", 3, false),
+        ("COMMIT_UNKNOWN", 2, false),
+        ("COMPLETE", 4, false),
+        ("QUARANTINED", 3, false),
+    ] {
+        sqlx::query("UPDATE unified_auth_gf_barrier SET barrier_state=?,transition_generation=? WHERE batch_id=?")
+            .bind(state).bind(generation).bind(batch.batch_id().as_bytes().as_slice())
+            .execute(&pool).await.unwrap();
+        let observed = reconcile_fenced_ack(
+            &pool,
+            &authority,
+            &plan,
+            &signed,
+            &verifier,
+            &governance,
+            CAPTURE_DEADLINE,
+        )
+        .await;
+        if readable {
+            let exact = observed.unwrap();
+            assert_eq!(exact.evidence_digest(), receipt.evidence_digest());
+            assert_eq!(exact.incarnation_id(), receipt.incarnation_id());
+            assert_eq!(exact.recorded_at(), receipt.recorded_at());
+            let mut tx = pool.begin().await.unwrap();
+            assert!(stage_fenced_ack_in_transaction(
+                &mut tx,
+                &authority,
+                &plan,
+                &signed,
+                &verifier,
+                &governance,
+                CAPTURE_DEADLINE,
+            )
+            .await
+            .is_err());
+            tx.rollback().await.unwrap();
+        } else {
+            assert!(matches!(observed, Err(FenceAckReconcileError::Unknown)));
+        }
+    }
+    sqlx::query("UPDATE unified_auth_gf_barrier SET barrier_state='PREPARING',transition_generation=1 WHERE batch_id=?")
+        .bind(batch.batch_id().as_bytes().as_slice()).execute(&pool).await.unwrap();
     {
         use astral_db::unified_governance_fence::{
             lock_all_fenced, lock_all_fenced_from_store, AllFencedError,
@@ -1850,7 +1637,7 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
         id(),
         authority.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(node_id, signer.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(node_id, node_id, signer.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let verifier =
@@ -1865,10 +1652,10 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
         .bind([42u8;32].as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
 
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(8, 8).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(8, 8).unwrap());
     let checkpoint = fence.recovery_checkpoint().unwrap();
     fence
-        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(4))
+        .install_recovery_window(&checkpoint, Instant::now(), Duration::from_secs(4))
         .unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
     let old = GovernanceFenceNode::new(GovernanceFenceNodeConfig {
@@ -1998,11 +1785,7 @@ async fn signed_member_isolation_and_recovery_remain_nonserving_and_reconcilable
     // checkpoint has a bounded service deadline.
     let recovery_checkpoint = fence.recovery_checkpoint().unwrap();
     fence
-        .install_recovery_service_lease(
-            &recovery_checkpoint,
-            Instant::now(),
-            Duration::from_secs(4),
-        )
+        .install_recovery_window(&recovery_checkpoint, Instant::now(), Duration::from_secs(4))
         .unwrap();
     let finish = FenceMemberTransitionMaterial {
         operation_id: id(),

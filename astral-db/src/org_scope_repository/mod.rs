@@ -41,7 +41,7 @@
 //!   - `TenantUnmanaged`：表存在但该租户无 node 行 → legacy；
 //!   - `TenantManaged`：存在 node 行 → 受 org 治理；**旗标关闭时 main 必须 deny
 //!     受治理分支（Disabled），不得回退 legacy**。
-//! - main 的 RuleRepository hook `load_org_authorization(ctx)` 组合 gate 与
+//! - 组织诊断函数 `load_org_authorization(pool, org_scope_enabled, ctx)` 组合 gate 与
 //!   [`OrgScopeRepository::load_admission_evidence`]：gate/evidence reader 的基础设施
 //!   不可用映射为 `Unavailable`，已确认的业务证据不完整映射为 `Pending`；两者都
 //!   fail-closed，且绝不当作 Unmanaged。

@@ -289,7 +289,7 @@ fn object_scope_intersects_binding_and_rule_and_unknown_facts_stay_pending() {
             }]
         )
         .outcome,
-        CandidateOutcome::NoMatch
+        CandidateOutcome::ScopeDenied
     );
     req.target = CandidateTarget::Object {
         owner: Some(id(1)),
@@ -327,7 +327,7 @@ fn explicitly_tenant_owned_objects_never_invent_a_personal_owner() {
     );
     assert_eq!(
         analyze_candidates(&req, &registry(), &[present(&allow_self)]).outcome,
-        CandidateOutcome::NoMatch
+        CandidateOutcome::ScopeDenied
     );
     assert_eq!(
         analyze_candidates(
@@ -360,7 +360,7 @@ fn explicitly_tenant_owned_objects_never_invent_a_personal_owner() {
     };
     assert_eq!(
         analyze_candidates(&req, &registry(), &[present(&allow_all)]).outcome,
-        CandidateOutcome::NoMatch
+        CandidateOutcome::ScopeDenied
     );
     req.target = CandidateTarget::Object {
         owner: None,
@@ -477,5 +477,79 @@ fn missing_or_revoked_confirmation_never_becomes_a_possible_allow() {
         )
         .outcome,
         CandidateOutcome::NoMatch
+    );
+}
+
+#[test]
+fn personal_security_needs_self_rule_and_exact_actor() {
+    let self_rule=version(br#"{"rules":[{"ruleId":"a","resource":"personal_security","action":"enable","effect":"ALLOW","ownerScope":"self"}]}"#);
+    let broad=version(br#"{"rules":[{"ruleId":"b","resource":"personal_security","action":"enable","effect":"ALLOW","ownerScope":"all"}]}"#);
+    let deny=version(br#"{"rules":[{"ruleId":"d","resource":"personal_security","action":"enable","effect":"DENY","ownerScope":"all"}]}"#);
+    let registry = Registry {
+        active: vec![("personal_security", "enable")],
+        available: true,
+    };
+    let target = |user, tenant| CandidateTarget::Object {
+        owner: Some(id(user)),
+        tenant: Some(id(tenant)),
+        relation: TenantRelation::Descendant,
+    };
+    let check = |target, bindings: &[BindingInput<'_>]| {
+        analyze_candidates(
+            &CandidateRequest {
+                target,
+                ..request("personal_security", "enable", 10)
+            },
+            &registry,
+            bindings,
+        )
+        .outcome
+    };
+    assert_eq!(
+        check(target(1, 2), &[present(&self_rule)]),
+        CandidateOutcome::PossibleAllow
+    );
+    assert_eq!(
+        check(target(1, 2), &[present(&self_rule), present(&deny)]),
+        CandidateOutcome::MatchingDeny
+    );
+    assert_eq!(
+        check(target(1, 2), &[present(&broad)]),
+        CandidateOutcome::ScopeDenied
+    );
+    for other in [target(3, 2), target(1, 3), CandidateTarget::TypeOnly] {
+        assert_eq!(
+            check(other, &[present(&self_rule), present(&broad)]),
+            CandidateOutcome::ScopeDenied
+        );
+    }
+}
+
+#[test]
+fn darkstar_requires_complete_attribution_even_when_owner_mismatches() {
+    let restricted=version(br#"{"rules":[{"ruleId":"mine","resource":"invoice","action":"read","effect":"DENY","ownerScope":"self","tenantScope":"self+descendants"}]}"#);
+    let local=version(br#"{"rules":[{"ruleId":"local","resource":"invoice","action":"read","effect":"ALLOW","ownerScope":"all","tenantScope":"self"}]}"#);
+    let mut req = request("invoice", "read", 1);
+    req.target = CandidateTarget::Object {
+        owner: Some(id(4)),
+        tenant: Some(id(3)),
+        relation: TenantRelation::Unknown,
+    };
+    for bindings in [
+        [present(&restricted), present(&local)],
+        [present(&local), present(&restricted)],
+    ] {
+        let result = analyze_candidates(&req, &registry(), &bindings);
+        assert_eq!(result.outcome, CandidateOutcome::Incomplete);
+        assert_eq!(result.owner_scope, None);
+    }
+    req.target = CandidateTarget::Object {
+        owner: Some(id(4)),
+        tenant: Some(id(3)),
+        relation: TenantRelation::Descendant,
+    };
+    assert_eq!(
+        analyze_candidates(&req, &registry(), &[present(&restricted)]).outcome,
+        CandidateOutcome::ScopeDenied
     );
 }

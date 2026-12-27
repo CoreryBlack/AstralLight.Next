@@ -6,6 +6,10 @@
 //! In particular, `PossibleAllow` must never be translated directly into a
 //! `PolicyDecision`. The existing formal entry remains `PolicyEngine::evaluate`.
 
+use crate::memory_v1_formal::{
+    card::{CardRules, Target, Verdict},
+    MemoryV1PendingSource,
+};
 use astral_types::unified_authorization::{
     AuthorizationId, BindingConfirmationState, IntegrityCheckedRuleSetVersion, OwnerScope,
     RegistryLookup, RegistrySnapshot, RuleEffect, RuleSetChangeConfirmationState, TenantScope,
@@ -56,14 +60,14 @@ impl CandidateRegistry for RegistrySnapshot {
 }
 
 /// An ancestry observation for the exact card and target tenants in the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TenantRelation {
     Descendant,
     Unrelated,
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CandidateTarget {
     /// Type-level request; the eventual admission must return a filtering scope.
     TypeOnly,
@@ -112,6 +116,7 @@ pub enum CandidateOutcome {
     MatchingDeny,
     Incomplete,
     PossibleAllow,
+    ScopeDenied,
     NoMatch,
     Unregistered,
 }
@@ -127,22 +132,6 @@ pub struct CandidateAnalysis {
     pub tenant_scope: Option<TenantScope>,
 }
 
-fn stricter_owner(left: OwnerScope, right: OwnerScope) -> OwnerScope {
-    if left == OwnerScope::SelfUser || right == OwnerScope::SelfUser {
-        OwnerScope::SelfUser
-    } else {
-        OwnerScope::AllUsers
-    }
-}
-
-fn stricter_tenant(left: TenantScope, right: TenantScope) -> TenantScope {
-    if left == TenantScope::SelfTenant || right == TenantScope::SelfTenant {
-        TenantScope::SelfTenant
-    } else {
-        TenantScope::SelfAndDescendants
-    }
-}
-
 fn record_transition(next: &mut Option<i64>, window: Option<ValidityWindow>, now: i64) {
     if let Some(window) = window {
         for boundary in [window.from, window.until].into_iter().flatten() {
@@ -150,46 +139,6 @@ fn record_transition(next: &mut Option<i64>, window: Option<ValidityWindow>, now
                 *next = Some(next.map_or(boundary, |current| current.min(boundary)));
             }
         }
-    }
-}
-
-fn scope_matches(
-    request: &CandidateRequest<'_>,
-    owner_scope: OwnerScope,
-    tenant_scope: TenantScope,
-) -> Option<bool> {
-    let (tenant, relation) = match request.target {
-        CandidateTarget::TypeOnly => return Some(true),
-        CandidateTarget::Object {
-            owner,
-            tenant,
-            relation,
-        } => {
-            let owner = owner?;
-            if owner_scope == OwnerScope::SelfUser && owner != request.user_id {
-                return Some(false);
-            }
-            (tenant, relation)
-        }
-        CandidateTarget::TenantObject { tenant, relation } => {
-            if owner_scope == OwnerScope::SelfUser {
-                return Some(false);
-            }
-            (tenant, relation)
-        }
-    };
-
-    let tenant = tenant?;
-    if tenant == request.card_tenant_id {
-        return Some(true);
-    }
-    if tenant_scope == TenantScope::SelfTenant {
-        return Some(false);
-    }
-    match relation {
-        TenantRelation::Descendant => Some(true),
-        TenantRelation::Unrelated => Some(false),
-        TenantRelation::Unknown => None,
     }
 }
 
@@ -222,12 +171,30 @@ pub fn analyze_candidates(
         RegistryState::Active => {}
     }
 
-    let mut deny = false;
-    let mut incomplete = false;
-    let mut allow = false;
-    let mut allowed_owner = OwnerScope::AllUsers;
-    let mut allowed_tenant = TenantScope::SelfAndDescendants;
-
+    let (target, relation) = match request.target {
+        CandidateTarget::TypeOnly => (Target::TypeOnly, TenantRelation::Unknown),
+        CandidateTarget::Object {
+            owner,
+            tenant,
+            relation,
+        } => (
+            Target::Object {
+                owner_is_user: owner.map(|user| user == request.user_id),
+                ownerless: false,
+                same_tenant: tenant.map(|id| id == request.card_tenant_id),
+            },
+            relation,
+        ),
+        CandidateTarget::TenantObject { tenant, relation } => (
+            Target::Object {
+                owner_is_user: None,
+                ownerless: true,
+                same_tenant: tenant.map(|id| id == request.card_tenant_id),
+            },
+            relation,
+        ),
+    };
+    let mut rules = CardRules::new(request.observed_at, target);
     for binding in bindings {
         let BindingInput::Present {
             version,
@@ -239,31 +206,22 @@ pub fn analyze_candidates(
         } = binding
         else {
             if matches!(binding, BindingInput::Incomplete) {
-                incomplete = true;
+                rules.pending(MemoryV1PendingSource::ContextInvalid);
             }
             continue;
         };
 
-        match binding_confirmation {
-            BindingConfirmationState::Withdrawn => continue,
-            BindingConfirmationState::Invalid => {
-                incomplete = true;
-                continue;
-            }
-            BindingConfirmationState::Active => {}
-        }
-        if *change_confirmation != RuleSetChangeConfirmationState::Active {
-            incomplete = true;
+        if !rules.confirmed(*binding_confirmation, *change_confirmation) {
             continue;
         }
         if validity.is_some_and(|window| !window.is_valid()) {
-            incomplete = true;
+            rules.pending(MemoryV1PendingSource::ContextInvalid);
             continue;
         }
         // A corrupt or unregistered unrelated entry makes the whole version
         // unusable; it cannot be ignored just because a different rule matched.
         if !registry.validates_version(version) {
-            incomplete = true;
+            rules.pending(MemoryV1PendingSource::ContextInvalid);
             continue;
         }
 
@@ -278,44 +236,45 @@ pub fn analyze_candidates(
                 rule.validity,
                 request.observed_at,
             );
-            if validity.is_some_and(|window| !window.contains(request.observed_at))
-                || rule
-                    .validity
-                    .is_some_and(|window| !window.contains(request.observed_at))
-            {
+            if validity.is_some_and(|window| !window.contains(request.observed_at)) {
                 continue;
             }
-            let owner = stricter_owner(*owner_scope, rule.owner_scope);
-            let tenant = stricter_tenant(*tenant_scope, rule.tenant_scope);
-            match scope_matches(request, owner, tenant) {
-                Some(false) => continue,
-                None => {
-                    incomplete = true;
-                    continue;
-                }
-                Some(true) => {}
+            // A tenant-wide grant must never confer control of another
+            // person's credentials. Keep DENYs in the normal priority order.
+            if request.resource == "personal_security"
+                && rule
+                    .validity
+                    .is_none_or(|window| window.contains(request.observed_at))
+                && rule.effect == RuleEffect::Allow
+                && (rule.owner_scope != OwnerScope::SelfUser
+                    || !matches!(request.target, CandidateTarget::Object{owner:Some(user),tenant:Some(tenant),..}
+                        if user==request.user_id && tenant==request.card_tenant_id))
+            {
+                rules.outside_scope();
+                continue;
             }
-            match rule.effect {
-                RuleEffect::Deny => deny = true,
-                RuleEffect::Allow => {
-                    allow = true;
-                    allowed_owner = stricter_owner(allowed_owner, owner);
-                    allowed_tenant = stricter_tenant(allowed_tenant, tenant);
-                }
+            if let Err(source) = rules.consider(rule.into(), *owner_scope, *tenant_scope, || {
+                Ok(match relation {
+                    TenantRelation::Descendant => Some(true),
+                    TenantRelation::Unrelated => Some(false),
+                    TenantRelation::Unknown => None,
+                })
+            }) {
+                rules.pending(source);
             }
         }
     }
 
-    analysis.outcome = if deny {
-        CandidateOutcome::MatchingDeny
-    } else if incomplete {
-        CandidateOutcome::Incomplete
-    } else if allow {
-        analysis.owner_scope = Some(allowed_owner);
-        analysis.tenant_scope = Some(allowed_tenant);
-        CandidateOutcome::PossibleAllow
-    } else {
-        CandidateOutcome::NoMatch
+    analysis.outcome = match rules.finish() {
+        Verdict::RuleDenied => CandidateOutcome::MatchingDeny,
+        Verdict::Pending(_) => CandidateOutcome::Incomplete,
+        Verdict::Allow(owner, tenant) => {
+            analysis.owner_scope = Some(owner);
+            analysis.tenant_scope = Some(tenant);
+            CandidateOutcome::PossibleAllow
+        }
+        Verdict::ScopeDenied => CandidateOutcome::ScopeDenied,
+        Verdict::NoMatch => CandidateOutcome::NoMatch,
     };
     analysis
 }

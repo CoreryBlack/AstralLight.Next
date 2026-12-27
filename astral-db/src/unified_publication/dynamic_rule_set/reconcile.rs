@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::{
-    resolve_dynamic_rule_set_bootstrap_in_transaction, verify_dynamic_rule_set_bootstrap,
-    DynamicRuleSetBootstrapError as Error, DynamicRuleSetBootstrapMaterial, MAX_TIMEOUT,
+    load_genesis, DynamicRuleSetBootstrapError as Error, DynamicRuleSetBootstrapMaterial,
+    MAX_TIMEOUT,
 };
 
 /// A consistent publication/source receipt, not a current session or ALLOW.
@@ -78,15 +78,15 @@ pub async fn reconcile_dynamic_rule_set_creation_in_transaction(
         return Err(Error::Invalid);
     }
     tokio::time::timeout(timeout, async {
-        let anchor = resolve_dynamic_rule_set_bootstrap_in_transaction(tx, authority, scope, pinned_key).await?;
-        let material = verify_dynamic_rule_set_bootstrap(&anchor, authority, pinned_key)?;
+        let (anchor,material) = load_genesis(tx, authority, scope, pinned_key).await?;
+
         let budget = PublicationReadBudget::new(64, 64, 64, 64, timeout).map_err(|_| Error::Invalid)?;
         let chain = read_committed_publication_chain_in_tx(tx, &anchor, budget)
             .await.map_err(|_| Error::Unknown)?;
         let verifier = UnifiedGovernanceAdmissionVerifier::new(authority.clone(), pinned_key)
             .map_err(|_| Error::Invalid)?;
         chain.verify_governance_admissions(&verifier).map_err(|_| Error::Conflict)?;
-        let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id FROM unified_auth_rule_set WHERE rule_set_id=?")
+        let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id FROM memory_rule_set WHERE rule_set_id=?")
             .bind(scope.aggregate_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await
             .map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
         let tenant: Vec<u8> = row.try_get("owner_tenant_id").map_err(|_| Error::Unknown)?;

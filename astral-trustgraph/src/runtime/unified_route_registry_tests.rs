@@ -5,14 +5,26 @@ use std::num::NonZeroU64;
 fn declarations() -> Vec<RegistryEntry> {
     [
         ("user_profile", vec!["read"]),
-        ("user_card", vec!["create", "read"]),
+        ("user_card", vec!["create", "read", "enable", "disable"]),
         (
             "rule_set",
-            vec!["create", "read", "version-publish", "confirm-change"],
+            vec![
+                "create",
+                "read",
+                "version-publish",
+                "confirm-change",
+                "retire",
+            ],
         ),
         (
             "binding",
-            vec!["create", "confirm", "remove", "create-overlay-only"],
+            vec![
+                "create",
+                "confirm",
+                "remove",
+                "create-overlay-only",
+                "revoke-confirmation",
+            ],
         ),
     ]
     .into_iter()

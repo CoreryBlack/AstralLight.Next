@@ -116,7 +116,7 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
             .min(self.authority.limits.timeout);
         let audit = stage_sensitive_read_audit(
             self.target.transaction(),
-            &self.authority.database,
+            self.authority.sdk_database(),
             input,
             remaining,
         )

@@ -147,8 +147,8 @@ impl CandidateUnifiedSdkBusinessRegistry {
                     return Err("SDK business registry preflight timed out");
                 }
                 let replay = UnifiedSdkReplayStore::open(
-                    &authority.pool,
-                    &authority.database,
+                    authority.sdk_pool(),
+                    authority.sdk_database(),
                     store_timeout,
                 )
                 .await
@@ -157,13 +157,18 @@ impl CandidateUnifiedSdkBusinessRegistry {
                     return Err("SDK business registry preflight timed out");
                 }
                 let mappings = SdkMappingStore::open(
-                    &authority.pool,
-                    &authority.database,
+                    authority.sdk_pool(),
+                    authority.sdk_database(),
                     authority.signer.verifying_key().to_bytes(),
                     store_timeout,
                 )
                 .await
                 .map_err(|_| "SDK mapping schema unavailable")?;
+                let mappings = if authority.sdk_writer.get().is_some() {
+                    mappings.with_replica(authority.sdk_provider())
+                } else {
+                    mappings
+                };
                 let inner = UnifiedSdkAdmission::new(
                     target,
                     replay,

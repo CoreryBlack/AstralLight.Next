@@ -7,13 +7,17 @@ use std::future::Future;
 
 use anyhow::Context;
 use astral_common::config::{AppConfig, MessageTransport};
-use axum::{http::StatusCode, middleware as axum_middleware, Router};
+#[cfg(test)]
+use axum::http::StatusCode;
+use axum::{middleware as axum_middleware, Router};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
+#[path = "local_operation.rs"]
+mod local_operation;
 use super::{middleware, observability, owned_rate_limit_middleware, RateLimitState};
 
-async fn unavailable() -> StatusCode {
-    StatusCode::SERVICE_UNAVAILABLE
+pub(super) fn routes(reads: Router, sessions: Router, identities: Router) -> Router {
+    astral_common::unified_runtime::scoped_requests(reads.merge(sessions).merge(identities))
 }
 
 fn app(config: AppConfig, reads: Router, sessions: Router, identities: Router) -> Router {
@@ -28,11 +32,9 @@ fn app(config: AppConfig, reads: Router, sessions: Router, identities: Router) -
         .allow_methods(Any)
         .allow_headers(Any)
         .allow_credentials(config.cors.allow_credentials);
-    Router::new()
-        .merge(reads)
-        .merge(sessions)
-        .merge(identities)
-        .fallback(unavailable)
+    routes(reads, sessions, identities)
+        .layer(axum_middleware::from_fn(local_operation::accept))
+        .fallback(astral_common::unified_runtime::retired_request)
         .layer(axum_middleware::from_fn(
             middleware::sanitize_internal_auth_headers,
         ))
@@ -68,15 +70,19 @@ where
             "unified distributed Gateway requires Rabbit transport"
         ));
     }
-    let app = app(config, reads, sessions, identities);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let jobs = local_operation::Owner::new();
+    let app = app(config, reads, sessions, identities).layer(axum::Extension(jobs.clone()));
+    use astral_common::unified_runtime::{bind_terminal, TerminalConnection, TerminalListener};
+    let listener = TerminalListener(tokio::net::TcpListener::bind(addr).await?);
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app.layer(axum_middleware::from_fn(bind_terminal))
+            .into_make_service_with_connect_info::<TerminalConnection>(),
     )
     .with_graceful_shutdown(shutdown)
     .await
     .context("unified Gateway HTTP server failed")?;
+    jobs.drain().await?;
     Ok(())
 }
 
@@ -90,6 +96,43 @@ mod tests {
         routing::post,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn retired_routes_never_dispatch_or_issue_a_decision() {
+        let app = app(
+            AppConfig::default(),
+            Router::new(),
+            Router::new(),
+            Router::new(),
+        );
+        for (method, path) in [
+            ("POST", "/api/v1/auth/integrations/identity-mappings"),
+            ("PUT", "/api/v1/auth/integrations/identity-mappings/status"),
+            ("POST", "/main/api/v1/org-authority-edges/attach"),
+            ("GET", "/main/api/v1/org-unit-cards/7"),
+            ("POST", "/main/api/v1/org-memberships"),
+            ("POST", "/main/api/v1/permission-requests/org-scopes"),
+            ("POST", "/main/api/v1/integrations/authorization-decisions"),
+            ("GET", "/main/api/v1/permission-rules/check"),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .extension(ConnectInfo(std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    10003,
+                ))))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], br#"{"code":"AUTHORIZATION_PENDING"}"#);
+        }
+    }
 
     #[tokio::test]
     async fn unified_gateway_strips_forged_headers_and_never_falls_back_to_legacy() {
@@ -207,9 +250,8 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         )
         .into_bytes();
-        let endpoint = format!("http://{}:1234/", std::net::Ipv4Addr::LOCALHOST);
         let login = std::sync::Arc::new(
-            crate::unified_login::UnifiedLoginGateway::new(secret, &endpoint).unwrap(),
+            crate::unified_login::UnifiedLoginGateway::new(secret, axum::Router::new()).unwrap(),
         );
         let sdk = Router::new().route(
             UNIFIED_SDK_READ_EXECUTION_PATH,

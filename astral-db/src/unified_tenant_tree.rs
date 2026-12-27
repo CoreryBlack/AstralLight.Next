@@ -12,7 +12,7 @@ use std::{
 use astral_types::unified_authorization::AuthorizationId;
 use policy_engine::unified_rules::TenantRelation;
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
+use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::UnifiedDatabaseAuthority;
 
@@ -95,19 +95,19 @@ async fn paths(
     tx: &mut Transaction<'_, MySql>,
     actor: AuthorizationId,
     target: AuthorizationId,
-) -> Result<(Vec<Edge>, Vec<Edge>), UnifiedTenantRelationError> {
+) -> Result<(NonZeroU64, Vec<Edge>, Vec<Edge>), UnifiedTenantRelationError> {
     // One bounded query avoids a network round trip for each ancestor while
     // retaining the caller's consistent snapshot for both complete paths.
     let rows = sqlx::query(
         "WITH RECURSIVE tenant_path (origin, tenant_id, parent_tenant_id, depth) AS (\
-         SELECT 1, tenant_id, parent_tenant_id, 0 FROM unified_auth_tenant WHERE tenant_id=? AND tenant_state='ACTIVE' \
-         UNION ALL SELECT 2, tenant_id, parent_tenant_id, 0 FROM unified_auth_tenant WHERE tenant_id=? AND tenant_state='ACTIVE' \
+         SELECT 1, tenant_id, parent_tenant_id, 0 FROM memory_tenant WHERE tenant_id=? AND tenant_state='ACTIVE' \
+         UNION ALL SELECT 2, tenant_id, parent_tenant_id, 0 FROM memory_tenant WHERE tenant_id=? AND tenant_state='ACTIVE' \
          UNION ALL SELECT p.origin, t.tenant_id, t.parent_tenant_id, p.depth+1 \
-         FROM tenant_path p JOIN unified_auth_tenant t ON t.tenant_id=p.parent_tenant_id AND t.tenant_state='ACTIVE' \
+         FROM tenant_path p JOIN memory_tenant t ON t.tenant_id=p.parent_tenant_id AND t.tenant_state='ACTIVE' \
          WHERE p.depth < ?) \
-         SELECT CAST(origin AS UNSIGNED) AS origin, LEFT(tenant_id,17) AS tenant_id, \
+         SELECT h.generation,CAST(origin AS UNSIGNED) AS origin, LEFT(tenant_id,17) AS tenant_id, \
          LEFT(parent_tenant_id,17) AS parent_tenant_id, CAST(depth AS UNSIGNED) AS depth \
-         FROM tenant_path ORDER BY origin, depth",
+         FROM tenant_path JOIN unified_auth_tenant_tree_head h ON h.singleton_id=1 ORDER BY origin, depth",
     )
     .bind(actor.as_bytes().as_slice())
     .bind(target.as_bytes().as_slice())
@@ -115,6 +115,14 @@ async fn paths(
     .fetch_all(&mut **tx)
     .await
     .map_err(|_| UnifiedTenantRelationError::Unknown)?;
+    let raw: u64 = rows
+        .first()
+        .ok_or(UnifiedTenantRelationError::Incomplete)?
+        .try_get("generation")
+        .map_err(|_| UnifiedTenantRelationError::Unknown)?;
+    let generation = NonZeroU64::new(raw)
+        .filter(|g| g.get() != u64::MAX)
+        .ok_or(UnifiedTenantRelationError::Conflict)?;
     let mut actor_edges = Vec::new();
     let mut target_edges = Vec::new();
     let mut actor_seen = BTreeSet::new();
@@ -159,7 +167,7 @@ async fn paths(
             Some((_, Some(_))) => return Err(UnifiedTenantRelationError::Incomplete),
         }
     }
-    Ok((actor_edges, target_edges))
+    Ok((generation, actor_edges, target_edges))
 }
 
 /// Read on the caller's established consistent snapshot, without acquiring
@@ -175,17 +183,7 @@ pub(crate) async fn capture_in_tx(
     {
         return Err(UnifiedTenantRelationError::InvalidRequest);
     }
-    let raw: Option<u64> = sqlx::query_scalar(
-        "SELECT generation FROM unified_auth_tenant_tree_head WHERE singleton_id=1",
-    )
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|_| UnifiedTenantRelationError::Unknown)?;
-    let raw = raw.ok_or(UnifiedTenantRelationError::Incomplete)?;
-    let generation = NonZeroU64::new(raw)
-        .filter(|g| g.get() != u64::MAX)
-        .ok_or(UnifiedTenantRelationError::Conflict)?;
-    let (actor_path, target_path) = paths(tx, actor_tenant, target_tenant).await?;
+    let (generation, actor_path, target_path) = paths(tx, actor_tenant, target_tenant).await?;
     observation_from_paths(
         actor_tenant,
         target_tenant,
@@ -297,17 +295,11 @@ pub async fn capture_unified_tenant_relation(
     }
     let started = Instant::now();
     let result = tokio::time::timeout(timeout, async {
-        let mut connection = pool
-            .acquire()
-            .await
-            .map_err(|_| UnifiedTenantRelationError::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
+        let mut connection = crate::UnifiedConnection::acquire(pool)
             .await
             .map_err(|_| UnifiedTenantRelationError::Unknown)?;
         let mut tx = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            .snapshot()
             .await
             .map_err(|_| UnifiedTenantRelationError::Unknown)?;
         authority
@@ -322,6 +314,7 @@ pub async fn capture_unified_tenant_relation(
         tx.rollback()
             .await
             .map_err(|_| UnifiedTenantRelationError::Unknown)?;
+        connection.release();
         Ok(observed)
     })
     .await

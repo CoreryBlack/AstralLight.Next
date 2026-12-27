@@ -2,12 +2,10 @@
 //! Neither message delivery nor a cached denial proves authorization.
 
 use super::RevokedSessionSet;
-use astral_db::UnifiedDatabaseAuthority;
 use astral_mq::{
     config::NodeIdentity,
     unified_credential_fence::{LapinCredentialFencePublisher, LapinCredentialFenceSubscription},
 };
-use sqlx::MySqlPool;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -39,12 +37,12 @@ pub struct CredentialFenceWorker {
 
 impl CredentialFenceWorker {
     pub async fn start(
-        pool: MySqlPool,
-        authority: UnifiedDatabaseAuthority,
+        service: &super::UnifiedLoginService,
         connection: Arc<lapin::Connection>,
         node: NodeIdentity,
         revoked: Arc<RevokedSessionSet>,
     ) -> Result<Self, String> {
+        let (pool, authority, work) = service.credential_relay();
         relay::preflight(&pool, &authority)
             .await
             .map_err(|error| format!("credential fence preflight failed: {error}"))?;
@@ -96,7 +94,7 @@ impl CredentialFenceWorker {
                 subscription,
                 receiver.clone(),
             );
-            let publish = relay::run(pool, authority, publisher, owner, receiver.clone());
+            let publish = relay::run(pool, authority, publisher, owner, work, receiver.clone());
             tokio::pin!(consume, publish);
             tokio::select! {
                 result = &mut consume => {

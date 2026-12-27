@@ -154,8 +154,8 @@ async fn test_alert_rule_crud_and_toggle() {
 
     // === CREATE: INSERT INTO alert_rule（enabled=1, TINYINT）===
     let result = sqlx::query(
-        "INSERT INTO alert_rule (name, metric, condition_op, threshold, duration_seconds, severity, enabled) \
-         VALUES (?, ?, ?, ?, ?, ?, 1)",
+        "INSERT INTO alert_rule (tenant_id, name, metric, condition_op, threshold, duration_seconds, severity, enabled) \
+         VALUES (0x00000000000040008000000000007001, ?, ?, ?, ?, ?, ?, 1)",
     )
     .bind("it_test_cpu_high")
     .bind("cpu_usage")
@@ -285,7 +285,7 @@ async fn test_notification_channel_crud() {
 
     // === CREATE: INSERT INTO notification_channel（enabled=1, TINYINT）===
     let result = sqlx::query(
-        "INSERT INTO notification_channel (name, channel_type, config, enabled) VALUES (?, ?, ?, 1)",
+        "INSERT INTO notification_channel (tenant_id, name, channel_type, config, enabled) VALUES (0x00000000000040008000000000007001, ?, ?, ?, 1)",
     )
     .bind("it_test_email_channel")
     .bind("EMAIL")
@@ -314,7 +314,7 @@ async fn test_notification_channel_crud() {
 
     // === CREATE: 无 config 的渠道 ===
     let no_config_result = sqlx::query(
-        "INSERT INTO notification_channel (name, channel_type, config, enabled) VALUES (?, ?, NULL, 1)",
+        "INSERT INTO notification_channel (tenant_id, name, channel_type, config, enabled) VALUES (0x00000000000040008000000000007001, ?, ?, NULL, 1)",
     )
     .bind("it_test_webhook_channel")
     .bind("WEBHOOK")
@@ -392,8 +392,8 @@ async fn test_monitor_alert_history_acknowledge() {
 
     // 先创建一条告警规则（rule_id 外键需要存在）
     let rule_result = sqlx::query(
-        "INSERT INTO alert_rule (name, metric, condition_op, threshold, duration_seconds, severity, enabled) \
-         VALUES (?, ?, ?, ?, ?, ?, 1)",
+        "INSERT INTO alert_rule (tenant_id, name, metric, condition_op, threshold, duration_seconds, severity, enabled) \
+         VALUES (0x00000000000040008000000000007001, ?, ?, ?, ?, ?, ?, 1)",
     )
     .bind("it_test_latency_rule")
     .bind("latency")
@@ -408,8 +408,8 @@ async fn test_monitor_alert_history_acknowledge() {
 
     // === CREATE: INSERT INTO monitor_alert_history (status='triggered') ===
     let result = sqlx::query(
-        "INSERT INTO monitor_alert_history (rule_id, rule_name, metric_type, actual_value, severity, status, triggered_at) \
-         VALUES (?, ?, ?, ?, ?, 'triggered', NOW())",
+        "INSERT INTO monitor_alert_history (tenant_id, rule_id, rule_name, metric_type, actual_value, severity, status, triggered_at) \
+         VALUES (0x00000000000040008000000000007001, ?, ?, ?, ?, ?, 'triggered', NOW())",
     )
     .bind(rule_id)
     .bind("it_test_latency_rule")
@@ -624,8 +624,8 @@ async fn test_monitor_activity_log() {
 
     // === CREATE: INSERT INTO monitor_activity_log ===
     let result = sqlx::query(
-        "INSERT INTO monitor_activity_log (event_type, title, detail, level, source_service, occurred_at) \
-         VALUES (?, ?, ?, ?, ?, NOW())",
+        "INSERT INTO monitor_activity_log (tenant_id, event_type, title, detail, level, source_service, occurred_at) \
+         VALUES (0x00000000000040008000000000007001, ?, ?, ?, ?, ?, NOW())",
     )
     .bind("service_restart")
     .bind("网关服务重启")
@@ -666,8 +666,8 @@ async fn test_monitor_activity_log() {
 
     // === INSERT: 多条不同级别的日志 ===
     let warn_result = sqlx::query(
-        "INSERT INTO monitor_activity_log (event_type, title, detail, level, source_service, occurred_at) \
-         VALUES (?, ?, ?, ?, ?, NOW())",
+        "INSERT INTO monitor_activity_log (tenant_id, event_type, title, detail, level, source_service, occurred_at) \
+         VALUES (0x00000000000040008000000000007001, ?, ?, ?, ?, ?, NOW())",
     )
     .bind("alert_triggered")
     .bind("CPU 使用率过高")
@@ -680,8 +680,8 @@ async fn test_monitor_activity_log() {
     let warn_id = warn_result.last_insert_id() as i64;
 
     let error_result = sqlx::query(
-        "INSERT INTO monitor_activity_log (event_type, title, detail, level, source_service, occurred_at) \
-         VALUES (?, ?, ?, ?, ?, NOW())",
+        "INSERT INTO monitor_activity_log (tenant_id, event_type, title, detail, level, source_service, occurred_at) \
+         VALUES (0x00000000000040008000000000007001, ?, ?, ?, ?, ?, NOW())",
     )
     .bind("service_down")
     .bind("学习服务不可达")

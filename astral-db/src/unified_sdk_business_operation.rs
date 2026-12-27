@@ -258,6 +258,25 @@ impl<'a> UnifiedSdkBusinessOperationStore<'a> {
         result
     }
 
+    /// The caller already inserted this exact UNIQUE key before dispatch.
+    /// A locking current read on the same pinned InnoDB writer waits for
+    /// that insert to commit or roll back. Never use a replica snapshot.
+    pub async fn resolve_dispatched(
+        &self,
+        intent: &UnifiedSdkBusinessOperation,
+    ) -> Result<bool, UnifiedSdkBusinessOperationError> {
+        use UnifiedSdkBusinessOperationError as Error;
+        tokio::time::timeout(self.timeout,async{
+            let mut tx=self.pool.begin().await.map_err(|_|Error::Unknown)?;
+            self.authority.verify_in_tx(&mut tx).await.map_err(|_|Error::Unknown)?;
+            let present=sqlx::query("SELECT operation_id FROM unified_auth_sdk_business_operation FORCE INDEX(PRIMARY) WHERE app_id=? AND operation_id=? FOR SHARE")
+                .bind(intent.app_id.as_bytes()).bind(intent.operation_id.as_bytes()).fetch_optional(&mut *tx).await.map_err(|_|Error::Unknown)?.is_some();
+            if present {self.observe_record_in_transaction(&mut tx,intent,true).await?;}
+            self.authority.verify_in_tx(&mut tx).await.map_err(|_|Error::Unknown)?;
+            tx.rollback().await.map_err(|_|Error::Unknown)?;
+            Ok(present)
+        }).await.unwrap_or(Err(Error::Unknown))
+    }
     /// Read the exact original record from the configured writer. Missing,
     /// timeout, or malformed rows stay UNKNOWN; this never executes a write.
     pub async fn observe(

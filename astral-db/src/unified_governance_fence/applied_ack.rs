@@ -129,14 +129,13 @@ pub(super) async fn verify_locked(
     {
         return Err(AppliedAckError::Conflict);
     }
-    verify_published_plan_under_membership(membership, plan, request_digest, verifier, governance)
-        .await
-        .map_err(|_| AppliedAckError::Unknown)?;
-    let published_at: i64 = sqlx::query_scalar(
-        "SELECT updated_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE",
+    let (_, published_at) = verify_published_plan_under_membership(
+        membership,
+        plan,
+        request_digest,
+        verifier,
+        governance,
     )
-    .bind(plan.batch_id().as_bytes().as_slice())
-    .fetch_one(&mut **membership.transaction())
     .await
     .map_err(|_| AppliedAckError::Unknown)?;
     if published_at <= 0 {

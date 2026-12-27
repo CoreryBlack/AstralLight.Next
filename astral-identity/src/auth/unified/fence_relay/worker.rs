@@ -48,6 +48,7 @@ struct PendingAttempt {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SessionFenceRelayTick {
     pub tenants_scanned: usize,
+    pub more: bool,
     pub discovered: usize,
     pub broker_confirmed: usize,
     pub uncertain: usize,
@@ -165,6 +166,9 @@ impl<T: SessionFenceTransport> SessionFenceRelayRunner<T> {
         }
         report.durable_blocked = self.has_durable_blocked().await?;
         let (tenants, next) = self.tenant_page().await?;
+        // If the last page was emptied concurrently, wrap once to
+        // revisit future-due work in pages preceding the cursor.
+        report.more = self.cursor.is_some() || next.is_some();
         report.tenants_scanned = tenants.len();
         let mut completed_page = true;
         for tenant in tenants {
@@ -416,11 +420,25 @@ impl<T: SessionFenceTransport> SessionFenceRelayRunner<T> {
             .await
             .map_err(|_| SessionFenceRelayError::Unknown)?;
         let rows = match self.cursor {
-            Some(cursor) => sqlx::query("SELECT tenant_id FROM unified_auth_tenant WHERE tenant_id>? ORDER BY tenant_id LIMIT ?")
-                .bind(cursor.as_bytes().as_slice()).bind(i64::from(TENANT_PAGE_SIZE + 1)).fetch_all(&mut *tx).await,
-            None => sqlx::query("SELECT tenant_id FROM unified_auth_tenant ORDER BY tenant_id LIMIT ?")
-                .bind(i64::from(TENANT_PAGE_SIZE + 1)).fetch_all(&mut *tx).await,
-        }.map_err(|_| SessionFenceRelayError::Unknown)?;
+            Some(cursor) => sqlx::query(
+                "SELECT DISTINCT r.target_tenant_id AS tenant_id FROM unified_auth_session_rotation_outbox o \
+                 JOIN unified_auth_session_rotation r ON r.operation_id=o.operation_id \
+                 WHERE o.delivery_state IN ('PENDING','LEASED','SENDING') AND r.target_tenant_id>? ORDER BY tenant_id LIMIT ?",
+            )
+            .bind(cursor.as_bytes().as_slice())
+            .bind(i64::from(TENANT_PAGE_SIZE + 1))
+            .fetch_all(&mut *tx)
+            .await,
+            None => {
+                sqlx::query("SELECT DISTINCT r.target_tenant_id AS tenant_id FROM unified_auth_session_rotation_outbox o \
+                 JOIN unified_auth_session_rotation r ON r.operation_id=o.operation_id \
+                 WHERE o.delivery_state IN ('PENDING','LEASED','SENDING') ORDER BY tenant_id LIMIT ?")
+                    .bind(i64::from(TENANT_PAGE_SIZE + 1))
+                    .fetch_all(&mut *tx)
+                    .await
+            }
+        }
+        .map_err(|_| SessionFenceRelayError::Unknown)?;
         let mut tenants = Vec::with_capacity(rows.len());
         for row in rows {
             let bytes: Vec<u8> = row

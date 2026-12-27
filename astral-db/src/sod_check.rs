@@ -18,12 +18,7 @@
 //! 一律拒绝请求（503/fail-closed）。"读取后复核"语义由 reader 事务 +
 //! FOR UPDATE + 指针一致性校验天然接管，本模块不读取旧快照或 raw 授权源。
 //!
-//! 证据读取统一经 [`crate::evidence_cache::
-//! cached_load_published_card_grant_evidence`]（进程内 evidence 缓存 + 指针
-//! 对牌）：命中前提是当前指针版本组 + 缓存时代与填充时刻逐项相等（命中前
-//! 复读一次栅栏未漂移），miss/漂移回源严格 reader，错误族与直读完全一致；
-//! 这是**经验证的读层**而非 cache 回退——校验失败一律回源报错，绝不放行。
-//! 细节见 `crate::evidence_cache` 模块文档。
+//! 保留业务的诊断读取只使用锁定的已发布证据，失败时拒绝。
 //!
 //! ## sod_policy 进程缓存（读链规模化）
 //!
@@ -91,6 +86,7 @@
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::OrgAuthorityRead;
 use astral_types::org_scope::{
     org_action_matches, org_contribution_matches_request, org_decode_segment_content,
     org_resource_matches, OrgAdmissionEvidence, OrgAdmissionResult, OrgBranchKind,
@@ -100,12 +96,11 @@ use astral_types::{
     build_resource_key, DomainScopeRequirement, PolicyContext, PolicyDecision,
     PublishedCardAuthorization, PublishedCardEvidenceScope, ResourceOwnershipScope,
 };
-use policy_engine::org_admission::OrgAuthorityRead;
 use sqlx::MySqlPool;
 
+use crate::authorization_projection_repository::load_published_card_grant_evidence;
 use crate::authorization_projection_repository::AuthorizationEvidenceError;
 use crate::auxiliary_authorization_mirror::auxiliary_authorization_mirror;
-use crate::evidence_cache::cached_load_published_card_grant_evidence;
 use crate::memory_projection_hub::{
     memory_projection_hub, AuxiliaryReadToken, MemoryEvidenceOutcome,
 };
@@ -1389,7 +1384,7 @@ async fn check_published_sod_conflict(
 
     // === 卡级 published evidence 门禁（fail-closed，先于任何冲突判定） ===
     // 卡级 lens：不按 user 收窄、不限 domain（对齐 load_card_permission_summaries
-    // 的卡级语义）。读取经进程内 evidence 缓存 + 指针对牌（miss/漂移回源）：
+    // 的卡级语义）。读取锁定的已发布证据：
     // 严格 reader 在单短事务内 FOR UPDATE 锁定当前指针并复核未漂移；
     // evidence 不可用（NotReady/Corrupt/合同拒绝）→ 报错，绝不映射成"无冲突"。
     let scope = PublishedCardEvidenceScope {
@@ -1398,7 +1393,7 @@ async fn check_published_sod_conflict(
         user_filter: None,
         domain: DomainScopeRequirement::Unconstrained,
     };
-    let evidence = match cached_load_published_card_grant_evidence(pool, &scope).await {
+    let evidence = match load_published_card_grant_evidence(pool, &scope).await {
         Ok(evidence) => evidence,
         // DB 传输错误原样上抛（→ 503/fail-closed），不改写错误族。
         Err(AuthorizationEvidenceError::Query(query)) => return Err(query),
@@ -2215,7 +2210,7 @@ mod tests {
             .find("PublishedCardEvidenceScope {")
             .expect("card-level evidence scope construction must exist");
         let reader = body
-            .find("cached_load_published_card_grant_evidence(pool, &scope)")
+            .find("load_published_card_grant_evidence(pool, &scope)")
             .expect("evidence reads must use the pointer-fenced cache entry");
         let validate = body
             .find("evidence.validate()")
@@ -2258,8 +2253,8 @@ mod tests {
         // Native pre-grant and post-ALLOW paths retain strict published evidence.
         assert!(production.contains("pub async fn check_grant_sod_conflict("));
         assert!(production.contains("check_published_sod_conflict("));
-        // 新链数据通路在位（经指针对牌的进程内 evidence 缓存入口回源严格 reader）
-        assert!(production.contains("cached_load_published_card_grant_evidence"));
+        // 新链数据通路在位（锁定的已发布证据）
+        assert!(production.contains("load_published_card_grant_evidence"));
         assert!(production.contains("sod_load_card_tenant"));
         assert!(production.contains("sod_resource_type_from_scoped_key"));
     }

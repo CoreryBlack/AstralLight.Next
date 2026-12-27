@@ -126,10 +126,13 @@ pub async fn lock_all_session_fenced<'a, 'db>(
     let plan_digest = plan.material.digest().map_err(|_| Error::Conflict)?;
     tokio::time::timeout(timeout, async {
         let tx = snapshot.transaction();
-        authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
-        let now = crate::unified_authority::database_time(tx).await.map_err(|_| Error::Unknown)?;
+        let now = authority.verified_time(tx).await.map_err(|_| Error::Unknown)?;
         if now >= valid_until { return Err(Error::Unknown); }
-        let rows = sqlx::query("SELECT node_id,CAST(participant_state AS CHAR) AS participant_state,incarnation_id,node_generation,fenced_revision,fenced_evidence,fenced_signature,row_generation,updated_at FROM unified_auth_sf_participant WHERE cluster_id=? AND operation_id=? ORDER BY node_id LIMIT ? FOR UPDATE")
+        let rows = sqlx::query("SELECT p.node_id,CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_revision,p.fenced_evidence,p.fenced_signature,p.row_generation,p.updated_at,
+            h.incarnation_id AS history_incarnation,h.evidence_digest AS history_evidence,h.signature AS history_signature,h.recorded_at
+            FROM unified_auth_sf_participant p LEFT JOIN unified_auth_sf_ack_history h
+            ON h.operation_id=p.operation_id AND h.node_id=p.node_id AND h.node_generation=p.node_generation AND h.cluster_revision=p.fenced_revision AND h.ack_phase='FENCED'
+            WHERE p.cluster_id=? AND p.operation_id=? ORDER BY p.node_id LIMIT ? FOR UPDATE")
             .bind(membership.cluster_id().as_bytes().as_slice()).bind(operation.as_bytes().as_slice())
             .bind((membership.members().len()+1) as u64).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
         if rows.len() != membership.members().len() || nodes.len() != rows.len() { return Err(Error::Unknown); }
@@ -174,14 +177,10 @@ pub async fn lock_all_session_fenced<'a, 'db>(
                 cluster_revision: signed_revision, node_id: member.node_id(),
                 incarnation_id: incarnation, node_generation: generation, phase: SessionFenceAckPhase::Fenced,
             }).map_err(|_| Error::Unknown)?;
-            let history = sqlx::query("SELECT incarnation_id,evidence_digest,signature,recorded_at FROM unified_auth_sf_ack_history WHERE operation_id=? AND node_id=? AND node_generation=? AND cluster_revision=? AND ack_phase='FENCED' FOR UPDATE")
-                .bind(operation.as_bytes().as_slice()).bind(member.node_id().as_bytes().as_slice())
-                .bind(generation.get()).bind(signed_revision.get()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?
-                .ok_or(Error::Unknown)?;
-            let history_incarnation: Vec<u8> = history.try_get("incarnation_id").map_err(|_| Error::Unknown)?;
-            let history_evidence: Vec<u8> = history.try_get("evidence_digest").map_err(|_| Error::Unknown)?;
-            let history_signature: Vec<u8> = history.try_get("signature").map_err(|_| Error::Unknown)?;
-            let recorded_at: i64 = history.try_get("recorded_at").map_err(|_| Error::Unknown)?;
+            let history_incarnation: Vec<u8> = row.try_get("history_incarnation").map_err(|_| Error::Unknown)?;
+            let history_evidence: Vec<u8> = row.try_get("history_evidence").map_err(|_| Error::Unknown)?;
+            let history_signature: Vec<u8> = row.try_get("history_signature").map_err(|_| Error::Unknown)?;
+            let recorded_at: i64 = row.try_get("recorded_at").map_err(|_| Error::Unknown)?;
             if history_incarnation != incarnation.as_bytes() || history_evidence != evidence
                 || history_signature != signature || recorded_at <= 0 || recorded_at > updated
                 || receipt.recorded_at() != recorded_at

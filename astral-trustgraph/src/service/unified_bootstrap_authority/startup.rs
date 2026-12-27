@@ -17,6 +17,10 @@ use super::{
     UnifiedSdkMappingGovernance,
 };
 
+pub(crate) fn rejoining() -> bool {
+    std::env::var("ASTRAL_GENERATION_GENESIS").as_deref() == Ok("false")
+}
+
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The route is absent by default. An enabled route requires an independently
@@ -28,10 +32,9 @@ pub(crate) async fn sdk_mapping_from_env(
     if !astral_common::unified_gateway::unified_sdk_mapping_enabled_from_env()? {
         return Ok(None);
     }
-    let root = std::env::var("ASTRAL_UNIFIED_SDK_MAPPING_ROOT_TENANT")
-        .map_err(|_| anyhow::anyhow!("SDK mapping root tenant is required"))?
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid SDK mapping root tenant"))?;
+    let root = authority
+        .platform_tenant
+        .ok_or_else(|| anyhow::anyhow!("platform tenant is required for SDK mapping"))?;
     let key = digest(
         &std::env::var("ASTRAL_UNIFIED_SDK_PREFLIGHT_PUBLIC_KEY")
             .map_err(|_| anyhow::anyhow!("SDK mapping deployment public key is required"))?,
@@ -69,27 +72,14 @@ pub(crate) async fn sdk_mapping_from_env(
     Ok(Some(Arc::new(governance)))
 }
 
-impl TrustGraphStartupComponents {
-    /// Register the pinned fence membership and prepare this node's fresh
-    /// incarnation before the broker worker or HTTP listener can start.
-    pub(crate) async fn bootstrap_session_fence(&self) -> anyhow::Result<()> {
-        let Some(pins) = self.session_fence.as_ref() else {
-            anyhow::bail!("unified TrustGraph requires session fence node pins");
-        };
-        super::session_fence_node::bootstrap_membership(
-            self.authority.pool(),
-            self.authority.database(),
-            pins,
-        )
-        .await
-    }
-}
-
 impl UnifiedBootstrapSelfAuthority {
     /// A startup observation only. Every request must still recheck its pins.
     pub(crate) async fn startup_registry(
         &self,
     ) -> anyhow::Result<astral_types::unified_authorization::RegistrySnapshot> {
+        if let Some((_, _, registry)) = self.sdk_writer.get() {
+            return Ok(registry.clone());
+        }
         astral_db::unified_candidate::read_pinned_registry_candidate(
             &self.pool,
             &self.database,
@@ -104,24 +94,32 @@ impl UnifiedBootstrapSelfAuthority {
     /// Fresh deployments need the audit owner to be available; authorization
     /// and audit writes are still checked in their owning transactions.
     pub(crate) async fn verify_runtime_schema(&self) -> anyhow::Result<()> {
-        astral_db::unified_partition_lease::verify_partition_schema(&self.pool, &self.database)
-            .await
-            .map_err(|_| anyhow::anyhow!("unified partition lease schema is not verified"))?;
-        astral_db::unified_credential_fence_schema::verify_credential_fence_schema(
-            &self.pool,
-            &self.database,
-            Duration::from_secs(25),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("unified credential fence schema is not verified"))?;
-        astral_db::unified_identity_creation_schema::verify_identity_creation_schema(
-            &self.pool,
-            &self.database,
-            Duration::from_secs(25),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("unified identity schema is not verified"))?;
-        self.verify_sensitive_read_schema().await
+        // These are independent read-only schema checks. Keep each owner's
+        // transaction, server identity check and deadline. No partial success
+        // is usable by the generation runtime.
+        let limit = Duration::from_secs(25);
+        tokio::try_join!(
+            async {
+                astral_db::unified_credential_fence_schema::verify_credential_fence_schema(
+                    &self.pool,
+                    &self.database,
+                    limit,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("unified credential fence schema is not verified"))
+            },
+            async {
+                astral_db::unified_identity_creation_schema::verify_identity_creation_schema(
+                    &self.pool,
+                    &self.database,
+                    limit,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("unified identity schema is not verified"))
+            },
+            self.verify_sensitive_read_schema(),
+        )?;
+        Ok(())
     }
 
     pub(crate) async fn verify_sensitive_read_schema(&self) -> anyhow::Result<()> {
@@ -133,6 +131,17 @@ impl UnifiedBootstrapSelfAuthority {
         .await
         .map_err(|_| anyhow::anyhow!("unified sensitive-read audit schema is not verified"))
     }
+}
+
+fn parse_platform_tenant(
+    value: std::ffi::OsString,
+) -> anyhow::Result<astral_types::unified_authorization::AuthorizationId> {
+    let id: astral_types::unified_authorization::AuthorizationId = value
+        .to_str()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid platform tenant"))?;
+    anyhow::ensure!(id.as_bytes() != &[0; 16], "invalid platform tenant");
+    Ok(id)
 }
 
 fn digest(value: &str) -> anyhow::Result<[u8; 32]> {
@@ -156,17 +165,6 @@ pub(crate) struct TrustGraphStartupComponents {
 
 /// Absence of a manifest leaves the new route unregistered. Once configured,
 /// incomplete input or a mismatched writer aborts startup before workers run.
-pub(crate) async fn from_env(
-    config: &astral_common::config::AppConfig,
-    require_distributed_governance: bool,
-) -> anyhow::Result<Option<Arc<UnifiedBootstrapSelfAuthority>>> {
-    Ok(
-        from_env_with_components(config, require_distributed_governance)
-            .await?
-            .map(|components| components.authority),
-    )
-}
-
 /// Loaded bootstrap authority plus optional fail-closed fence components.
 pub(crate) async fn from_env_with_components(
     config: &astral_common::config::AppConfig,
@@ -206,31 +204,31 @@ pub(crate) async fn from_env_with_components(
     )?;
     let database_url = std::env::var("ASTRAL_UNIFIED_DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("unified database configuration unavailable"))?;
-    // Retain the per-node source budget. Readers cannot queue ahead of
-    // lease renewal, PREPARE or publication on the control connections.
-    const SOURCE_CONNECTIONS: u32 = 16;
-    const READ_CONNECTIONS: u32 = 8;
+    // The archive and explicit cold initialization share one lazy pool.
+    // Neither admission nor recovery from a qualified peer opens a SQL connection.
     let pool = MySqlPoolOptions::new()
+        .test_before_acquire(false)
         .max_connections(if require_distributed_governance {
-            SOURCE_CONNECTIONS - READ_CONNECTIONS
+            8
         } else {
-            SOURCE_CONNECTIONS
+            16
         })
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&database_url)
-        .await
+        .connect_lazy(&database_url)
         .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
-    database
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| anyhow::anyhow!("unified database authority mismatch"))?;
-    tx.rollback()
-        .await
-        .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
+    if !require_distributed_governance || !rejoining() {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
+        database
+            .verify_in_tx(&mut tx)
+            .await
+            .map_err(|_| anyhow::anyhow!("unified database authority mismatch"))?;
+        tx.rollback()
+            .await
+            .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
+    }
     let mut authority = UnifiedBootstrapSelfAuthority::new(
         pool,
         UnifiedBootstrapAuthorityConfig {
@@ -258,13 +256,10 @@ pub(crate) async fn from_env_with_components(
             max_gateway_skew_ms: 30_000,
         },
     )?;
+    authority.platform_tenant = std::env::var_os("ASTRAL_UNIFIED_PLATFORM_TENANT")
+        .map(parse_platform_tenant)
+        .transpose()?;
     let authority = if require_distributed_governance {
-        authority.read_pool = MySqlPoolOptions::new()
-            .max_connections(READ_CONNECTIONS)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect_with((*authority.pool.connect_options()).clone())
-            .await
-            .map_err(|_| anyhow::anyhow!("unified read database unavailable"))?;
         let witness = UnifiedDatabaseAuthority::new(
             std::env::var("ASTRAL_UNIFIED_WITNESS_SERVER_ID")?
                 .parse()
@@ -304,6 +299,23 @@ mod tests {
     use astral_types::unified_authorization::AuthorizationId;
     use std::num::NonZeroU64;
     use uuid::Uuid;
+
+    #[test]
+    fn platform_tenant_requires_nonzero_canonical_id() {
+        for bad in [
+            "",
+            "7",
+            "00000000-0000-0000-0000-000000000000",
+            " 00000000-0000-4000-8000-000000000001",
+        ] {
+            assert!(parse_platform_tenant(bad.into()).is_err());
+        }
+        let good = "00000000-0000-4000-8000-000000000001";
+        assert_eq!(
+            parse_platform_tenant(good.into()).unwrap().to_string(),
+            good
+        );
+    }
 
     fn manifest() -> serde_json::Value {
         serde_json::json!({
@@ -365,9 +377,9 @@ mod tests {
             "bindingOwnerScope": "all", "bindingTenantScope": "self", "confirmedAt": 100,
             "evidenceReference": "isolated-review", "resources": [
                 {"resource":"user_profile","actions":["read"]},
-                {"resource":"user_card","actions":["create","read"]},
-                {"resource":"binding","actions":["create","confirm","remove","create-overlay-only"]},
-                {"resource":"rule_set","actions":["version-publish","confirm-change","create","read"]}
+                {"resource":"user_card","actions":["create","read","disable","enable"]},
+                {"resource":"binding","actions":["create","confirm","remove","revoke-confirmation","create-overlay-only"]},
+                {"resource":"rule_set","actions":["version-publish","confirm-change","create","read","retire"]}
             ]
         });
         let authority = UnifiedDatabaseAuthority::new(

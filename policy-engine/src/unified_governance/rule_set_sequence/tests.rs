@@ -42,7 +42,7 @@ fn replace(operation: u8, before: ExpectedRuleSet, version: &[u8]) -> PreparedGo
         message_id: id(operation + 40),
         actor: actor(),
         target_tenant_id: id(4),
-        expected_rule_set: before,
+        expected_rule_set: Some(before),
         expected_binding_set: None,
         action: GovernanceAction::ReplaceRuleSetVersion {
             rule_set_id: id(10),
@@ -67,7 +67,7 @@ fn bind(operation: u8, before: ExpectedRuleSet) -> PreparedGovernanceChange {
         message_id: id(operation + 40),
         actor: actor(),
         target_tenant_id: id(4),
-        expected_rule_set: before.clone(),
+        expected_rule_set: Some(before.clone()),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(9),
             generation: generation(1),
@@ -175,4 +175,16 @@ fn a_batch_cannot_reuse_a_version_it_has_already_seen() {
         plan_rule_set_sequence(&batch, &[candidate()]),
         Err(RuleSetSequenceError::Conflict)
     );
+}
+
+#[test]
+fn retirement_advances_generation_without_changing_version_and_blocks_further_grants() {
+    let mut draft = replace(11, head(b"v1", 1), b"v2").draft().clone();
+    draft.action = GovernanceAction::RetireRuleSet;
+    let retire = PreparedGovernanceChange::prepare(draft).unwrap();
+    let batch = GovernanceBatch::prepare(id(30), vec![retire.clone()]).unwrap();
+    let steps = plan_rule_set_sequence(&batch, &[candidate()]).unwrap();
+    assert_eq!(steps[0].after(), &head(b"v1", 2));
+    let invalid = GovernanceBatch::prepare(id(30), vec![retire, bind(12, head(b"v1", 2))]).unwrap();
+    assert!(plan_rule_set_sequence(&invalid, &[candidate()]).is_err());
 }

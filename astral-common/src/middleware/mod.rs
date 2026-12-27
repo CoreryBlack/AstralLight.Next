@@ -4,11 +4,14 @@
 //! - `tenant_filter` — SQLx 自动 tenant_id 过滤工具（SQL 重写 + TenantScopedQuery）
 //!
 //! Gateway 专属运行时（`sanitize_internal_auth_headers`、`jwt_auth_middleware`、
-//! 速率限制、路由凭证策略）已迁移至 `astral-gateway`。
+//! 限流装配、路由凭证策略）已迁移至 `astral-gateway`。
 
 pub mod gateway_signature;
+pub mod ip_rate_limit;
+pub mod monitor_routes;
 pub mod permission;
 pub mod permission_check_shared;
+pub mod protected_routes;
 pub mod tenant_context;
 pub mod tenant_filter;
 
@@ -312,3 +315,4 @@ mod tests {
         );
     }
 }
+pub mod request_binding;

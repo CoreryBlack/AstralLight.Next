@@ -93,16 +93,14 @@ impl<'a> GovernanceLedgerExpectation<'a> {
             return Err(GovernanceReconcileError::InvalidRequest);
         }
         for (change, expected_confirmation) in batch.changes().iter().zip(confirmation_ids) {
-            let required = match &change.draft().action {
-                GovernanceAction::BindRuleSet { confirmation, .. } => {
-                    Some(confirmation.confirmation_id)
-                }
-                GovernanceAction::ReplaceRuleSetVersion { confirmation, .. } => {
-                    Some(confirmation.confirmation_id)
-                }
-                // Unbinding can require a separate impact confirmation. Its
-                // expected identity comes from the original authorized intent.
-                GovernanceAction::UnbindRuleSet { .. } => *expected_confirmation,
+            let required = if matches!(
+                change.draft().action,
+                GovernanceAction::UnbindRuleSet { .. }
+            ) {
+                // Unbinding can carry an independently supplied impact confirmation.
+                *expected_confirmation
+            } else {
+                change.draft().action.inserted_confirmation_id()
             };
             if required != *expected_confirmation {
                 return Err(GovernanceReconcileError::InvalidRequest);
@@ -201,7 +199,8 @@ fn matches_expectation(
         .zip(expected.confirmation_ids)
     {
         let timeline_valid = match &change.draft().action {
-            GovernanceAction::BindRuleSet { confirmation, .. } => confirmation_timeline_valid_at(
+            GovernanceAction::ConfirmBinding { confirmation, .. }
+            | GovernanceAction::BindRuleSet { confirmation, .. } => confirmation_timeline_valid_at(
                 &confirmation.confirmed_at,
                 confirmation.revocation,
                 header.committed_at,
@@ -213,7 +212,12 @@ fn matches_expectation(
                     header.committed_at,
                 )
             }
-            GovernanceAction::UnbindRuleSet { removed_at, .. } => {
+            GovernanceAction::SetUserCardState { .. } | GovernanceAction::RetireRuleSet => true,
+            GovernanceAction::RevokeConfirmation {
+                revoked_at: removed_at,
+                ..
+            }
+            | GovernanceAction::UnbindRuleSet { removed_at, .. } => {
                 *removed_at <= header.committed_at
             }
         };

@@ -5,10 +5,7 @@ use super::{
 use crate::service::unified_target_owner::{
     UnifiedSdkAdmittedRequest, UnifiedSdkLocalTargetOwner, UnifiedSdkMappedAdmission,
 };
-use astral_db::{
-    unified_sensitive_read_audit::reconcile_sensitive_read_audit,
-    unified_session_candidate::lock_access_session_candidate,
-};
+use astral_db::unified_sensitive_read_audit::reconcile_sensitive_read_audit;
 use astral_sdk_contracts::MAX_DECISION_TTL_MS;
 use astral_types::unified_authorization::AuthorizationId;
 use policy_engine::{UnifiedDecisionValidity, UnifiedPolicyDecision};
@@ -139,7 +136,7 @@ impl UnifiedBootstrapSelfAuthority {
         let bound = request.bound().clone();
         let context = bound.gateway().context();
         if !admission.matches_policy_pins(
-            self.database.fingerprint(),
+            self.sdk_database().fingerprint(),
             &self.gateway_secret,
             self.signer.verifying_key().to_bytes(),
         ) || context.audience != self.route.audience
@@ -152,15 +149,14 @@ impl UnifiedBootstrapSelfAuthority {
         }
         let audit_id = AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes());
         let result = tokio::time::timeout(budget, async {
-            self.verify_sensitive_read_schema().await.map_err(|_| Error::Unavailable)?;
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unavailable)?;
+            self.verify_sdk_audit().await.map_err(|_| Error::Unavailable)?;
+            let mut connection = self.sdk_pool().acquire().await.map_err(|_| Error::Unavailable)?;
             connection.close_on_drop();
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *connection).await.map_err(|_| Error::Unavailable)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unavailable)?;
             let staged = async {
-                let mut session = lock_access_session_candidate(&mut tx, &self.database, bound.gateway(), context.issued_at_ms / 1_000, self.limits.timeout).await.map_err(|_| Error::Unavailable)?;
-                let valid_until = session.dependency().dependency.valid_until;
-                let mut actor = session.lock_actor_policy_scope(&self.database, self.limits.timeout).await.map_err(|_| Error::Unavailable)?;
+                let mut actor=self.sdk_actor(&mut tx,bound.gateway()).await.map_err(|_|Error::Unavailable)?;
+                let valid_until=actor.until;
                 let mut mappings = admission.lock_read_mapping_sources(&request, &mut actor).await.map_err(|_| Error::Unavailable)?;
                 let replay = admission.lock_read_replay(&request, &mut mappings).await.map_err(|_| Error::Unavailable)?;
                 let mut target = admission.lock_read_target(replay, owner, self.limits.timeout.min(Duration::from_secs(5))).await.map_err(|_| Error::Unavailable)?;
@@ -185,14 +181,14 @@ impl UnifiedBootstrapSelfAuthority {
             tracing::info!(audit_id = %audit.input.audit_id, target_id = %audit.input.target_id,
                 request_digest = %hex::encode(audit.input.request_digest), output_digest = %hex::encode(audit.input.output_digest),
                 created_at = audit.created_at, "sdk business read audit prepared");
-            self.database.verify_in_tx(&mut tx).await.map_err(|_| Error::AuditUnknown(audit_id))?;
+            self.sdk_database().verify_in_tx(&mut tx).await.map_err(|_| Error::AuditUnknown(audit_id))?;
             if Instant::now() >= session_deadline || Instant::now() >= gateway_deadline || validity.remaining().is_none() {
                 tx.rollback().await.map_err(|_| Error::AuditUnknown(audit_id))?;
                 return Err(Error::AuditUnknown(audit_id));
             }
             tx.commit().await.map_err(|_| Error::AuditUnknown(audit_id))?;
             drop(connection);
-            reconcile_sensitive_read_audit(&self.pool, &self.database, &audit, self.limits.timeout).await.map_err(|_| Error::AuditUnknown(audit_id))?;
+            reconcile_sensitive_read_audit(self.sdk_pool(), self.sdk_database(), &audit, self.limits.timeout).await.map_err(|_| Error::AuditUnknown(audit_id))?;
             if Instant::now() >= session_deadline || Instant::now() >= gateway_deadline || validity.remaining().is_none() { return Err(Error::AuditUnknown(audit_id)); }
             Ok(UnifiedSdkBusinessReadObservation { body, audit_id, validity, gateway_deadline, session_deadline })
         }).await.unwrap_or(Err(Error::AuditUnknown(audit_id)));
@@ -218,6 +214,7 @@ fn map_policy_error(error: UnifiedSdkLockedReadError) -> UnifiedSdkBusinessReadE
         }
     }
 }
+use astral_db::unified_sdk_mapping::SdkActor;
 
 #[cfg(test)]
 mod expiry_tests {

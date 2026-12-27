@@ -140,12 +140,15 @@ fn append(
     output: &mut Vec<GovernanceRuleImpactCandidate>,
     batch: &GovernanceBatch,
     step: &GovernanceImpactStepCandidate,
+    set_id: AuthorizationId,
     version: &IntegrityCheckedRuleSetVersion,
     side: RuleImpactSide,
 ) -> Result<(), RuleImpactError> {
     let additional = step
         .affected()
-        .len()
+        .iter()
+        .filter(|b| b.rule_set_id == set_id)
+        .count()
         .checked_mul(version.rules().rules().len())
         .ok_or(RuleImpactError::BudgetExceeded)?;
     if output
@@ -155,7 +158,7 @@ fn append(
     {
         return Err(RuleImpactError::BudgetExceeded);
     }
-    for binding in step.affected() {
+    for binding in step.affected().iter().filter(|b| b.rule_set_id == set_id) {
         for rule in version.rules().rules() {
             output.push(GovernanceRuleImpactCandidate {
                 batch_id: batch.batch_id(),
@@ -202,36 +205,90 @@ pub fn plan_governance_rule_impacts<'a>(
     let mut output = Vec::new();
     for (change, step) in batch.changes().iter().zip(steps) {
         let draft = change.draft();
-        let set_id = draft.expected_rule_set.rule_set_id;
-        let before = *heads.get(&set_id).ok_or(RuleImpactError::Incomplete)?;
         if !step.matches_batch(batch)
             || step.operation_id() != change.event().operation_id
-            || before.version() != draft.expected_rule_set.current_version
-            || before.hash() != &draft.expected_rule_set.current_hash
-            || step.affected().iter().any(|row| row.rule_set_id != set_id)
+            || step.affected().iter().any(|row| {
+                !draft
+                    .rule_sets()
+                    .iter()
+                    .any(|h| h.rule_set_id == row.rule_set_id)
+            })
         {
             return Err(RuleImpactError::Conflict);
         }
-        used.insert(set_id);
-        match &draft.action {
-            GovernanceAction::BindRuleSet { .. }
-                if step.kind() == GovernanceImpactKind::BindingGrant =>
+        for expected in draft.rule_sets() {
+            let set_id = expected.rule_set_id;
+            let before = *heads.get(&set_id).ok_or(RuleImpactError::Incomplete)?;
+            if before.version() != expected.current_version
+                || before.hash() != &expected.current_hash
             {
-                append(&mut output, batch, step, before, RuleImpactSide::After)?;
+                return Err(RuleImpactError::Conflict);
             }
-            GovernanceAction::UnbindRuleSet { .. }
-                if step.kind() == GovernanceImpactKind::BindingRemoval =>
-            {
-                append(&mut output, batch, step, before, RuleImpactSide::Before)?;
+            used.insert(set_id);
+            match &draft.action {
+                GovernanceAction::ConfirmBinding { .. }
+                | GovernanceAction::SetUserCardState { enable: true, .. }
+                | GovernanceAction::BindRuleSet { .. }
+                    if step.kind() == GovernanceImpactKind::BindingGrant =>
+                {
+                    append(
+                        &mut output,
+                        batch,
+                        step,
+                        set_id,
+                        before,
+                        RuleImpactSide::After,
+                    )?;
+                }
+                GovernanceAction::RevokeConfirmation { .. }
+                | GovernanceAction::SetUserCardState { enable: false, .. }
+                | GovernanceAction::UnbindRuleSet { .. }
+                    if step.kind() == GovernanceImpactKind::BindingRemoval =>
+                {
+                    append(
+                        &mut output,
+                        batch,
+                        step,
+                        set_id,
+                        before,
+                        RuleImpactSide::Before,
+                    )?;
+                }
+                GovernanceAction::RetireRuleSet
+                    if step.kind() == GovernanceImpactKind::SharedVersionChange =>
+                {
+                    append(
+                        &mut output,
+                        batch,
+                        step,
+                        set_id,
+                        before,
+                        RuleImpactSide::Before,
+                    )?
+                }
+                GovernanceAction::ReplaceRuleSetVersion { version, .. }
+                    if step.kind() == GovernanceImpactKind::SharedVersionChange =>
+                {
+                    append(
+                        &mut output,
+                        batch,
+                        step,
+                        set_id,
+                        before,
+                        RuleImpactSide::Before,
+                    )?;
+                    append(
+                        &mut output,
+                        batch,
+                        step,
+                        set_id,
+                        version,
+                        RuleImpactSide::After,
+                    )?;
+                    heads.insert(set_id, version);
+                }
+                _ => return Err(RuleImpactError::Conflict),
             }
-            GovernanceAction::ReplaceRuleSetVersion { version, .. }
-                if step.kind() == GovernanceImpactKind::SharedVersionChange =>
-            {
-                append(&mut output, batch, step, before, RuleImpactSide::Before)?;
-                append(&mut output, batch, step, version, RuleImpactSide::After)?;
-                heads.insert(set_id, version);
-            }
-            _ => return Err(RuleImpactError::Conflict),
         }
     }
     if used.len() != heads.len() {

@@ -6,7 +6,7 @@ use astral_common::unified_gateway::VerifiedUnifiedRefresh;
 use astral_mq::unified_session_fence::{SessionFenceContext, SessionFenceKind};
 use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
 use policy_engine::unified_rules::CandidateSessionBinding;
-use sqlx::{Connection, MySql, Row, Transaction};
+use sqlx::{MySql, Row, Transaction};
 
 use crate::auth::unified::rotation_store::{stage_session_invalidation, SessionInvalidationRecord};
 
@@ -73,6 +73,19 @@ impl UnifiedLoginService {
         refresh_token: &str,
         context: &SessionFenceContext,
     ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
+        if astral_generation::request_control().is_some() {
+            return self
+                .live_change(
+                    operation,
+                    refresh_token,
+                    astral_generation::Change::Rotation,
+                    None,
+                    true,
+                )
+                .await?
+                .ok_or(UnifiedLoginError::Unknown);
+        }
+
         if operation.as_bytes() == &[0; 16] {
             return Err(UnifiedLoginError::InvalidInput);
         }
@@ -101,6 +114,7 @@ impl UnifiedLoginService {
                 return Err(UnifiedLoginError::Unknown);
             }
             Ok(IssuedUnifiedSession {
+                issuance: None,
                 identity: rotation.identity,
                 access,
                 refresh,
@@ -135,20 +149,11 @@ impl UnifiedLoginService {
             return Err(UnifiedLoginError::InvalidInput);
         }
         let claims = previous.claims();
-        let mut connection = self.pool.acquire().await.map_err(unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
+        let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
             .await
             .map_err(unknown)?;
-        let mut tx = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            .await
-            .map_err(unknown)?;
-        self.authority
-            .verify_in_tx(&mut tx)
-            .await
-            .map_err(unknown)?;
+        let mut tx = connection.snapshot().await.map_err(unknown)?;
+        // The first operation verifies the writer, time and exact source shape.
         verify_session_writer_in_tx(&mut tx, &self.authority, operation, claims.user_id, writer)
             .await
             .map_err(operation_error)?;
@@ -178,6 +183,7 @@ impl UnifiedLoginService {
             .await
             .map_err(unknown)?;
         tx.rollback().await.map_err(unknown)?;
+        connection.release();
         Ok(rotation)
     }
 
@@ -189,6 +195,19 @@ impl UnifiedLoginService {
         refresh_token: &str,
         context: &SessionFenceContext,
     ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
+        if astral_generation::request_control().is_some() {
+            return self
+                .live_change(
+                    operation,
+                    refresh_token,
+                    astral_generation::Change::Rotation,
+                    None,
+                    false,
+                )
+                .await?
+                .ok_or(UnifiedLoginError::Unknown);
+        }
+
         if operation.as_bytes() == &[0; 16] {
             return Err(UnifiedLoginError::InvalidInput);
         }
@@ -228,8 +247,10 @@ impl UnifiedLoginService {
         previous: &VerifiedUnifiedRefresh,
         context: &SessionFenceContext,
     ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
-        let mut connection = self.pool.acquire().await.map_err(unknown)?;
-        connection.close_on_drop();
+        let stage = astral_generation::Phase::start("rotation_stage", operation);
+        let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+            .await
+            .map_err(unknown)?;
         let mut tx = connection.begin().await.map_err(unknown)?;
         let staged = self
             .stage_refresh(&mut tx, operation, previous, context)
@@ -241,10 +262,16 @@ impl UnifiedLoginService {
                 return Err(error);
             }
         };
-        tx.commit().await.map_err(unknown)?;
-        drop(connection);
+        stage.finish();
+        let commit = astral_generation::Phase::start("rotation_commit", operation);
+        self.commit_rotation(tx).await.map_err(unknown)?;
+        connection.release();
+        commit.finish();
+        let readback = astral_generation::Phase::start("rotation_readback", operation);
         self.verify_refresh(&rotation, context).await?;
+        readback.finish();
         Ok(IssuedUnifiedSession {
+            issuance: None,
             identity: rotation.identity,
             access,
             refresh,
@@ -258,7 +285,6 @@ impl UnifiedLoginService {
         previous: &VerifiedUnifiedRefresh,
         context: &SessionFenceContext,
     ) -> Result<(Rotation, PreparedUnifiedAccess, PreparedUnifiedRefresh), UnifiedLoginError> {
-        self.authority.verify_in_tx(tx).await.map_err(unknown)?;
         let claims = previous.claims();
         let claim = claim_session_writer_in_tx(
             tx,
@@ -361,10 +387,16 @@ impl UnifiedLoginService {
             || credential_state != b"ACTIVE"
             || decode_generation(credential_row.try_get("generation").map_err(unknown)?)?
                 != credential_generation
-            || credential_row
-                .try_get::<i8, _>("mfa_required")
-                .map_err(unknown)?
-                != 0
+            || !astral_db::unified_session_candidate::family_has_assurance(
+                tx,
+                claims.family_id,
+                credential,
+                identity.user_id,
+                credential_generation,
+                true,
+            )
+            .await
+            .map_err(unknown)?
         {
             return Err(UnifiedLoginError::InvalidCredentials);
         }
@@ -489,24 +521,22 @@ impl UnifiedLoginService {
         identity: CandidateIdentity,
         now: i64,
     ) -> Result<i64, UnifiedLoginError> {
-        let user =
-            sqlx::query("SELECT user_state FROM unified_auth_user WHERE user_id=? FOR UPDATE")
-                .bind(identity.user_id.as_bytes().as_slice())
+        let user = sqlx::query("SELECT user_state FROM memory_user WHERE user_id=? FOR UPDATE")
+            .bind(identity.user_id.as_bytes().as_slice())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(unknown)?
+            .ok_or(UnifiedLoginError::InvalidCredentials)?;
+        let card = sqlx::query("SELECT identity_state,valid_from,valid_until FROM memory_identity_card WHERE identity_card_id=? AND user_id=? FOR UPDATE")
+            .bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(unknown)?.ok_or(UnifiedLoginError::InvalidCredentials)?;
+        let tenant =
+            sqlx::query("SELECT tenant_state FROM memory_tenant WHERE tenant_id=? FOR UPDATE")
+                .bind(identity.tenant_id.as_bytes().as_slice())
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(unknown)?
                 .ok_or(UnifiedLoginError::InvalidCredentials)?;
-        let card = sqlx::query("SELECT identity_state,valid_from,valid_until FROM unified_auth_identity_card WHERE identity_card_id=? AND user_id=? FOR UPDATE")
-            .bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(unknown)?.ok_or(UnifiedLoginError::InvalidCredentials)?;
-        let tenant = sqlx::query(
-            "SELECT tenant_state FROM unified_auth_tenant WHERE tenant_id=? FOR UPDATE",
-        )
-        .bind(identity.tenant_id.as_bytes().as_slice())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(unknown)?
-        .ok_or(UnifiedLoginError::InvalidCredentials)?;
-        let user_card = sqlx::query("SELECT card_state,valid_from,valid_until FROM unified_auth_user_card WHERE user_card_id=? AND user_id=? AND tenant_id=? FOR UPDATE")
+        let user_card = sqlx::query("SELECT status,valid_from,valid_until FROM memory_user_card WHERE user_card_id=? AND user_id=? AND tenant_id=? FOR UPDATE")
             .bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(unknown)?.ok_or(UnifiedLoginError::InvalidCredentials)?;
         let identity_from: Option<i64> = card.try_get("valid_from").map_err(unknown)?;
         let identity_until: Option<i64> = card.try_get("valid_until").map_err(unknown)?;
@@ -521,10 +551,7 @@ impl UnifiedLoginService {
                 .try_get::<Vec<u8>, _>("tenant_state")
                 .map_err(unknown)?
                 != b"ACTIVE"
-            || user_card
-                .try_get::<Vec<u8>, _>("card_state")
-                .map_err(unknown)?
-                != b"ACTIVE"
+            || user_card.try_get::<Vec<u8>, _>("status").map_err(unknown)? != b"ACTIVE"
             || !active_window(identity_from, identity_until, now)
             || !active_window(card_from, card_until, now)
         {
@@ -703,20 +730,11 @@ impl UnifiedLoginService {
         r: &Rotation,
         context: &SessionFenceContext,
     ) -> Result<(), UnifiedLoginError> {
-        let mut connection = self.pool.acquire().await.map_err(unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
+        let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
             .await
             .map_err(unknown)?;
-        let mut tx = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            .await
-            .map_err(unknown)?;
-        self.authority
-            .verify_in_tx(&mut tx)
-            .await
-            .map_err(unknown)?;
+        let mut tx = connection.snapshot().await.map_err(unknown)?;
+        // The first operation verifies the writer, time and exact source shape.
         verify_session_writer_in_tx(
             &mut tx,
             &self.authority,
@@ -791,6 +809,7 @@ impl UnifiedLoginService {
             .await
             .map_err(unknown)?;
         tx.rollback().await.map_err(unknown)?;
+        connection.release();
         Ok(())
     }
 
@@ -799,12 +818,23 @@ impl UnifiedLoginService {
         r: &Rotation,
         now: i64,
     ) -> Result<bool, UnifiedLoginError> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_session s JOIN unified_auth_user u ON u.user_id=s.user_id JOIN unified_auth_identity_card i ON i.identity_card_id=s.identity_card_id AND i.user_id=s.user_id JOIN unified_auth_user_card c ON c.user_card_id=s.user_card_id AND c.user_id=s.user_id AND c.tenant_id=s.tenant_id JOIN unified_auth_tenant t ON t.tenant_id=s.tenant_id JOIN unified_auth_credential k ON k.credential_id=s.credential_id AND k.user_id=s.user_id JOIN unified_auth_session_family f ON f.family_id=s.family_id AND f.user_id=s.user_id JOIN unified_auth_access_token a ON a.session_id=s.session_id AND a.family_id=s.family_id JOIN unified_auth_refresh_token x ON x.session_id=s.session_id AND x.family_id=s.family_id WHERE s.session_id=? AND s.user_id=? AND s.identity_card_id=? AND s.user_card_id=? AND s.tenant_id=? AND s.family_id=? AND s.credential_id=? AND s.credential_generation=? AND s.session_version=? AND s.session_epoch=? AND s.session_state='ACTIVE' AND s.expires_at>? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) AND c.card_state='ACTIVE' AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?) AND t.tenant_state='ACTIVE' AND k.credential_state='ACTIVE' AND k.mfa_required=0 AND k.generation=? AND f.family_state='ACTIVE' AND f.expires_at>? AND a.token_id=? AND a.token_state='ACTIVE' AND a.generation=? AND a.token_digest=? AND a.expires_at=? AND a.expires_at>? AND x.token_id=? AND x.token_state='ACTIVE' AND x.generation=? AND x.token_digest=? AND x.expires_at=? AND x.expires_at>?")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_session s JOIN memory_user u ON u.user_id=s.user_id JOIN memory_identity_card i ON i.identity_card_id=s.identity_card_id AND i.user_id=s.user_id JOIN memory_user_card c ON c.user_card_id=s.user_card_id AND c.user_id=s.user_id AND c.tenant_id=s.tenant_id JOIN memory_tenant t ON t.tenant_id=s.tenant_id JOIN unified_auth_credential k ON k.credential_id=s.credential_id AND k.user_id=s.user_id JOIN unified_auth_session_family f ON f.family_id=s.family_id AND f.user_id=s.user_id JOIN unified_auth_access_token a ON a.session_id=s.session_id AND a.family_id=s.family_id JOIN unified_auth_refresh_token x ON x.session_id=s.session_id AND x.family_id=s.family_id WHERE s.session_id=? AND s.user_id=? AND s.identity_card_id=? AND s.user_card_id=? AND s.tenant_id=? AND s.family_id=? AND s.credential_id=? AND s.credential_generation=? AND s.session_version=? AND s.session_epoch=? AND s.session_state='ACTIVE' AND s.expires_at>? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) AND c.status='ACTIVE' AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?) AND t.tenant_state='ACTIVE' AND k.credential_state='ACTIVE' AND k.generation=? AND f.family_state='ACTIVE' AND f.expires_at>? AND a.token_id=? AND a.token_state='ACTIVE' AND a.generation=? AND a.token_digest=? AND a.expires_at=? AND a.expires_at>? AND x.token_id=? AND x.token_state='ACTIVE' AND x.generation=? AND x.token_digest=? AND x.expires_at=? AND x.expires_at>?")
             .bind(r.session.as_bytes().as_slice()).bind(r.identity.user_id.as_bytes().as_slice()).bind(r.identity.identity_card_id.as_bytes().as_slice()).bind(r.identity.user_card_id.as_bytes().as_slice()).bind(r.identity.tenant_id.as_bytes().as_slice()).bind(r.family.as_bytes().as_slice()).bind(r.credential.as_bytes().as_slice()).bind(r.credential_generation.get()).bind(r.version.get()).bind(r.epoch.get()).bind(now).bind(now).bind(now).bind(now).bind(now).bind(r.credential_generation.get()).bind(now).bind(r.access_token.as_bytes().as_slice()).bind(r.version.get()).bind(r.access_digest.as_slice()).bind(r.access_expires).bind(now).bind(r.refresh_token.as_bytes().as_slice()).bind(r.refresh_generation.get()).bind(r.refresh_digest.as_slice()).bind(r.refresh_expires).bind(now).fetch_one(&mut **tx).await.map_err(unknown)?;
         let previous: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_refresh_token WHERE token_id=? AND session_id=? AND family_id=? AND token_state='REVOKED' AND token_digest=?")
             .bind(r.previous_refresh.as_bytes().as_slice()).bind(r.session.as_bytes().as_slice())
             .bind(r.family.as_bytes().as_slice()).bind(r.previous_digest.as_slice())
             .fetch_one(&mut **tx).await.map_err(unknown)?;
-        Ok(count == 1 && previous == 1)
+        Ok(count == 1
+            && previous == 1
+            && astral_db::unified_session_candidate::family_has_assurance(
+                tx,
+                r.family,
+                r.credential,
+                r.identity.user_id,
+                r.credential_generation,
+                false,
+            )
+            .await
+            .map_err(unknown)?)
     }
 }

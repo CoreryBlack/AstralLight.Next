@@ -187,7 +187,7 @@ async fn governed_snapshot_observes_the_callers_transaction_without_committing_i
     }
     locked_tx.rollback().await.unwrap();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
@@ -219,7 +219,7 @@ async fn governed_snapshot_observes_the_callers_transaction_without_committing_i
         Err(UnifiedSnapshotError::Incomplete | UnifiedSnapshotError::Conflict)
     ));
     let state: Vec<u8> =
-        sqlx::query_scalar("SELECT card_state FROM unified_auth_user_card WHERE user_card_id=?")
+        sqlx::query_scalar("SELECT status FROM memory_user_card WHERE user_card_id=?")
             .bind(f.identity.user_card_id.as_bytes().as_slice())
             .fetch_one(&mut *tx)
             .await
@@ -227,7 +227,7 @@ async fn governed_snapshot_observes_the_callers_transaction_without_committing_i
     assert_eq!(state, b"DISABLED");
     tx.rollback().await.unwrap();
     let restored: Vec<u8> =
-        sqlx::query_scalar("SELECT card_state FROM unified_auth_user_card WHERE user_card_id=?")
+        sqlx::query_scalar("SELECT status FROM memory_user_card WHERE user_card_id=?")
             .bind(f.identity.user_card_id.as_bytes().as_slice())
             .fetch_one(&pool)
             .await
@@ -300,7 +300,7 @@ async fn identity_expiry_during_a_blocked_snapshot_is_rechecked() {
         .await
         .unwrap();
     let expiry = now + 15;
-    sqlx::query("UPDATE unified_auth_identity_card SET valid_until=? WHERE identity_card_id=?")
+    sqlx::query("UPDATE memory_identity_card SET valid_until=? WHERE identity_card_id=?")
         .bind(expiry)
         .bind(f.identity.identity_card_id.as_bytes().as_slice())
         .execute(&pool)

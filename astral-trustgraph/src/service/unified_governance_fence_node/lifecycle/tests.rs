@@ -76,7 +76,6 @@ async fn subscription_stays_isolated_until_external_recovery_and_detects_disconn
     let (fence, health, driver, tx, handling, closed) = fixture();
     let worker = GovernanceFenceNodeWorker::spawn(
         Arc::clone(&fence),
-        None,
         driver,
         health.clone(),
         Duration::from_secs(2),
@@ -105,7 +104,6 @@ async fn disconnect_during_processing_isolates_before_consumer_closes() {
     let (fence, health, driver, tx, handling, closed) = fixture();
     let worker = GovernanceFenceNodeWorker::spawn(
         Arc::clone(&fence),
-        None,
         driver,
         health.clone(),
         Duration::from_secs(2),
@@ -132,7 +130,6 @@ async fn external_isolation_cancels_a_pending_delivery() {
     let (fence, health, driver, tx, handling, closed) = fixture();
     let worker = GovernanceFenceNodeWorker::spawn(
         Arc::clone(&fence),
-        None,
         driver,
         health,
         Duration::from_secs(2),
@@ -157,7 +154,6 @@ async fn shutdown_cancels_a_pending_delivery_and_keeps_node_isolated() {
     let (fence, health, driver, tx, handling, closed) = fixture();
     let worker = GovernanceFenceNodeWorker::spawn(
         Arc::clone(&fence),
-        None,
         driver,
         health,
         Duration::from_secs(2),
@@ -180,7 +176,6 @@ async fn dropping_owner_immediately_isolates_local_requests() {
     let (fence, health, driver, _tx, _handling, _closed) = fixture();
     let worker = GovernanceFenceNodeWorker::spawn(
         Arc::clone(&fence),
-        None,
         driver,
         health,
         Duration::from_secs(2),
@@ -192,8 +187,8 @@ async fn dropping_owner_immediately_isolates_local_requests() {
 }
 
 #[tokio::test]
-async fn expired_service_lease_isolates_even_while_delivery_is_pending() {
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(8, 8).unwrap());
+async fn expired_recovery_window_isolates_even_while_delivery_is_pending() {
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(8, 8).unwrap());
     let health = FakeHealth(Arc::new(AtomicBool::new(true)));
     let (tx, rx) = mpsc::channel(1);
     let handling = Arc::new(Notify::new());
@@ -206,7 +201,6 @@ async fn expired_service_lease_isolates_even_while_delivery_is_pending() {
     };
     let worker = GovernanceFenceNodeWorker::spawn(
         Arc::clone(&fence),
-        None,
         driver,
         health,
         Duration::from_secs(2),
@@ -214,7 +208,7 @@ async fn expired_service_lease_isolates_even_while_delivery_is_pending() {
     let mut observation = worker.observation();
     let checkpoint = fence.recovery_checkpoint().unwrap();
     fence
-        .install_recovery_service_lease(
+        .install_recovery_window(
             &checkpoint,
             std::time::Instant::now(),
             Duration::from_secs(1),

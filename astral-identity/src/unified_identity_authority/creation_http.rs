@@ -3,8 +3,8 @@
 use std::{sync::Arc, time::Duration};
 
 use astral_common::unified_gateway::{
-    unified_policy_denial_response, ObservedGatewayRequest, UNIFIED_USER_CREATION_PATH,
-    UNIFIED_USER_CREATION_RECONCILE_PATH,
+    guarded_response::{hold_denial_response, hold_mutation_response},
+    ObservedGatewayRequest, UNIFIED_USER_CREATION_PATH, UNIFIED_USER_CREATION_RECONCILE_PATH,
 };
 use astral_types::unified_authorization::AuthorizationId;
 use axum::{
@@ -95,17 +95,20 @@ async fn process(
         body: &body,
         operation_id: operation,
     };
-    let result = if reconcile_only {
-        authority
-            .reconcile_identity_creation_http(&parts.headers, &actual)
-            .await
-    } else {
-        authority
-            .create_identity_http(&parts.headers, &actual)
-            .await
+    let result = authority
+        .process_identity_creation(&parts.headers, &actual, reconcile_only)
+        .await;
+    let unavailable = || {
+        let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+        if let Some(operation) = operation {
+            if let Ok(value) = operation.to_string().parse() {
+                response.headers_mut().insert("x-operation-id", value);
+            }
+        }
+        response
     };
     match result {
-        Ok(receipt) => {
+        Ok((receipt, candidate, deadline)) => {
             let status = if reconcile_only {
                 StatusCode::OK
             } else {
@@ -115,21 +118,15 @@ async fn process(
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            response
+            hold_mutation_response(response, *candidate, deadline).unwrap_or_else(|_| unavailable())
         }
         Err(IdentityCreationError::BadRequest) => status(StatusCode::BAD_REQUEST),
         Err(IdentityCreationError::Unauthenticated) => status(StatusCode::UNAUTHORIZED),
         Err(IdentityCreationError::Conflict) => status(StatusCode::CONFLICT),
-        Err(IdentityCreationError::Unknown) => {
-            let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
-            if let Some(operation) = operation {
-                if let Ok(value) = operation.to_string().parse() {
-                    response.headers_mut().insert("x-operation-id", value);
-                }
-            }
-            response
+        Err(IdentityCreationError::Unknown) => unavailable(),
+        Err(IdentityCreationError::Denied(decision, deadline)) => {
+            hold_denial_response(*decision, deadline).unwrap_or_else(|_| unavailable())
         }
-        Err(IdentityCreationError::Denied(decision)) => unified_policy_denial_response(&decision),
     }
 }
 

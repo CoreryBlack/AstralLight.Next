@@ -49,17 +49,13 @@ use service::template_service::TemplateService;
 use service::tenant_service::TenantService;
 use service::user_card_service::UserCardService;
 
-pub use runtime::{
-    run, run_unified_with_sdk_and_shutdown_and_drain,
-    run_unified_with_sdk_configs_and_shutdown_and_drain, run_with_listen_addr,
-    run_with_listen_addr_and_shutdown, run_with_listen_addr_and_shutdown_and_drain,
-};
-
 pub mod runtime;
 
 /// 共享应用状态
 #[derive(Clone)]
 pub struct AppState {
+    // DarkStar retirement boundary. Unified routers own separate state.
+    _retired_surface: Arc<astral_db::AuthorizationReadSurface>,
     pub config: Arc<AppConfig>,
     pub db: MySqlPool,
     /// 共享 PolicyEngine 实例（所有评估复用同一实例，累积命中计数与时序统计）
@@ -132,3 +128,9 @@ impl FromRef<AppState> for astral_common::config::AppConfig {
         (*state.config).clone()
     }
 }
+
+pub mod memory_v1_state;
+pub use memory_v1_state::build_memory_v1_offline_app_state;
+pub use memory_v1_state::build_memory_v1_offline_app_state_with_commit;
+
+pub use memory_v1_state::build_memory_v1_router;

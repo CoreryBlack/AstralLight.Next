@@ -2,21 +2,17 @@
 
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use astral_common::unified_gateway::{
     parse_unified_user_card_detail_path, prepare_unified_authorization_request,
-    verify_unified_gateway_headers, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
+    verify_unified_gateway_headers_local, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
     UNIFIED_USER_CARD_DETAIL_ROUTE,
 };
 use astral_db::{
     unified_candidate::UserCardDetailCandidate,
-    unified_sensitive_read_audit::{
-        reconcile_sensitive_read_audit, stage_sensitive_read_audit, SensitiveReadAuditInput,
-        SensitiveReadAuditIntent,
-    },
-    unified_session_candidate::lock_access_session_candidate,
+    unified_sensitive_read_audit::SensitiveReadAuditInput,
 };
 use astral_types::unified_authorization::{AuthorizationId, UserCardState, ValidityWindow};
 use axum::{
@@ -33,11 +29,10 @@ use axum::{
 use policy_engine::{UnifiedDecisionValidity, UnifiedPolicyDecision};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
 use uuid::Uuid;
 
 use super::{
-    rule_set_read::{read_error_response, response, ReadError},
+    rule_set_read::{read_error_response, response, ReadError, ReadSource},
     UnifiedBootstrapSelfAuthority,
 };
 
@@ -66,10 +61,51 @@ impl From<UserCardDetailCandidate> for UserCardDetail {
 }
 
 impl UnifiedBootstrapSelfAuthority {
+    #[cfg(feature = "test-support")]
     pub fn user_card_read_router(self: Arc<Self>) -> Router {
+        astral_common::unified_runtime::scoped_requests(
+            self.card_reads(ReadSource::SnapshotFixture),
+        )
+    }
+    pub(super) fn card_reads(self: Arc<Self>, directory: ReadSource) -> Router {
         Router::new()
             .route(UNIFIED_USER_CARD_DETAIL_ROUTE, get(read_user_card))
-            .with_state(self)
+            .with_state((self, directory))
+    }
+
+    // Isolated tests deliberately supply incomplete graphs and unaffiliated
+    // target cards. This fixture cannot run on a configured distributed owner.
+    #[cfg(any(test, feature = "test-support"))]
+    async fn fixture_card(
+        &self,
+        tenant_id: AuthorizationId,
+        user_card_id: AuthorizationId,
+    ) -> Result<UserCardDetailCandidate, ReadError> {
+        if self.distributed_governance_required || self.rollback_request_guard.get().is_some() {
+            return Err(ReadError::Unknown);
+        }
+        let (user,state,generation,from,until)=sqlx::query_as::<_,(Vec<u8>,Vec<u8>,u64,Option<i64>,Option<i64>)>(
+            "SELECT user_id,CAST(status AS BINARY),binding_set_generation,valid_from,valid_until FROM memory_user_card WHERE tenant_id=? AND user_card_id=?"
+        ).bind(tenant_id.as_bytes().as_slice()).bind(user_card_id.as_bytes().as_slice()).fetch_one(&self.pool).await.map_err(|_|ReadError::Unknown)?;
+        let state = match state.as_slice() {
+            b"ACTIVE" => UserCardState::Active,
+            b"DISABLED" => UserCardState::Disabled,
+            b"REVOKED" => UserCardState::Revoked,
+            _ => return Err(ReadError::Unknown),
+        };
+        let validity = ValidityWindow::normalize_optional(Some(ValidityWindow { from, until }));
+        if validity.is_some_and(|w| !w.is_valid()) || generation == u64::MAX || user == [0; 16] {
+            return Err(ReadError::Unknown);
+        }
+        Ok(UserCardDetailCandidate {
+            user_card_id,
+            tenant_id,
+            state,
+            validity,
+            user_id: AuthorizationId::from_bytes(user.try_into().map_err(|_| ReadError::Unknown)?),
+            binding_set_generation: std::num::NonZeroU64::new(generation)
+                .ok_or(ReadError::Unknown)?,
+        })
     }
 
     fn bind_user_card_read(
@@ -86,30 +122,23 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(ReadError::BadRequest);
         }
-        let clock_started = Instant::now();
-        let now_ms: i64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ReadError::Unknown)?
-            .as_millis()
-            .try_into()
-            .map_err(|_| ReadError::Unknown)?;
-        let gateway = verify_unified_gateway_headers(
+        let gateway = verify_unified_gateway_headers_local(
             &self.gateway_secret,
             headers,
             actual,
-            now_ms,
             self.max_gateway_skew_ms,
             1,
         )
         .map_err(|_| ReadError::Unauthenticated)?;
         let deadline = gateway
-            .transport_deadline(clock_started, now_ms, self.max_gateway_skew_ms)
-            .map_err(|_| ReadError::Unauthenticated)?;
+            .local_transport_deadline()
+            .ok_or(ReadError::Unauthenticated)?;
         Ok((gateway, user_card_id, deadline))
     }
 
     async fn read_user_card_http(
-        &self,
+        self: &Arc<Self>,
+        directory: &ReadSource,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
     ) -> Result<(Vec<u8>, UnifiedDecisionValidity, AuthorizationId, Instant), ReadError> {
@@ -118,7 +147,7 @@ impl UnifiedBootstrapSelfAuthority {
         let audit_id = AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes());
         let result = tokio::time::timeout(
             self.limits.timeout,
-            self.read_user_card_inner(&gateway, user_card_id, audit_id),
+            self.read_user_card_inner(directory, &gateway, user_card_id, audit_id),
         )
         .await
         .unwrap_or(Err(ReadError::AuditUnknown(audit_id)));
@@ -138,13 +167,13 @@ impl UnifiedBootstrapSelfAuthority {
             Err(ReadError::BadRequest) => "invalid",
             Err(ReadError::Unauthenticated) => "unauthenticated",
             Err(ReadError::Decision(decision) | ReadError::GuardedDecision(decision, _))
-                if matches!(**decision, UnifiedPolicyDecision::Deny { .. }) =>
+                if decision.is_denial() =>
             {
                 "deny"
             }
             Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
-            | Err(ReadError::Cold | ReadError::Unknown) => "pending",
+            | Err(ReadError::Unknown) => "pending",
         };
         metrics::histogram!("astral_unified_user_card_read_seconds")
             .record(started.elapsed().as_secs_f64());
@@ -153,167 +182,142 @@ impl UnifiedBootstrapSelfAuthority {
     }
 
     async fn read_user_card_inner(
-        &self,
+        self: &Arc<Self>,
+        directory: &ReadSource,
         gateway: &VerifiedUnifiedGatewayContext,
         user_card_id: AuthorizationId,
         audit_id: AuthorizationId,
     ) -> Result<(Vec<u8>, UnifiedDecisionValidity), ReadError> {
-        let mut connection = self.pool.acquire().await.map_err(|_| ReadError::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| ReadError::Unknown)?;
-        let mut tx = connection.begin().await.map_err(|_| ReadError::Unknown)?;
-        let result = async {
-            let context = gateway.context();
-            let mut session = lock_access_session_candidate(
-                &mut tx,
-                &self.database,
-                gateway,
-                context.issued_at_ms / 1_000,
-                self.limits.timeout,
-            )
-            .await
-            .map_err(|_| ReadError::Unknown)?;
-            let mut actor = session
-                .lock_actor_policy_scope(&self.database, self.limits.timeout)
-                .await
-                .map_err(|_| ReadError::Unknown)?;
-            let mut scope = actor
-                .lock_user_card_read(&self.database, gateway, user_card_id, self.limits.timeout)
-                .await
-                .map_err(|_| ReadError::Unknown)?;
-            let bound =
-                prepare_unified_authorization_request(gateway, "user_card", "read", scope.target())
-                    .map_err(|_| ReadError::Unknown)?;
-            let request = bound
-                .policy_request(audit_id, self.limits.timeout)
-                .map_err(|_| ReadError::Unknown)?;
-            let engine = self.policy_engine().map_err(|_| ReadError::Unknown)?;
-            let repository = self
-                .user_card_read_policy_repository(&mut scope, gateway, &bound)
-                .map_err(|_| ReadError::Unknown)?;
-            let decision = engine.evaluate(&request, &repository).await;
-            drop(repository);
-            if let UnifiedPolicyDecision::Pending {
-                reason,
-                audit: Some(intent),
-            } = &decision
-            {
-                tracing::error!(
-                    pending_reason = ?reason,
-                    audit_id = %intent.audit_id,
-                    actor_user_id = %intent.actor.user_id,
-                    identity_card_id = %intent.actor.identity_card_id,
-                    user_card_id = %intent.actor.user_card_id,
-                    tenant_id = %intent.actor.tenant_id,
-                    session_id = %intent.session_id,
-                    resource = %intent.resource,
-                    action = %intent.action,
-                    deny_reason = ?intent.reason,
-                    request_digest = %hex::encode(intent.request_digest),
-                    evidence_digest = %hex::encode(intent.evidence_digest),
-                    decided_at = intent.decided_at,
-                    "unified user-card deny audit needs reconciliation"
-                );
-            }
-            match decision {
-                UnifiedPolicyDecision::Allow { validity, .. } => {
-                    if validity.remaining().is_none() {
-                        return Err(ReadError::AuditUnknown(audit_id));
-                    }
-                    let detail = UserCardDetail::from(scope.detail().clone());
-                    let body = serde_json::to_vec(&detail).map_err(|_| ReadError::Unknown)?;
-                    let input = SensitiveReadAuditInput {
-                        audit_id,
-                        actor: context.identity,
-                        session_id: context.session_id,
-                        target_id: user_card_id,
-                        resource: "user_card".into(),
-                        action: "read".into(),
-                        request_digest: *bound.digest(),
-                        output_digest: Sha256::digest(&body).into(),
-                    };
-                    let intent = stage_sensitive_read_audit(
-                        scope.transaction(),
-                        &self.database,
-                        input,
-                        self.limits.timeout,
-                    )
+        let context = gateway.context();
+        let (detail, local) = match directory {
+            ReadSource::Replica(reads) => {
+                let (slot, detail) = reads
+                    .acquire_card(gateway, user_card_id, self.limits.timeout)
                     .await
-                    .map_err(|_| ReadError::AuditUnknown(audit_id))?;
-                    if validity.remaining().is_none() {
-                        return Err(ReadError::AuditUnknown(audit_id));
-                    }
-                    Ok((body, validity, intent))
-                }
-                other => Err(ReadError::Decision(Box::new(other))),
+                    .ok_or(ReadError::Unknown)?;
+                (detail, Some((slot, reads)))
             }
-        }
-        .await;
-        let (body, validity, intent) = match result {
-            Ok(value) => value,
-            Err(error) => {
-                tx.rollback().await.map_err(|_| ReadError::Unknown)?;
-                return Err(error);
-            }
+            #[cfg(any(test, feature = "test-support"))]
+            ReadSource::SnapshotFixture => (
+                self.fixture_card(context.identity.tenant_id, user_card_id)
+                    .await?,
+                None,
+            ),
         };
-        tracing::info!(
-            audit_id = %intent.input.audit_id,
-            actor_user_id = %intent.input.actor.user_id,
-            identity_card_id = %intent.input.actor.identity_card_id,
-            user_card_id = %intent.input.actor.user_card_id,
-            tenant_id = %intent.input.actor.tenant_id,
-            session_id = %intent.input.session_id,
-            target_id = %intent.input.target_id,
-            resource = %intent.input.resource,
-            action = %intent.input.action,
-            request_digest = %hex::encode(intent.input.request_digest),
-            output_digest = %hex::encode(intent.input.output_digest),
-            created_at = intent.created_at,
-            "sensitive read audit prepared"
-        );
-        if tx.commit().await.is_err() {
-            log_audit_unknown(&intent, "commit");
-            return Err(ReadError::AuditUnknown(audit_id));
-        }
-        drop(connection);
-        if reconcile_sensitive_read_audit(&self.pool, &self.database, &intent, self.limits.timeout)
-            .await
-            .is_err()
-        {
-            log_audit_unknown(&intent, "reconcile");
-            return Err(ReadError::AuditUnknown(audit_id));
-        }
-        if validity.remaining().is_none() {
-            return Err(ReadError::AuditUnknown(audit_id));
+        let bound =
+            prepare_unified_authorization_request(gateway, "user_card", "read", detail.target())
+                .map_err(|_| ReadError::Unknown)?;
+        let actor = super::UnifiedBootstrapSelfRequest {
+            authority: self,
+            bound,
+        };
+        let request = actor
+            .policy_request(audit_id, self.limits.timeout)
+            .and_then(|r| r.with_card_read_fence(user_card_id))
+            .map_err(|_| ReadError::Unknown)?;
+        let decision = match local {
+            Some((slot, reads)) => slot.evaluate(reads, &request, &actor).await,
+            #[cfg(any(test, feature = "test-support"))]
+            None => {
+                self.policy_engine()
+                    .map_err(|_| ReadError::Unknown)?
+                    .evaluate(&request, &actor)
+                    .await
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => return Err(ReadError::Unknown),
+        };
+        let (body, validity, input) = match decision {
+            UnifiedPolicyDecision::Allow { validity, .. } => {
+                if validity.remaining().is_none() {
+                    return Err(ReadError::AuditUnknown(audit_id));
+                }
+                let detail = UserCardDetail::from(detail);
+                let body = serde_json::to_vec(&detail).map_err(|_| ReadError::Unknown)?;
+                let input = SensitiveReadAuditInput {
+                    audit_id,
+                    actor: context.identity,
+                    session_id: context.session_id,
+                    target_id: user_card_id,
+                    resource: "user_card".into(),
+                    action: "read".into(),
+                    request_digest: *actor.bound.digest(),
+                    output_digest: Sha256::digest(&body).into(),
+                };
+                (body, validity, input)
+            }
+            other => return Err(ReadError::Decision(Box::new(other))),
+        };
+        match directory {
+            ReadSource::Replica(_) => self.audit_read(input, &validity).await?,
+            #[cfg(any(test, feature = "test-support"))]
+            ReadSource::SnapshotFixture => {
+                // These isolated SQL schema fixtures have no cluster or WAL.
+                // Never substitute them for a failed replica audit.
+                use astral_db::unified_sensitive_read_audit::{
+                    reconcile_sensitive_read_audit, stage_sensitive_read_audit,
+                };
+                if self.replica_stage.get().is_some()
+                    || self.distributed_governance_required
+                    || self.rollback_request_guard.get().is_some()
+                {
+                    return Err(ReadError::Unknown);
+                }
+                let error = || ReadError::AuditUnknown(audit_id);
+                let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+                    .await
+                    .map_err(|_| ReadError::Unknown)?;
+                let mut tx = connection.begin().await.map_err(|_| error())?;
+                let intent =
+                    stage_sensitive_read_audit(&mut tx, &self.database, input, self.limits.timeout)
+                        .await
+                        .map_err(|_| error())?;
+                validity.remaining().ok_or_else(error)?;
+                tx.commit().await.map_err(|_| error())?;
+                connection.release();
+                reconcile_sensitive_read_audit(
+                    &self.pool,
+                    &self.database,
+                    &intent,
+                    self.limits.timeout,
+                )
+                .await
+                .map_err(|_| error())?;
+                validity.remaining().ok_or_else(error)?;
+            }
         }
         Ok((body, validity))
     }
-}
 
-fn log_audit_unknown(intent: &SensitiveReadAuditIntent, phase: &'static str) {
-    tracing::error!(
-        phase,
-        audit_id = %intent.input.audit_id,
-        actor_user_id = %intent.input.actor.user_id,
-        identity_card_id = %intent.input.actor.identity_card_id,
-        user_card_id = %intent.input.actor.user_card_id,
-        tenant_id = %intent.input.actor.tenant_id,
-        session_id = %intent.input.session_id,
-        target_id = %intent.input.target_id,
-        resource = %intent.input.resource,
-        action = %intent.input.action,
-        request_digest = %hex::encode(intent.input.request_digest),
-        output_digest = %hex::encode(intent.input.output_digest),
-        created_at = intent.created_at,
-        "sensitive read audit needs reconciliation"
-    );
+    pub(super) async fn audit_read(
+        &self,
+        input: SensitiveReadAuditInput,
+        validity: &UnifiedDecisionValidity,
+    ) -> Result<(), ReadError> {
+        let audit_id = input.audit_id;
+        // Hold the same policy fence across the durable local append. Neither
+        // broker receipt nor cold materialization may extend this decision.
+        let stage = self.replica_stage.get().ok_or(ReadError::Unknown)?;
+        if validity.remaining().is_none() {
+            return Err(ReadError::AuditUnknown(audit_id));
+        }
+        stage
+            .control
+            .record_read_attempt(input)
+            .await
+            .map_err(|error| {
+                tracing::error!(%audit_id,?error,"read attempt WAL unconfirmed");
+                ReadError::AuditUnknown(audit_id)
+            })?;
+        if validity.remaining().is_none() {
+            return Err(ReadError::AuditUnknown(audit_id));
+        }
+        Ok(())
+    }
 }
 
 async fn read_user_card(
-    State(authority): State<Arc<UnifiedBootstrapSelfAuthority>>,
+    State((authority, directory)): State<(Arc<UnifiedBootstrapSelfAuthority>, ReadSource)>,
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
@@ -332,7 +336,10 @@ async fn read_user_card(
         body: &body,
         operation_id: None,
     };
-    match authority.read_user_card_http(&parts.headers, &actual).await {
+    match authority
+        .read_user_card_http(&directory, &parts.headers, &actual)
+        .await
+    {
         Ok((body, validity, audit_id, deadline)) => {
             let mut result = Response::new(Body::from(body));
             result.headers_mut().insert(

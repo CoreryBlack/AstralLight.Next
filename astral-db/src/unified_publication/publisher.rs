@@ -39,7 +39,7 @@ async fn lock_source(
     match scope.kind {
         PublicationScopeKind::CardBindings => {
             sqlx::query_scalar(
-                "SELECT binding_set_generation FROM unified_auth_user_card \
+                "SELECT binding_set_generation FROM memory_user_card \
                  WHERE user_card_id=? AND tenant_id=? FOR UPDATE",
             )
             .bind(scope.aggregate_id.as_bytes().as_slice())
@@ -49,7 +49,7 @@ async fn lock_source(
         }
         PublicationScopeKind::SharedRuleSet => {
             sqlx::query_scalar(
-                "SELECT generation FROM unified_auth_rule_set \
+                "SELECT generation FROM memory_rule_set \
                  WHERE rule_set_id=? AND owner_tenant_id=? FOR UPDATE",
             )
             .bind(scope.aggregate_id.as_bytes().as_slice())

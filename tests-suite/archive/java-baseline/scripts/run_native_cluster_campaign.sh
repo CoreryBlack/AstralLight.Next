@@ -50,8 +50,6 @@ run_id="${CLUSTER_RUN_ID:-cluster-native-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 campaign_dir="${CLUSTER_CAMPAIGN_DIR:-$DEFAULT_CAMPAIGN_DIR}"
 bench_args="${CLUSTER_BENCH_ARGS:---only-rq4 --start-from-rq4=A --skip-decision-performance}"
 redis_databases="${REDIS_DATABASES:-1 2 3}"
-schema_sql="${SCHEMA_SQL:-$SCRIPT_DIR/full_schema_v4.sql}"
-projection_ddl="${PROJECTION_DDL:-$SCRIPT_DIR/projection_tables_ddl.sql}"
 mysql_container="${MYSQL_CONTAINER:-astral_bench_mysql}"
 
 node_a_role="${NODE_A_ROLE:-WRITER}"
@@ -140,29 +138,15 @@ json_escape() {
     printf '%s' "$value"
 }
 
-# ---- per-node schema creation -------------------------------------------
+# ---- per-node historical schema availability -------------------------------------------
 for node_id in node-a node-b node-c; do
     db_name="astrallight_${run_id}_${node_id}"
     if ! docker exec "$mysql_container" env MYSQL_PWD="$DB_PASSWORD" \
-            mysql -h 127.0.0.1 -P 3306 -u "$DB_USER" \
-            -e "CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" >/dev/null 2>&1; then
-        write_aborted_marker "$campaign_dir" "SCHEMA_CREATE_FAILED:$node_id"
+        mysql -h 127.0.0.1 -P 3306 -u "$DB_USER" "$db_name" \
+        -e "SELECT 1 FROM authorization_projection_head LIMIT 0; SELECT 1 FROM authorization_projection_outbox LIMIT 0" >/dev/null 2>&1; then
+        write_aborted_marker "$campaign_dir" "HISTORICAL_SCHEMA_REQUIRED:$node_id"
         exit 78
     fi
-    # The native benchmark refuses to run against a schema-less database
-    # (TRUNCATE of missing tables aborts), so every run-scoped DB must be
-    # initialized with the benchmark schema before any node starts. The
-    # projection head/outbox tables are appended because full_schema_v4.sql
-    # predates them and the benchmark truncates them during cleanup.
-    tmp_schema="/tmp/schema_${run_id}_${node_id}.sql"
-    if ! sed "s/platform_v4/${db_name}/g" "$schema_sql" "$projection_ddl" > "$tmp_schema" 2>/dev/null \
-            || ! docker cp "$tmp_schema" "$mysql_container:/tmp/schema_import.sql" >/dev/null 2>&1 \
-            || ! docker exec "$mysql_container" env MYSQL_PWD="$DB_PASSWORD" \
-                mysql -h 127.0.0.1 -P 3306 -u "$DB_USER" "$db_name" -e "source /tmp/schema_import.sql" >/dev/null 2>&1; then
-        write_aborted_marker "$campaign_dir" "SCHEMA_IMPORT_FAILED:$node_id"
-        exit 78
-    fi
-    rm -f "$tmp_schema"
 done
 
 # ---- per-node launch ----------------------------------------------------

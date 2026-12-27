@@ -28,7 +28,10 @@ fn assembly_cache_same_second_matches_cold_evidence_and_cross_second_expires_gra
     let cold = assemble_published_card_evidence(&scope(), 100, &[state]).unwrap();
     assert_eq!(*at(&hub, &scope(), 100), cold);
     assert_eq!(*at(&hub.clone(), &scope(), 100), cold);
-    assert_eq!(hub.assemblies.hits(), 1);
+    let counters = hub.assemblies.detailed_attribution();
+    assert_eq!(counters.hits, 1);
+    assert_eq!(counters.arc_clones, 1);
+    assert_eq!(counters.misses, 1);
     let expired = at(&hub, &scope(), 101);
     assert!(expired.effective_grants.is_empty());
     assert_eq!(expired.records.len(), 1);

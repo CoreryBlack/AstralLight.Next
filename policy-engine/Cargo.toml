@@ -6,6 +6,8 @@ description = "AstralLight 权限策略评估引擎核心"
 license.workspace = true
 
 [dependencies]
+crossbeam-utils.workspace = true
+astral-authorization-root = { path = "../astral-authorization-root" }
 astral-types = { path = "../astral-types" }
 
 serde = { workspace = true }
@@ -24,10 +26,11 @@ async-trait = "0.1"
 iai-callgrind = { version = "0.14", optional = true }
 
 [dev-dependencies]
-metrics-exporter-prometheus = { workspace = true }
-tokio = { workspace = true }
-tokio-test = { workspace = true }
-mockall = { workspace = true }
+astral-authorization-root = { path = "../astral-authorization-root", features = ["test-support"] }
+# The probe installs a recorder only. Inheriting the workspace exporter
+# would also compile its HTTP server, push gateway and TLS stack for tests.
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
 serde = { workspace = true }
 criterion = { workspace = true }
 divan = { workspace = true }
@@ -36,7 +39,6 @@ divan = { workspace = true }
 test-support = []
 iai = ["dep:iai-callgrind"]
 e1-observability = []
-performance-attribution = []
 
 [[bench]]
 name = "policy_bench"

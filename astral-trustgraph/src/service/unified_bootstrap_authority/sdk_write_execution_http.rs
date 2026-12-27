@@ -106,7 +106,7 @@ impl CandidateUnifiedSdkWriteApi {
             || pin != writer.registration_digest()
             || reader.app_id() != admission.application_id()
             || !admission.matches_policy_pins(
-                authority.database.fingerprint(),
+                authority.sdk_database().fingerprint(),
                 &authority.gateway_secret,
                 authority.signer.verifying_key().to_bytes(),
             )
@@ -138,8 +138,8 @@ impl CandidateUnifiedSdkWriteApi {
             return Err("SDK business write resource or action is not active");
         }
         UnifiedSdkBusinessOperationStore::open(
-            &authority.pool,
-            &authority.database,
+            authority.sdk_pool(),
+            authority.sdk_database(),
             authority.limits.timeout,
         )
         .await
@@ -230,8 +230,8 @@ async fn handle_bounded(api: &CandidateUnifiedSdkWriteApi, request: Request) -> 
         _ => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
     let ledger = match UnifiedSdkBusinessOperationStore::open(
-        &api.authority.pool,
-        &api.authority.database,
+        api.authority.sdk_pool(),
+        api.authority.sdk_database(),
         remaining,
     )
     .await

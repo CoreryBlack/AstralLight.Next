@@ -11,9 +11,8 @@ use astral_types::unified_authorization::{
 use ed25519_dalek::Signer;
 use policy_engine::{
     unified_governance::{DelegationCoverageCandidate, GovernanceRequirement},
-    PolicyEngine, UnifiedMutationCandidate, UnifiedMutationProbe, UnifiedMutationProbeDecision,
-    UnifiedMutationRecheck, UnifiedMutationRecheckDecision, UnifiedPolicyDecision,
-    UnifiedPolicyRequest,
+    PolicyEngine, UnifiedGroupRecheck, UnifiedMutationCandidate, UnifiedMutationPlan,
+    UnifiedPolicyDecision, UnifiedPolicyRequest,
 };
 use sha2::{Digest, Sha256};
 
@@ -47,6 +46,29 @@ pub struct UnifiedGovernancePreflight {
     actions: Vec<EvaluatedAction>,
 }
 
+#[cfg(feature = "test-support")]
+impl UnifiedBootstrapSelfAuthority {
+    /// Only standalone SQL fixture tests need to own the preflight across
+    /// a simulated response. The HTTP router has no local SQL fallback.
+    pub async fn fixture_commit_candidates(
+        &self,
+        trusted: &TrustedUnifiedGovernanceRequest,
+    ) -> Result<
+        (Vec<UnifiedMutationCandidate>, std::time::Instant),
+        super::UnifiedGovernanceCommitError,
+    > {
+        let (_, checked) = self.commit_governance_guarded(trusted).await?;
+        Ok((
+            checked
+                .actions
+                .into_iter()
+                .map(|entry| *entry.candidate)
+                .collect(),
+            trusted.gateway_deadline,
+        ))
+    }
+}
+
 impl UnifiedGovernancePreflight {
     pub fn action_count(&self) -> usize {
         self.actions.len()
@@ -61,12 +83,21 @@ impl UnifiedGovernancePreflight {
 
     /// Local guard and trusted-time recheck only; transaction locks and
     /// authority checks remain the owning coordinator's responsibility.
+    pub(super) fn retained_actions(
+        &self,
+    ) -> impl Iterator<Item = (&UnifiedPolicyRequest, &UnifiedMutationCandidate)> {
+        self.actions
+            .iter()
+            .map(|item| (&item.request, item.candidate.as_ref()))
+    }
+
     pub(super) fn is_current_at(&self, observed_at: i64) -> bool {
-        !self.actions.is_empty()
-            && self.actions.iter().all(|item| {
-                item.candidate
-                    .matches_request_at(&item.request, observed_at)
-            })
+        UnifiedMutationCandidate::all_current_at(
+            self.actions
+                .iter()
+                .map(|item| (&item.request, item.candidate.as_ref())),
+            observed_at,
+        )
     }
 
     pub(super) fn is_locally_current(&self) -> bool {
@@ -83,21 +114,20 @@ impl UnifiedGovernancePreflight {
         if !self.is_locally_current() {
             return None;
         }
-        self.actions
+        let mut observations = self
+            .actions
             .iter()
             .map(|item| item.candidate.local_fence_observation())
-            .collect()
-    }
-
-    pub(super) fn into_candidates(self) -> Vec<UnifiedMutationCandidate> {
-        self.actions
-            .into_iter()
-            .map(|item| *item.candidate)
-            .collect()
+            .collect::<Option<Vec<_>>>()?;
+        observations.dedup_by(|a, b| std::ptr::eq(*a, *b));
+        Some(observations)
     }
 }
 
-fn audit_id(batch_id: AuthorizationId, requirement: &GovernanceRequirement) -> AuthorizationId {
+pub(super) fn audit_id(
+    batch_id: AuthorizationId,
+    requirement: &GovernanceRequirement,
+) -> AuthorizationId {
     let mut hash = Sha256::new();
     hash.update(b"astrallight/unified-governance/decision-audit/1\0");
     hash.update(batch_id.as_bytes());
@@ -186,7 +216,8 @@ impl UnifiedBootstrapSelfAuthority {
         if required.is_empty() {
             return Err(Error::Unavailable);
         }
-        let mut actions = Vec::with_capacity(required.len());
+        let mut planned = Vec::new();
+        let mut requests = Vec::new();
         for requirement in &required {
             let action = scope
                 .action(trusted.request(), requirement)
@@ -195,24 +226,34 @@ impl UnifiedBootstrapSelfAuthority {
                 .request()
                 .policy_request(audit_id(batch.batch_id(), requirement), self.limits.timeout)
                 .map_err(|_| Error::Unavailable)?;
-            let repository = self
-                .governance_policy_repository(scope, trusted, requirement, &action)
-                .map_err(|_| Error::Unavailable)?;
-            let probe = UnifiedMutationProbe::new(&request).map_err(|_| Error::Unavailable)?;
-            let candidate = match engine.evaluate(&probe, &repository).await {
-                UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
-                UnifiedMutationProbeDecision::Rejected(decision) => {
-                    return Err(Error::Policy(Box::new(decision)));
-                }
-            };
-            drop(repository);
-            actions.push(EvaluatedAction {
-                requirement: requirement.clone(),
-                action,
-                request,
-                candidate,
-            });
+            planned.push((requirement.clone(), action));
+            requests.push(request);
         }
+        let plan = UnifiedMutationPlan::new(requests).map_err(Error::Policy)?;
+        let repository = self
+            .governance_policy_repository(
+                scope,
+                trusted,
+                planned.iter().map(|(r, a)| (r, a)).collect(),
+            )
+            .map_err(|_| Error::Unavailable)?;
+        let drafts = engine
+            .evaluate(&plan, &repository)
+            .await
+            .map_err(Error::Policy)?;
+        drop(repository);
+        let actions = planned
+            .into_iter()
+            .zip(drafts)
+            .map(
+                |((requirement, action), (request, candidate))| EvaluatedAction {
+                    requirement,
+                    action,
+                    request,
+                    candidate,
+                },
+            )
+            .collect::<Vec<_>>();
         let result = UnifiedGovernancePreflight {
             scope_id: scope.scope_id(),
             batch_id: batch.batch_id(),
@@ -241,6 +282,7 @@ impl UnifiedBootstrapSelfAuthority {
         )
         .await
         .map_err(|_| UnifiedGovernancePreflightError::Unavailable)?
+        .map(|_| ())
     }
 
     async fn recheck_governance_preflight_inner(
@@ -249,7 +291,7 @@ impl UnifiedBootstrapSelfAuthority {
         trusted: &TrustedUnifiedGovernanceRequest,
         preflight: &UnifiedGovernancePreflight,
         engine: &PolicyEngine,
-    ) -> Result<(), UnifiedGovernancePreflightError> {
+    ) -> Result<i64, UnifiedGovernancePreflightError> {
         use UnifiedGovernancePreflightError as Error;
         let batch = trusted.request().batch();
         let plan = trusted.request().requirements();
@@ -286,31 +328,38 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Changed);
         }
-        for item in &preflight.actions {
-            let repository = self
-                .governance_policy_repository(scope, trusted, &item.requirement, &item.action)
-                .map_err(|_| Error::Unavailable)?;
-            let recheck = UnifiedMutationRecheck::new(&item.request, &item.candidate)
-                .map_err(|_| Error::Changed)?;
-            if engine.evaluate(&recheck, &repository).await
-                != UnifiedMutationRecheckDecision::Unchanged
-            {
-                return Err(Error::Changed);
-            }
-        }
+        let repository = self
+            .governance_policy_repository(
+                scope,
+                trusted,
+                preflight
+                    .actions
+                    .iter()
+                    .map(|i| (&i.requirement, &i.action))
+                    .collect(),
+            )
+            .map_err(|_| Error::Unavailable)?;
+        let recheck = UnifiedGroupRecheck::new(
+            preflight
+                .actions
+                .iter()
+                .map(|i| (&i.request, i.candidate.as_ref())),
+        )
+        .map_err(|_| Error::Changed)?;
+        engine
+            .evaluate(&recheck, &repository)
+            .await
+            .map_err(|_| Error::Changed)?;
+        drop(repository);
         // The earliest action may expire while later actions are checked.
         let now = scope
             .database_time(&self.database, self.limits.timeout)
             .await
             .map_err(|_| Error::Unavailable)?;
-        if preflight
-            .actions
-            .iter()
-            .any(|item| !item.candidate.matches_request_at(&item.request, now))
-        {
+        if !preflight.is_current_at(now) {
             return Err(Error::Changed);
         }
-        Ok(())
+        Ok(now)
     }
 
     /// Sign one exact, still-locked and freshly rechecked batch. The signature
@@ -337,19 +386,11 @@ impl UnifiedBootstrapSelfAuthority {
     ) -> Result<SignedGovernanceAdmission, UnifiedGovernancePreflightError> {
         tokio::time::timeout(self.limits.timeout, async {
             use UnifiedGovernancePreflightError as Error;
-            self.recheck_governance_preflight_inner(scope, trusted, preflight, engine)
+            // The recheck ends with a verified writer clock. No await or
+            // mutable transaction access intervenes before signing.
+            let now = self
+                .recheck_governance_preflight_inner(scope, trusted, preflight, engine)
                 .await?;
-            let now = scope
-                .database_time(&self.database, self.limits.timeout)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            if preflight
-                .actions
-                .iter()
-                .any(|item| !item.candidate.matches_request_at(&item.request, now))
-            {
-                return Err(Error::Changed);
-            }
             let mut decisions = Sha256::new();
             decisions.update(b"astrallight/unified-governance/decisions/1\0");
             decisions.update(preflight.batch_id.as_bytes());

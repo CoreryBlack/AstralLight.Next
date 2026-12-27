@@ -10,6 +10,266 @@
 # ═══════════════ 集成测试文件(按主系列存放于 tests-suite/series/)═══════════════
 
 [[entry]]
+id = "inline/astral-authorization-root"
+category = "unit-inline"
+owner_crate = "astral-authorization-root"
+kind = "unit-inline"
+arch_status = "current"
+run = "cargo test --locked -p astral-authorization-root --lib"
+
+[[entry]]
+id = "inline/astral-clock-source"
+category = "unit-inline"
+owner_crate = "astral-clock-source"
+kind = "unit-inline"
+arch_status = "current"
+run = "cargo test --locked -p astral-clock-source --lib"
+
+[[entry]]
+id = "astral-authorization-root/memory-v1-atomic-batch"
+category = "security"
+owner_crate = "astral-authorization-root"
+path = "astral-authorization-root/tests/memory_v1_atomic_batch.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-authorization-root --features test-support --test memory_v1_atomic_batch"
+
+[[entry]]
+id = "astral-authorization-root/memory-v1-binding-scale"
+category = "performance"
+owner_crate = "astral-authorization-root"
+path = "astral-authorization-root/tests/memory_v1_binding_scale.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-authorization-root --features test-support --release --test memory_v1_binding_scale -- --ignored --test-threads=1"
+
+[[entry]]
+id = "astral-authorization-root/memory-v1-card-create-scale"
+category = "performance"
+owner_crate = "astral-authorization-root"
+path = "astral-authorization-root/tests/memory_v1_card_create_scale.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-authorization-root --features test-support --release --test memory_v1_card_create_scale -- --ignored --test-threads=1"
+
+[[entry]]
+id = "astral-authorization-root/memory-v1-confirmation-scale"
+category = "performance"
+owner_crate = "astral-authorization-root"
+path = "astral-authorization-root/tests/memory_v1_confirmation_scale.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-authorization-root --features test-support --release --test memory_v1_confirmation_scale -- --ignored --test-threads=1"
+
+[[entry]]
+id = "astral-authorization-root/memory-v1-startup-subject-cost"
+category = "performance"
+owner_crate = "astral-authorization-root"
+path = "astral-authorization-root/tests/memory_v1_startup_subject_cost.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-authorization-root --features test-support --release --test memory_v1_startup_subject_cost -- --ignored --test-threads=1"
+
+[[entry]]
+id = "astral-trustgraph/memory-v1-governance-route-parity"
+category = "security"
+owner_crate = "astral-trustgraph"
+path = "astral-trustgraph/tests/memory_v1_governance_route_parity.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-trustgraph --test memory_v1_governance_route_parity"
+
+[[entry]]
+id = "astral-trustgraph/memory-v1-permission-chain"
+category = "security"
+owner_crate = "astral-trustgraph"
+path = "astral-trustgraph/tests/memory_v1_permission_chain.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-trustgraph --test memory_v1_permission_chain"
+
+[[entry]]
+id = "astral-single-node/memory-v1-service-process"
+category = "security"
+owner_crate = "astral-single-node"
+path = "astral-single-node/tests/memory_v1_service_process.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p astral-single-node --test memory_v1_service_process"
+
+[[entry]]
+id = "policy-engine/memory-v1-batch-b-contract"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_batch_b_contract.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_batch_b_contract"
+
+[[entry]]
+id = "policy-engine/memory-v1-batch-plan-contract"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_batch_plan_contract.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_batch_plan_contract"
+
+[[entry]]
+id = "policy-engine/memory-v1-change-confirmation-read-scale"
+category = "performance"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_change_confirmation_read_scale.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --release --test memory_v1_change_confirmation_read_scale -- --ignored --test-threads=1"
+
+[[entry]]
+id = "policy-engine/memory-v1-combined-confirmation-read-scale"
+category = "performance"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_combined_confirmation_read_scale.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --release --test memory_v1_combined_confirmation_read_scale -- --ignored --test-threads=1"
+
+[[entry]]
+id = "policy-engine/memory-v1-compound-contract"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_compound_contract.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_compound_contract"
+
+[[entry]]
+id = "policy-engine/memory-v1-confirmation-derived-contract"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_confirmation_derived_contract.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_confirmation_derived_contract"
+
+[[entry]]
+id = "policy-engine/memory-v1-confirmation-read-scale"
+category = "performance"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_confirmation_read_scale.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --release --test memory_v1_confirmation_read_scale -- --ignored --test-threads=1"
+
+[[entry]]
+id = "policy-engine/memory-v1-evaluation-envelope"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_evaluation_envelope.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_evaluation_envelope"
+
+[[entry]]
+id = "policy-engine/memory-v1-governance-scope-contract"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_governance_scope_contract.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_governance_scope_contract"
+
+[[entry]]
+id = "policy-engine/memory-v1-load"
+category = "performance"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_load.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --release --test memory_v1_load -- --ignored --test-threads=1"
+
+[[entry]]
+id = "policy-engine/memory-v1-mixed-load"
+category = "performance"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_mixed_load.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --release --test memory_v1_mixed_load -- --ignored --test-threads=1"
+
+[[entry]]
+id = "policy-engine/memory-v1-paper-envelope-boundaries"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_paper_envelope_boundaries.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_paper_envelope_boundaries"
+
+[[entry]]
+id = "policy-engine/memory-v1-paper-writer-coverage"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_paper_writer_coverage.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_paper_writer_coverage"
+
+[[entry]]
+id = "policy-engine/memory-v1-ruleset-retirement-contract"
+category = "security"
+owner_crate = "policy-engine"
+path = "policy-engine/tests/memory_v1_ruleset_retirement_contract.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p policy-engine --test memory_v1_ruleset_retirement_contract"
+
+[[entry]]
+id = "test-harness/memory-v1-admission-rule-model"
+category = "security"
+owner_crate = "test-harness"
+path = "test-harness/tests/memory_v1_admission_rule_model.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p test-harness --test memory_v1_admission_rule_model"
+
+[[entry]]
+id = "test-harness/memory-v1-authority-model"
+category = "security"
+owner_crate = "test-harness"
+path = "test-harness/tests/memory_v1_authority_model.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p test-harness --test memory_v1_authority_model"
+
+[[entry]]
+id = "test-harness/memory-v1-journal-protocol-model"
+category = "security"
+owner_crate = "test-harness"
+path = "test-harness/tests/memory_v1_journal_protocol_model.rs"
+kind = "integration"
+arch_status = "current"
+run = "cargo test --locked -p test-harness --test memory_v1_journal_protocol_model"
+
+[[entry]]
+id = "bench/memory-v1-candidate-root"
+category = "performance"
+owner_crate = "astral-authorization-root"
+path = "astral-authorization-root/benches/memory_v1_candidate.rs"
+kind = "bench"
+arch_status = "current"
+note = "memory—v1 实验候选根：纳秒计数和多线程读取；不代表正式鉴权、数据库加载或生产吞吐。cargo bench -p astral-authorization-root --bench memory_v1_candidate"
+
+[[entry]]
+id = "testsuite/memory-v1-request-chain-candidate"
+category = "security"
+owner_crate = "testsuite"
+path = "tests-suite/series/E1/memory_v1_request_chain_candidate.rs"
+kind = "integration"
+arch_status = "current"
+note = "memory—v1 candidate：进程内 Router、测试认证/签名与候选根；正式评估 PENDING；不证明生产认证、来源校验、数据库、listener 或 ALLOW"
+run = "cargo test -p testsuite --test memory_v1_request_chain_candidate"
+
+[[entry]]
 id = "policy-engine/authorization_compiler_alloc"
 category = "performance"
 owner_crate = "policy-engine"
@@ -212,14 +472,14 @@ arch_status = "current"
 note = "不含租户隔离场景(MANIFEST 记录该缺口)"
 
 [[entry]]
-id = "integrations/learn+chat"
-category = "e2e"
-owner_crate = "integrations"
-path = "integrations/learn/tests/ integrations/chat/tests/"
+id = "astral-sdk-axum/sdk-lifecycle"
+category = "integration"
+owner_crate = "astral-sdk-axum"
+path = "astral-sdk-axum/tests/sdk_lifecycle.rs"
 kind = "integration"
-requires = ["SDK 服务面"]
 arch_status = "current"
-note = "SDK admission/proofs/websocket 授权集成(exclude 目录,独立验证)"
+run = "cargo test --locked -p astral-sdk-axum --test sdk_lifecycle"
+note = "通用 SDK 读写、范围隔离、对账和逐帧授权，仅使用回环 HTTP 与 WebSocket"
 
 [[entry]]
 id = "archive/java-tdsc-post-claim"
@@ -332,9 +592,8 @@ id = "inline/astral-single-node"
 category = "unit-inline"
 owner_crate = "astral-single-node"
 kind = "unit-inline"
-modules = 2
 arch_status = "current"
-note = "writer lease 监督分类 + 启动顺序形态"
+note = "DarkStar 单机共享根、签名启动、请求生命周期、治理提交、持久日志与恢复。回环夹具不证明真实数据库启动。"
 
 [[entry]]
 id = "inline/e2e-bootstrap"
@@ -491,7 +750,7 @@ path = "tests-suite/series/RQ3/native_projection_lifecycle.rs"
 kind = "integration-ignored"
 requires = ["MySQL migrated isolated schema", "LocalBus", "LocalProjectionBus", "MemoryProjectionHub"]
 arch_status = "current"
-note = "真实 source repository commit -> durable delta/audit -> local worker -> published evidence -> PolicyEngine;单 binary 单测试,不替代 HTTP campaign"
+note = "核对 source 提交、delta、审计、worker 发布的授权记录及撤销结果。旧整数请求必须保持 PENDING。"
 run = "bash scripts/run-tests.sh --campaign --run --suite native-projection-lifecycle"
 
 [[entry]]
@@ -526,17 +785,6 @@ requires = ["approved run-owned migrated MySQL loopback clone", "worker-owned", 
 arch_status = "current"
 note = "真实 MySQL 历史发布证明、部分 item 删除等负控及整事务回滚;synthetic publish command 不替代 signed HTTP/source provenance"
 run = "bash scripts/run-tests.sh --campaign --run --suite projection-owned-completion-integrity"
-
-[[entry]]
-id = "integration/projection-owned-http"
-category = "integration"
-owner_crate = "testsuite"
-path = "tests-suite/series/RQ3/projection_owned_http.rs"
-kind = "integration-ignored"
-requires = ["run-scoped migrated MySQL", "worker-owned", "RUST_INTEGRATION_REQUIRED=1"]
-arch_status = "current"
-note = "生产 rule router、Gateway v3 签名和权限中间件的进程内真实 MySQL 验证;不代表真实 TCP 或多节点部署"
-run = "bash scripts/run-tests.sh --campaign --run --suite projection-owned-http"
 
 [[entry]]
 id = "harness/tenant-isolation-model"
@@ -741,6 +989,543 @@ boundary = "explicit retired/compatibility semantics; not native current deploym
 [[series]]
 id = "EXCLUDED"
 boundary = "outside root workspace; dedicated compile/integration paths only"
+
+[[series]]
+id = "SCALE"
+boundary = "bounded process-local scale fixtures; not a deployed sharded service or database baseline"
+[[series]]
+id = "DarkStar-Papers"
+boundary = "USENIX and Computers & Security current-checkout Rust evidence; bounded models, fixture controls, and fresh local timings, not historical reconciliation or deployment"
+
+[[suite]]
+id = "paper-admission-depth2"
+owner = "test-harness"
+profile = "offline-validation"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "offline-model"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "core"
+boundary = "Exhaustive depth two, bounded guard-sensitivity variants, rollback and envelope abstention; no production code."
+sources = ["test-harness/tests/memory_v1_admission_rule_model.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "test-harness", "--test", "memory_v1_admission_rule_model", "--", "--nocapture", "--skip", "depth3_exhaustive_correct_validator", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 6
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-authority-model"
+owner = "test-harness"
+profile = "offline-validation"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "offline-model"
+selection_policy = "explicit-suite"
+paper_track = "both"
+paper_lane = "core"
+boundary = "Finite read and rollback graphs, relevance versus whole-root validation, and journal model cross-checks; no deployment or implementation refinement proof."
+sources = ["test-harness/tests/memory_v1_authority_model.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "test-harness", "--test", "memory_v1_authority_model", "--", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 6
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-journal-model"
+owner = "test-harness"
+profile = "offline-validation"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "offline-model"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "core"
+boundary = "Bounded target and recovery variants, frontier separation, reduced-bound repair and model crash semantics; no real crash or MySQL."
+sources = ["test-harness/tests/memory_v1_journal_protocol_model.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "test-harness", "--test", "memory_v1_journal_protocol_model", "--", "--nocapture", "--skip", "repair_abort_plus_ordered_publish_full_bounds_has_no_violation", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 43
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-evaluator-fixtures"
+owner = "policy-engine"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "core"
+boundary = "Writer matrix, envelope checks, raw-row differential oracle, negative dependencies, owner-stop and in-flight evaluator regressions; supplied rows only."
+sources = ["policy-engine/src/memory_v1_formal.rs", "policy-engine/src/memory_v1_formal/tests/paper_evidence.rs", "policy-engine/src/memory_v1_formal/tests/paper_evidence/complete_observation.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "policy-engine", "--lib", "--", "memory_v1_formal::tests::paper_evidence::", "future_deny_activation_invalidates_inflight_allow", "dependency_recheck_covers_inflight_mutations", "final_check_time_and_contention_fail_closed", "rule_set_dependency_recheck_isolates_unrelated_publications", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 14
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-envelope-and-writers"
+owner = "policy-engine"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "core"
+boundary = "Envelope, dependency keys, writer admission, fences, session revocation, source pin and default random walk. Child selector only executes under its driver."
+sources = ["policy-engine/tests/memory_v1_paper_envelope_boundaries.rs", "policy-engine/tests/memory_v1_paper_writer_coverage.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "policy-engine", "--test", "memory_v1_paper_envelope_boundaries", "--test", "memory_v1_paper_writer_coverage", "--", "--nocapture", "--skip", "paper_random_walk_child", "--skip", "paper_random_walk_heavy", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 11
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-root-fences-and-preparation"
+owner = "astral-authorization-root"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "core"
+boundary = "Atomic root fixture regressions: two fence observations, registry exhaustion, ordering and registry pairs of a prepared plan, exact selection."
+sources = ["astral-authorization-root/src/memory_v1_fence.rs", "astral-authorization-root/src/memory_v1_registry.rs", "astral-authorization-root/src/memory_v1_hamt.rs", "astral-authorization-root/src/memory_v1_rules/prepared.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-authorization-root", "--features", "test-support", "--lib", "--", "writer_opening_during_final_check_invalidates_result", "observations_detect_transient_fence_generations", "version_exhaustion_stops_new_and_inflight_authorization", "ordered_hits_and_registry_pairs_match_reference_at_each_boundary", "prepared_plan_tracks_exact_selection", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 5
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-composed-mediation"
+owner = "astral-single-node"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "core"
+boundary = "Real composed routers with synthetic credentials and facts, no TCP listener, external host object or DB provenance; the object-attribution case binds a host-record object triple into the engine request and proves own-read allow, cross-owner/cross-tenant deny, unattributed pending, unrelated-publication harmlessness and held-view/fresh-reader revocation on one composed session."
+sources = ["astral-single-node/src/memory_v1_full_path_tests.rs", "astral-single-node/src/memory_v1_full_path_tests/mediation.rs", "astral-single-node/src/memory_v1_full_path_tests/object_attribution.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--bin", "astral-single-node", "memory_v1_composition::full_path_tests::", "--", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 5
+timeout_seconds = 1200
+
+[[suite]]
+id = "scale-memory-v1-500k"
+owner = "astral-single-node"
+profile = "native-kernel"
+test_services = []
+series = ["SCALE"]
+scope = "component"
+selection_policy = "explicit-suite"
+boundary = "834 isolated 600-user candidate installs with phase timing and rule-set ID overlap across 40 global, 60 family and 834 private IDs. Single-shard behavior compares 10k seeded evaluations with a reference and checks additive ContextLoad, full replay refusal and stale CAS. The separate profile child samples cold phases, nine root/batch sizes, and concurrent reads at the preparation boundary. No MySQL, service listener, shard routing or deployment evidence."
+sources = ["astral-single-node/src/memory_v1_scale_tests.rs", "astral-single-node/src/memory_v1_scale_tests/profile.rs", "astral-authorization-root/src/memory_v1_root/context_load.rs", "astral-authorization-root/src/memory_v1_hamt/context_load.rs", "astral-authorization-root/src/memory_v1_root.rs", "astral-authorization-root/src/memory_v1_root_digest.rs", "astral-authorization-root/src/memory_v1_digest.rs", "astral-authorization-root/src/memory_v1_digest/tree.rs", "astral-authorization-root/src/memory_v1_hamt_runtime.rs", "astral-authorization-root/src/memory_v1_hamt.rs"]
+argv = ["cargo", "test", "--release", "--locked", "--offline", "-p", "astral-single-node", "--lib", "--", "--nocapture", "--test-threads=1", "--ignored", "--exact", "memory_v1_scale_tests::scale_shards_and_requests_report"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-ordinary-admission"
+owner = "astral-single-node"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "core"
+boundary = "Supplied table counts and evidence shape, serving capability, unrelated publication versus revoke; the recheck-cost case separates held-scope warm rechecks, fresh-scope per-request rechecks and a whole-root digest-reconstruction anchor over identical facts (child-isolated) and proves held-PENDING/fresh-DENY after withdrawal; no external fact provenance, durable acknowledgement or synchronous database-authority baseline."
+sources = ["astral-single-node/src/memory_v1_paper_evidence_tests/ordinary_admission.rs", "astral-single-node/src/memory_v1_paper_evidence_tests/recheck_cost.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--lib", "--", "--nocapture", "--test-threads=1", "memory_v1_paper_evidence_tests::", "--include-ignored"]
+acceptance = "rust"
+expected_tests = 22
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-journal-witnesses"
+owner = "astral-single-node"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "core"
+boundary = "Journal and governance gap witnesses, paired controls, and repaired predecessor/order/Fence, DENY observation and ContextLoad recovery regressions. Remaining witness assertions may demonstrate gaps, not target conformance."
+sources = ["astral-single-node/src/memory_v1_paper_evidence_tests.rs", "astral-single-node/src/memory_v1_paper_evidence_tests/governed_fence.rs", "astral-single-node/src/memory_v1_durable_journal/tests/paper_evidence.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--lib", "--", "memory_v1_paper_evidence_tests::", "memory_v1_durable_journal::paper_evidence::", "--skip", "memory_v1_paper_evidence_tests::ordinary_admission::", "--skip", "memory_v1_paper_evidence_tests::recheck_cost::", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 52
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-journal-controls"
+owner = "astral-single-node"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "core"
+boundary = "Local scheduling, flush/floor, commit-owner and journal controls on temporary files; no physical crash or device persistence proof."
+sources = ["astral-single-node/src/memory_v1_governance_owner_tests.rs", "astral-single-node/src/memory_v1_durable_journal.rs", "astral-single-node/src/memory_v1_durable_journal/tests/scheduling.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--lib", "--", "memory_v1_governance_owner_tests::", "memory_v1_durable_journal::tests::", "--skip", "deny_proof_concurrency_curve", "--skip", "local_release_journal_curve", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 20
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-journal-codec"
+owner = "astral-types"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "core"
+boundary = "Production journal encoding, verifier and limits; temporary/in-memory test inputs."
+sources = ["astral-types/src/memory_v1_journal.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-types", "--lib", "memory_v1_journal::tests::", "--", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 9
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-current-root-controls"
+owner = "astral-authorization-root"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "controls"
+boundary = "Unmodified current source for the root controls of the historical study; skips unrelated opt-in scale tests, not a historical mutation verdict."
+sources = ["astral-authorization-root/src", "astral-authorization-root/tests/memory_v1_atomic_batch.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-authorization-root", "--features", "test-support", "--lib", "--test", "memory_v1_atomic_batch", "--", "--skip", "cold_build_near_capacity_matches_chunked_and_preserves_snapshots", "--skip", "cold_build_two_worker_profile", "--skip", "dependency_recheck_reverse_target_scale", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 318
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-current-evaluator-controls"
+owner = "policy-engine"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "controls"
+boundary = "Unmodified current evaluator library outside the paper-evidence module; not a verdict for historical edits."
+sources = ["policy-engine/src"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "policy-engine", "--lib", "--", "--skip", "paper_evidence", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 175
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-current-evaluator-integration-controls"
+owner = "policy-engine"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "controls"
+boundary = "Unmodified current nonignored memory-v1 integration controls of the historical evaluator group; ignored scale/soak cases are not silently counted."
+sources = ["policy-engine/tests/memory_v1_batch_b_contract.rs", "policy-engine/tests/memory_v1_batch_plan_contract.rs", "policy-engine/tests/memory_v1_compound_contract.rs", "policy-engine/tests/memory_v1_confirmation_derived_contract.rs", "policy-engine/tests/memory_v1_evaluation_envelope.rs", "policy-engine/tests/memory_v1_governance_scope_contract.rs", "policy-engine/tests/memory_v1_ruleset_retirement_contract.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "policy-engine", "--test", "memory_v1_batch_b_contract", "--test", "memory_v1_batch_plan_contract", "--test", "memory_v1_compound_contract", "--test", "memory_v1_confirmation_derived_contract", "--test", "memory_v1_evaluation_envelope", "--test", "memory_v1_governance_scope_contract", "--test", "memory_v1_ruleset_retirement_contract", "--", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 47
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-admission-depth3"
+owner = "test-harness"
+profile = "offline-validation"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "offline-model"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "heavy"
+boundary = "Ignored exhaustive depth-three run for the correct abstract validator (706,376,460 executions); not the variant matrix."
+sources = ["test-harness/tests/memory_v1_admission_rule_model.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "test-harness", "--test", "memory_v1_admission_rule_model", "--", "--ignored", "--exact", "depth3_exhaustive_correct_validator", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 3600
+
+[[suite]]
+id = "paper-heavy-writer-walk"
+owner = "policy-engine"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "heavy"
+boundary = "Ignored 256-seed by 64-step writer walk; local isolated children."
+sources = ["policy-engine/tests/memory_v1_paper_writer_coverage.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "policy-engine", "--test", "memory_v1_paper_writer_coverage", "--", "--ignored", "--exact", "paper_random_walk_heavy", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 3600
+
+[[suite]]
+id = "paper-repair-full-bounds"
+owner = "test-harness"
+profile = "offline-validation"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "offline-model"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "repair"
+boundary = "Unpublished full-bound candidate repair exploration; memory intensive and no pinned result from the paper."
+sources = ["test-harness/tests/memory_v1_journal_protocol_model.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "test-harness", "--test", "memory_v1_journal_protocol_model", "--", "--ignored", "--exact", "repair_abort_plus_ordered_publish_full_bounds_has_no_violation", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 3600
+
+[[suite]]
+id = "paper-evaluator-load"
+owner = "policy-engine"
+profile = "performance-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "performance"
+paper_fixture = "evaluator-load"
+paper_measurement = "rules="
+paper_rows = 120
+boundary = "Current release in-process evaluator load: eight sizes, five worker counts, three rounds and 1,000 iterations per worker; no historical timing claim."
+sources = ["policy-engine/tests/memory_v1_load.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "policy-engine", "--release", "--test", "memory_v1_load", "--", "--ignored", "--exact", "evaluator_concurrency_and_sustained_load", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 3600
+
+[[suite]]
+id = "paper-deny-group-commit-1"
+owner = "astral-single-node"
+profile = "performance-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "performance"
+paper_measurement = "deny_owner workers="
+paper_rows = 15
+boundary = "Debug repetition 1 of 3, fresh journals: three rounds at each of five worker counts; not the original recorded curve."
+sources = ["astral-single-node/src/memory_v1_governance_owner_tests.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--lib", "--", "--ignored", "--exact", "memory_v1_governance_owner_tests::deny_proof_concurrency_curve", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-deny-group-commit-2"
+owner = "astral-single-node"
+profile = "performance-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "performance"
+paper_measurement = "deny_owner workers="
+paper_rows = 15
+boundary = "Debug repetition 2 of 3, independent process and fresh journals; not a failure retry."
+sources = ["astral-single-node/src/memory_v1_governance_owner_tests.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--lib", "--", "--ignored", "--exact", "memory_v1_governance_owner_tests::deny_proof_concurrency_curve", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-deny-group-commit-3"
+owner = "astral-single-node"
+profile = "performance-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "performance"
+paper_measurement = "deny_owner workers="
+paper_rows = 15
+boundary = "Debug repetition 3 of 3, independent process and fresh journals; not a failure retry."
+sources = ["astral-single-node/src/memory_v1_governance_owner_tests.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--lib", "--", "--ignored", "--exact", "memory_v1_governance_owner_tests::deny_proof_concurrency_curve", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-http-default-registry"
+owner = "astral-single-node"
+profile = "performance-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "loopback"
+paper_fixture = "http-default"
+paper_measurement = "allow_read extra_resources=0 "
+paper_rows = 18
+boundary = "Unix ephemeral loopback with the current release binary, default registry and fresh results; not a replay of the historical A/B."
+sources = ["astral-single-node/src/memory_v1_lifecycle_stress_tests.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--release", "--bin", "astral-single-node", "--", "--exact", "memory_v1_service::lifecycle_stress_tests::full_lifecycle_stress_collects_phase_timings_and_quantifies", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 3600
+
+[[suite]]
+id = "paper-http-expanded-registry"
+owner = "astral-single-node"
+profile = "performance-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "loopback"
+paper_fixture = "http-expanded"
+paper_measurement = "allow_read extra_resources=128 "
+paper_rows = 18
+boundary = "Unix ephemeral loopback, current release binary and 128 added resources; not a replay of the historical A/B."
+sources = ["astral-single-node/src/memory_v1_lifecycle_stress_tests.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--release", "--bin", "astral-single-node", "--", "--exact", "memory_v1_service::lifecycle_stress_tests::full_lifecycle_stress_collects_phase_timings_and_quantifies", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 3600
+
+[[suite]]
+id = "paper-owner-lifecycle"
+owner = "astral-single-node"
+profile = "performance-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+paper_track = "cose"
+paper_lane = "loopback"
+paper_measurement = "client RTT "
+paper_rows = 3
+boundary = "Fresh Unix loopback mixed lifecycle, 24 direct governance commits, 16 denials, client RTT and owner histogram rows; not the historical timings, no MySQL."
+sources = ["astral-single-node/src/memory_v1_lifecycle_stress_tests.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--bin", "astral-single-node", "--", "--exact", "memory_v1_service::lifecycle_stress_tests::full_lifecycle_stress_collects_phase_timings_and_quantifies", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 1200
+
+[[suite]]
+id = "paper-usenix-mysql"
+owner = "astral-single-node"
+profile = "native-single-node"
+test_services = ["mysql"]
+series = ["DarkStar-Papers"]
+scope = "integration"
+selection_policy = "explicit-suite"
+paper_track = "usenix"
+paper_lane = "mysql"
+boundary = "Approved MySQL 8.0 fixture: separate provisioning seeds 23 rows in nine fact tables and binds the signed test startup bundle to a retained journal and matching recovery progress (four apply tables). Real cold boot, private DB link cutoff, independent and revoking warm publications, unchanged source facts. No DDL, database replay, production signer or deployed object mediation in the measured test."
+sources = ["tests-suite/src/paper_mysql_scope.rs", "astral-single-node/tests/memory_v1_service_process.rs", "astral-single-node/tests/memory_v1_service_process/paper_mysql.rs", "astral-single-node/tests/memory_v1_service_process/paper_mysql/expected.rs", "astral-single-node/tests/memory_v1_service_process/paper_mysql/relay.rs", "astral-single-node/tests/memory_v1_service_process/paper_mysql/fixture.rs", "test-harness/src/campaign/paper_startup.rs", "Docs/sql/memory-v1-apply-candidate.sql", "Docs/memory-v1/数据库结构候选.sql", "astral-db/src/memory_v1_candidate_loader.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-single-node", "--test", "memory_v1_service_process", "--", "--ignored", "--exact", "paper_mysql::cold_snapshot_and_warm_governance", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+expected_tests = 1
+timeout_seconds = 900
+
+[[suite]]
+id = "paper-runner-contracts"
+owner = "test-harness"
+profile = "native-kernel"
+test_services = []
+series = ["DarkStar-Papers"]
+scope = "component"
+selection_policy = "explicit-suite"
+boundary = "Rust CLI selection, default isolation, opt-ins, measurement completeness and fail-closed verdicts; no real listeners, databases, or paper execution."
+sources = ["scripts/run-paper-tests.sh", "test-harness/src/campaign/paper.rs", "test-harness/tests/paper_campaign_cli.rs"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "test-harness", "--test", "paper_campaign_cli"]
+acceptance = "rust"
+expected_tests = 8
+timeout_seconds = 1200
+
+[[suite]]
+id = "trustgraph-memory-v1-permission-chain"
+owner = "astral-trustgraph"
+profile = "native-kernel"
+test_services = []
+series = ["E1", "M2"]
+scope = "component"
+boundary = "memory-v1 permission chain in process: the Gateway refuses a request without a verified session before any downstream dispatch or policy evaluation, and a verified fixture root is likewise refused by the TrustGraph permission guard before any policy evaluation (503, zero evaluations, no handler run); fixture identity and the test issuer do not represent Gateway authentication, a live session or authorization; no database and no listener"
+sources = ["astral-trustgraph/tests/memory_v1_permission_chain.rs", "astral-trustgraph/src/api/memory_v1_permission.rs"]
+argv = ["cargo", "test", "-p", "astral-trustgraph", "--locked", "--test", "memory_v1_permission_chain", "--", "--test-threads=1"]
+acceptance = "rust"
+minimum_tests = 1
+expected_tests = 1
+timeout_seconds = 600
+
+[[suite]]
+id = "single-node-memory-v1-service-process-refusals"
+owner = "astral-single-node"
+profile = "native-kernel"
+test_services = []
+series = ["E1", "M2"]
+scope = "component"
+boundary = "real astral-single-node binary started as a child process with a cleared environment: invalid listener, credentials or acknowledged limits and a missing retained journal refuse before readiness; a staged, checkpoint-bound journal without independently signed startup evidence refuses before MySQL without recreating the journal; diagnostics redact credentials, and the parsed URL host guard is checked. Unix-only subjects cannot certify the full refusal lane on other platforms. No reachable database, served request or production adoption evidence; database-backed cases are selected separately"
+sources = ["astral-single-node/tests/memory_v1_service_process.rs", "astral-single-node/src/memory_v1_service.rs", "astral-single-node/src/main.rs"]
+argv = ["cargo", "test", "-p", "astral-single-node", "--locked", "--test", "memory_v1_service_process", "--", "--test-threads=1", "--skip", "real_service_end_to_end", "--skip", "paper_mysql::", "--skip", "mysql_recovery::"]
+acceptance = "rust"
+minimum_tests = 10
+expected_tests = 10
+timeout_seconds = 900
+
+[[suite]]
+id = "single-node-memory-v1-composition-contracts"
+owner = "astral-single-node"
+profile = "native-kernel"
+test_services = []
+series = ["E1", "M2"]
+scope = "component"
+boundary = "memory-v1 single-node composition and experimental service contracts over a fixture root adopted through the test-only test-support hook: one full-path protected request through the real Gateway, TrustGraph routes, permission middleware and PolicyEngine::evaluate_memory_v1, the Identity capability handed to Gateway assembly, request-scope budget lifecycle, captured-candidate installation, settings/acknowledged-limit parsing, and a loopback-TCP lifecycle of login, authorized read, deny decisions, pending route and logout with graceful drain; the root rows are fixtures, not database provenance, coverage, confirmer authority or production adoption; loopback sockets only, no MySQL, RabbitMQ, deployment or authorization-proof evidence"
+sources = ["astral-single-node/src/memory_v1_composition.rs", "astral-single-node/src/memory_v1_full_path_tests.rs", "astral-single-node/src/memory_v1_service.rs", "astral-single-node/src/memory_v1_service_tests.rs"]
+argv = ["cargo", "test", "-p", "astral-single-node", "--locked", "--bin", "astral-single-node", "--", "--test-threads=1", "--skip", "synthetic_scenarios::", "memory_v1_composition::", "memory_v1_service::"]
+acceptance = "rust"
+minimum_tests = 26
+expected_tests = 26
+timeout_seconds = 900
+
+[[suite]]
+id = "memory-v1-request-chain-candidate"
+owner = "testsuite"
+profile = "native-kernel"
+test_services = []
+series = ["E1"]
+scope = "component"
+boundary = "candidate in-process Router with real Gateway sanitizer and downstream signature verifier, test-only authentication, signing and ID mapping; formal evaluation remains PENDING; no production JWT, source-IP validation, listener, database or ALLOW evidence"
+sources = ["tests-suite/series/E1/memory_v1_request_chain_candidate.rs"]
+argv = ["cargo", "test", "-p", "testsuite", "--test", "memory_v1_request_chain_candidate"]
+acceptance = "rust"
+minimum_tests = 1
 
 [[suite]]
 id = "campaign-contracts"
@@ -948,20 +1733,16 @@ profile = "native-kernel"
 test_services = []
 series = ["CORE", "PERF"]
 scope = "component"
-boundary = "Criterion test mode verifies fixture decisions and setup only; no statistical timing"
+boundary = "Criterion test mode verifies index lookups and component setup only; no statistical timing"
 sources = ["policy-engine/benches/policy_bench.rs", "policy-engine/benches/tenant_isolation_bench.rs"]
 argv = ["cargo", "test", "-p", "policy-engine", "--bench", "policy_bench", "--bench", "tenant_isolation_bench", "--locked", "--", "--test"]
 acceptance = "criterion-smoke"
 benchmark_cases = [
-  "engine/published_ready_allow", "engine/published_ready_empty_deny",
-  "engine/published_unavailable_pending", "engine/published_ready_nonmatching_set",
-  "engine/published_tenant_gradient_32", "condition/component_time_range",
+  "darkstar/rule_index_8", "darkstar/rule_index_9",
+  "darkstar/rule_index_128", "darkstar/rule_index_129",
+  "darkstar/rule_index_512", "condition/component_time_range",
   "condition/component_ipv4_range", "condition/component_scope",
-  "tenant_isolation/published_single_tenant_10_rules",
-  "tenant_isolation/published_concurrent_10_tenants", "tenant_isolation/published_concurrent_50_tenants",
-  "tenant_isolation/published_concurrent_100_tenants", "tenant_isolation/data_scope_resolve",
-  "tenant_isolation/data_scope_resolve_personal", "tenant_isolation/published_cross_tenant_100x50",
-  "tenant_isolation/published_empty_deny", "tenant_isolation/published_unavailable_pending",
+  "tenant_isolation/data_scope_resolve", "tenant_isolation/data_scope_resolve_personal",
 ]
 
 [[suite]]
@@ -972,8 +1753,8 @@ test_services = []
 series = ["E2", "M3"]
 scope = "component"
 boundary = "pending_probe controlled omission; no live production bypass"
-sources = ["astral-db/src/evidence_cache.rs"]
-argv = ["cargo", "test", "-p", "astral-db", "--lib", "evidence_cache::tests::e2_pending_probe_omission_accepts_stale_candidate_while_full_contract_reloads", "--locked", "--", "--exact", "--nocapture"]
+sources = ["astral-db/src/evidence_cache_experiment.rs"]
+argv = ["cargo", "test", "-p", "astral-db", "--lib", "evidence_cache_experiment::tests::e2_pending_probe_omission_accepts_stale_candidate_while_full_contract_reloads", "--locked", "--", "--exact", "--nocapture"]
 acceptance = "rust"
 minimum_tests = 1
 expected_tests = 1
@@ -986,8 +1767,8 @@ test_services = []
 series = ["E2", "M3"]
 scope = "component"
 boundary = "post_recheck cache bracket controlled omission"
-sources = ["astral-db/src/evidence_cache.rs"]
-argv = ["cargo", "test", "-p", "astral-db", "--lib", "evidence_cache::tests::e2_post_recheck_omission_accepts_interleaving_while_full_contract_reloads", "--locked", "--", "--exact", "--nocapture"]
+sources = ["astral-db/src/evidence_cache_experiment.rs"]
+argv = ["cargo", "test", "-p", "astral-db", "--lib", "evidence_cache_experiment::tests::e2_post_recheck_omission_accepts_interleaving_while_full_contract_reloads", "--locked", "--", "--exact", "--nocapture"]
 acceptance = "rust"
 minimum_tests = 1
 expected_tests = 1
@@ -1000,8 +1781,8 @@ test_services = []
 series = ["E2", "M3", "M5"]
 scope = "component"
 boundary = "final_reload exact controlled omission; candidate removal cannot survive reload"
-sources = ["policy-engine/src/engine/tests.rs"]
-argv = ["cargo", "test", "-p", "policy-engine", "--lib", "engine::tests::e2_final_reload_omission_accepts_removed_candidate_while_full_contract_reloads", "--locked", "--", "--exact", "--nocapture"]
+sources = ["policy-engine/src/engine/unified/tests.rs"]
+argv = ["cargo", "test", "-p", "policy-engine", "--lib", "engine::unified::tests::e2_final_reload_omission_accepts_removed_candidate_while_full_contract_reloads", "--locked", "--", "--exact", "--nocapture"]
 acceptance = "rust"
 minimum_tests = 1
 expected_tests = 1
@@ -1014,8 +1795,8 @@ test_services = []
 series = ["E2", "M3", "M5"]
 scope = "component"
 boundary = "exact_identity original candidate versus successor revision; no host bypass switch"
-sources = ["policy-engine/src/engine/tests.rs"]
-argv = ["cargo", "test", "-p", "policy-engine", "--lib", "engine::tests::test_strict_successor_revision_cannot_replace_original_candidate", "--locked", "--", "--exact", "--nocapture"]
+sources = ["policy-engine/src/engine/unified/tests.rs"]
+argv = ["cargo", "test", "-p", "policy-engine", "--lib", "engine::unified::tests::test_strict_successor_revision_cannot_replace_original_candidate", "--locked", "--", "--exact", "--nocapture"]
 acceptance = "rust"
 minimum_tests = 1
 expected_tests = 1
@@ -1028,8 +1809,8 @@ test_services = []
 series = ["E2", "M2", "M3"]
 scope = "component"
 boundary = "generation_revoke_fence controlled omission and stale candidate rejection"
-sources = ["astral-db/src/evidence_cache.rs"]
-argv = ["cargo", "test", "-p", "astral-db", "--lib", "evidence_cache::tests::e2_generation_revoke_fence_omission_accepts_stale_candidate", "--locked", "--", "--exact", "--nocapture"]
+sources = ["astral-db/src/evidence_cache_experiment.rs"]
+argv = ["cargo", "test", "-p", "astral-db", "--lib", "evidence_cache_experiment::tests::e2_generation_revoke_fence_omission_accepts_stale_candidate", "--locked", "--", "--exact", "--nocapture"]
 acceptance = "rust"
 minimum_tests = 1
 expected_tests = 1
@@ -1083,7 +1864,7 @@ test_services = []
 series = ["E1", "M2", "M3"]
 scope = "component"
 boundary = "e1 evidence/observation fixtures; ignored integration/CPU checks not selected"
-sources = ["astral-db/Cargo.toml", "astral-db/src/evidence_cache.rs"]
+sources = ["astral-db/Cargo.toml", "astral-db/src/evidence_cache_experiment.rs"]
 argv = ["cargo", "test", "-p", "astral-db", "--lib", "--features", "e1-observability", "--locked"]
 acceptance = "rust"
 ignored_policy = "outside-selection"
@@ -1709,7 +2490,7 @@ profile = "native-single-node"
 test_services = ["mysql"]
 series = ["M1", "M2", "M3", "E3", "E4", "RQ3"]
 scope = "integration"
-boundary = "production source commit/local dispatch/publication pipeline/evaluate with worker owner; owned publication is the only publication authority; not signed HTTP host campaign"
+boundary = "Retained projection lifecycle checks exact grant IDs, revocation and retired integer PENDING. Unified HTTP and governance are separate suites."
 sources = ["tests-suite/series/RQ3/native_projection_lifecycle.rs"]
 argv = ["cargo", "test", "-p", "testsuite", "--test", "native_projection_lifecycle", "--locked", "--", "--ignored", "--nocapture", "--test-threads=1"]
 acceptance = "rust"
@@ -1762,15 +2543,32 @@ expected_tests = 1
 timeout_seconds = 180
 
 [[suite]]
-id = "projection-owned-http"
+id = "unified-governance-atomic-publication"
 owner = "testsuite + astral-trustgraph"
 profile = "native-single-node"
 test_services = ["mysql"]
 series = ["M1", "M2", "M3", "E1", "E3", "E4", "RQ3"]
+selection_policy = "explicit-suite"
 scope = "integration"
-boundary = "real MySQL plus in-process production rule router, Gateway identity signature and permission middleware; includes pending narrowing before worker startup; not a real-socket Gateway or cross-node campaign"
-sources = ["tests-suite/series/RQ3/projection_owned_http.rs", "tests-suite/series/RQ3/projection_owned_http_support/mod.rs"]
-argv = ["cargo", "test", "-p", "testsuite", "--test", "projection_owned_http", "--locked", "--", "--ignored", "--nocapture", "--test-threads=1"]
+boundary = "DarkStar governance transaction, authority observation, audit, outbox and version. Requires a fresh run-owned MySQL schema and the unified test database guard variables. No cross-node deployment claim."
+sources = ["tests-suite/series/CORE/unified_authorization_integration.rs", "tests-suite/series/CORE/unified_authorization_integration/snapshot.rs", "tests-suite/series/CORE/unified_authorization_integration/bootstrap_authority.rs"]
+argv = ["cargo", "test", "-p", "testsuite", "--test", "unified_authorization_integration", "--locked", "--", "--ignored", "--exact", "snapshot::bootstrap_authority::atomic_governance_commits_source_audit_outbox_and_version_together", "--nocapture", "--test-threads=1"]
+acceptance = "rust"
+minimum_tests = 1
+expected_tests = 1
+timeout_seconds = 1200
+
+[[suite]]
+id = "unified-authority-http"
+owner = "testsuite + astral-gateway + astral-trustgraph"
+profile = "native-single-node"
+test_services = ["mysql"]
+series = ["M1", "M2", "M3", "E1", "E3", "E4", "RQ3"]
+selection_policy = "explicit-suite"
+scope = "integration"
+boundary = "Gateway and service HTTP self-context read with current authority. Requires a fresh run-owned MySQL schema and the unified test database guard variables. No cross-node deployment claim."
+sources = ["tests-suite/series/CORE/unified_authorization_integration.rs", "tests-suite/series/CORE/unified_authorization_integration/snapshot.rs", "tests-suite/series/CORE/unified_authorization_integration/bootstrap_authority.rs"]
+argv = ["cargo", "test", "-p", "testsuite", "--test", "unified_authorization_integration", "--locked", "--", "--ignored", "--exact", "snapshot::bootstrap_authority::http_gateway_and_service_use_current_authority_end_to_end", "--nocapture", "--test-threads=1"]
 acceptance = "rust"
 minimum_tests = 1
 expected_tests = 1
@@ -2087,14 +2885,14 @@ profile = "performance-kernel"
 test_services = []
 series = ["PERF", "RQ1", "RQ5"]
 scope = "component"
-boundary = "strict fixture decision and condition CPU timing, preasserted ALLOW/DENY/PENDING; no MySQL/HTTP"
-sources = ["policy-engine/benches/policy_bench.rs", "tests-suite/series/MT-E1/support/published.rs"]
+boundary = "DarkStar rule index lookup and condition CPU timing; no MySQL/HTTP"
+sources = ["policy-engine/benches/policy_bench.rs"]
 argv = ["cargo", "bench", "-p", "policy-engine", "--bench", "policy_bench", "--locked", "--", "--color", "never"]
 acceptance = "criterion"
 benchmark_cases = [
-  "engine/published_ready_allow", "engine/published_ready_empty_deny",
-  "engine/published_unavailable_pending", "engine/published_ready_nonmatching_set",
-  "engine/published_tenant_gradient_32", "condition/component_time_range",
+  "darkstar/rule_index_8", "darkstar/rule_index_9",
+  "darkstar/rule_index_128", "darkstar/rule_index_129",
+  "darkstar/rule_index_512", "condition/component_time_range",
   "condition/component_ipv4_range", "condition/component_scope",
 ]
 timeout_seconds = 1800
@@ -2196,16 +2994,12 @@ profile = "performance-kernel"
 test_services = []
 series = ["PERF", "RQ2", "RQ5", "MT-E1"]
 scope = "component"
-boundary = "strict scope-aware positive identities and checked join/decisions; CPU-only"
-sources = ["policy-engine/benches/tenant_isolation_bench.rs", "tests-suite/series/MT-E1/support/published.rs"]
+boundary = "data scope filter resolution only"
+sources = ["policy-engine/benches/tenant_isolation_bench.rs"]
 argv = ["cargo", "bench", "-p", "policy-engine", "--bench", "tenant_isolation_bench", "--locked", "--", "--color", "never"]
 acceptance = "criterion"
 benchmark_cases = [
-  "tenant_isolation/published_single_tenant_10_rules",
-  "tenant_isolation/published_concurrent_10_tenants", "tenant_isolation/published_concurrent_50_tenants",
-  "tenant_isolation/published_concurrent_100_tenants", "tenant_isolation/data_scope_resolve",
-  "tenant_isolation/data_scope_resolve_personal", "tenant_isolation/published_cross_tenant_100x50",
-  "tenant_isolation/published_empty_deny", "tenant_isolation/published_unavailable_pending",
+  "tenant_isolation/data_scope_resolve", "tenant_isolation/data_scope_resolve_personal",
 ]
 timeout_seconds = 1800
 
@@ -2290,78 +3084,13 @@ profile = "native-kernel"
 test_services = []
 series = ["PERF", "RQ5"]
 scope = "component"
-boundary = "full evaluate fixture parity, ALLOW/DENY/PENDING read counts, expiry and final-revoke controls; no durable or HTTP proof"
+boundary = "retired profile remains pending with zero repository reads for warm, cold, expired and revoking state; no durable or HTTP proof"
 sources = ["astral-db/src/memory_projection_hub/tests/evaluate_performance.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/fixture.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/controls.rs"]
-argv = ["cargo", "test", "-p", "astral-db", "--lib", "memory_projection_hub::tests::evaluate_performance::controls::policy_evaluate_benefit_controls_preserve_decisions_and_fences", "--locked", "--", "--exact", "--nocapture", "--test-threads=1"]
+argv = ["cargo", "test", "-p", "astral-db", "--lib", "memory_projection_hub::tests::evaluate_performance::controls::retired_context_never_reads_warm_cold_expired_or_revoking_evidence", "--locked", "--", "--exact", "--nocapture", "--test-threads=1"]
 acceptance = "rust"
 minimum_tests = 1
 expected_tests = 1
 timeout_seconds = 600
-
-[[suite]]
-id = "policy-evaluate-benefit"
-owner = "astral-db"
-profile = "performance-kernel"
-test_services = []
-series = ["PERF", "RQ5"]
-scope = "component"
-boundary = "complete production PolicyEngine.evaluate CPU call-return: Arc-backed assembly hits versus forced misses, actual-clock reference and owned evidence; not signed HTTP/MySQL/SDK admission"
-sources = ["astral-db/src/memory_projection_hub/tests/evaluate_performance.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/fixture.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/controls.rs", "test-harness/src/evaluate_acceptance.rs"]
-argv = ["cargo", "test", "--release", "-p", "astral-db", "--lib", "memory_projection_hub::tests::evaluate_performance::policy_evaluate_complete_benefit_matrix", "--locked", "--", "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-acceptance = "rust"
-evidence_contract = "policy-evaluate-benefit"
-minimum_tests = 1
-expected_tests = 1
-timeout_seconds = 1800
-
-[[suite]]
-id = "policy-evaluate-attribution"
-performance_cases = 45
-owner = "astral-db"
-profile = "performance-kernel"
-test_services = []
-series = ["PERF", "RQ5"]
-scope = "component"
-boundary = "instrumented CPU PolicyEngine.evaluate phase/cache/allocator attribution; process-global allocator observation only, not formal throughput or evidence-copy/Arc-drop counts; no signed HTTP/MySQL/SDK/deployment claim"
-sources = ["astral-db/src/memory_projection_hub/tests/evaluate_performance.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/fixture.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/controls.rs", "policy-engine/src/engine/formal.rs", "policy-engine/src/engine/published.rs", "policy-engine/src/hit_stats.rs", "astral-db/src/memory_projection_hub/assembly_cache.rs", "test-harness/src/evaluate_acceptance.rs"]
-argv = ["cargo", "test", "--release", "-p", "astral-db", "--features", "performance-attribution", "--lib", "memory_projection_hub::tests::evaluate_performance::policy_evaluate_attribution_matrix", "--locked", "--", "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-acceptance = "rust"
-evidence_contract = "policy-evaluate-attribution"
-minimum_tests = 1
-expected_tests = 1
-timeout_seconds = 1800
-
-[[suite]]
-id = "policy-evaluate-sharing-experiment"
-owner = "astral-db"
-profile = "performance-kernel"
-test_services = []
-series = ["PERF", "RQ5"]
-scope = "component"
-boundary = "CPU-only owner-sharing causal experiment: shared/private AssemblyCache and PolicyEngine, cached/forced assembly, 128/1001/2048 grants, t1/t4/t8; no HTTP/MySQL/RabbitMQ/signed transport/deployment/production QPS/distributed capacity claim"
-sources = ["astral-db/src/memory_projection_hub/tests/evaluate_experimental.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/fixture.rs", "astral-db/src/memory_projection_hub/tests/evaluate_performance/controls.rs", "astral-db/src/memory_projection_hub/assembly_cache.rs", "test-harness/src/evaluate_sharing_acceptance.rs", "test-harness/src/campaign.rs"]
-argv = ["cargo", "test", "--release", "-p", "astral-db", "--lib", "memory_projection_hub::tests::evaluate_experimental::policy_evaluate_sharing_experiment", "--locked", "--", "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-acceptance = "rust"
-evidence_contract = "policy-evaluate-sharing-experiment"
-minimum_tests = 1
-expected_tests = 1
-timeout_seconds = 1800
-
-[[suite]]
-id = "policy-evaluate-sharing-experiment-v2"
-owner = "astral-db"
-profile = "performance-kernel"
-test_services = []
-series = ["PERF", "RQ5"]
-scope = "component"
-boundary = "CPU-only owner-sharing attribution contract: v1 remains the immutable historical baseline; v2 reconciles AssemblyCache stripe wait/hold, GC/eviction, atomic PolicyEngine owner stats, and breaker map/state attribution across shared/private owners; no HTTP/MySQL/RabbitMQ/signed transport/deployment/production QPS/distributed capacity claim"
-sources = ["astral-db/src/memory_projection_hub/tests/evaluate_experimental.rs", "astral-db/src/memory_projection_hub/assembly_cache.rs", "policy-engine/src/engine.rs", "policy-engine/src/engine/formal.rs", "policy-engine/src/hit_stats.rs", "policy-engine/src/circuit_breaker.rs", "test-harness/src/evaluate_sharing_v2_acceptance.rs", "test-harness/src/campaign.rs"]
-argv = ["cargo", "test", "--release", "-p", "astral-db", "--features", "performance-attribution", "--lib", "memory_projection_hub::tests::evaluate_experimental::policy_evaluate_sharing_experiment", "--locked", "--", "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-acceptance = "rust"
-evidence_contract = "policy-evaluate-sharing-experiment-v2"
-minimum_tests = 1
-expected_tests = 1
-timeout_seconds = 1800
 
 [[suite]]
 id = "performance-acceptance-parser-contracts"
@@ -2378,21 +3107,6 @@ minimum_tests = 8
 expected_tests = 8
 timeout_seconds = 600
 
-[[suite]]
-id = "policy-matcher-relay-performance"
-performance_cases = 16
-owner = "policy-engine"
-profile = "performance-kernel"
-test_services = []
-series = ["PERF", "RQ5"]
-scope = "component"
-boundary = "CPU matcher relay warm steady-state, mixed and single resource buckets, stable/fresh Arc paths, and per-worker thread-local warmup; no HTTP/DB/deployment/distributed capacity claim"
-sources = ["policy-engine/src/engine/published.rs", "policy-engine/src/engine/matcher_curve.rs"]
-argv = ["cargo", "test", "--release", "-p", "policy-engine", "--lib", "engine::published::matcher_curve::matcher_relay_composed_matrix", "--locked", "--", "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-acceptance = "rust"
-minimum_tests = 1
-expected_tests = 1
-timeout_seconds = 1800
 
 [[suite]]
 id = "policy-evaluate-evidence-contracts"
@@ -2577,16 +3291,16 @@ expected_tests = 1
 timeout_seconds = 600
 
 [[suite]]
-id = "excluded-sdk-integrations"
-owner = "integrations"
+id = "sdk-lifecycle"
+owner = "astral-sdk-axum"
 profile = "offline-validation"
 test_services = []
-series = ["M5", "EXCLUDED"]
+series = ["M5"]
 scope = "integration"
-boundary = "SDK integration source/test inventory and service-identity requirement contract; MySQL deployment is not executed"
-sources = ["test-harness/src/remaining_contracts.rs", "integrations/README.md", "integrations/Cargo.toml"]
-argv = ["cargo", "test", "-p", "test-harness", "--locked", "--lib", "remaining_contracts::tests::excluded_sdk_integrations_require_service_identities", "--", "--exact", "--test-threads=1"]
+boundary = "Public SDK over loopback HTTP and WebSocket with per-test owner and claims in memory. No production authentication, MySQL durability or cluster acceptance."
+sources = ["astral-sdk-axum/tests", "astral-sdk-axum/src", "astral-sdk-axum/Cargo.toml", "astral-sdk/src", "astral-sdk-contracts/src"]
+argv = ["cargo", "test", "--locked", "--offline", "-p", "astral-sdk-axum", "--test", "sdk_lifecycle", "--", "--test-threads=1"]
 acceptance = "rust"
-minimum_tests = 1
-expected_tests = 1
+minimum_tests = 11
+expected_tests = 11
 timeout_seconds = 600

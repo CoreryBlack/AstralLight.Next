@@ -9,7 +9,7 @@ fn id(value: u8) -> AuthorizationId {
     AuthorizationId::from_bytes([value; 16])
 }
 fn member(node: u8, key: u8) -> FenceMember {
-    FenceMember::new(id(node), [key; 32]).unwrap()
+    FenceMember::new(id(node), id(node), [key; 32]).unwrap()
 }
 
 fn batch() -> GovernanceBatch {
@@ -24,12 +24,12 @@ fn batch() -> GovernanceBatch {
             tenant_id: id(4),
         },
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(31),
             generation: NonZeroU64::MIN,
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(30),
             generation: NonZeroU64::MIN,
@@ -313,4 +313,31 @@ fn recovered_events_derive_the_same_bounded_scope_union() {
         FenceScopes::from_events(std::iter::repeat_n(events[0], 65)),
         Err(FenceProtocolError::Capacity)
     );
+}
+
+#[test]
+fn each_failure_domain_counts_once_and_is_covered_by_the_membership_digest() {
+    let pin = serde_json::json!({"nodeId":id(1), "failureDomain":id(31), "verificationKey": hex::encode([11;32])});
+    let first = serde_json::from_value::<FenceMember>(pin.clone()).unwrap();
+    assert_eq!(first.failure_domain(), id(31));
+    let second = FenceMember::new(id(2), id(31), [12; 32]).unwrap();
+    assert_eq!(
+        FenceMembership::prepare(id(40), [50; 32], NonZeroU64::MIN, [first, second]),
+        Err(FenceProtocolError::DuplicateMember)
+    );
+    let apart = FenceMember::new(id(2), id(32), [12; 32]).unwrap();
+    let moved = FenceMember::new(id(2), id(33), [12; 32]).unwrap();
+    assert_ne!(
+        membership(vec![first, apart]).digest(),
+        membership(vec![first, moved]).digest()
+    );
+    let mut missing = pin.clone();
+    missing.as_object_mut().unwrap().remove("failureDomain");
+    assert!(serde_json::from_value::<FenceMember>(missing).is_err());
+    let mut zero = pin.clone();
+    zero["failureDomain"] = serde_json::json!(id(0));
+    assert!(serde_json::from_value::<FenceMember>(zero).is_err());
+    let mut malformed = pin;
+    malformed["verificationKey"] = serde_json::json!("AB".repeat(32));
+    assert!(serde_json::from_value::<FenceMember>(malformed).is_err());
 }

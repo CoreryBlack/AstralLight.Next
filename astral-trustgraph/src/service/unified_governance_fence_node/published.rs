@@ -221,8 +221,9 @@ impl GovernanceFenceNode {
             {
                 return Err(Error::Invalid);
             }
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
+            let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+                .await
+                .map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
             let observed = async {
                 let mut membership = lock_fence_membership_in_transaction(
@@ -282,9 +283,10 @@ impl GovernanceFenceNode {
             }
             .await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             let (plan, request_digest, fenced, local, participant_phase, notice_digest) = observed?;
             self.fence
-                .recheck_drain_evidence(&local, &plan)
+                .confirm_delivery_drain(&local, &plan)
                 .map_err(|_| Error::Unknown)?;
             Ok(PublishedNodeObservation {
                 owner: Arc::clone(&self.owner),
@@ -310,22 +312,9 @@ impl GovernanceFenceNode {
         Arc::ptr_eq(&self.owner, &observed.owner)
             && self
                 .fence
-                .recheck_drain_evidence(&observed.local, &observed.plan)
+                .confirm_delivery_drain(&observed.local, &observed.plan)
                 .is_ok()
             && observed.fenced.material.evidence_digest == *observed.local.digest()
-    }
-}
-
-struct UnsettledGovernancePublicationGuard<'a> {
-    fence: &'a LocalRequestFence,
-    acknowledged: bool,
-}
-
-impl Drop for UnsettledGovernancePublicationGuard<'_> {
-    fn drop(&mut self) {
-        if !self.acknowledged {
-            let _ = self.fence.isolate();
-        }
     }
 }
 
@@ -346,7 +335,8 @@ fn governance_applied_evidence(
 
 impl GovernanceFenceNode {
     /// Consume one exact PUBLISHED governance delivery: recover and compare
-    /// content, persist/reconcile APPLIED, release this node's scope, then ACK.
+    /// content, persist/reconcile APPLIED and report local installation. The
+    /// generation cut stays in force until the replicated activation.
     pub async fn consume_published_delivery(
         self: &Arc<Self>,
         authority: Arc<UnifiedBootstrapSelfAuthority>,
@@ -363,16 +353,12 @@ impl GovernanceFenceNode {
 
         let started = Instant::now();
         let mut stage = "observe_notice";
-        let mut guard = UnsettledGovernancePublicationGuard {
-            fence: &self.fence,
-            acknowledged: false,
-        };
-        validate_timeout(timeout)?;
-        authority
-            .check_rollback_witness()
-            .await
-            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-        let result = tokio::time::timeout(timeout, async {
+        let guard = UnsettledDeliveryGuard::begin(&self.fence, timeout)?;
+        let result = tokio::time::timeout_at(guard.deadline.into(), async {
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
             let observed = self
                 .observe_published_message(delivery.bytes(), delivery.message_id(), timeout)
                 .await
@@ -464,10 +450,8 @@ impl GovernanceFenceNode {
                 let committed = tx.commit().await;
                 drop(connection);
                 if committed.is_err() {
-                    metrics::counter!(
-                        "astral_unified_governance_applied_commit_ambiguous_total"
-                    )
-                    .increment(1);
+                    metrics::counter!("astral_unified_governance_applied_commit_ambiguous_total")
+                        .increment(1);
                 }
             }
             // After any COMMIT outcome or an observed APPLIED, only reconcile
@@ -490,9 +474,7 @@ impl GovernanceFenceNode {
                     Ok(receipt) => break receipt,
                     Err(AppliedAckError::Unknown)
                         if retries > 0
-                            && self.published_content_is_locally_current(
-                                &authority, &content,
-                            ) =>
+                            && self.published_content_is_locally_current(&authority, &content) =>
                     {
                         retries -= 1;
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -500,60 +482,20 @@ impl GovernanceFenceNode {
                     Err(error) => return Err(map_store_error(error)),
                 }
             };
-            // The enclosing timeout isolates this node on missing or invalid proofs.
-            // Never sleep while retaining a transaction or connection.
-            stage = "wait_peer";
-            let mut pause = Duration::from_millis(10);
-            while !authority
-                .peers_covered(content.observed.plan(), content.observed.request_digest())
-                .await
-            {
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(Duration::from_millis(100));
-            }
+            // A local APPLIED can never release the generation. The replicated
+            // decision checks all required installations and matching roots.
+            stage = "witness_before_local_apply";
             authority
                 .check_rollback_witness()
                 .await
                 .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-            // The peer wait can outlive the original drain observation even
-            // while this node continuously renews its service lease. Obtain
-            // new evidence once under the original delivery deadline. Never
-            // extend the old observation or re-stage a durable APPLIED.
-            stage = "reobserve_after_peer";
-            if !self.published_content_is_locally_current(&authority, &content) {
-                let observed = self
-                    .observe_published_message(delivery.bytes(), delivery.message_id(), timeout)
-                    .await?;
-                if observed.participant_phase != FenceAckPhase::Applied
-                    || observed.plan() != content.observed.plan()
-                    || observed.request_digest() != content.observed.request_digest()
-                    || observed.notice_digest() != content.observed.notice_digest()
-                    || observed.fenced != content.observed.fenced
-                {
-                    return Err(GovernanceFenceNodeError::Unknown);
-                }
-                stage = "recheck_installed_scopes";
-                content.candidate
-                    .recheck_installed_scopes(&authority, &observed.local, &commitment)
-                    .await
-                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                stage = "confirm_peers";
-                if !authority.peers_covered(observed.plan(), observed.request_digest()).await {
-                    return Err(GovernanceFenceNodeError::Unknown);
-                }
-                authority
-                    .check_rollback_witness()
-                    .await
-                    .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-                metrics::counter!("astral_unified_governance_drain_reobserved_total").increment(1);
-                tracing::info!(batch_id=%observed.plan().batch_id(), "reverified publication after peer wait");
-            }
-
             // Capture only after the last remote await. Requiring the signed
             // FENCED digest prevents crossing attempts, restarts or plans.
-            stage = "release_drain";
+            stage = "local_drain";
             let observed = &content.observed;
-            let drain = self.fence.drain_active_plan(observed.plan())
+            let drain = self
+                .fence
+                .drain_active_plan(observed.plan())
                 .map_err(|_| GovernanceFenceNodeError::Unknown)?;
             if receipt.batch_id() != observed.plan().batch_id()
                 || receipt.node_id() != self.node
@@ -568,11 +510,15 @@ impl GovernanceFenceNode {
             {
                 return Err(GovernanceFenceNodeError::Unknown);
             }
-            stage = "release_fence";
-            self.fence
-                .finish_drained_plan_after_external_reconciliation(observed.plan(), &drain)
+            stage = "report_local_apply";
+            authority
+                .finish_local_publication(observed.plan(), &drain)
                 .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-            Ok(())
+            stage = "witness_after_local_apply";
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| GovernanceFenceNodeError::Unknown)
         })
         .await
         .unwrap_or(Err(GovernanceFenceNodeError::Unknown));
@@ -587,15 +533,6 @@ impl GovernanceFenceNode {
                 .increment(1);
             return Err(error);
         }
-        authority
-            .check_rollback_witness()
-            .await
-            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-        tokio::time::timeout(timeout, delivery.ack())
-            .await
-            .map_err(|_| GovernanceFenceNodeError::Unknown)?
-            .map_err(|_| GovernanceFenceNodeError::Unknown)?;
-        guard.acknowledged = true;
-        Ok(())
+        guard.acknowledge(delivery.ack(), || Ok(())).await
     }
 }

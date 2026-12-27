@@ -109,22 +109,26 @@ async fn run(mode: Schedule) {
         .await
         .unwrap();
     sqlx::query("CREATE TABLE unified_rehearsal_sdk_business_audit(operation_id VARBINARY(64) PRIMARY KEY,result_digest BINARY(32) NOT NULL) ENGINE=InnoDB").execute(&pool).await.unwrap();
-    let (rid,hash,content):(Vec<u8>,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT rule_set_id,hash_bytes,content_bytes FROM unified_auth_rule_set_version WHERE version_bytes='v1'").fetch_one(&pool).await.unwrap();
+    let (rid,hash,content):(Vec<u8>,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT rule_set_id,hash_bytes,content_bytes FROM memory_rule_set_version WHERE version_bytes='v1'").fetch_one(&pool).await.unwrap();
     let rule = Uuid::from_slice(&rid).unwrap().to_string();
     let mut updated: serde_json::Value = serde_json::from_slice(&content).unwrap();
     assert_eq!(updated["rules"][0]["action"], "pay");
     assert_eq!(updated["rules"][0]["effect"], "ALLOW");
     updated["rules"][0]["effect"] = json!("DENY");
     let content = updated.to_string();
-    let v2 = rule_set_version_digest(b"v2", content.as_bytes(), b"200");
     let batch = id();
     let mut ctx = h.context.clone();
+    let v2 = rule_set_version_digest(
+        b"v2",
+        content.as_bytes(),
+        (ctx.issued_at_ms / 1000).to_string().as_bytes(),
+    );
     let body=serde_json::to_vec(&json!({
         "schemaVersion":1,"batchId":batch,"targetTenantId":ctx.identity.tenant_id,
         "changes":[{"operationId":id(),"messageId":id(),
         "expectedRuleSet":{"ruleSetId":rule,"generation":1,"currentVersion":"v1","currentHash":hex::encode(&hash)},
-        "expectedBindingSet":null,"action":{"kind":"REPLACE_RULE_SET_VERSION","ruleSetId":rule,"version":"v2","content":content,"timestamp":"200","hash":hex::encode(v2),
-        "confirmation":{"confirmationId":id(),"affectedScope":"tenant","confirmedAt":(ctx.issued_at_ms/1000).to_string()}}}]
+        "expectedBindingSet":null,"action":{"kind":"REPLACE_RULE_SET_VERSION","ruleSetId":rule,"version":"v2","content":content,
+        "confirmation":{"confirmationId":id(),"affectedScope":"tenant"}}}]
     })).unwrap();
     ctx.method = "POST".into();
     ctx.path_and_query = UNIFIED_GOVERNANCE_BATCH_PATH.into();
@@ -328,7 +332,7 @@ async fn run(mode: Schedule) {
     let end = clock().await.unwrap();
     assert_eq!(start, end, "not a same-second observation");
     let paid = matches!(mode, Schedule::B | Schedule::CPay);
-    let state:(u64,Option<i64>,i64,i64,i64,u64)=sqlx::query_as("SELECT generation,paid_cents,(SELECT COUNT(*) FROM unified_auth_sdk_business_operation WHERE app_id=? AND operation_id=?),(SELECT COUNT(*) FROM unified_rehearsal_sdk_business_audit WHERE operation_id=?),(SELECT COUNT(*) FROM unified_auth_deny_audit),(SELECT generation FROM unified_auth_rule_set WHERE current_version='v2') FROM unified_rehearsal_sdk_target WHERE target_id=7")
+    let state:(u64,Option<i64>,i64,i64,i64,u64)=sqlx::query_as("SELECT generation,paid_cents,(SELECT COUNT(*) FROM unified_auth_sdk_business_operation WHERE app_id=? AND operation_id=?),(SELECT COUNT(*) FROM unified_rehearsal_sdk_business_audit WHERE operation_id=?),(SELECT COUNT(*) FROM unified_auth_deny_audit),(SELECT generation FROM memory_rule_set WHERE current_version_bytes='v2') FROM unified_rehearsal_sdk_target WHERE target_id=7")
         .bind(req.app_id.as_bytes()).bind(req.operation_id.as_bytes()).bind(req.operation_id.as_bytes()).fetch_one(&pool).await.unwrap();
     let expected = if paid {
         (8, Some(175000), 1, 1, 0, 2)

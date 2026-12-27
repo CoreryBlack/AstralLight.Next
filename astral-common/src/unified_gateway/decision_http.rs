@@ -8,15 +8,13 @@ use policy_engine::UnifiedPolicyDecision;
 
 /// An expired denial or an unexpected decision remains unavailable, while an
 /// existing audit ID is retained for reconciliation. This never authorizes.
-pub fn unified_policy_denial_response(decision: &UnifiedPolicyDecision) -> Response {
+pub(super) fn denial_headers(decision: &UnifiedPolicyDecision) -> Response {
     let (audit_id, validity) = match decision {
         UnifiedPolicyDecision::Deny {
             audit_id, validity, ..
         } => (Some(*audit_id), Some(validity)),
-        UnifiedPolicyDecision::Pending { audit, .. } => {
-            (audit.as_ref().map(|intent| intent.audit_id), None)
-        }
-        UnifiedPolicyDecision::Allow { .. } => (None, None),
+        UnifiedPolicyDecision::WithheldDeny { intent, .. } => (Some(intent.audit_id), None),
+        UnifiedPolicyDecision::Pending { .. } | UnifiedPolicyDecision::Allow { .. } => (None, None),
     };
     let mut result = StatusCode::SERVICE_UNAVAILABLE.into_response();
     result

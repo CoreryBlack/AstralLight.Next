@@ -49,6 +49,9 @@ async fn verify_inner(
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
+    factor_tables(&mut tx)
+        .await
+        .map_err(|error| phase("factor tables", error))?;
     columns(&mut tx)
         .await
         .map_err(|error| phase("columns", error))?;
@@ -240,6 +243,26 @@ async fn checks(tx: &mut Transaction<'_, MySql>) -> Result<(), IdentitySecurityS
     .collect();
     if actual != expected {
         return Err(Error::Mismatch);
+    }
+    Ok(())
+}
+
+async fn factor_tables(tx: &mut Transaction<'_, MySql>) -> Result<(), IdentitySecuritySchemaError> {
+    use IdentitySecuritySchemaError as Error;
+    for (table,key,unique,columns) in [
+        ("unified_auth_user_mfa","user_id",None,"user_id:binary(16),generation:bigint unsigned,encrypted_secret:varbinary(512)?,last_counter:bigint?,recovery_hashes:json,failures:int unsigned,locked_until:bigint?"),
+        ("unified_auth_mfa_attempt","operation_id",Some("family_id"),"operation_id:binary(16),user_id:binary(16),credential_id:binary(16),credential_generation:bigint unsigned,factor_generation:bigint unsigned,family_id:binary(16)?,outcome:varbinary(16),attempted_at:bigint"),
+        ("unified_auth_mfa_enrollment","user_id",Some("operation_id"),"user_id:binary(16),session_id:binary(16),operation_id:binary(16),action_code:varbinary(16),encrypted_secret:varbinary(512)?,recovery_hashes:json,expires_at:bigint")
+    ]{
+        let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.TABLES t
+        WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME=? AND t.ENGINE='InnoDB'
+        AND NOT EXISTS(SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE=t.TABLE_NAME)
+        AND (SELECT GROUP_CONCAT(CONCAT(COLUMN_NAME,':',COLUMN_TYPE,IF(IS_NULLABLE='YES','?','')) ORDER BY ORDINAL_POSITION)
+            FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=t.TABLE_NAME)=?
+        AND (SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=t.TABLE_NAME AND INDEX_NAME='PRIMARY')=?
+        AND (SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=t.TABLE_NAME AND INDEX_NAME<>'PRIMARY' AND NON_UNIQUE=0 AND SUB_PART IS NULL)<=>?")
+        .bind(table).bind(columns).bind(key).bind(unique).fetch_one(&mut **tx).await.map_err(|_|Error::Unknown)?;
+        if count!=1{return Err(Error::Mismatch);}
     }
     Ok(())
 }

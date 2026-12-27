@@ -22,12 +22,12 @@ fn test_plan() -> FencePlan {
             tenant_id: id(4),
         },
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(31),
             generation: NonZeroU64::MIN,
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(30),
             generation: NonZeroU64::MIN,
@@ -66,7 +66,7 @@ fn test_plan() -> FencePlan {
         id(60),
         [61; 32],
         NonZeroU64::MIN,
-        [FenceMember::new(id(62), [63; 32]).unwrap()],
+        [FenceMember::new(id(62), id(62), [63; 32]).unwrap()],
     )
     .unwrap();
     FencePlan::prepare(&batch, membership).unwrap()
@@ -99,27 +99,80 @@ fn only_unsupported_canonical_transitions_are_retained_for_recovery() {
     assert!(!is_deferred_transition(&corrupted));
 }
 
-#[test]
-fn dropping_an_unsettled_delivery_guard_isolates_the_node() {
+#[tokio::test]
+async fn dropping_an_unsettled_delivery_guard_isolates_the_node() {
     let fence = LocalRequestFence::new(8, 8).unwrap();
     let checkpoint = fence.recovery_checkpoint().unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
-    {
-        let _guard = UnsettledDeliveryGuard {
-            fence: &fence,
-            acknowledged: false,
-        };
-    }
+    let begin = || UnsettledDeliveryGuard::begin(&fence, Duration::from_secs(1)).unwrap();
+    drop(begin());
     assert_eq!(fence.is_isolated(), Ok(true));
     let checkpoint = fence.recovery_checkpoint().unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
-    {
-        let _guard = UnsettledDeliveryGuard {
-            fence: &fence,
-            acknowledged: true,
-        };
-    }
+    begin()
+        .acknowledge(async { Ok(()) }, || Ok(()))
+        .await
+        .unwrap();
     assert_eq!(fence.is_isolated(), Ok(false));
+}
+
+#[tokio::test]
+async fn lost_ack_failed_postcheck_and_expired_budget_cannot_reopen_a_node() {
+    use GovernanceFenceNodeError::Unknown;
+    let fence = LocalRequestFence::new(8, 8).unwrap();
+    let begin = || {
+        let checkpoint = fence.recovery_checkpoint().unwrap();
+        fence.record_externally_reconciled(&checkpoint).unwrap();
+        UnsettledDeliveryGuard::begin(&fence, Duration::from_secs(1)).unwrap()
+    };
+    let error = astral_mq::MqError::Consume("ack not issued".into());
+    let result = begin()
+        .acknowledge(async { Err(error) }, || panic!("failed ACK accepted"))
+        .await;
+    assert_eq!(result, Err(Unknown));
+    assert_eq!(fence.is_isolated(), Ok(true));
+
+    let result = begin().acknowledge(async { Ok(()) }, || Err(Unknown)).await;
+    assert_eq!(result, Err(Unknown));
+    assert_eq!(fence.is_isolated(), Ok(true));
+
+    // Recovered before the broker replies: observing only is_isolated()
+    // would incorrectly settle the previous owner's delivery.
+    let result = begin()
+        .acknowledge(
+            async {
+                fence.isolate().unwrap();
+                let checkpoint = fence.recovery_checkpoint().unwrap();
+                fence.record_externally_reconciled(&checkpoint).unwrap();
+                assert_eq!(fence.is_isolated(), Ok(false));
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .await;
+    assert_eq!(result, Err(Unknown));
+    assert_eq!(fence.is_isolated(), Ok(true));
+
+    let stale = begin();
+    fence.isolate().unwrap();
+    let result = stale
+        .acknowledge(async { panic!("old generation must not ACK") }, || Ok(()))
+        .await;
+    assert_eq!(result, Err(Unknown));
+    assert_eq!(fence.is_isolated(), Ok(true));
+
+    let mut expired = begin();
+    expired.deadline = Instant::now();
+    let result = expired
+        .acknowledge(async { panic!("late ACK attempted") }, || Ok(()))
+        .await;
+    assert_eq!(result, Err(Unknown));
+    assert_eq!(fence.is_isolated(), Ok(true));
+
+    let guard = begin();
+    let waiting = guard.acknowledge(std::future::pending(), || Ok(()));
+    drop(waiting);
+    assert_eq!(fence.is_isolated(), Ok(true));
 }
 
 #[tokio::test]
@@ -131,7 +184,7 @@ async fn prepared_delivery_proof_is_invalidated_by_isolation() {
         id(73),
         database.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(id(74), node_key.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(74), id(74), node_key.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let original = test_plan();

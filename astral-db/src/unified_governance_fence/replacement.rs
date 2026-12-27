@@ -1,7 +1,7 @@
 //! A replacement signs its own verified READY snapshot for a specific
 //! publication. This never populates or changes a participant's APPLIED ACK.
 use super::*;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use sqlx::{MySql, Row, Transaction};
 
 fn message(plan: &FencePlan, request: &[u8; 32], node: &LockedFenceNode) -> Option<Vec<u8>> {
@@ -80,71 +80,6 @@ pub async fn stage_replacement_receipt(
     Ok(())
 }
 
-/// Only for releasing a current peer's drain. Verify the original signed
-/// ledger first, then require every current member to have its own evidence.
-pub async fn lock_replacement_coverage(
-    tx: &mut Transaction<'_, MySql>,
-    db: &crate::UnifiedDatabaseAuthority,
-    plan: &FencePlan,
-    request: &[u8; 32],
-    verifier: &GovernanceFenceVerifier,
-    governance: &crate::unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
-    timeout: std::time::Duration,
-) -> Result<RecoveredPublishedFenceLedger, AllAppliedError> {
-    let err = AllAppliedError::Unknown;
-    let mut locked = lock_fence_membership_in_transaction(tx, db, plan.membership(), timeout)
-        .await
-        .map_err(|_| err)?;
-    let nodes = locked.nodes().to_vec();
-    let tx = locked.transaction();
-    let ledger = recover_published_fence_ledger_in_transaction(
-        tx, db, plan, request, verifier, governance, timeout,
-    )
-    .await
-    .map_err(|_| err)?;
-    let rows=sqlx::query("SELECT node_id,incarnation_id,node_generation,CAST(participant_state AS CHAR) AS state FROM unified_auth_gf_participant WHERE batch_id=? ORDER BY node_id FOR UPDATE")
-        .bind(plan.batch_id().as_bytes().as_slice()).fetch_all(&mut **tx).await.map_err(|_|err)?;
-    if rows.len() != nodes.len() || rows.len() != plan.membership().members().len() {
-        return Err(err);
-    }
-    let mut replaced = false;
-    for ((row, node), pin) in rows.iter().zip(&nodes).zip(plan.membership().members()) {
-        let id: Vec<u8> = row.try_get("node_id").map_err(|_| err)?;
-        let old: Vec<u8> = row.try_get("incarnation_id").map_err(|_| err)?;
-        let generation: u64 = row.try_get("node_generation").map_err(|_| err)?;
-        let state: String = row.try_get("state").map_err(|_| err)?;
-        if id.as_slice() != node.node_id().as_bytes()
-            || node.node_id() != pin.node_id()
-            || node.state() != FenceNodeState::Ready
-        {
-            return Err(err);
-        }
-        if old.as_slice() == node.incarnation_id().ok_or(err)?.as_bytes() {
-            if generation != node.generation() || state != "APPLIED" {
-                return Err(err);
-            }
-        } else {
-            if generation >= node.generation() {
-                return Err(err);
-            }
-            let sig = stored(tx, plan, node).await?.ok_or(err)?;
-            VerifyingKey::from_bytes(pin.verification_key())
-                .map_err(|_| err)?
-                .verify_strict(
-                    &message(plan, request, node).ok_or(err)?,
-                    &Signature::from_bytes(&sig),
-                )
-                .map_err(|_| err)?;
-            replaced = true;
-        }
-    }
-    if !replaced {
-        return Err(err);
-    }
-    db.verify_in_tx(tx).await.map_err(|_| err)?;
-    Ok(ledger)
-}
-
 #[test]
 fn replacement_receipt_is_specific_to_ready_snapshot_and_request() {
     use super::membership::replacement_member;
@@ -156,7 +91,7 @@ fn replacement_receipt_is_specific_to_ready_snapshot_and_request() {
         id(40),
         [50; 32],
         NonZeroU64::MIN,
-        [FenceMember::new(id(1), key.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(1), id(1), key.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let plan = FencePlan::prepare(&super::tests::batch(), membership).unwrap();

@@ -1,15 +1,12 @@
 //! Exact authenticated Gateway forwarding for unified mutations.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 use astral_common::{
     config::JwtTokenProfile,
     unified_gateway::{
-        encode_unified_gateway_headers, unified_gateway_body_digest, UnifiedAccessVerifier,
-        UnifiedGatewayContext, MAX_UNIFIED_GOVERNANCE_BODY_BYTES, UNIFIED_GOVERNANCE_BATCH_PATH,
+        unified_gateway_body_digest, UnifiedAccessVerifier, UnifiedGatewayContext,
+        MAX_UNIFIED_GOVERNANCE_BODY_BYTES, UNIFIED_GOVERNANCE_BATCH_PATH,
         UNIFIED_GOVERNANCE_RECONCILE_PATH, UNIFIED_RULE_SET_CREATION_PATH,
         UNIFIED_RULE_SET_CREATION_RECONCILE_PATH, UNIFIED_SDK_MAPPING_CHANGE_MAX_BODY,
         UNIFIED_SDK_MAPPING_CHANGE_PATH, UNIFIED_SDK_MAPPING_RECONCILE_PATH,
@@ -41,8 +38,7 @@ pub struct UnifiedGovernanceGatewayError;
 pub struct UnifiedGovernanceGateway {
     verifier: UnifiedAccessVerifier,
     secret: Vec<u8>,
-    upstream: reqwest::Url,
-    client: reqwest::Client,
+    authority: crate::GatewayTarget,
     target: MutationTarget,
 }
 
@@ -68,24 +64,24 @@ impl UnifiedGovernanceGateway {
     pub fn new(
         profile: &JwtTokenProfile,
         secret: Vec<u8>,
-        upstream_base: &str,
+        authority: impl Into<crate::GatewayTarget>,
     ) -> Result<Self, UnifiedGovernanceGatewayError> {
-        Self::for_target(profile, secret, upstream_base, MutationTarget::TrustGraph)
+        Self::for_target(profile, secret, authority, MutationTarget::TrustGraph)
     }
 
     /// Construct a separate exact-route forwarder to the Identity owner.
     pub fn new_identity(
         profile: &JwtTokenProfile,
         secret: Vec<u8>,
-        upstream_base: &str,
+        authority: impl Into<crate::GatewayTarget>,
     ) -> Result<Self, UnifiedGovernanceGatewayError> {
-        Self::for_target(profile, secret, upstream_base, MutationTarget::Identity)
+        Self::for_target(profile, secret, authority, MutationTarget::Identity)
     }
 
     fn for_target(
         profile: &JwtTokenProfile,
         secret: Vec<u8>,
-        upstream_base: &str,
+        authority: impl Into<crate::GatewayTarget>,
         target: MutationTarget,
     ) -> Result<Self, UnifiedGovernanceGatewayError> {
         if !(32..=1024).contains(&secret.len())
@@ -93,41 +89,11 @@ impl UnifiedGovernanceGateway {
         {
             return Err(UnifiedGovernanceGatewayError);
         }
-        let mut upstream =
-            reqwest::Url::parse(upstream_base).map_err(|_| UnifiedGovernanceGatewayError)?;
-        if !matches!(upstream.scheme(), "http" | "https")
-            || upstream.host().is_none()
-            || (upstream.scheme() == "http"
-                && !upstream
-                    .host_str()
-                    .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-                    .is_some_and(|ip| ip.is_loopback()))
-            || !upstream.username().is_empty()
-            || upstream.password().is_some()
-            || upstream.path() != "/"
-            || upstream.query().is_some()
-            || upstream.fragment().is_some()
-        {
-            return Err(UnifiedGovernanceGatewayError);
-        }
-        upstream.set_path(match target {
-            MutationTarget::TrustGraph => UNIFIED_GOVERNANCE_BATCH_PATH,
-            MutationTarget::Identity => UNIFIED_USER_CREATION_PATH,
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(35))
-            .build()
-            .map_err(|_| UnifiedGovernanceGatewayError)?;
         Ok(Self {
             verifier: UnifiedAccessVerifier::new(profile)
                 .map_err(|_| UnifiedGovernanceGatewayError)?,
             secret,
-            upstream,
-            client,
+            authority: authority.into(),
             target,
         })
     }
@@ -219,6 +185,11 @@ async fn forward(
         || path == UNIFIED_GOVERNANCE_RECONCILE_PATH
     {
         MAX_UNIFIED_GOVERNANCE_BODY_BYTES
+    } else if matches!(
+        path,
+        UNIFIED_RULE_SET_CREATION_PATH | UNIFIED_RULE_SET_CREATION_RECONCILE_PATH
+    ) {
+        astral_common::unified_gateway::MAX_RULE_SET_CREATION_BODY
     } else if path == UNIFIED_SDK_MAPPING_CHANGE_PATH || path == UNIFIED_SDK_MAPPING_RECONCILE_PATH
     {
         UNIFIED_SDK_MAPPING_CHANGE_MAX_BODY
@@ -248,12 +219,8 @@ async fn forward(
     let Some(operation_id) = operation_id.filter(|id| id.as_bytes() != &[0; 16]) else {
         return status(StatusCode::BAD_REQUEST);
     };
-    let now_ms: i64 = match SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|value| value.as_millis().try_into().ok())
-    {
-        Some(now) => now,
+    let now_ms: i64 = match crate::hosted::request_time() {
+        Some(time) => time.issued,
         None => return unknown_with_operation(operation_id),
     };
     let claims = verified.claims();
@@ -278,19 +245,16 @@ async fn forward(
         operation_id: Some(operation_id),
         issued_at_ms: now_ms,
     };
-    let headers = match encode_unified_gateway_headers(&gateway.secret, &context) {
+    let headers = match gateway.authority.signed(&gateway.secret, context) {
         Ok(headers) => headers,
         Err(_) => return unknown_with_operation(operation_id),
     };
-    let mut upstream_url = gateway.upstream.clone();
-    upstream_url.set_path(path);
+    let Ok(uri) = path.parse::<axum::http::Uri>() else {
+        return unknown_with_operation(operation_id);
+    };
     let mut upstream = match gateway
-        .client
-        .post(upstream_url)
-        .headers(headers)
-        .header(CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
+        .authority
+        .send(axum::http::Method::POST, uri, headers, body)
         .await
     {
         Ok(response) => response,
@@ -357,10 +321,20 @@ async fn forward(
         );
     }
     response
+        .extensions_mut()
+        .insert(astral_common::unified_runtime::ReconciliationId(
+            operation_id,
+        ));
+    response
 }
 
 fn unknown_with_operation(operation_id: AuthorizationId) -> Response {
     let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+    response
+        .extensions_mut()
+        .insert(astral_common::unified_runtime::ReconciliationId(
+            operation_id,
+        ));
     response.headers_mut().insert(
         "x-operation-id",
         operation_id
@@ -382,6 +356,7 @@ fn status(code: StatusCode) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use std::{
         num::NonZeroU64,
         sync::atomic::{AtomicUsize, Ordering},
@@ -411,12 +386,8 @@ mod tests {
             ..Default::default()
         };
         let identity = Arc::new(
-            UnifiedGovernanceGateway::new_identity(
-                &profile,
-                vec![42; 32],
-                &format!("http://{}:1/", std::net::Ipv4Addr::LOCALHOST),
-            )
-            .unwrap(),
+            UnifiedGovernanceGateway::new_identity(&profile, vec![42; 32], axum::Router::new())
+                .unwrap(),
         );
         let response = identity
             .router()
@@ -431,12 +402,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let governance = Arc::new(
-            UnifiedGovernanceGateway::new(
-                &profile,
-                vec![42; 32],
-                &format!("http://{}:1/", std::net::Ipv4Addr::LOCALHOST),
-            )
-            .unwrap(),
+            UnifiedGovernanceGateway::new(&profile, vec![42; 32], axum::Router::new()).unwrap(),
         );
         let response = governance
             .identity_creation_router()
@@ -594,8 +560,12 @@ mod tests {
             }
         });
         let gateway = Arc::new(
-            UnifiedGovernanceGateway::new(&profile, vec![42; 32], &format!("http://{address}/"))
-                .unwrap(),
+            UnifiedGovernanceGateway::new(
+                &profile,
+                vec![42; 32],
+                crate::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+            )
+            .unwrap(),
         )
         .sdk_mapping_router();
         let request = |path: &str, token: &str, body: Vec<u8>| {
@@ -718,8 +688,12 @@ mod tests {
             .unwrap();
         });
         let lost_gateway = Arc::new(
-            UnifiedGovernanceGateway::new(&profile, vec![42; 32], &format!("http://{address}/"))
-                .unwrap(),
+            UnifiedGovernanceGateway::new(
+                &profile,
+                vec![42; 32],
+                crate::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+            )
+            .unwrap(),
         )
         .sdk_mapping_router();
         let response = lost_gateway

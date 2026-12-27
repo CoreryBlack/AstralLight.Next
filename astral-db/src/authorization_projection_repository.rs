@@ -5384,9 +5384,7 @@ pub fn stage_plan_new_segments_from_hot_state(
         for grant in &segment.grants {
             grant.canonicalized()?;
         }
-        plan.push(StagedSegmentContent::New(
-            segment.grants.as_slice().to_vec(),
-        ));
+        plan.push(StagedSegmentContent::New(segment.grants.clone()));
     }
     Ok(plan)
 }

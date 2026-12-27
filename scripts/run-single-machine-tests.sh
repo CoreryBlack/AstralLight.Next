@@ -36,8 +36,7 @@
 # 明确不在本脚本范围（另行处理）：
 #   S15/三节点 live distributed campaign、performance-native 签名 HTTP campaign
 #   （需批准部署）、外部 comparator 实测（Casbin/OPA/Cedar/SpiceDB）、
-#   Redis/COMPAT 历史面、MT-E2（未实现）、iai/Valgrind（Linux 专用）、
-#   Learn/Chat/integrations（workspace 之外的冻结/独立 crate）。
+#   Redis/COMPAT 历史面、MT-E2（未实现）、iai/Valgrind（Linux 专用）。
 
 set -uo pipefail
 
@@ -189,7 +188,7 @@ cat <<'EOF'
   本汇总仅报告退出码；exit 0 不等于业务 PASS（ignored/[SKIP] 在日志中单独计数）。
 - 未包含（需另行处理）：S15/三节点 live distributed campaign、performance-native
   签名 HTTP campaign、外部 comparator 实测、Redis/COMPAT 历史面、MT-E2、
-  iai/Valgrind（Linux）、Learn/Chat/integrations、需 MySQL+Rabbit 的未登记 lib 骨架测试。
+  iai/Valgrind（Linux）、需 MySQL+Rabbit 的未登记 lib 骨架测试。
 EOF
 
 exit "$worst"

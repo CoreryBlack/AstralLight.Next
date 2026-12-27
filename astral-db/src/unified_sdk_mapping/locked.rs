@@ -20,7 +20,6 @@ use sqlx::{MySql, Row, Transaction};
 use uuid::Uuid;
 
 use crate::{
-    unified_candidate::LockedAuthenticatedActorPolicyScope,
     unified_session_candidate::{identity_lock, SessionCandidateError},
     unified_tenant_tree::{capture_in_tx as tenant_relation, UnifiedTenantRelationError},
     UnifiedDatabaseAuthority,
@@ -228,8 +227,8 @@ pub struct LockedSdkMappingScope<'a, 'db> {
 /// Lock order follows the existing authenticated actor-policy owner, then
 /// exact mapping source, history and operation, target identity and sorted
 /// tenant rows. All other mapping writers must follow this same contract.
-pub async fn lock_sdk_mapping_scope<'a, 'db>(
-    actor: &'a mut LockedAuthenticatedActorPolicyScope<'_, 'db>,
+pub async fn lock_sdk_mapping_scope<'a, 'db: 'a>(
+    actor: &'a mut impl super::SdkActor<'db>,
     authority: &UnifiedDatabaseAuthority,
     verifier: &SdkMappingAdmissionVerifier,
     gateway: &VerifiedUnifiedGatewayContext,
@@ -267,7 +266,7 @@ pub async fn lock_sdk_mapping_scope<'a, 'db>(
             transaction,
             authority,
             verifier,
-            &context,
+            gateway,
             global_registration_tenant,
             transition,
         ),
@@ -316,7 +315,7 @@ async fn lock_inner(
     tx: &mut Transaction<'_, MySql>,
     authority: &UnifiedDatabaseAuthority,
     verifier: &SdkMappingAdmissionVerifier,
-    context: &UnifiedGatewayContext,
+    gateway: &VerifiedUnifiedGatewayContext,
     global_registration_tenant: AuthorizationId,
     transition: &SdkMappingTransition,
 ) -> Result<LockedFacts, SdkMappingWriteError> {
@@ -325,6 +324,12 @@ async fn lock_inner(
         .verify_in_tx(tx)
         .await
         .map_err(|_| Error::Unknown)?;
+    let context = gateway.context();
+    let replica = verifier
+        .replica
+        .as_ref()
+        .map(|f| f(gateway).ok_or(Error::Unknown))
+        .transpose()?;
     let now = crate::unified_authority::database_time(tx)
         .await
         .map_err(|_| Error::Unknown)?;
@@ -389,32 +394,42 @@ async fn lock_inner(
     } = &record.value
     {
         if record.state == SdkMappingState::Active {
-            let identity = identity_lock::lock_identity_rows(
-                tx,
-                CandidateIdentity {
-                    user_id: *user_id,
-                    identity_card_id: *identity_card_id,
-                    user_card_id: context.identity.user_card_id,
-                    tenant_id: *scope_tenant_id,
-                },
-            )
-            .await
-            .map_err(identity_error)?;
-            if identity.identity_card.state != LifecycleState::Active
-                || identity
-                    .identity_card
-                    .validity
-                    .is_some_and(|window| !window.is_valid() || !window.contains(now))
-            {
-                return Err(Error::Conflict);
+            if let Some(root) = &replica {
+                let facts =
+                    rows::IdentityObservation::from_replica(root, *user_id, *identity_card_id)
+                        .map_err(mapping_error)?;
+                if !facts.active_at(now) {
+                    return Err(Error::Conflict);
+                }
+                (Some(facts.generation), facts.valid_until)
+            } else {
+                let identity = identity_lock::lock_identity_rows(
+                    tx,
+                    CandidateIdentity {
+                        user_id: *user_id,
+                        identity_card_id: *identity_card_id,
+                        user_card_id: context.identity.user_card_id,
+                        tenant_id: *scope_tenant_id,
+                    },
+                )
+                .await
+                .map_err(identity_error)?;
+                if identity.identity_card.state != LifecycleState::Active
+                    || identity
+                        .identity_card
+                        .validity
+                        .is_some_and(|window| !window.is_valid() || !window.contains(now))
+                {
+                    return Err(Error::Conflict);
+                }
+                (
+                    Some(identity.generation),
+                    identity
+                        .identity_card
+                        .validity
+                        .and_then(|window| window.until),
+                )
             }
-            (
-                Some(identity.generation),
-                identity
-                    .identity_card
-                    .validity
-                    .and_then(|window| window.until),
-            )
         } else {
             (None, None)
         }
@@ -428,6 +443,15 @@ async fn lock_inner(
         tenants.insert(target_tenant(old, global_registration_tenant));
     }
     for tenant in &tenants {
+        if let Some(root) = &replica {
+            let path = root.root().path(*tenant).map_err(|_| Error::Conflict)?;
+            if matches!(record.value, SdkMappingValue::Application { .. })
+                && (*tenant != global_registration_tenant || path.len() != 1)
+            {
+                return Err(Error::Conflict);
+            }
+            continue;
+        }
         let locked_tenant = identity_lock::lock_tenant_row(tx, *tenant)
             .await
             .map_err(identity_error)?;
@@ -440,9 +464,15 @@ async fn lock_inner(
     let mut targets = Vec::with_capacity(tenants.len());
     let mut relation_commitments = Vec::with_capacity(tenants.len());
     for tenant in tenants {
-        let relation = tenant_relation(tx, context.identity.tenant_id, tenant)
-            .await
-            .map_err(relation_error)?;
+        let relation = match &replica {
+            Some(root) => root
+                .root()
+                .tenant_relation(context.identity.tenant_id, tenant)
+                .map_err(|_| Error::Conflict)?,
+            None => tenant_relation(tx, context.identity.tenant_id, tenant)
+                .await
+                .map_err(relation_error)?,
+        };
         relation_commitments.push((tenant, relation.tree_generation(), *relation.path_hash()));
         targets.push(UnifiedTargetCandidate::TenantObject {
             object_key: key.to_vec(),

@@ -54,6 +54,16 @@ mod bootstrap_authority;
 mod case_3a;
 #[path = "database_clock.rs"]
 mod database_clock;
+// Diagnostic only. The service owns the monotonic deadline and the decision.
+#[track_caller]
+fn governance_phase_failed(phase: &str, issued_at_ms: i64, error: impl std::fmt::Debug) -> ! {
+    let age_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|now| now.as_millis() as i128 - i128::from(issued_at_ms));
+    panic!("{phase} failed: {error:?}, signed request age_ms={age_ms:?}, fixture window_ms=60000. Run the full workflow near MySQL. Reconcile unknown outcomes before retrying.");
+}
+
 #[path = "governance_grant.rs"]
 mod governance_grant;
 #[path = "governance_recovery.rs"]
@@ -64,8 +74,10 @@ mod governance_version;
 mod identity_content_capture;
 #[path = "identity_creation_schema.rs"]
 mod identity_creation_schema;
+#[path = "phase_probe.rs"]
+mod phase_probe;
 #[path = "ruleset_fixture.rs"]
-mod ruleset_fixture;
+pub(super) mod ruleset_fixture;
 #[path = "sdk_business_operation.rs"]
 mod sdk_business_operation;
 #[cfg(feature = "sdk-mapping-test-support")]
@@ -339,28 +351,28 @@ async fn fixture_with_recovery_option(
             .execute(&mut *tx).await.unwrap();
     }
     for user in [identity.user_id, confirmer] {
-        sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+        sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
             .bind(user.as_bytes().as_slice())
             .execute(&mut *tx)
             .await
             .unwrap();
     }
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(identity.tenant_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     let credential = super::insert_credential(&mut tx, identity.user_id).await;
     sqlx::query("INSERT INTO unified_auth_session_family (family_id,user_id,generation,family_state,expires_at) VALUES (?,?,1,'ACTIVE',400)").bind(family.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_session (session_id,user_id,identity_card_id,user_card_id,tenant_id,family_id,credential_id,credential_generation,session_version,session_epoch,session_state,expires_at) VALUES (?,?,?,?,?,?,?,1,8,9,'ACTIVE',450)").bind(session.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).bind(family.as_bytes().as_slice()).bind(credential.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_access_token (token_id,session_id,family_id,token_digest,generation,token_state,expires_at) VALUES (?,?,?,?,1,'ACTIVE',500)").bind(token_id.as_bytes().as_slice()).bind(session.as_bytes().as_slice()).bind(family.as_bytes().as_slice()).bind(token_digest.as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)").bind(rule_set.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).bind(version.as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)").bind(rule_set.as_bytes().as_slice()).bind(version.as_slice()).bind(&content).bind(timestamp.as_slice()).bind(&hash_input).bind(hash.as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE',?,?)").bind(binding.as_bytes().as_slice()).bind(identity.user_card_id.as_bytes().as_slice()).bind(rule_set.as_bytes().as_slice()).bind(if all_owners { "all" } else { "self" }).bind(scope).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_binding_confirmation (confirmation_id,binding_id,rule_set_id,observed_version,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)").bind(id().as_bytes().as_slice()).bind(binding.as_bytes().as_slice()).bind(rule_set.as_bytes().as_slice()).bind(version.as_slice()).bind(confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)").bind(id().as_bytes().as_slice()).bind(rule_set.as_bytes().as_slice()).bind(version.as_slice()).bind(confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)").bind(rule_set.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).bind(version.as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)").bind(rule_set.as_bytes().as_slice()).bind(version.as_slice()).bind(&content).bind(timestamp.as_slice()).bind(&hash_input).bind(hash.as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE',?,?)").bind(binding.as_bytes().as_slice()).bind(identity.user_card_id.as_bytes().as_slice()).bind(rule_set.as_bytes().as_slice()).bind(if all_owners { "ALL" } else { "SELF" }).bind(if descendants { "SELF_AND_DESCENDANTS" } else { "SELF" }).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_binding_confirmation (confirmation_id,binding_id,rule_set_id,version_bytes,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)").bind(id().as_bytes().as_slice()).bind(binding.as_bytes().as_slice()).bind(rule_set.as_bytes().as_slice()).bind(version.as_slice()).bind(confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)").bind(id().as_bytes().as_slice()).bind(rule_set.as_bytes().as_slice()).bind(version.as_slice()).bind(confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let gateway = verify(UnifiedGatewayContext {
         identity,
@@ -475,7 +487,7 @@ async fn access_session_lock_fences_revocation_rotation_and_expiry() {
     let observed_waits = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT' AND trx_query LIKE 'UPDATE unified_auth_%'",
+                "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT' AND (trx_query LIKE 'UPDATE unified_auth_%' OR trx_query LIKE 'UPDATE memory_%')",
             )
             .fetch_one(&pool)
             .await
@@ -559,7 +571,7 @@ async fn actor_policy_scope_locks_source_confirmations_and_publication_heads() {
     let f = fixture(&pool).await;
     let owner = authority();
     // A scheduled future removal still applies to the current actor policy.
-    sqlx::query("UPDATE unified_auth_card_rule_set_binding SET removed_at=UNIX_TIMESTAMP()+600,removed_by=? WHERE binding_id=?")
+    sqlx::query("UPDATE memory_card_rule_set_binding SET removed_at=UNIX_TIMESTAMP()+600,removed_by=? WHERE binding_id=?")
         .bind(f.confirmer.as_bytes().as_slice()).bind(f.binding.as_bytes().as_slice())
         .execute(&pool).await.unwrap();
     let mut connection = pool.acquire().await.unwrap();
@@ -575,7 +587,7 @@ async fn actor_policy_scope_locks_source_confirmations_and_publication_heads() {
     let pool1 = pool.clone();
     let rule_set = f.rule_set;
     let rules = tokio::spawn(async move {
-        sqlx::query("UPDATE unified_auth_rule_set SET generation=generation+1 WHERE rule_set_id=?")
+        sqlx::query("UPDATE memory_rule_set SET generation=generation+1 WHERE rule_set_id=?")
             .bind(rule_set.as_bytes().as_slice())
             .execute(&pool1)
             .await
@@ -592,7 +604,7 @@ async fn actor_policy_scope_locks_source_confirmations_and_publication_heads() {
     let binding = f.binding;
     let confirmation = tokio::spawn(async move {
         sqlx::query(
-            "UPDATE unified_auth_binding_confirmation SET scope_bytes='changed' WHERE binding_id=?",
+            "UPDATE memory_binding_confirmation SET scope_bytes='changed' WHERE binding_id=?",
         )
         .bind(binding.as_bytes().as_slice())
         .execute(&pool3)
@@ -607,7 +619,7 @@ async fn actor_policy_scope_locks_source_confirmations_and_publication_heads() {
     });
     let waited = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT' AND (trx_query LIKE 'UPDATE unified_auth_%' OR trx_query LIKE 'SELECT source_generation FROM unified_auth_atomic_scope_head%')")
+            let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT' AND ((trx_query LIKE 'UPDATE unified_auth_%' OR trx_query LIKE 'UPDATE memory_%') OR trx_query LIKE 'SELECT source_generation FROM unified_auth_atomic_scope_head%')")
                 .fetch_one(&pool).await.unwrap();
             if waiting >= 4 { break; }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -660,8 +672,7 @@ async fn candidate_database_read_enters_policy_engine_but_never_grants_without_p
     assert!(matches!(
         PolicyEngine::new().evaluate(&request, &repo).await,
         UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::Incomplete,
-            audit: None
+            reason: UnifiedPendingReason::Incomplete
         }
     ));
     let audited =
@@ -669,8 +680,7 @@ async fn candidate_database_read_enters_policy_engine_but_never_grants_without_p
     assert!(matches!(
         PolicyEngine::new().evaluate(&request, &audited).await,
         UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::Incomplete,
-            audit: None
+            reason: UnifiedPendingReason::Incomplete
         }
     ));
     let audit_rows: i64 =
@@ -700,19 +710,19 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
     let f = fixture(&pool).await;
     for (statement, target) in [
         (
-            "UPDATE unified_auth_card_rule_set_binding SET removed_at=0,removed_by=? WHERE binding_id=?",
+            "UPDATE memory_card_rule_set_binding SET removed_at=0,removed_by=? WHERE binding_id=?",
             f.binding,
         ),
         (
-            "UPDATE unified_auth_card_rule_set_binding SET removed_at=NULL,removed_by=? WHERE binding_id=?",
+            "UPDATE memory_card_rule_set_binding SET removed_at=NULL,removed_by=? WHERE binding_id=?",
             f.binding,
         ),
         (
-            "UPDATE unified_auth_binding_confirmation SET revoked_at=0,revoked_by=? WHERE binding_id=?",
+            "UPDATE memory_binding_confirmation SET revoked_at=0,revoked_by=? WHERE binding_id=?",
             f.binding,
         ),
         (
-            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=0,revoked_by=? WHERE rule_set_id=?",
+            "UPDATE memory_rule_set_change_confirmation SET revoked_at=0,revoked_by=? WHERE rule_set_id=?",
             f.rule_set,
         ),
     ] {
@@ -732,15 +742,15 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
     let mut tx = pool.begin().await.unwrap();
     for (statement, target) in [
         (
-            "UPDATE unified_auth_card_rule_set_binding SET removed_at=100,removed_by=? WHERE binding_id=?",
+            "UPDATE memory_card_rule_set_binding SET removed_at=100,removed_by=? WHERE binding_id=?",
             f.binding,
         ),
         (
-            "UPDATE unified_auth_binding_confirmation SET revoked_at=100,revoked_by=? WHERE binding_id=?",
+            "UPDATE memory_binding_confirmation SET revoked_at=100,revoked_by=? WHERE binding_id=?",
             f.binding,
         ),
         (
-            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=100,revoked_by=? WHERE rule_set_id=?",
+            "UPDATE memory_rule_set_change_confirmation SET revoked_at=100,revoked_by=? WHERE rule_set_id=?",
             f.rule_set,
         ),
     ] {
@@ -757,8 +767,14 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
     }
     tx.rollback().await.unwrap();
 
-    sqlx::query("UPDATE unified_auth_card_rule_set_binding SET removed_at=300,removed_by=? WHERE binding_id=?")
-        .bind(f.confirmer.as_bytes().as_slice()).bind(f.binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE memory_card_rule_set_binding SET removed_at=300,removed_by=? WHERE binding_id=?",
+    )
+    .bind(f.confirmer.as_bytes().as_slice())
+    .bind(f.binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(matches!(
         capture_unified_snapshot_candidate(
             &pool,
@@ -771,10 +787,16 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
         .await,
         Err(UnifiedSnapshotError::Conflict)
     ));
-    sqlx::query("UPDATE unified_auth_card_rule_set_binding SET removed_at=NULL,removed_by=NULL WHERE binding_id=?")
+    sqlx::query("UPDATE memory_card_rule_set_binding SET removed_at=NULL,removed_by=NULL WHERE binding_id=?")
         .bind(f.binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET revoked_at=300,revoked_by=? WHERE binding_id=?")
-        .bind(f.confirmer.as_bytes().as_slice()).bind(f.binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE memory_binding_confirmation SET revoked_at=300,revoked_by=? WHERE binding_id=?",
+    )
+    .bind(f.confirmer.as_bytes().as_slice())
+    .bind(f.binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(matches!(
         capture_unified_snapshot_candidate(
             &pool,
@@ -787,9 +809,14 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
         .await,
         Err(UnifiedSnapshotError::Incomplete)
     ));
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?")
-        .bind(f.binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=300,revoked_by=? WHERE rule_set_id=?")
+    sqlx::query(
+        "UPDATE memory_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?",
+    )
+    .bind(f.binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE memory_rule_set_change_confirmation SET revoked_at=300,revoked_by=? WHERE rule_set_id=?")
         .bind(f.confirmer.as_bytes().as_slice()).bind(f.rule_set.as_bytes().as_slice()).execute(&pool).await.unwrap();
     assert!(matches!(
         capture_unified_snapshot_candidate(
@@ -803,15 +830,15 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
         .await,
         Err(UnifiedSnapshotError::Incomplete)
     ));
-    sqlx::query("UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE rule_set_id=?")
+    sqlx::query("UPDATE memory_rule_set_change_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE rule_set_id=?")
         .bind(f.rule_set.as_bytes().as_slice()).execute(&pool).await.unwrap();
     for (statement, target) in [
         (
-            "UPDATE unified_auth_binding_confirmation SET confirmed_at_bytes=? WHERE binding_id=?",
+            "UPDATE memory_binding_confirmation SET confirmed_at_bytes=? WHERE binding_id=?",
             f.binding,
         ),
         (
-            "UPDATE unified_auth_rule_set_change_confirmation SET confirmed_at_bytes=? WHERE rule_set_id=?",
+            "UPDATE memory_rule_set_change_confirmation SET confirmed_at_bytes=? WHERE rule_set_id=?",
             f.rule_set,
         ),
     ] {
@@ -844,13 +871,13 @@ async fn database_rejects_invalid_removal_and_revocation_markers() {
     }
     for (statement, reset, target) in [
         (
-            "UPDATE unified_auth_binding_confirmation SET revoked_at=99,revoked_by=? WHERE binding_id=?",
-            "UPDATE unified_auth_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?",
+            "UPDATE memory_binding_confirmation SET revoked_at=99,revoked_by=? WHERE binding_id=?",
+            "UPDATE memory_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?",
             f.binding,
         ),
         (
-            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=99,revoked_by=? WHERE rule_set_id=?",
-            "UPDATE unified_auth_rule_set_change_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE rule_set_id=?",
+            "UPDATE memory_rule_set_change_confirmation SET revoked_at=99,revoked_by=? WHERE rule_set_id=?",
+            "UPDATE memory_rule_set_change_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE rule_set_id=?",
             f.rule_set,
         ),
     ] {
@@ -890,14 +917,14 @@ async fn governance_impact_scan_includes_expired_unconfirmed_bindings() {
     let extra_card = id();
     let extra_binding = id();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(extra_user.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(extra_card.as_bytes().as_slice()).bind(extra_user.as_bytes().as_slice()).bind(f.identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,valid_from,valid_until,owner_scope,tenant_scope) VALUES (?,?,?,'BASE',1,100,'self','self')")
+    sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,valid_from,valid_until,owner_scope,tenant_scope) VALUES (?,?,?,'BASE',1,100,'SELF','SELF')")
         .bind(extra_binding.as_bytes().as_slice()).bind(extra_card.as_bytes().as_slice()).bind(f.rule_set.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let captured =
@@ -936,7 +963,7 @@ async fn governance_impact_scan_includes_expired_unconfirmed_bindings() {
             tenant_id: f.identity.tenant_id,
         },
         target_tenant_id: f.identity.tenant_id,
-        expected_rule_set: before,
+        expected_rule_set: Some(before),
         expected_binding_set: None,
         action: GovernanceAction::ReplaceRuleSetVersion {
             rule_set_id: f.rule_set,
@@ -1002,8 +1029,14 @@ async fn governance_impact_scan_includes_expired_unconfirmed_bindings() {
     tx.rollback().await.unwrap();
     drop(connection);
 
-    sqlx::query("UPDATE unified_auth_card_rule_set_binding SET removed_at=300,removed_by=? WHERE binding_id=?")
-        .bind(f.confirmer.as_bytes().as_slice()).bind(extra_binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE memory_card_rule_set_binding SET removed_at=300,removed_by=? WHERE binding_id=?",
+    )
+    .bind(f.confirmer.as_bytes().as_slice())
+    .bind(extra_binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut connection = pool.acquire().await.unwrap();
     connection.close_on_drop();
     let mut tx = connection.begin().await.unwrap();
@@ -1030,20 +1063,20 @@ async fn governance_impact_scan_includes_expired_unconfirmed_bindings() {
     drop(cards);
     tx.rollback().await.unwrap();
     drop(connection);
-    sqlx::query("UPDATE unified_auth_card_rule_set_binding SET removed_at=NULL,removed_by=NULL WHERE binding_id=?")
+    sqlx::query("UPDATE memory_card_rule_set_binding SET removed_at=NULL,removed_by=NULL WHERE binding_id=?")
         .bind(extra_binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
 
     let foreign_tenant = id();
     let foreign_card = id();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(foreign_tenant.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(foreign_card.as_bytes().as_slice()).bind(extra_user.as_bytes().as_slice()).bind(foreign_tenant.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE','self','self')")
+    sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE','SELF','SELF')")
         .bind(id().as_bytes().as_slice()).bind(foreign_card.as_bytes().as_slice()).bind(f.rule_set.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let mut connection = pool.acquire().await.unwrap();
@@ -1148,17 +1181,17 @@ async fn delegation_scope_uses_captured_actor_bindings_without_proving_authority
         let canonical = canonical_rule_set_version_bytes(version, content.as_bytes(), timestamp);
         let hash = rule_set_version_digest(version, content.as_bytes(), timestamp);
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)")
+        sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)")
             .bind(set_id.as_bytes().as_slice()).bind(f.identity.tenant_id.as_bytes().as_slice()).bind(version.as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO memory_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)")
             .bind(set_id.as_bytes().as_slice()).bind(version.as_slice()).bind(content.as_bytes()).bind(timestamp.as_slice()).bind(canonical.as_slice()).bind(hash.as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE','all','self')")
+        sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE','ALL','SELF')")
             .bind(binding_id.as_bytes().as_slice()).bind(f.identity.user_card_id.as_bytes().as_slice()).bind(set_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_binding_confirmation (confirmation_id,binding_id,rule_set_id,observed_version,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO memory_binding_confirmation (confirmation_id,binding_id,rule_set_id,version_bytes,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)")
             .bind(id().as_bytes().as_slice()).bind(binding_id.as_bytes().as_slice()).bind(set_id.as_bytes().as_slice()).bind(version.as_slice()).bind(f.confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO memory_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)")
             .bind(id().as_bytes().as_slice()).bind(set_id.as_bytes().as_slice()).bind(version.as_slice()).bind(f.confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
-        let changed = sqlx::query("UPDATE unified_auth_user_card SET binding_set_generation=binding_set_generation+1 WHERE user_card_id=? AND binding_set_generation=?")
+        let changed = sqlx::query("UPDATE memory_user_card SET binding_set_generation=binding_set_generation+1 WHERE user_card_id=? AND binding_set_generation=?")
             .bind(f.identity.user_card_id.as_bytes().as_slice()).bind(generation).execute(&mut *tx).await.unwrap();
         assert_eq!(changed.rows_affected(), 1);
         tx.commit().await.unwrap();
@@ -1176,12 +1209,12 @@ async fn delegation_scope_uses_captured_actor_bindings_without_proving_authority
     let beneficiary = id();
     let target_card = id();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(beneficiary.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(target_card.as_bytes().as_slice()).bind(beneficiary.as_bytes().as_slice()).bind(f.identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let operation = id();
@@ -1200,12 +1233,12 @@ async fn delegation_scope_uses_captured_actor_bindings_without_proving_authority
         message_id: id(),
         actor: f.identity,
         target_tenant_id: f.identity.tenant_id,
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: f.rule_set,
             generation: set.generation.unwrap(),
             current_version: current.version.clone(),
             current_hash: current.hash.clone().try_into().unwrap(),
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: target_card,
             generation: NonZeroU64::MIN,
@@ -1353,7 +1386,7 @@ async fn governance_rule_set_lock_checks_head_integrity_and_history() {
             tenant_id: f.identity.tenant_id,
         },
         target_tenant_id: f.identity.tenant_id,
-        expected_rule_set: before.clone(),
+        expected_rule_set: Some(before.clone()),
         expected_binding_set: None,
         action: GovernanceAction::ReplaceRuleSetVersion {
             rule_set_id: f.rule_set,
@@ -1415,7 +1448,7 @@ async fn governance_rule_set_lock_checks_head_integrity_and_history() {
     let mut competing_tx = competitor.begin().await.unwrap();
     let blocked = tokio::time::timeout(
         Duration::from_secs(10),
-        sqlx::query("UPDATE unified_auth_rule_set SET generation=2 WHERE rule_set_id=?")
+        sqlx::query("UPDATE memory_rule_set SET generation=2 WHERE rule_set_id=?")
             .bind(f.rule_set.as_bytes().as_slice())
             .execute(&mut *competing_tx),
     )
@@ -1464,7 +1497,7 @@ async fn governance_rule_set_lock_checks_head_integrity_and_history() {
     tx.rollback().await.unwrap();
     drop(connection);
     let generation: u64 =
-        sqlx::query_scalar("SELECT generation FROM unified_auth_rule_set WHERE rule_set_id=?")
+        sqlx::query_scalar("SELECT generation FROM memory_rule_set WHERE rule_set_id=?")
             .bind(f.rule_set.as_bytes().as_slice())
             .fetch_one(&pool)
             .await
@@ -1472,7 +1505,7 @@ async fn governance_rule_set_lock_checks_head_integrity_and_history() {
     assert_eq!(generation, 1);
 
     let mut stale = draft.clone();
-    stale.expected_rule_set.current_hash = [99; 32];
+    stale.expected_rule_set.as_mut().unwrap().current_hash = [99; 32];
     let stale = GovernanceBatch::prepare(
         id(),
         vec![PreparedGovernanceChange::prepare(stale).unwrap()],
@@ -1496,9 +1529,15 @@ async fn governance_rule_set_lock_checks_head_integrity_and_history() {
     let mut connection = pool.acquire().await.unwrap();
     connection.close_on_drop();
     let mut tx = connection.begin().await.unwrap();
-    sqlx::query("UPDATE unified_auth_rule_set_version SET hash_bytes=? WHERE rule_set_id=? AND version_bytes=?")
-        .bind([99u8; 32].as_slice()).bind(f.rule_set.as_bytes().as_slice()).bind(&before.current_version)
-        .execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "UPDATE memory_rule_set_version SET hash_bytes=? WHERE rule_set_id=? AND version_bytes=?",
+    )
+    .bind([99u8; 32].as_slice())
+    .bind(f.rule_set.as_bytes().as_slice())
+    .bind(&before.current_version)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     let mut cards =
         lock_governance_binding_candidates(&mut tx, &owner, &batch, 200, CAPTURE_DEADLINE)
             .await
@@ -1511,7 +1550,7 @@ async fn governance_rule_set_lock_checks_head_integrity_and_history() {
     tx.rollback().await.unwrap();
     drop(connection);
 
-    sqlx::query("INSERT INTO unified_auth_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO memory_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)")
         .bind(f.rule_set.as_bytes().as_slice()).bind(version_name.as_slice()).bind(content.as_slice())
         .bind(timestamp.as_slice()).bind(&canonical).bind(digest.as_slice()).execute(&pool).await.unwrap();
     let mut connection = pool.acquire().await.unwrap();
@@ -1575,7 +1614,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
         message_id: id(),
         actor,
         target_tenant_id: f.identity.tenant_id,
-        expected_rule_set: expected_set.clone(),
+        expected_rule_set: Some(expected_set.clone()),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: f.identity.user_card_id,
             generation: binding_set.candidate.generation,
@@ -1605,7 +1644,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
         message_id: id(),
         actor,
         target_tenant_id: f.identity.tenant_id,
-        expected_rule_set: expected_set,
+        expected_rule_set: Some(expected_set),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: f.identity.user_card_id,
             generation: NonZeroU64::new(binding_set.candidate.generation.get() + 1).unwrap(),
@@ -1635,7 +1674,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
     );
     assert_eq!(steps[0].after_digest(), steps[1].before_digest());
     let future_tombstone = id();
-    sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope,removed_at,removed_by) VALUES (?,?,?,'BASE','self','self',300,?)")
+    sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope,removed_at,removed_by) VALUES (?,?,?,'BASE','SELF','SELF',300,?)")
         .bind(future_tombstone.as_bytes().as_slice()).bind(f.identity.user_card_id.as_bytes().as_slice())
         .bind(f.rule_set.as_bytes().as_slice()).bind(f.confirmer.as_bytes().as_slice()).execute(&pool).await.unwrap();
     let budget = CaptureBudget::new(8, CAPTURE_DEADLINE).unwrap();
@@ -1677,7 +1716,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
     drop(connection);
     assert_eq!(
         sqlx::query(
-            "DELETE FROM unified_auth_card_rule_set_binding WHERE binding_id=? AND removed_at=300"
+            "DELETE FROM memory_card_rule_set_binding WHERE binding_id=? AND removed_at=300"
         )
         .bind(future_tombstone.as_bytes().as_slice())
         .execute(&pool)
@@ -1740,11 +1779,9 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
     let mut competing_tx = competitor.begin().await.unwrap();
     let blocked = tokio::time::timeout(
         Duration::from_secs(10),
-        sqlx::query(
-            "UPDATE unified_auth_user_card SET binding_set_generation=2 WHERE user_card_id=?",
-        )
-        .bind(f.identity.user_card_id.as_bytes().as_slice())
-        .execute(&mut *competing_tx),
+        sqlx::query("UPDATE memory_user_card SET binding_set_generation=2 WHERE user_card_id=?")
+            .bind(f.identity.user_card_id.as_bytes().as_slice())
+            .execute(&mut *competing_tx),
     )
     .await
     .expect("the competing transaction must finish within its bounded wait")
@@ -1759,12 +1796,10 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
     let mut competing_tx = competitor.begin().await.unwrap();
     let blocked = tokio::time::timeout(
         Duration::from_secs(10),
-        sqlx::query(
-            "UPDATE unified_auth_binding_confirmation SET scope_bytes=? WHERE binding_id=?",
-        )
-        .bind(b"changed".as_slice())
-        .bind(f.binding.as_bytes().as_slice())
-        .execute(&mut *competing_tx),
+        sqlx::query("UPDATE memory_binding_confirmation SET scope_bytes=? WHERE binding_id=?")
+            .bind(b"changed".as_slice())
+            .bind(f.binding.as_bytes().as_slice())
+            .execute(&mut *competing_tx),
     )
     .await
     .expect("the competing confirmation update must finish within its bounded wait")
@@ -1781,7 +1816,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
     tx.rollback().await.unwrap();
     drop(connection);
     let actual_generation: u64 = sqlx::query_scalar(
-        "SELECT binding_set_generation FROM unified_auth_user_card WHERE user_card_id=?",
+        "SELECT binding_set_generation FROM memory_user_card WHERE user_card_id=?",
     )
     .bind(f.identity.user_card_id.as_bytes().as_slice())
     .fetch_one(&pool)
@@ -1789,7 +1824,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
     .unwrap();
     assert_eq!(actual_generation, 1);
 
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET scope_bytes=? WHERE binding_id=?")
+    sqlx::query("UPDATE memory_binding_confirmation SET scope_bytes=? WHERE binding_id=?")
         .bind(b"changed".as_slice())
         .bind(f.binding.as_bytes().as_slice())
         .execute(&pool)
@@ -1815,7 +1850,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
     drop(cards);
     tx.rollback().await.unwrap();
     drop(connection);
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET scope_bytes=? WHERE binding_id=?")
+    sqlx::query("UPDATE memory_binding_confirmation SET scope_bytes=? WHERE binding_id=?")
         .bind(&original_confirmation_scope)
         .bind(f.binding.as_bytes().as_slice())
         .execute(&pool)
@@ -2018,7 +2053,7 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
         GovernanceAction::BindRuleSet { binding, .. } => binding.binding_id,
         _ => unreachable!(),
     };
-    sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope,removed_at,removed_by) VALUES (?,?,?,'BASE','self','self',150,?)")
+    sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope,removed_at,removed_by) VALUES (?,?,?,'BASE','SELF','SELF',150,?)")
         .bind(historical_id.as_bytes().as_slice())
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .bind(f.rule_set.as_bytes().as_slice())
@@ -2192,20 +2227,33 @@ async fn combined_snapshot_requires_matching_session_and_every_published_scope()
             .await,
         Err(UnifiedSnapshotError::Incomplete)
     ));
-    sqlx::query("UPDATE unified_auth_rule_set SET generation=2 WHERE rule_set_id=?")
+    sqlx::query("UPDATE memory_rule_set SET generation=2 WHERE rule_set_id=?")
         .bind(f.rule_set.as_bytes().as_slice())
         .execute(&pool)
         .await
         .unwrap();
     assert!(matches!(read().await, Err(UnifiedSnapshotError::Conflict)));
-    sqlx::query("UPDATE unified_auth_rule_set SET generation=1 WHERE rule_set_id=?")
+    sqlx::query("UPDATE memory_rule_set SET generation=1 WHERE rule_set_id=?")
         .bind(f.rule_set.as_bytes().as_slice())
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET revoked_at=200,revoked_by=? WHERE binding_id=?").bind(f.confirmer.as_bytes().as_slice()).bind(f.binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE memory_binding_confirmation SET revoked_at=200,revoked_by=? WHERE binding_id=?",
+    )
+    .bind(f.confirmer.as_bytes().as_slice())
+    .bind(f.binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(matches!(read().await, Err(UnifiedSnapshotError::Conflict)));
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?").bind(f.binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE memory_binding_confirmation SET revoked_at=NULL,revoked_by=NULL WHERE binding_id=?",
+    )
+    .bind(f.binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE unified_auth_access_token SET token_state='REVOKED' WHERE token_id=?")
         .bind(f.token_id.as_bytes().as_slice())
         .execute(&pool)
@@ -2252,7 +2300,7 @@ async fn session_source_and_publications_share_one_snapshot() {
             .execute(&mut *changed)
             .await
             .unwrap();
-        sqlx::query("UPDATE unified_auth_rule_set SET generation=2 WHERE rule_set_id=?")
+        sqlx::query("UPDATE memory_rule_set SET generation=2 WHERE rule_set_id=?")
             .bind(f.rule_set.as_bytes().as_slice())
             .execute(&mut *changed)
             .await

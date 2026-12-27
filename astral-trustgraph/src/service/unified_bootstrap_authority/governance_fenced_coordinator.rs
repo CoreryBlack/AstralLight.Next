@@ -10,6 +10,7 @@ use std::{
 };
 
 use astral_common::unified_gateway::UNIFIED_GOVERNANCE_BATCH_PATH;
+use astral_db::UnifiedConnection;
 use astral_db::{
     unified_atomic_commit::AtomicGovernanceObservation,
     unified_governance_fence::CommittedFenceReceipt,
@@ -19,7 +20,6 @@ use astral_db::{
 };
 use astral_types::unified_authorization::{AuthorizationId, FencePlan};
 use policy_engine::unified_request_fence::LocalFenceEvaluationPermit;
-use sqlx::Connection;
 
 use super::{
     governance_commit::session_error, AtomicFencedCommitReceipt, FencedCommitStageError,
@@ -99,6 +99,10 @@ impl UnifiedBootstrapSelfAuthority {
                 != *plan
             || trusted.request().gateway().context().body_digest == [0; 32]
         {
+            #[cfg(feature = "test-support")]
+            if Instant::now() >= trusted.gateway_deadline {
+                governance_phase!("deadline_elapsed_on_conflict");
+            }
             return Err(Error::Conflict);
         }
         Ok(PreparedFencedCommit {
@@ -288,15 +292,16 @@ impl UnifiedBootstrapSelfAuthority {
             },
             (other, _) => other,
         };
+        tracing::debug!(target:"astral::governance_progress", remaining_ms=deadline.saturating_duration_since(Instant::now()).as_millis(), "governance source budget");
         let result = tokio::time::timeout_at(deadline.into(), async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *connection)
+            governance_phase!("pool_acquire");
+            let mut connection = UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| Error::Unknown)?;
+            governance_phase!("begin");
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
             let staged = async {
+                governance_phase!("session");
                 let mut session = lock_access_session_candidate(
                     &mut tx,
                     &self.database,
@@ -306,14 +311,17 @@ impl UnifiedBootstrapSelfAuthority {
                 )
                 .await
                 .map_err(session_error)?;
+                governance_phase!("actor");
                 let mut actor = session
                     .lock_actor_policy_scope(&self.database, self.limits.timeout)
                     .await
                     .map_err(session_error)?;
+                governance_phase!("scope");
                 let mut scope = actor
                     .lock_governance_scope(&self.database, trusted.request(), self.limits.timeout)
                     .await
                     .map_err(|_| Error::Unknown)?;
+                governance_phase!("stage_guard");
                 let stage = match mode {
                     SourceMode::Atomic => {
                         self.stage_fenced_governance_with_permit(&mut scope, trusted, plan, permit)
@@ -339,6 +347,7 @@ impl UnifiedBootstrapSelfAuthority {
                     FencedCommitStageError::Conflict => Error::Conflict,
                     FencedCommitStageError::Unknown => Error::Unknown,
                 })?;
+                governance_phase!("recheck");
                 self.recheck_fenced_governance_before_commit(&mut scope, &staged, trusted, plan)
                     .await
                     .map_err(|_| Error::Unknown)?;
@@ -352,11 +361,13 @@ impl UnifiedBootstrapSelfAuthority {
                 Ok(staged) => staged,
                 Err(error) => {
                     tx.rollback().await.map_err(|_| Error::Unknown)?;
+                    connection.release();
                     return Err(error);
                 }
             };
             if Instant::now() >= deadline {
                 tx.rollback().await.map_err(|_| Error::Unknown)?;
+                connection.release();
                 return Err(Error::Unknown);
             }
             // The commit guard is declared after `staged`: on cancellation it
@@ -365,27 +376,66 @@ impl UnifiedBootstrapSelfAuthority {
                 self.local_request_fence.as_ref(),
             );
             commit_guard.arm();
+            governance_phase!("db_commit");
+            if self
+                .replica_stage
+                .get()
+                .is_some_and(|stage| stage.control.check_write(plan.batch_id()).is_err())
+            {
+                tx.rollback().await.map_err(|_| Error::Unknown)?;
+                return Err(Error::Unknown);
+            }
+            let sync = astral_generation::Phase::start("db_commit", plan.batch_id());
             let committed = tx.commit().await;
-            drop(connection);
+            if committed.is_ok() {
+                sync.finish()
+            } else {
+                drop(sync)
+            }
+            if committed.is_ok() {
+                connection.release();
+            } else {
+                drop(connection);
+            }
+            governance_phase!("reconcile_source");
             let receipt = if let SourceMode::Witnessed {
                 source,
                 reservation,
+                governance,
                 ..
             } = mode
             {
-                let receipt = self
-                    .reconcile_pending_witnessed_fenced_submission(
-                        trusted,
-                        plan,
-                        source,
-                        reservation,
-                    )
-                    .await
-                    .map_err(|_| Error::Unknown)?;
-                if staged.atomic_plan() != receipt.atomic.plan() {
-                    return Err(Error::Unknown);
+                let verify = async {
+                    let receipt = self
+                        .reconcile_pending_witnessed_fenced_submission(
+                            trusted,
+                            plan,
+                            source,
+                            reservation,
+                        )
+                        .await
+                        .map_err(|_| Error::Unknown)?;
+                    if staged.atomic_plan() != receipt.atomic.plan() {
+                        return Err(Error::Unknown);
+                    }
+                    Ok::<_, Error>(receipt)
+                };
+                if let Some(writer) = governance {
+                    let witness =
+                        astral_generation::Phase::start("witness_and_receipt", plan.batch_id());
+                    let reconciled = writer
+                        .complete_with_receipt(reservation, async {
+                            verify.await.map_err(|_| {
+                                astral_db::unified_rollback_witness::WitnessError::Unknown
+                            })
+                        })
+                        .await
+                        .map_err(|_| Error::Unknown)?;
+                    witness.finish();
+                    reconciled
+                } else {
+                    verify.await?
                 }
-                receipt
             } else {
                 let receipt = self
                     .reconcile_atomic_fenced_submission(trusted, plan)
@@ -396,13 +446,13 @@ impl UnifiedBootstrapSelfAuthority {
                 }
                 receipt
             };
+            governance_phase!("return_receipt");
             if committed.is_err() {
                 metrics::counter!("astral_unified_fenced_commit_ambiguous_reconciled_total")
                     .increment(1);
             }
             if let SourceMode::Witnessed {
-                reservation,
-                governance: Some(governance),
+                governance: Some(_),
                 ..
             } = mode
             {
@@ -410,9 +460,7 @@ impl UnifiedBootstrapSelfAuthority {
                 // timely in-budget completion that also proves the retained
                 // local fence is still current releases both uncertainty
                 // guards; every other path keeps this node isolated.
-                let completed = governance.complete(reservation).await;
-                if completed.is_ok() && Instant::now() < deadline && staged.is_locally_current(plan)
-                {
+                if Instant::now() < deadline && staged.is_locally_current(plan) {
                     commit_guard.resolved();
                     witness_pending.resolved();
                 } else {
@@ -442,6 +490,9 @@ impl UnifiedBootstrapSelfAuthority {
         })
         .await
         .unwrap_or(Err(Error::Unknown));
+        if result.is_err() {
+            tracing::warn!(target:"astral::governance_progress", elapsed_ms=started.elapsed().as_millis(),expired=Instant::now()>=deadline, "governance coordinator failed");
+        }
         metrics::histogram!("astral_unified_fenced_commit_coordinator_seconds")
             .record(started.elapsed().as_secs_f64());
         metrics::counter!("astral_unified_fenced_commit_coordinator_total", "outcome" => match &result {

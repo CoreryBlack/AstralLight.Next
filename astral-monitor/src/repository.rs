@@ -201,7 +201,7 @@ pub trait MonitorRepository: Send + Sync {
         actual_value: f64,
         severity: &str,
     ) -> Result<(), AstralError>;
-    /// 按 metric_type 查最近快照（Java 仅按 metric_type 过滤，不按 service_name）。
+    /// 只读取平台明确共享给当前租户的服务和指标。
     async fn find_latest_metric_by_type(
         &self,
         metric_type: &str,
@@ -217,13 +217,85 @@ pub trait MonitorRepository: Send + Sync {
     async fn delete_alert_history_older_than_days(&self, days: i64) -> Result<u64, AstralError>;
 }
 
+use astral_types::unified_authorization::AuthorizationId;
+mod connection;
+use connection::Database;
+pub use connection::MonitorTransaction;
+
 pub struct SqlxMonitorRepository {
-    db: MySqlPool,
+    db: Database,
+    scope: Scope,
+}
+
+enum Scope {
+    Platform,
+    Tenant(AuthorizationId),
+    Collector(std::sync::Arc<crate::sharing::TenantShares>),
 }
 
 impl SqlxMonitorRepository {
     pub fn new(db: MySqlPool) -> Self {
-        Self { db }
+        Self {
+            db: Database::Pool(db),
+            scope: Scope::Platform,
+        }
+    }
+
+    pub fn for_tenant(db: MySqlPool, tenant_id: AuthorizationId) -> Result<Self, AstralError> {
+        if tenant_id.as_bytes() == &[0; 16] {
+            return Err(AstralError::Validation("invalid monitor tenant".into()));
+        }
+        Ok(Self {
+            db: Database::Pool(db),
+            scope: Scope::Tenant(tenant_id),
+        })
+    }
+
+    pub fn in_transaction(
+        tx: MonitorTransaction,
+        tenant: Option<AuthorizationId>,
+    ) -> Result<Self, AstralError> {
+        if tenant.is_some_and(|id| id.as_bytes() == &[0; 16]) {
+            return Err(AstralError::Validation("invalid monitor tenant".into()));
+        }
+        Ok(Self {
+            db: Database::Transaction(tx),
+            scope: tenant.map_or(Scope::Platform, Scope::Tenant),
+        })
+    }
+
+    pub(crate) fn collector(
+        db: MySqlPool,
+        shares: std::sync::Arc<crate::sharing::TenantShares>,
+    ) -> Self {
+        Self {
+            db: Database::Pool(db),
+            scope: Scope::Collector(shares),
+        }
+    }
+
+    fn tenant(&self) -> Result<&[u8], AstralError> {
+        match &self.scope {
+            Scope::Tenant(id) => Ok(id.as_bytes()),
+            Scope::Collector(shares) => Ok(shares.tenant_id.as_bytes()),
+            Scope::Platform => Err(AstralError::Validation("monitor tenant required".into())),
+        }
+    }
+
+    fn platform(&self) -> Result<(), AstralError> {
+        match self.scope {
+            Scope::Platform => Ok(()),
+            _ => Err(AstralError::Validation(
+                "platform metrics require platform scope".into(),
+            )),
+        }
+    }
+
+    fn shared_service(&self, metric: &str) -> Option<&str> {
+        match &self.scope {
+            Scope::Collector(shares) => shares.service(metric),
+            _ => None,
+        }
     }
 }
 
@@ -235,8 +307,9 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<Vec<AlertRuleRecord>, AstralError> {
         let mut builder = QueryBuilder::<sqlx::MySql>::new(
             "SELECT id,name,metric,condition_op,threshold,duration_seconds,severity,enabled \
-             FROM alert_rule WHERE 1=1",
+             FROM alert_rule WHERE tenant_id=",
         );
+        builder.push_bind(self.tenant()?);
         if let Some(metric) = query.metric {
             builder.push(" AND metric = ").push_bind(metric);
         }
@@ -246,7 +319,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         builder.push(" ORDER BY id");
         let rows = builder
             .build_query_as::<AlertRuleRow>()
-            .fetch_all(&self.db)
+            .fetch_all(&mut *self.db.connection().await?)
             .await
             .map_err(db_error)?;
         Ok(rows.into_iter().map(AlertRuleRecord::from).collect())
@@ -263,16 +336,17 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<AlertRuleRecord, AstralError> {
         let result = sqlx::query(
             "INSERT INTO alert_rule \
-             (name,metric,condition_op,threshold,duration_seconds,severity,enabled) \
-             VALUES (?,?,?,?,?,?,1)",
+             (tenant_id,name,metric,condition_op,threshold,duration_seconds,severity,enabled) \
+             VALUES (?,?,?,?,?,?,?,1)",
         )
+        .bind(self.tenant()?)
         .bind(name)
         .bind(metric)
         .bind(condition_op)
         .bind(threshold)
         .bind(duration_seconds)
         .bind(severity)
-        .execute(&self.db)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
 
@@ -284,18 +358,19 @@ impl MonitorRepository for SqlxMonitorRepository {
     async fn get_alert_rule(&self, id: i64) -> Result<Option<AlertRuleRecord>, AstralError> {
         sqlx::query_as::<_, AlertRuleRow>(
             "SELECT id,name,metric,condition_op,threshold,duration_seconds,severity,enabled \
-             FROM alert_rule WHERE id=?",
+             FROM alert_rule WHERE tenant_id=? AND id=?",
         )
+        .bind(self.tenant()?)
         .bind(id)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *self.db.connection().await?)
         .await
         .map(|row| row.map(AlertRuleRecord::from))
         .map_err(db_error)
     }
 
     async fn update_alert_rule(&self, update: AlertRuleUpdate) -> Result<(), AstralError> {
-        sqlx::query(
-            "UPDATE alert_rule SET name=?,metric=?,condition_op=?,threshold=?,duration_seconds=?,severity=? WHERE id=?",
+        let result = sqlx::query(
+            "UPDATE alert_rule SET name=?,metric=?,condition_op=?,threshold=?,duration_seconds=?,severity=? WHERE tenant_id=? AND id=?",
         )
         .bind(update.name)
         .bind(update.metric)
@@ -303,28 +378,40 @@ impl MonitorRepository for SqlxMonitorRepository {
         .bind(update.threshold)
         .bind(update.duration_seconds)
         .bind(update.severity)
-        .bind(update.id)
-        .execute(&self.db)
+        .bind(self.tenant()?).bind(update.id)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(AstralError::NotFound("monitor object not found".into()));
+        }
         Ok(())
     }
 
     async fn delete_alert_rule(&self, id: i64) -> Result<(), AstralError> {
-        sqlx::query("DELETE FROM alert_rule WHERE id=?")
+        let result = sqlx::query("DELETE FROM alert_rule WHERE tenant_id=? AND id=?")
+            .bind(self.tenant()?)
             .bind(id)
-            .execute(&self.db)
+            .execute(&mut *self.db.connection().await?)
             .await
             .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(AstralError::NotFound("monitor object not found".into()));
+        }
         Ok(())
     }
 
     async fn toggle_alert_rule(&self, id: i64) -> Result<(), AstralError> {
-        sqlx::query("UPDATE alert_rule SET enabled = 1 - enabled WHERE id=?")
-            .bind(id)
-            .execute(&self.db)
-            .await
-            .map_err(db_error)?;
+        let result =
+            sqlx::query("UPDATE alert_rule SET enabled = 1 - enabled WHERE tenant_id=? AND id=?")
+                .bind(self.tenant()?)
+                .bind(id)
+                .execute(&mut *self.db.connection().await?)
+                .await
+                .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(AstralError::NotFound("monitor object not found".into()));
+        }
         Ok(())
     }
 
@@ -334,8 +421,9 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<Vec<AlertHistoryRecord>, AstralError> {
         let mut builder = QueryBuilder::<sqlx::MySql>::new(
             "SELECT id,rule_id,rule_name,metric_type,actual_value,severity,status,triggered_at,resolved_at \
-             FROM monitor_alert_history WHERE 1=1",
+             FROM monitor_alert_history WHERE tenant_id=",
         );
+        builder.push_bind(self.tenant()?);
         if let Some(status) = query.status {
             builder.push(" AND status = ").push_bind(status);
         }
@@ -353,7 +441,7 @@ impl MonitorRepository for SqlxMonitorRepository {
             .push_bind(query.limit.clamp(1, 200));
         let rows = builder
             .build_query_as::<AlertHistoryRow>()
-            .fetch_all(&self.db)
+            .fetch_all(&mut *self.db.connection().await?)
             .await
             .map_err(db_error)?;
         Ok(rows.into_iter().map(AlertHistoryRecord::from).collect())
@@ -362,10 +450,11 @@ impl MonitorRepository for SqlxMonitorRepository {
     async fn acknowledge_alert(&self, id: i64) -> Result<(), AstralError> {
         let affected = sqlx::query(
             "UPDATE monitor_alert_history SET status='acknowledged',resolved_at=NOW() \
-             WHERE id=? AND status='triggered'",
+             WHERE tenant_id=? AND id=? AND status='triggered'",
         )
+        .bind(self.tenant()?)
         .bind(id)
-        .execute(&self.db)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?
         .rows_affected();
@@ -381,8 +470,9 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<Vec<ActivityLogRecord>, AstralError> {
         let mut builder = QueryBuilder::<sqlx::MySql>::new(
             "SELECT id,event_type,title,detail,level,source_service,occurred_at \
-             FROM monitor_activity_log WHERE 1=1",
+             FROM monitor_activity_log WHERE tenant_id=",
         );
+        builder.push_bind(self.tenant()?);
         if let Some(event_type) = query.event_type {
             builder.push(" AND event_type = ").push_bind(event_type);
         }
@@ -405,7 +495,7 @@ impl MonitorRepository for SqlxMonitorRepository {
             .push_bind(query.limit.clamp(1, 200));
         let rows = builder
             .build_query_as::<ActivityLogRow>()
-            .fetch_all(&self.db)
+            .fetch_all(&mut *self.db.connection().await?)
             .await
             .map_err(db_error)?;
         Ok(rows.into_iter().map(ActivityLogRecord::from).collect())
@@ -416,6 +506,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         service_name: &str,
         metric_type: &str,
     ) -> Result<Option<f64>, AstralError> {
+        self.platform()?;
         sqlx::query_scalar(
             "SELECT metric_value FROM monitor_metric_snapshot \
              WHERE service_name=? AND metric_type=? \
@@ -423,7 +514,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         )
         .bind(service_name)
         .bind(metric_type)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)
     }
@@ -433,6 +524,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         service_name: &str,
         metric_type: &str,
     ) -> Result<Option<f64>, AstralError> {
+        self.platform()?;
         sqlx::query_scalar(
             "SELECT metric_value FROM monitor_metric_snapshot \
              WHERE service_name=? AND metric_type=? \
@@ -441,7 +533,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         )
         .bind(service_name)
         .bind(metric_type)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)
     }
@@ -450,6 +542,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         &self,
         query: MetricHistoryQuery,
     ) -> Result<Vec<MetricSnapshotRecord>, AstralError> {
+        self.platform()?;
         let mut builder = QueryBuilder::<sqlx::MySql>::new(
             "SELECT id,service_name,metric_type,metric_value,collected_at \
              FROM monitor_metric_snapshot WHERE 1=1",
@@ -471,20 +564,21 @@ impl MonitorRepository for SqlxMonitorRepository {
             .push_bind(query.limit.clamp(1, 500));
         let rows = builder
             .build_query_as::<MetricSnapshotRow>()
-            .fetch_all(&self.db)
+            .fetch_all(&mut *self.db.connection().await?)
             .await
             .map_err(db_error)?;
         Ok(rows.into_iter().map(MetricSnapshotRecord::from).collect())
     }
 
     async fn metric_trend(&self) -> Result<Vec<(i64, f64)>, AstralError> {
+        self.platform()?;
         sqlx::query_as(
             "SELECT FLOOR(HOUR(collected_at) / 3) AS slot, AVG(metric_value) AS avg_latency \
              FROM monitor_metric_snapshot \
              WHERE metric_type='latency' AND collected_at >= NOW() - INTERVAL 24 HOUR \
              GROUP BY FLOOR(HOUR(collected_at) / 3) ORDER BY slot",
         )
-        .fetch_all(&self.db)
+        .fetch_all(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)
     }
@@ -492,11 +586,11 @@ impl MonitorRepository for SqlxMonitorRepository {
     async fn dashboard_alerts(&self) -> Result<Vec<AlertHistoryRecord>, AstralError> {
         let rows = sqlx::query_as::<_, AlertHistoryRow>(
             "SELECT id,rule_id,rule_name,metric_type,actual_value,severity,status,triggered_at,resolved_at \
-             FROM monitor_alert_history WHERE status='triggered' \
+             FROM monitor_alert_history WHERE tenant_id=? AND status='triggered' \
                AND triggered_at >= NOW() - INTERVAL 24 HOUR \
              ORDER BY triggered_at DESC LIMIT 10",
         )
-        .fetch_all(&self.db)
+        .bind(self.tenant()?).fetch_all(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(rows.into_iter().map(AlertHistoryRecord::from).collect())
@@ -505,34 +599,39 @@ impl MonitorRepository for SqlxMonitorRepository {
     async fn dashboard_activities(&self) -> Result<Vec<ActivityLogRecord>, AstralError> {
         let rows = sqlx::query_as::<_, ActivityLogRow>(
             "SELECT id,event_type,title,detail,level,source_service,occurred_at \
-             FROM monitor_activity_log WHERE occurred_at >= NOW() - INTERVAL 24 HOUR \
+             FROM monitor_activity_log WHERE tenant_id=? AND occurred_at >= NOW() - INTERVAL 24 HOUR \
              ORDER BY occurred_at DESC LIMIT 10",
         )
-        .fetch_all(&self.db)
+        .bind(self.tenant()?).fetch_all(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(rows.into_iter().map(ActivityLogRecord::from).collect())
     }
 
     async fn recent_metric_count(&self) -> Result<i64, AstralError> {
+        self.platform()?;
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM monitor_metric_snapshot \
              WHERE collected_at >= NOW() - INTERVAL 5 MINUTE",
         )
-        .fetch_one(&self.db)
+        .fetch_one(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)
     }
 
     async fn alert_counts(&self) -> Result<(i64, i64), AstralError> {
-        let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM monitor_alert_history")
-            .fetch_one(&self.db)
-            .await
-            .map_err(db_error)?;
-        let triggered = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM monitor_alert_history WHERE status = 'triggered'",
+        let total = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM monitor_alert_history WHERE tenant_id=?",
         )
-        .fetch_one(&self.db)
+        .bind(self.tenant()?)
+        .fetch_one(&mut *self.db.connection().await?)
+        .await
+        .map_err(db_error)?;
+        let triggered = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM monitor_alert_history WHERE tenant_id=? AND status = 'triggered'",
+        )
+        .bind(self.tenant()?)
+        .fetch_one(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok((total, triggered))
@@ -543,9 +642,10 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<Vec<NotificationChannelRecord>, AstralError> {
         let rows = sqlx::query_as::<_, NotificationChannelRow>(
             "SELECT id,name,channel_type,CAST(config AS CHAR) as config,enabled \
-             FROM notification_channel ORDER BY id",
+             FROM notification_channel WHERE tenant_id=? ORDER BY id",
         )
-        .fetch_all(&self.db)
+        .bind(self.tenant()?)
+        .fetch_all(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(rows
@@ -560,10 +660,11 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<Option<NotificationChannelRecord>, AstralError> {
         sqlx::query_as::<_, NotificationChannelRow>(
             "SELECT id,name,channel_type,CAST(config AS CHAR) as config,enabled \
-             FROM notification_channel WHERE id=?",
+             FROM notification_channel WHERE tenant_id=? AND id=?",
         )
+        .bind(self.tenant()?)
         .bind(id)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *self.db.connection().await?)
         .await
         .map(|row| row.map(NotificationChannelRecord::from))
         .map_err(db_error)
@@ -576,12 +677,13 @@ impl MonitorRepository for SqlxMonitorRepository {
         config: Option<&str>,
     ) -> Result<NotificationChannelRecord, AstralError> {
         let result = sqlx::query(
-            "INSERT INTO notification_channel (name,channel_type,config,enabled) VALUES (?,?,?,1)",
+            "INSERT INTO notification_channel (tenant_id,name,channel_type,config,enabled) VALUES (?,?,?,?,1)",
         )
+        .bind(self.tenant()?)
         .bind(name)
         .bind(channel_type)
         .bind(config)
-        .execute(&self.db)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         self.get_notification_channel(result.last_insert_id() as i64)
@@ -598,14 +700,17 @@ impl MonitorRepository for SqlxMonitorRepository {
         channel_type: &str,
         config: Option<&str>,
     ) -> Result<(), AstralError> {
-        sqlx::query("UPDATE notification_channel SET name=?,channel_type=?,config=? WHERE id=?")
+        let result = sqlx::query("UPDATE notification_channel SET name=?,channel_type=?,config=? WHERE tenant_id=? AND id=?")
             .bind(name)
             .bind(channel_type)
             .bind(config)
-            .bind(id)
-            .execute(&self.db)
+            .bind(self.tenant()?).bind(id)
+            .execute(&mut *self.db.connection().await?)
             .await
             .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(AstralError::NotFound("monitor object not found".into()));
+        }
         Ok(())
     }
 
@@ -619,15 +724,16 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<(), AstralError> {
         sqlx::query(
             "INSERT INTO monitor_activity_log \
-             (event_type,title,detail,level,source_service,occurred_at) \
-             VALUES (?,?,?,?,?,NOW())",
+             (tenant_id,event_type,title,detail,level,source_service,occurred_at) \
+             VALUES (?,?,?,?,?,?,NOW())",
         )
+        .bind(self.tenant()?)
         .bind(event_type)
         .bind(title)
         .bind(detail)
         .bind(level)
         .bind(source_service)
-        .execute(&self.db)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(())
@@ -639,6 +745,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         metric_type: &str,
         value: f64,
     ) -> Result<(), AstralError> {
+        self.platform()?;
         sqlx::query(
             "INSERT INTO monitor_metric_snapshot \
              (service_name,metric_type,metric_value,collected_at) \
@@ -647,7 +754,7 @@ impl MonitorRepository for SqlxMonitorRepository {
         .bind(service_name)
         .bind(metric_type)
         .bind(value)
-        .execute(&self.db)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(())
@@ -661,19 +768,24 @@ impl MonitorRepository for SqlxMonitorRepository {
         actual_value: f64,
         severity: &str,
     ) -> Result<(), AstralError> {
-        sqlx::query(
+        if self.shared_service(metric_type).is_none() {
+            return Err(AstralError::Validation("metric not shared".into()));
+        }
+        let result = sqlx::query(
             "INSERT INTO monitor_alert_history \
-             (rule_id,rule_name,metric_type,actual_value,severity,status,triggered_at) \
-             VALUES (?,?,?,?,?,'triggered',UTC_TIMESTAMP())",
+             (tenant_id,rule_id,rule_name,metric_type,actual_value,severity,status,triggered_at) \
+             SELECT tenant_id,id,?,?,?,?,'triggered',UTC_TIMESTAMP() FROM alert_rule WHERE tenant_id=? AND id=? AND enabled=1 AND BINARY metric=BINARY ?",
         )
-        .bind(rule_id)
         .bind(rule_name)
         .bind(metric_type)
         .bind(actual_value)
-        .bind(severity)
-        .execute(&self.db)
+        .bind(severity).bind(self.tenant()?).bind(rule_id).bind(metric_type)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
+        if result.rows_affected() != 1 {
+            return Err(AstralError::NotFound("alert rule changed".into()));
+        }
         Ok(())
     }
 
@@ -682,14 +794,17 @@ impl MonitorRepository for SqlxMonitorRepository {
         metric_type: &str,
         since: time::OffsetDateTime,
     ) -> Result<Option<f64>, AstralError> {
+        let Some(service) = self.shared_service(metric_type) else {
+            return Ok(None);
+        };
         sqlx::query_scalar(
             "SELECT metric_value FROM monitor_metric_snapshot \
-             WHERE metric_type = ? AND collected_at >= ? \
-             ORDER BY collected_at DESC LIMIT 1",
+             WHERE BINARY service_name=BINARY ? AND BINARY metric_type=BINARY ? AND collected_at >= ? \
+             ORDER BY collected_at DESC, id DESC LIMIT 1",
         )
-        .bind(metric_type)
+        .bind(service).bind(metric_type)
         .bind(since)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)
     }
@@ -701,35 +816,37 @@ impl MonitorRepository for SqlxMonitorRepository {
     ) -> Result<bool, AstralError> {
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM monitor_alert_history \
-             WHERE rule_id = ? AND status = 'triggered' AND triggered_at >= ? LIMIT 1",
+             WHERE tenant_id=? AND rule_id = ? AND status = 'triggered' AND triggered_at >= ? LIMIT 1",
         )
-        .bind(rule_id)
+        .bind(self.tenant()?).bind(rule_id)
         .bind(since)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(exists.is_some())
     }
 
     async fn delete_metrics_older_than_days(&self, days: i64) -> Result<u64, AstralError> {
+        self.platform()?;
         let result = sqlx::query(
             "DELETE FROM monitor_metric_snapshot \
              WHERE collected_at < UTC_TIMESTAMP() - INTERVAL ? DAY",
         )
         .bind(days)
-        .execute(&self.db)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(result.rows_affected())
     }
 
     async fn delete_alert_history_older_than_days(&self, days: i64) -> Result<u64, AstralError> {
+        self.platform()?;
         let result = sqlx::query(
             "DELETE FROM monitor_alert_history \
              WHERE triggered_at < UTC_TIMESTAMP() - INTERVAL ? DAY",
         )
         .bind(days)
-        .execute(&self.db)
+        .execute(&mut *self.db.connection().await?)
         .await
         .map_err(db_error)?;
         Ok(result.rows_affected())

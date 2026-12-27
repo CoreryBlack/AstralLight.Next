@@ -44,23 +44,17 @@ async fn publish(store: &SharedRules, items: Vec<Update>) -> Result<Vec<Installe
 }
 
 #[tokio::test]
-async fn blocked_id_does_not_block_another_set_or_another_tenant() {
+async fn pinned_reader_never_blocks_same_set_or_another_tenant() {
     let store = SharedRules::default();
     let first = publish(&store, vec![update(1, 2, 2)]).await.unwrap();
-    let guard = first[0].slot.read().await;
-    let waiting = publish(&store, vec![update(1, 2, 3)]);
-    tokio::pin!(waiting);
-    tokio::select! {
-        biased;
-        _ = &mut waiting => panic!("writer crossed a held read lock"),
-        other = publish(&store, vec![update(1,3,2), update(2,2,2)]) => {
-            assert!(other.unwrap().iter().all(Installed::current));
-        }
-    }
+    let guard = first[0].entry();
+    let second = publish(&store, vec![update(1, 2, 3)]).await.unwrap();
+    let other = publish(&store, vec![update(1, 3, 2), update(2, 2, 2)])
+        .await
+        .unwrap();
+    assert!(other.iter().all(Installed::current));
     assert_eq!(guard.head, Some(head(2)));
-    drop(guard);
-    let second = waiting.await.unwrap();
-    assert!(Arc::ptr_eq(&first[0].slot, &second[0].slot));
+    assert!(Arc::ptr_eq(&first[0].pin, &second[0].pin));
     assert!(!first[0].current());
     assert!(second[0].current());
     assert_ne!(first[0].root, second[0].root);
@@ -140,25 +134,27 @@ async fn pressure_only_reclaims_idle_unpinned_slots() {
     let store = SharedRules::default();
     let live = publish(&store, vec![update(1, 2, 2)]).await.unwrap();
     let idle = Instant::now().checked_sub(IDLE).unwrap();
-    live[0].slot.write().await.touched = Some(idle);
+
     let tenant = AuthorizationId::from_bytes([3; 16]);
     {
-        let mut slots = store.slots.entries.lock().unwrap();
+        let mut slots = (**store.slots.entries.load()).clone();
+        Arc::make_mut(slots.get_mut(&live[0].key).unwrap()).touched = Some(idle);
         for n in 1..MAX_SETS {
             let id = AuthorizationId::from_bytes((n as u128).to_be_bytes());
             let entry = Entry {
                 touched: Some(Instant::now()),
                 ..Entry::default()
             };
-            slots.insert((tenant, id), Arc::new(RwLock::new(entry)));
+            slots.insert((tenant, id), Arc::new(entry));
         }
+        store.slots.entries.store(Arc::new(slots));
     }
     assert!(publish(&store, vec![update(1, 3, 2)]).await.is_err());
     assert!(live[0].current());
     drop(live);
     let next = publish(&store, vec![update(1, 3, 2)]).await.unwrap();
     assert!(next[0].current());
-    assert_eq!(store.slots.entries.lock().unwrap().len(), MAX_SETS);
+    assert_eq!(store.slots.entries.load().len(), MAX_SETS);
 }
 
 #[tokio::test]
@@ -172,7 +168,7 @@ async fn fence_loss_after_install_never_yields_a_receipt_and_replay_is_safe() {
             deadline(),
             || {
                 calls.set(calls.get() + 1);
-                calls.get() == 1
+                calls.get() <= 2
             },
         )
         .await;
@@ -297,7 +293,7 @@ async fn publication_shares_verified_objects_and_detaches_only_deltas() {
         .share_verified(&boundary(1, 2, 2), &content)
         .unwrap();
     {
-        let entry = first[0].slot.read().await;
+        let entry = first[0].entry();
         assert_eq!(entry.index.root(), before);
         for rule in content.matching("invoice", "read") {
             assert!(std::ptr::eq(rule, entry.index.rule(&rule.rule_id)));
@@ -306,7 +302,7 @@ async fn publication_shares_verified_objects_and_detaches_only_deltas() {
     let mut delta = update(1, 2, 3);
     delta.removed = Some(vec!["remove".into()]);
     let next = publish(&store, vec![delta]).await.unwrap();
-    let entry = next[0].slot.read().await;
+    let entry = next[0].entry();
     assert_ne!(entry.index.root(), before);
     assert!(std::ptr::eq(
         entry.index.rule("keep"),
@@ -326,7 +322,7 @@ async fn publication_shares_verified_objects_and_detaches_only_deltas() {
         .slots
         .share_verified(&boundary(1, 2, 3), &next_content)
         .unwrap();
-    let entry = next[0].slot.read().await;
+    let entry = next[0].entry();
     for rule in next_content.rules() {
         assert!(std::ptr::eq(rule.as_ref(), entry.index.rule(&rule.rule_id)));
     }
@@ -354,11 +350,41 @@ async fn object_sharing_never_changes_another_tenant_or_accepts_a_fork() {
         .unwrap();
     assert!(std::ptr::eq(
         rules.rules()[0].as_ref(),
-        installed[0].slot.read().await.index.rule("r")
+        installed[0].entry().index.rule("r")
     ));
     assert!(!std::ptr::eq(
         rules.rules()[0].as_ref(),
-        installed[1].slot.read().await.index.rule("r")
+        installed[1].entry().index.rule("r")
     ));
     assert!(installed.iter().all(Installed::current));
+}
+
+#[tokio::test]
+async fn disjoint_publication_during_preparation_survives_rebase() {
+    let store = SharedRules::default();
+    let key = update(2, 3, 2).key;
+    let other = Arc::new(Entry {
+        head: Some(head(2)),
+        touched: Some(Instant::now()),
+        ..Default::default()
+    });
+    let injected = std::cell::Cell::new(false);
+    let receipt = store
+        .apply(
+            vec![update(1, 2, 2)],
+            InstallMode::Publish,
+            deadline(),
+            || {
+                if !injected.replace(true) {
+                    let mut entries = (*store.slots.entries.load_full()).clone();
+                    entries.insert(key, other.clone());
+                    store.slots.entries.store(Arc::new(entries));
+                }
+                true
+            },
+        )
+        .await
+        .unwrap();
+    assert!(receipt[0].current());
+    assert!(Arc::ptr_eq(&store.slots.entries.load()[&key], &other));
 }

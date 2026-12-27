@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use astral_types::unified_authorization::{
-    AuthorizationId, CandidateIdentity, GovernanceAction, GovernanceAdmissionMaterial,
-    GovernanceBatch, SignedGovernanceAdmission,
+    AuthorizationId, CandidateIdentity, GovernanceAdmissionMaterial, GovernanceBatch,
+    SignedGovernanceAdmission,
 };
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
@@ -131,11 +131,7 @@ pub async fn reconcile_signed_governance_in_transaction(
         {
             return Err(GovernanceReconcileError::Conflict);
         }
-        let confirmations: Vec<_> = batch.changes().iter().map(|change| match &change.draft().action {
-            GovernanceAction::BindRuleSet { confirmation, .. } => Some(confirmation.confirmation_id),
-            GovernanceAction::ReplaceRuleSetVersion { confirmation, .. } => Some(confirmation.confirmation_id),
-            GovernanceAction::UnbindRuleSet { .. } => None,
-        }).collect();
+        let confirmations: Vec<_> = batch.changes().iter().map(|change|change.draft().action.inserted_confirmation_id()).collect();
         let expected = GovernanceLedgerExpectation::new(
             batch, admission.material.decisions_digest, admission.material.scope_digest,
             &confirmations, committed_at,

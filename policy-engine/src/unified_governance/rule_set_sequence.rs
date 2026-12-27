@@ -95,38 +95,49 @@ pub fn plan_rule_set_sequence(
     let mut steps = Vec::with_capacity(batch.changes().len());
     for change in batch.changes() {
         let draft = change.draft();
-        let set_id = draft.expected_rule_set.rule_set_id;
-        let head = heads
-            .get_mut(&set_id)
-            .ok_or(RuleSetSequenceError::Incomplete)?;
-        used.insert(set_id);
-        if head.owner_tenant_id != draft.target_tenant_id
-            || head.state != RuleSetState::Active
-            || head.expected != draft.expected_rule_set
-        {
-            return Err(RuleSetSequenceError::Conflict);
-        }
-        let before = head.expected.clone();
-        if let GovernanceAction::ReplaceRuleSetVersion { version, .. } = &draft.action {
-            if change.event().previous_generation != before.generation
-                || !seen_versions.insert((set_id, version.version().to_vec()))
+        for expected in draft.rule_sets() {
+            let set_id = expected.rule_set_id;
+            let head = heads
+                .get_mut(&set_id)
+                .ok_or(RuleSetSequenceError::Incomplete)?;
+            used.insert(set_id);
+            if head.owner_tenant_id != draft.target_tenant_id
+                || (head.state != RuleSetState::Active
+                    && !matches!(
+                        draft.action,
+                        GovernanceAction::UnbindRuleSet { .. }
+                            | GovernanceAction::RevokeConfirmation { .. }
+                    ))
+                || head.expected != *expected
             {
                 return Err(RuleSetSequenceError::Conflict);
             }
-            head.expected = ExpectedRuleSet {
-                rule_set_id: set_id,
-                generation: change.event().next_generation,
-                current_version: version.version().to_vec(),
-                current_hash: *version.hash(),
-            };
+            let before = head.expected.clone();
+            if let GovernanceAction::ReplaceRuleSetVersion { version, .. } = &draft.action {
+                if change.event().previous_generation != before.generation
+                    || !seen_versions.insert((set_id, version.version().to_vec()))
+                {
+                    return Err(RuleSetSequenceError::Conflict);
+                }
+                head.expected = ExpectedRuleSet {
+                    rule_set_id: set_id,
+                    generation: change.event().next_generation,
+                    current_version: version.version().to_vec(),
+                    current_hash: *version.hash(),
+                };
+            }
+            if matches!(draft.action, GovernanceAction::RetireRuleSet) {
+                head.state = RuleSetState::Retired;
+                head.expected.generation = change.event().next_generation;
+            }
+            steps.push(RuleSetStepCandidate {
+                batch_id: batch.batch_id(),
+                batch_digest: *batch.digest(),
+                operation_id: change.event().operation_id,
+                before,
+                after: head.expected.clone(),
+            });
         }
-        steps.push(RuleSetStepCandidate {
-            batch_id: batch.batch_id(),
-            batch_digest: *batch.digest(),
-            operation_id: change.event().operation_id,
-            before,
-            after: head.expected.clone(),
-        });
     }
     if used.len() != heads.len() {
         return Err(RuleSetSequenceError::Incomplete);

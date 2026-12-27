@@ -17,6 +17,7 @@ mod governance_fence;
 mod governance_material;
 mod id;
 mod publication;
+mod read_audit;
 mod registry;
 mod rule;
 mod rule_delta;
@@ -54,7 +55,9 @@ pub use governance::{
 pub use governance_admission::{
     GovernanceAdmissionMaterial, GovernanceAdmissionMaterialError, SignedGovernanceAdmission,
 };
-pub use governance_batch::{governance_batch_digest, GovernanceBatch, GovernanceBatchError};
+pub use governance_batch::{
+    governance_batch_digest, GovernanceBatch, GovernanceBatchError, MAX_GOVERNANCE_BATCH,
+};
 pub use governance_fence::{
     fence_plan_admission_message, fence_recovery_claims_digest, FenceAckMaterial, FenceAckPhase,
     FenceMember, FenceMemberTransitionKind, FenceMemberTransitionMaterial, FenceMembership,
@@ -71,6 +74,7 @@ pub use publication::{
     PublicationBootstrapAnchor, PublicationBootstrapError, PublicationBoundary, PublicationScope,
     PublicationScopeKind,
 };
+pub use read_audit::{SensitiveReadAuditInput, SensitiveReadAuditIntent};
 pub use registry::{
     valid_resource_action_identifiers, RegistrationState, RegistryEntry, RegistryLookup,
     RegistrySnapshot, RegistrySnapshotError,
@@ -78,6 +82,7 @@ pub use registry::{
 pub use rule::{
     canonical_rule_set_version_bytes, rule_set_version_digest, IntegrityCheckedRuleSetVersion,
     OwnerScope, Rule, RuleEffect, RuleSetContent, RuleSetContentError, TenantScope, ValidityWindow,
+    MAX_RULE_ID_BYTES,
 };
 pub use session_fence::{
     session_fence_plan_signature_message, SessionFenceAckMaterial, SessionFenceAckPhase,

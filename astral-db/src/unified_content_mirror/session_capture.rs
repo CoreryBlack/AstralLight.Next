@@ -97,7 +97,7 @@ pub async fn capture_session_cache_miss(
             .await
             .map_err(|_| Error::Unknown)?;
         let row = sqlx::query(
-            "SELECT LEFT(t.token_id,17) AS token_id,LEFT(t.session_id,17) AS session_id,LEFT(t.family_id,17) AS family_id,LEFT(t.token_digest,33) AS token_digest,t.generation AS token_generation,t.token_state,t.expires_at AS token_expires_at,LEFT(s.user_id,17) AS session_user_id,LEFT(s.identity_card_id,17) AS identity_card_id,LEFT(s.user_card_id,17) AS user_card_id,LEFT(s.tenant_id,17) AS tenant_id,LEFT(s.credential_id,17) AS credential_id,s.credential_generation,s.session_version,s.session_epoch,s.session_state,s.expires_at AS session_expires_at,LEFT(f.user_id,17) AS family_user_id,f.generation AS family_generation,f.family_state,f.expires_at AS family_expires_at,LEFT(c.user_id,17) AS credential_user_id,c.credential_state,c.generation AS credential_generation_current,c.mfa_required FROM unified_auth_access_token t JOIN unified_auth_session s ON s.session_id=t.session_id AND s.family_id=t.family_id JOIN unified_auth_session_family f ON f.family_id=s.family_id AND f.user_id=s.user_id JOIN unified_auth_credential c ON c.credential_id=s.credential_id AND c.user_id=s.user_id JOIN unified_auth_identity_card i ON i.identity_card_id=s.identity_card_id AND i.user_id=s.user_id JOIN unified_auth_user_card uc ON uc.user_card_id=s.user_card_id AND uc.user_id=s.user_id AND uc.tenant_id=s.tenant_id WHERE t.token_id=? AND t.token_state='ACTIVE' AND t.expires_at>? AND s.session_state='ACTIVE' AND s.expires_at>? AND f.family_state='ACTIVE' AND f.expires_at>? AND c.credential_state='ACTIVE'",
+            "SELECT LEFT(t.token_id,17) AS token_id,LEFT(t.session_id,17) AS session_id,LEFT(t.family_id,17) AS family_id,LEFT(t.token_digest,33) AS token_digest,t.generation AS token_generation,t.token_state,t.expires_at AS token_expires_at,LEFT(s.user_id,17) AS session_user_id,LEFT(s.identity_card_id,17) AS identity_card_id,LEFT(s.user_card_id,17) AS user_card_id,LEFT(s.tenant_id,17) AS tenant_id,LEFT(s.credential_id,17) AS credential_id,s.credential_generation,s.session_version,s.session_epoch,s.session_state,s.expires_at AS session_expires_at,LEFT(f.user_id,17) AS family_user_id,f.generation AS family_generation,f.family_state,f.expires_at AS family_expires_at,LEFT(c.user_id,17) AS credential_user_id,c.credential_state,c.generation AS credential_generation_current,c.mfa_required FROM unified_auth_access_token t JOIN unified_auth_session s ON s.session_id=t.session_id AND s.family_id=t.family_id JOIN unified_auth_session_family f ON f.family_id=s.family_id AND f.user_id=s.user_id JOIN unified_auth_credential c ON c.credential_id=s.credential_id AND c.user_id=s.user_id JOIN memory_identity_card i ON i.identity_card_id=s.identity_card_id AND i.user_id=s.user_id JOIN memory_user_card uc ON uc.user_card_id=s.user_card_id AND uc.user_id=s.user_id AND uc.tenant_id=s.tenant_id WHERE t.token_id=? AND t.token_state='ACTIVE' AND t.expires_at>? AND s.session_state='ACTIVE' AND s.expires_at>? AND f.family_state='ACTIVE' AND f.expires_at>? AND c.credential_state='ACTIVE'",
         )
         .bind(token_id.as_bytes().as_slice())
         .bind(observed_at)
@@ -123,6 +123,11 @@ pub async fn capture_session_cache_miss(
             return Err(Error::Unknown);
         }
 
+        use astral_types::unified_authorization::AuthorizationId;
+        let version=std::num::NonZeroU64::new(row.try_get("credential_generation").map_err(|_|Error::Unknown)?).ok_or(Error::Unknown)?;
+        if !crate::unified_session_candidate::family_has_assurance(&mut tx,AuthorizationId::from_bytes(family),AuthorizationId::from_bytes(credential),AuthorizationId::from_bytes(user),version,false).await.map_err(|_|Error::Unknown)?{
+            return Err(Error::Unknown);
+        }
         let mut credential_value = vec![1, ContentFamily::CredentialStates as u8];
         credential_value.extend_from_slice(&user);
         credential_value.push(lifecycle(
@@ -317,19 +322,31 @@ pub async fn capture_session_plan_content_in_transaction(
             family_ids.insert(*scope.id().as_bytes());
         }
     }
-    if family_ids.is_empty() || family_ids.len() > 257 {
+    if family_ids.is_empty()
+        || family_ids.len() > astral_types::unified_authorization::MAX_CREDENTIAL_FENCE_FAMILIES
+    {
         return Err(Error::Invalid);
     }
 
     let mut credentials = Vec::new();
     {
         let mut query = sqlx::QueryBuilder::<MySql>::new(
-            "SELECT LEFT(credential_id,17) AS credential_id,LEFT(user_id,17) AS user_id,LEFT(credential_state,17) AS credential_state,generation,mfa_required FROM unified_auth_credential WHERE credential_id=",
+            "SELECT LEFT(credential_id,17) AS credential_id,LEFT(user_id,17) AS user_id,LEFT(credential_state,17) AS credential_state,generation,mfa_required FROM unified_auth_credential WHERE ",
         );
-        if let Some(credential_id) = plan.credential_id() {
+        let all_credentials =
+            plan.kind() == astral_types::unified_authorization::SessionFenceKind::UserFactorChange;
+        if all_credentials {
+            query
+                .push("user_id=")
+                .push_bind(plan.user_id().as_bytes().to_vec())
+                .push(" ORDER BY credential_id");
+        } else if let Some(credential_id) = plan.credential_id() {
+            query.push("credential_id=");
             query.push_bind(credential_id.as_bytes().to_vec());
         } else {
-            query.push("(SELECT credential_id FROM unified_auth_session WHERE session_id=");
+            query.push(
+                "credential_id=(SELECT credential_id FROM unified_auth_session WHERE session_id=",
+            );
             query
                 .push_bind(plan.session_id().as_bytes().to_vec())
                 .push(")");
@@ -358,7 +375,7 @@ pub async fn capture_session_plan_content_in_transaction(
                     .map_err(|_| Error::Capacity)?,
             );
         }
-        if credentials.len() != 1 {
+        if credentials.is_empty() || (!all_credentials && credentials.len() != 1) {
             return Err(Error::Unknown);
         }
     }

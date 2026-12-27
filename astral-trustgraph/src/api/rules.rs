@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use astral_common::contract::{ApiResponse, EmptyResponse, PageResponse, PaginationParams};
 use astral_common::error::AppError;
-use astral_db::resolve_resource_ownership;
+
 use astral_types::{AstralError, ResourceRegistry};
 
 fn current_card_id(headers: &HeaderMap) -> Result<i64, AppError> {
@@ -209,7 +209,6 @@ pub fn rule_routes() -> Router<AppState> {
         .route("/permission-rules/{id}", delete(delete_rule))
         .route("/permission-rules/validate", post(validate_rule))
         .route("/permission-rules/registry", get(list_resource_types))
-        .route("/permission-rules/check", get(check_permission))
         .route("/permission-rules/card/{card_id}", get(list_rules_by_card))
         .route(
             "/permission-rules/card/{card_id}",
@@ -248,73 +247,6 @@ async fn delete_rules_by_card(
         .delete_rules_by_card(card_id, &mutation_context(&headers)?)
         .await?;
     Ok(Json(ApiResponse::success(EmptyResponse)))
-}
-
-/// 权限检查
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CheckPermissionQuery {
-    card_id: i64,
-    resource_type: String,
-    action_code: String,
-    resource_id: Option<i64>,
-}
-
-async fn check_permission(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<CheckPermissionQuery>,
-) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
-    let context_card_id = headers
-        .get("x-user-card-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<i64>().ok());
-    if context_card_id != Some(q.card_id) {
-        return Err(AppError(AstralError::Permission(
-            "card context does not match requested card".into(),
-        )));
-    }
-    require_card_scope(&state, &headers, q.card_id).await?;
-
-    // 统一走物理双卡上下文：principal_kind + identity_card_id 一并注入，
-    // 引擎的 check_card_active 才能完成双卡匹配校验（手工构造会缺 identity 字段）。
-    let mut ctx = astral_common::middleware::permission_check_shared::physical_policy_context(
-        &headers,
-        &q.resource_type,
-        &q.action_code,
-        q.resource_id,
-    )
-    .map_err(|status| AppError(AstralError::Permission(format!("{status}"))))?;
-    // This endpoint is a self-card permission inspection operation, not access
-    // to the query-addressed business object. Its route is explicitly global in
-    // the shared resolver, while q.resource_id remains the policy-match target.
-    let resolution = resolve_resource_ownership(
-        &state.db,
-        "permission_rule",
-        "/permission-rules/check",
-        "GET",
-        q.resource_id,
-        ctx.card_id,
-        ctx.user_id,
-    )
-    .await;
-    resolution.apply_to(&mut ctx);
-    // 与 permission_check 中间件同一份启动期冻结旗标：正式授权仓储必须携带
-    // org_scope 准入状态（default-off），避免同进程内构造出无旗标仓储造成
-    // 与策略引擎宿主不一致的 ORG_AUTHORITY_DISABLED 判定（split-brain）。
-    let repo = astral_db::SqlxRuleRepository::new(state.db.clone())
-        .with_org_scope_enabled(state.org_scope_enabled);
-    let decision = state.engine.evaluate(&ctx, &repo).await;
-    let result = if decision.allowed {
-        "ALLOW"
-    } else if decision.reason == "NO_MATCH" {
-        "NO_MATCH"
-    } else {
-        "DENY"
-    };
-    Ok(Json(ApiResponse::success(
-        serde_json::json!({ "effect": result, "reason": decision.reason }),
-    )))
 }
 
 async fn list_rules(

@@ -1,6 +1,11 @@
 [workspace]
 members = [
+    "astral-generation",
+    "astral-authorization-root",
+    "astral-clock-source",
     "policy-engine",
+    "policy-engine/compiler-tests",
+    "policy-engine/unit-tests",
     "astral-types",
     "astral-common",
     "astral-db",
@@ -18,7 +23,6 @@ members = [
     "tests-suite",
     "test-harness",
 ]
-exclude = ["integrations"]
 resolver = "2"
 
 [workspace.package]
@@ -80,10 +84,9 @@ typed-builder = "0.23"
 thiserror = "2"
 anyhow = "1"
 arc-swap = "1"
+crossbeam-utils = "0.8"
 
 # 测试
-tokio-test = "0.4"
-mockall = "0.13"
 criterion = "0.5"
 # 分配 norms 微基准（policy-engine benches：factored 共享层内存证据）
 divan = "0.1"
@@ -106,6 +109,20 @@ opt-level = 3
 
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
+
+# 减少增量构建的目标文件数量，测试链接后省去额外的 strip。
+# test 继承 dev，release 和 bench 保持独立。
+[profile.dev.package.policy-engine]
+codegen-units = 128
+strip = "none"
+
+[profile.dev.package.policy-engine-tests]
+codegen-units = 128
+strip = "none"
+
+[profile.dev.package.policy-compiler-tests]
+codegen-units = 32
+strip = "none"
 
 [profile.release]
 # 剥离所有调试符号

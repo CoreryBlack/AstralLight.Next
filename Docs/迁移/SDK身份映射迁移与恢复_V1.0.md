@@ -1,5 +1,7 @@
 # SDK Identity Mapping Migration
 
+> Historical mapping fixture only. The unified database uses [fresh initialization](README.md).
+
 This runbook accompanies `20261005000001_integration_identity_mapping.sql`. The implementation task does not execute it and does not authorize a production source mutation.
 
 ## Preflight

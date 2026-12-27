@@ -99,8 +99,8 @@ impl Trace {
 // binding and rule version. A connection error is not a successful replay.
 async fn check_source(db: &MySqlPool, f: &Fixture, expected: RollbackCheckpoint) {
     let (generation, commitment, version): (u64, Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT h.generation,h.source_commitment,r.current_version FROM unified_auth_rollback_head h
-         CROSS JOIN unified_auth_card_rule_set_binding b JOIN unified_auth_rule_set r USING(rule_set_id)
+        "SELECT h.generation,h.source_commitment,r.current_version_bytes FROM unified_auth_rollback_head h
+         CROSS JOIN memory_card_rule_set_binding b JOIN memory_rule_set r USING(rule_set_id)
          WHERE b.binding_id=? AND b.user_card_id=? AND r.rule_set_id=? AND r.owner_tenant_id=?",
     )
          .bind(f.binding.as_bytes().as_slice())

@@ -154,7 +154,7 @@ AstralLight-Next/             # Rust workspace + Rust-specific Docs
 ├── astral-monitor/            # 监控、指标与告警
 ├── e2e-bootstrap/             # 隔离启动入口
 ├── testsuite/ (tests-suite/)  # 分类测试套件(多租户极限/安全前提;编目见 tests-suite/MANIFEST.toml)
-├── integrations/             # 独立 SDK consumer 样例(nested workspace)
+├── astral-sdk-axum/tests/    # 公共 SDK HTTP 与 WebSocket 生命周期集成测试
 └── Docs/                     # Rust 工程规范、架构、迁移与 schema
 ```
 
@@ -243,6 +243,8 @@ AstralLight-Next/             # Rust workspace + Rust-specific Docs
 
 ## 6. 通用约束
 
+- 默认不在文档、证据包、Issue 回复、PR 描述或其他撰写内容中添加 AI 辅助声明。仅在用户明确要求时添加。
+
 - 同一业务能力只能有一个长期主入口，兼容入口必须有下线日期；前后端契约由文档驱动。
 - 安全控制必须可解释、可观测、可恢复；失败默认不扩大权限，不以旧快照或 source fallback 隐藏不一致。
 - Exec-L1 仅可执行可丢弃且隔离的临时服务或容器，具备 run-scoped 标识并自动清理，且绝不产生 durable 或外部可见副作用；共享服务、数据库迁移、外部可见或破坏性操作仍需用户批准和 Exec-L3 门禁。
@@ -296,7 +298,7 @@ AstralLight-Next/             # Rust workspace + Rust-specific Docs
 | MQ 部署与架构 | [`Docs/规范/统一消息协议与智能层消息规范_2026-03-18.md`](Docs/规范/统一消息协议与智能层消息规范_2026-03-18.md) |
 | 规则集完整结构、命令/读视图与轻量发布栅栏 | [`Rust后端编码规范_V1.0.md` §15.7](Docs/规范/Rust后端编码规范_V1.0.md#157-规则集完整结构与轻量发布栅栏标准2026-10-28) |
 | 规则模式与权限模型 | [`Docs/架构/Rust架构设计/Rust权限判定与规则集语义_V1.0.md`](Docs/架构/Rust架构设计/Rust权限判定与规则集语义_V1.0.md) |
-| 规则模型分析与规则集 DDL | [`Docs/sql/full_schema_v4.sql`](Docs/sql/full_schema_v4.sql) 与 Rust 架构文档 |
+| 规则模型分析与规则集 DDL | [`astral-db/fresh-schema/unified_authorization.sql`](astral-db/fresh-schema/unified_authorization.sql) 与 Rust 架构文档 |
 | 分布式授权集群测试 | 测试源码与 harness 已公开于 [`Docs/实验/分布式测试/`](Docs/实验/分布式测试/) 和 [`Docs/authorization-validation/`](Docs/authorization-validation/)；历史报告/JSON/证据归档已继承并脱敏，节点路由、二进制和部署状态未继承，真实三节点集成需受保护环境、审批和状态证据。 |
 
 ---

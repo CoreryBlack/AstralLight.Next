@@ -16,7 +16,7 @@ fn input() -> DenyAuditInput {
         session_id: id(6),
         resource: "invoice".into(),
         action: "read".into(),
-        reason: DenyReason::MatchingDeny,
+        reason: UnifiedDenyReason::MatchingDeny,
         target_digest: [7; 32],
         dependencies_digest: [8; 32],
         decided_at: 100,
@@ -42,7 +42,10 @@ fn audit_digest_binds_identity_request_decision_and_dependencies() {
     item.action = "write".into();
     changed.push(item);
     let mut item = original.clone();
-    item.reason = DenyReason::NoMatchingAllow;
+    item.reason = UnifiedDenyReason::ScopeDenied;
+    changed.push(item);
+    let mut item = original.clone();
+    item.reason = UnifiedDenyReason::NoMatchingAllow;
     changed.push(item);
     let mut item = original.clone();
     item.target_digest[0] ^= 1;

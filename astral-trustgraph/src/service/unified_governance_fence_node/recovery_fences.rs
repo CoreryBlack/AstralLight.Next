@@ -663,10 +663,8 @@ impl GovernanceFenceNode {
         &self,
         observed: &RecoveredNodeFenceSet,
         completed: &super::member_transition::PreparedNodeMemberTransition,
-    ) -> Result<
-        policy_engine::unified_request_fence::LocalServiceLeaseEpoch,
-        GovernanceFenceNodeError,
-    > {
+    ) -> Result<policy_engine::unified_request_fence::RecoveredGeneration, GovernanceFenceNodeError>
+    {
         use GovernanceFenceNodeError as Error;
         let Some(digest) = completed.reconciled_digest() else {
             return Err(Error::Unknown);

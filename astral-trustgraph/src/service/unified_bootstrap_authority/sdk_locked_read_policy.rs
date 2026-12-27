@@ -4,14 +4,10 @@ use super::UnifiedBootstrapSelfAuthority;
 mod stage;
 use crate::service::unified_target_owner::UnifiedSdkReadTargetLock;
 use astral_common::unified_gateway::BoundUnifiedRequest;
-use astral_db::{
-    unified_deny_audit::UnifiedPolicyDenyAuditStore,
-    unified_policy_snapshot::UnifiedPolicySnapshotPins,
-};
-use astral_types::unified_authorization::{
-    AuthorizationId, PublicationScope, PublicationScopeKind,
-};
+
+use astral_types::unified_authorization::AuthorizationId;
 use ed25519_dalek::Signer;
+use policy_engine::RequestOwner;
 use policy_engine::{
     unified_authority_attestation_message, unified_rules::TargetDependency, UnifiedAuthorityProof,
     UnifiedCaptureNonce, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt, UnifiedLockedRead,
@@ -24,7 +20,6 @@ pub use stage::{
     MAX_UNIFIED_SDK_READ_OUTPUT_BYTES,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const TARGET_WINDOW_MS: u64 = 4_000;
@@ -49,17 +44,13 @@ pub struct UnifiedSdkLockedReadPolicy<'g, 'a, 'db, 'r, 'o> {
     target: &'g mut UnifiedSdkReadTargetLock<'a, 'db, 'r, 'o>,
     bound: BoundUnifiedRequest,
     read: UnifiedLockedRead,
-    card_scope: PublicationScope,
-    rule_scopes: Vec<PublicationScope>,
     authority_digest: [u8; 32],
 }
 
 struct ReadRepository<'g, 'a, 'db, 'r, 'o> {
     authority: &'g UnifiedBootstrapSelfAuthority,
-    target: Mutex<&'g mut UnifiedSdkReadTargetLock<'a, 'db, 'r, 'o>>,
+    target: RequestOwner<&'g mut UnifiedSdkReadTargetLock<'a, 'db, 'r, 'o>>,
     bound: &'g BoundUnifiedRequest,
-    card_scope: PublicationScope,
-    rule_scopes: &'g [PublicationScope],
     authority_digest: [u8; 32],
 }
 
@@ -94,27 +85,14 @@ impl UnifiedBootstrapSelfAuthority {
             || bound.token() != target.token()
             || target.rule_sets().len() + 1 > self.limits.max_scopes
             || !target.admission().matches_policy_pins(
-                self.database.fingerprint(),
+                self.sdk_database().fingerprint(),
                 &self.gateway_secret,
                 self.signer.verifying_key().to_bytes(),
             )
         {
             return Err(Error::Invalid);
         }
-        let card_scope = PublicationScope {
-            tenant_id: actor.tenant_id,
-            aggregate_id: actor.user_card_id,
-            kind: PublicationScopeKind::CardBindings,
-        };
-        let rule_scopes: Vec<_> = target
-            .rule_sets()
-            .iter()
-            .map(|set| PublicationScope {
-                tenant_id: actor.tenant_id,
-                aggregate_id: *set,
-                kind: PublicationScopeKind::SharedRuleSet,
-            })
-            .collect();
+
         let mut hash = Sha256::new();
         hash.update(b"astrallight/unified-sdk/locked-read-policy/1\0");
         hash.update(self.authority_digest);
@@ -123,14 +101,13 @@ impl UnifiedBootstrapSelfAuthority {
         let authority_digest: [u8; 32] = hash.finalize().into();
         let request = bound
             .policy_request(audit_id, self.limits.timeout)
+            .and_then(|request| request.with_sdk_fence(target.admission().application_id()))
             .map_err(|_| Error::Invalid)?;
         let engine = self.policy_engine().map_err(|_| Error::Unavailable)?;
         let repository = ReadRepository {
             authority: self,
-            target: Mutex::new(&mut *target),
+            target: RequestOwner::new(&mut *target),
             bound: &bound,
-            card_scope,
-            rule_scopes: &rule_scopes,
             authority_digest,
         };
         let probe = UnifiedLockedReadProbe::new(&request).map_err(|_| Error::Invalid)?;
@@ -141,13 +118,12 @@ impl UnifiedBootstrapSelfAuthority {
         if read.validity().remaining().is_none() {
             return Err(Error::Unavailable);
         }
+        drop(repository);
         Ok(UnifiedSdkLockedReadPolicy {
             authority: self,
             target,
             bound,
             read,
-            card_scope,
-            rule_scopes,
             authority_digest,
         })
     }
@@ -174,10 +150,8 @@ impl UnifiedSdkLockedReadPolicy<'_, '_, '_, '_, '_> {
             .map_err(|_| Error::Unavailable)?;
         let repository = ReadRepository {
             authority: self.authority,
-            target: Mutex::new(&mut *self.target),
+            target: RequestOwner::new(&mut *self.target),
             bound: &self.bound,
-            card_scope: self.card_scope,
-            rule_scopes: &self.rule_scopes,
             authority_digest: self.authority_digest,
         };
         let started = Instant::now();
@@ -201,32 +175,27 @@ impl UnifiedPolicyRepository for ReadRepository<'_, '_, '_, '_, '_> {
         nonce: UnifiedCaptureNonce,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let started = Instant::now();
-        let mut target = self.target.lock().await;
-        let pins = UnifiedPolicySnapshotPins {
-            database: &self.authority.database,
-            governance_public_key: self.authority.signer.verifying_key().to_bytes(),
-            registry_generation: self.authority.registry_generation,
-            registry_hash: self.authority.registry_hash,
-            anchors: &self.authority.anchors,
-            limits: self.authority.limits,
-            max_gateway_skew_ms: self.authority.max_gateway_skew_ms,
+        let target = self.target.take()?;
+        let evidence = if self.authority.replica_stage.get().is_some() {
+            self.authority
+                .sdk_evidence(self.bound, request, self.authority_digest, true)?
+        } else {
+            #[cfg(not(any(test, feature = "test-support")))]
+            return Err(UnifiedPolicyRepositoryError);
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let sets = target.rule_sets().to_vec();
+                self.authority
+                    .sdk_fixture(
+                        target.transaction(),
+                        self.bound,
+                        request,
+                        self.authority_digest,
+                        &sets,
+                    )
+                    .await?
+            }
         };
-        let evidence = self
-            .authority
-            .capture_locked_source(
-                target.transaction(),
-                &pins,
-                super::source_policy::LockedCandidateInput {
-                    bound: self.bound,
-                    request,
-                    scopes: astral_db::unified_policy_snapshot::UnifiedPolicyScopes {
-                        card: self.card_scope,
-                        rule_sets: self.rule_scopes,
-                    },
-                    authority_digest: self.authority_digest,
-                },
-            )
-            .await?;
         let offset =
             u64::try_from(nonce.elapsed().as_millis()).map_err(|_| UnifiedPolicyRepositoryError)?;
         target
@@ -250,6 +219,7 @@ impl UnifiedPolicyRepository for ReadRepository<'_, '_, '_, '_, '_> {
         ));
         metrics::histogram!("astral_unified_sdk_locked_read_policy_capture_seconds")
             .record(started.elapsed().as_secs_f64());
+        self.target.complete(target);
         Ok(evidence)
     }
 
@@ -257,14 +227,6 @@ impl UnifiedPolicyRepository for ReadRepository<'_, '_, '_, '_, '_> {
         &self,
         intent: &UnifiedDenyAuditIntent,
     ) -> Result<UnifiedDenyAuditReceipt, UnifiedPolicyRepositoryError> {
-        UnifiedPolicyDenyAuditStore::new(
-            &self.authority.pool,
-            &self.authority.database,
-            self.authority.limits.timeout,
-        )
-        .map_err(|_| UnifiedPolicyRepositoryError)?
-        .persist(intent)
-        .await
-        .map_err(|_| UnifiedPolicyRepositoryError)
+        self.authority.sdk_denial(intent).await
     }
 }

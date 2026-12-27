@@ -196,7 +196,7 @@ mod tests {
             id(1),
             [3; 32],
             one,
-            [FenceMember::new(id(2), node.verifying_key().to_bytes()).unwrap()],
+            [FenceMember::new(id(2), id(2), node.verifying_key().to_bytes()).unwrap()],
         )
         .unwrap();
         let verifier = SessionFenceVerifier::new(

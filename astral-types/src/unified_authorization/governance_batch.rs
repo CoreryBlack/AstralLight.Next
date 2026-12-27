@@ -14,7 +14,7 @@ use super::{
     PreparedGovernanceChange,
 };
 
-const MAX_BATCH: usize = 64;
+pub const MAX_GOVERNANCE_BATCH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GovernanceBatch {
@@ -73,7 +73,7 @@ pub fn governance_batch_digest(
     {
         return Err(GovernanceBatchError::InvalidId);
     }
-    if events.is_empty() || events.len() > MAX_BATCH {
+    if events.is_empty() || events.len() > MAX_GOVERNANCE_BATCH {
         return Err(GovernanceBatchError::InvalidSize);
     }
     let mut operation_ids = BTreeSet::new();
@@ -128,7 +128,7 @@ impl GovernanceBatch {
         batch_id: AuthorizationId,
         changes: Vec<PreparedGovernanceChange>,
     ) -> Result<Self, GovernanceBatchError> {
-        if changes.is_empty() || changes.len() > MAX_BATCH {
+        if changes.is_empty() || changes.len() > MAX_GOVERNANCE_BATCH {
             return Err(GovernanceBatchError::InvalidSize);
         }
         let actor = changes[0].draft().actor;
@@ -137,6 +137,30 @@ impl GovernanceBatch {
             change.draft().actor != actor || change.draft().target_tenant_id != target_tenant_id
         }) {
             return Err(GovernanceBatchError::MixedAuthority);
+        }
+        let mut transitions = BTreeSet::new();
+        let mut confirmations = BTreeSet::new();
+        let mut confirmation_ids = BTreeSet::new();
+        for change in &changes {
+            if let Some(id) = change.draft().action.inserted_confirmation_id() {
+                if !confirmation_ids.insert(id) {
+                    return Err(GovernanceBatchError::DuplicateIdentity);
+                }
+            }
+            match &change.draft().action {
+                super::GovernanceAction::SetUserCardState { user_card_id, .. }
+                    if !transitions.insert(*user_card_id) =>
+                {
+                    return Err(GovernanceBatchError::DuplicateIdentity)
+                }
+                super::GovernanceAction::ConfirmBinding { binding, .. }
+                | super::GovernanceAction::BindRuleSet { binding, .. }
+                    if !confirmations.insert(binding.binding_id) =>
+                {
+                    return Err(GovernanceBatchError::DuplicateIdentity)
+                }
+                _ => {}
+            }
         }
         let events: Vec<_> = changes
             .iter()

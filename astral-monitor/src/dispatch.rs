@@ -60,7 +60,7 @@ impl AlertNotificationSink for MonitorService {
 /// 派发单条告警：对启用的 WEBHOOK 渠道逐一真实外发，并写一条活动日志汇总。
 ///
 /// 无任何 WEBHOOK 渠道时不写活动日志（避免每个告警周期产生噪音行）。
-pub async fn dispatch_alert<S: AlertNotificationSink + ?Sized>(
+pub(crate) async fn dispatch_alert<S: AlertNotificationSink + ?Sized>(
     sink: &S,
     alert: &AlertNotification,
 ) {

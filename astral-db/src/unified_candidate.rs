@@ -14,7 +14,7 @@ use astral_types::unified_authorization::{
     LifecycleState, OwnerScope, RegistrySnapshot, Removal, TenantRecord, TenantScope,
     UserCardRecord, UserCardState, UserRecord, ValidityWindow,
 };
-use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
+use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 mod actor_policy_lock;
 mod binding_candidate;
@@ -24,6 +24,7 @@ mod dependency;
 mod dependency_digest;
 mod governance_confirmation_lock;
 mod governance_impact_lock;
+pub(crate) use governance_impact_lock::lock_batch_rows;
 mod governance_lock;
 mod governance_rule_set_lock;
 mod governance_scope;
@@ -44,7 +45,9 @@ pub use binding_candidate::CapturedBindingSetCandidate;
 pub use card_creation::LockedCardCreationScope;
 pub use delegation::{CapturedGovernanceDelegationCandidate, GovernanceDelegationCaptureRequest};
 pub use dependency::{CandidateDependencyBuildError, CapturedDependencyCandidate};
-pub(crate) use dependency_digest::{empty_card_relation_hash, shared_rule_set_hash};
+pub(crate) use dependency_digest::{
+    card_relation_hash, empty_card_relation_hash, shared_rule_set_hash,
+};
 pub use governance_confirmation_lock::LockedGovernanceConfirmationCandidates;
 pub use governance_impact_lock::LockedGovernanceImpactCandidates;
 pub use governance_lock::{
@@ -60,12 +63,11 @@ pub use projection::{CardProjectionCandidate, SharedRuleSetReferenceCandidate};
 pub(crate) use publisher_source::capture_publication_source_in_tx;
 pub use rule_rows::{RuleSetCandidateCapture, SourceRulesCapture};
 pub use rule_set_collection::{
-    collection_tree_generation, rule_set_collection_target, LockedRuleSetCollectionScope,
-    LockedRuleSetPage,
+    rule_set_collection_target, LockedRuleSetCollectionScope, LockedRuleSetPage,
 };
 pub use rule_set_creation::LockedRuleSetCreationScope;
 pub use rule_set_read::{LockedRuleSetReadScope, PublishedRuleSetDetail, RuleSetDetailCandidate};
-pub use user_card_read::{LockedUserCardReadScope, UserCardDetailCandidate};
+pub use user_card_read::UserCardDetailCandidate;
 
 const MAX_BINDINGS: usize = 4096;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
@@ -221,14 +223,11 @@ pub async fn read_pinned_registry_candidate(
     }
     let started = Instant::now();
     let result = tokio::time::timeout(timeout, async {
-        let mut connection = pool.acquire().await.map_err(|_| Error::Unavailable)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
+        let mut connection = crate::UnifiedConnection::acquire(pool)
             .await
             .map_err(|_| Error::Unavailable)?;
         let mut tx = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            .snapshot()
             .await
             .map_err(|_| Error::Unavailable)?;
         authority
@@ -247,6 +246,7 @@ pub async fn read_pinned_registry_candidate(
             .await
             .map_err(|_| Error::Unavailable)?;
         tx.rollback().await.map_err(|_| Error::Unavailable)?;
+        connection.release();
         Ok(registry)
     })
     .await
@@ -285,16 +285,16 @@ fn binding_layer(value: &[u8]) -> Result<BindingLayer, CaptureError> {
 
 fn owner_scope(value: &[u8]) -> Result<OwnerScope, CaptureError> {
     match value {
-        b"self" => Ok(OwnerScope::SelfUser),
-        b"all" => Ok(OwnerScope::AllUsers),
+        b"SELF" => Ok(OwnerScope::SelfUser),
+        b"ALL" => Ok(OwnerScope::AllUsers),
         _ => Err(CaptureError::InvalidField),
     }
 }
 
 fn tenant_scope(value: &[u8]) -> Result<TenantScope, CaptureError> {
     match value {
-        b"self" => Ok(TenantScope::SelfTenant),
-        b"self+descendants" => Ok(TenantScope::SelfAndDescendants),
+        b"SELF" => Ok(TenantScope::SelfTenant),
+        b"SELF_AND_DESCENDANTS" => Ok(TenantScope::SelfAndDescendants),
         _ => Err(CaptureError::InvalidField),
     }
 }
@@ -347,16 +347,11 @@ async fn capture_inner(
     observed_at: i64,
     budget: CaptureBudget,
 ) -> Result<CardCandidateCapture, CaptureError> {
-    let mut connection = pool.acquire().await?;
-    connection.close_on_drop();
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        .execute(&mut *connection)
-        .await?;
-    let mut tx = connection
-        .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-        .await?;
+    let mut connection = crate::UnifiedConnection::acquire(pool).await?;
+    let mut tx = connection.snapshot().await?;
     let capture = capture_card_candidates_in_tx(&mut tx, requested, budget, observed_at).await?;
     tx.rollback().await?;
+    connection.release();
     Ok(capture)
 }
 
@@ -388,120 +383,106 @@ pub(crate) async fn capture_card_for_observation(
     if observed_at <= 0 {
         return Err(CaptureError::InvalidField);
     }
-    let user =
-        sqlx::query("SELECT LEFT(user_id, 17) AS user_id, LEFT(user_state,17) AS user_state FROM unified_auth_user WHERE user_id = ?")
-            .bind(requested.user_id.as_bytes().as_slice())
-            .fetch_optional(&mut **tx)
-            .await?
-            .map(|row| {
-                Ok::<_, CaptureError>(UserRecord {
-                    user_id: id(row.try_get("user_id")?)?,
-                    state: lifecycle_state(&row.try_get::<Vec<u8>, _>("user_state")?)?,
-                })
+    // Independent optional identities and singleton heads in the same
+    // snapshot. The tenant still requires an exact matching card.
+    let row = sqlx::query(
+        "SELECT u.user_id,LEFT(u.user_state,17) AS user_state,
+         i.identity_card_id,i.user_id AS iuser,i.generation,LEFT(i.identity_state,17) AS identity_state,
+         i.valid_from AS ifrom,i.valid_until AS iuntil,
+         c.user_card_id,c.user_id AS cuser,c.tenant_id AS ctenant,LEFT(c.status,17) AS status,
+         c.binding_set_generation,c.valid_from,c.valid_until,
+         t.tenant_id,t.parent_tenant_id,LEFT(t.tenant_state,17) AS tenant_state,
+         r.generation AS registry_gen,h.generation AS tree_gen
+         FROM (SELECT 1) seed
+         LEFT JOIN memory_user u ON u.user_id=?
+         LEFT JOIN memory_identity_card i ON i.identity_card_id=? AND i.user_id=?
+         LEFT JOIN memory_user_card c ON c.user_card_id=? AND c.user_id=? AND c.tenant_id=?
+         LEFT JOIN memory_tenant t ON t.tenant_id=c.tenant_id
+         LEFT JOIN unified_auth_registry_head r ON r.singleton_id=1
+         LEFT JOIN unified_auth_tenant_tree_head h ON h.singleton_id=1")
+        .bind(requested.user_id.as_bytes().as_slice())
+        .bind(requested.identity_card_id.as_bytes().as_slice())
+        .bind(requested.user_id.as_bytes().as_slice())
+        .bind(requested.user_card_id.as_bytes().as_slice())
+        .bind(requested.user_id.as_bytes().as_slice())
+        .bind(requested.tenant_id.as_bytes().as_slice())
+        .fetch_one(&mut **tx).await?;
+    let user = row
+        .try_get::<Option<Vec<u8>>, _>("user_id")?
+        .map(|_| {
+            Ok::<_, CaptureError>(UserRecord {
+                user_id: id(row.try_get("user_id")?)?,
+                state: lifecycle_state(&row.try_get::<Vec<u8>, _>("user_state")?)?,
             })
-            .transpose()?;
-
-    let identity_card = sqlx::query(
-        "SELECT LEFT(identity_card_id, 17) AS identity_card_id, LEFT(user_id, 17) AS user_id, generation, \
-         LEFT(identity_state,17) AS identity_state, valid_from, valid_until \
-         FROM unified_auth_identity_card \
-         WHERE identity_card_id = ? AND user_id = ?",
-    )
-    .bind(requested.identity_card_id.as_bytes().as_slice())
-    .bind(requested.user_id.as_bytes().as_slice())
-    .fetch_optional(&mut **tx)
-    .await?
-    .map(|row| {
-        Ok::<_, CaptureError>((
-            IdentityCardRecord {
-                identity_card_id: id(row.try_get("identity_card_id")?)?,
-                user_id: id(row.try_get("user_id")?)?,
-                state: lifecycle_state(&row.try_get::<Vec<u8>, _>("identity_state")?)?,
-                validity: ValidityWindow::normalize_optional(Some(ValidityWindow {
-                    from: row.try_get("valid_from")?,
-                    until: row.try_get("valid_until")?,
-                })),
-            },
-            generation(row.try_get("generation")?)?,
-        ))
-    })
-    .transpose()?
-    .unzip();
-
-    let user_card = sqlx::query(
-        "SELECT LEFT(user_card_id, 17) AS user_card_id, LEFT(user_id, 17) AS user_id, \
-         LEFT(tenant_id, 17) AS tenant_id, LEFT(card_state, 17) AS card_state, \
-         binding_set_generation, valid_from, valid_until \
-         FROM unified_auth_user_card WHERE user_card_id = ? AND user_id = ? AND tenant_id = ?",
-    )
-    .bind(requested.user_card_id.as_bytes().as_slice())
-    .bind(requested.user_id.as_bytes().as_slice())
-    .bind(requested.tenant_id.as_bytes().as_slice())
-    .fetch_optional(&mut **tx)
-    .await?
-    .map(|row| {
-        Ok::<_, CaptureError>((
-            UserCardRecord {
-                user_card_id: id(row.try_get("user_card_id")?)?,
-                user_id: id(row.try_get("user_id")?)?,
+        })
+        .transpose()?;
+    let identity_card = row
+        .try_get::<Option<Vec<u8>>, _>("identity_card_id")?
+        .map(|_| {
+            Ok::<_, CaptureError>((
+                IdentityCardRecord {
+                    identity_card_id: id(row.try_get("identity_card_id")?)?,
+                    user_id: id(row.try_get("iuser")?)?,
+                    state: lifecycle_state(&row.try_get::<Vec<u8>, _>("identity_state")?)?,
+                    validity: ValidityWindow::normalize_optional(Some(ValidityWindow {
+                        from: row.try_get("ifrom")?,
+                        until: row.try_get("iuntil")?,
+                    })),
+                },
+                generation(row.try_get("generation")?)?,
+            ))
+        })
+        .transpose()?
+        .unzip();
+    let user_card = row
+        .try_get::<Option<Vec<u8>>, _>("user_card_id")?
+        .map(|_| {
+            Ok::<_, CaptureError>((
+                UserCardRecord {
+                    user_card_id: id(row.try_get("user_card_id")?)?,
+                    user_id: id(row.try_get("cuser")?)?,
+                    tenant_id: id(row.try_get("ctenant")?)?,
+                    state: card_state(&row.try_get::<Vec<u8>, _>("status")?)?,
+                    validity: ValidityWindow::normalize_optional(Some(ValidityWindow {
+                        from: row.try_get("valid_from")?,
+                        until: row.try_get("valid_until")?,
+                    })),
+                },
+                generation(row.try_get("binding_set_generation")?)?,
+            ))
+        })
+        .transpose()?
+        .unzip();
+    let tenant = row
+        .try_get::<Option<Vec<u8>>, _>("tenant_id")?
+        .map(|_| {
+            Ok::<_, CaptureError>(TenantRecord {
                 tenant_id: id(row.try_get("tenant_id")?)?,
-                state: card_state(&row.try_get::<Vec<u8>, _>("card_state")?)?,
-                validity: ValidityWindow::normalize_optional(Some(ValidityWindow {
-                    from: row.try_get("valid_from")?,
-                    until: row.try_get("valid_until")?,
-                })),
-            },
-            generation(row.try_get("binding_set_generation")?)?,
-        ))
-    })
-    .transpose()?
-    .unzip();
-
-    let registry_generation =
-        sqlx::query("SELECT generation FROM unified_auth_registry_head WHERE singleton_id = 1")
-            .fetch_optional(&mut **tx)
-            .await?
-            .map(|row| generation(row.try_get("generation")?))
-            .transpose()?;
-    let tenant_tree_generation =
-        sqlx::query("SELECT generation FROM unified_auth_tenant_tree_head WHERE singleton_id = 1")
-            .fetch_optional(&mut **tx)
-            .await?
-            .map(|row| generation(row.try_get("generation")?))
-            .transpose()?;
+                parent_tenant_id: optional_id(row.try_get("parent_tenant_id")?)?,
+                state: lifecycle_state(&row.try_get::<Vec<u8>, _>("tenant_state")?)?,
+            })
+        })
+        .transpose()?;
+    let registry_generation = row
+        .try_get::<Option<u64>, _>("registry_gen")?
+        .map(generation)
+        .transpose()?;
+    let tenant_tree_generation = row
+        .try_get::<Option<u64>, _>("tree_gen")?
+        .map(generation)
+        .transpose()?;
     let registry = match registry_generation {
         Some(generation) => Some(registry::capture(tx, generation).await?),
         None => None,
     };
-
-    let tenant = sqlx::query(
-        "SELECT LEFT(t.tenant_id, 17) AS tenant_id, LEFT(t.parent_tenant_id, 17) AS parent_tenant_id, \
-         LEFT(t.tenant_state,17) AS tenant_state \
-         FROM unified_auth_tenant t \
-         WHERE t.tenant_id = ? AND EXISTS (SELECT 1 FROM unified_auth_user_card c \
-         WHERE c.user_card_id = ? AND c.user_id = ? AND c.tenant_id = t.tenant_id)",
-    )
-    .bind(requested.tenant_id.as_bytes().as_slice())
-    .bind(requested.user_card_id.as_bytes().as_slice())
-    .bind(requested.user_id.as_bytes().as_slice())
-    .fetch_optional(&mut **tx)
-    .await?
-    .map(|row| {
-        Ok::<_, CaptureError>(TenantRecord {
-            tenant_id: id(row.try_get("tenant_id")?)?,
-            parent_tenant_id: optional_id(row.try_get("parent_tenant_id")?)?,
-            state: lifecycle_state(&row.try_get::<Vec<u8>, _>("tenant_state")?)?,
-        })
-    })
-    .transpose()?;
 
     let rows = sqlx::query(
         "SELECT LEFT(b.binding_id, 17) AS binding_id, LEFT(b.user_card_id, 17) AS user_card_id, \
          LEFT(b.rule_set_id, 17) AS rule_set_id, LEFT(b.binding_layer, 8) AS binding_layer, \
          b.valid_from, b.valid_until, LEFT(b.owner_scope, 25) AS owner_scope, \
          LEFT(b.tenant_scope, 25) AS tenant_scope, b.removed_at, LEFT(b.removed_by, 17) AS removed_by \
-         FROM unified_auth_card_rule_set_binding b \
-         JOIN unified_auth_user_card c ON c.user_card_id = b.user_card_id \
+         FROM memory_card_rule_set_binding b \
+         JOIN memory_user_card c ON c.user_card_id = b.user_card_id \
          WHERE b.user_card_id = ? AND c.user_id = ? AND c.tenant_id = ? \
          AND (b.removed_at IS NULL OR b.removed_at <= 0 OR b.removed_at > ? OR b.removed_by IS NULL \
               OR b.removed_by = X'00000000000000000000000000000000') \
@@ -590,7 +571,8 @@ mod tests {
         assert!(generation(0).is_err());
         assert!(generation(u64::MAX).is_err());
         assert!(generation(1).is_ok());
-        assert!(owner_scope(b"ALL").is_err());
+        assert_eq!(owner_scope(b"ALL").unwrap(), OwnerScope::AllUsers);
+        assert!(owner_scope(b"all").is_err());
         assert!(tenant_scope(b"descendants").is_err());
         assert!(binding_layer(b"TEMPLATE").is_err());
         assert!(removal(Some(1), None).is_err());

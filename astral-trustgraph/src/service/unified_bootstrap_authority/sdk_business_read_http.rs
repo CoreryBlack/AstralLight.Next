@@ -99,7 +99,7 @@ impl CandidateUnifiedSdkBusinessReadApi {
             || owner.registration_digest() != registration
             || reader.registration_digest() != registration
             || !admission.matches_policy_pins(
-                authority.database.fingerprint(),
+                authority.sdk_database().fingerprint(),
                 &authority.gateway_secret,
                 authority.signer.verifying_key().to_bytes(),
             )
@@ -131,7 +131,7 @@ impl CandidateUnifiedSdkBusinessReadApi {
             return Err("SDK business read resource or action is not active");
         }
         authority
-            .verify_sensitive_read_schema()
+            .verify_sdk_audit()
             .await
             .map_err(|_| "sensitive audit schema unavailable")?;
         Ok(Self {

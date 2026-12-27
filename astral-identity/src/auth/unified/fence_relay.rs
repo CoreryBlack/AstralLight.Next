@@ -16,8 +16,6 @@ use sqlx::{MySql, MySqlPool, Transaction};
 
 #[path = "fence_relay/inbox.rs"]
 mod inbox;
-#[path = "fence_relay/lifecycle.rs"]
-mod lifecycle;
 #[path = "fence_relay/store.rs"]
 mod store;
 #[path = "fence_relay/worker.rs"]
@@ -29,7 +27,6 @@ pub use inbox::{
     ExpiredSessionFenceInbox, SessionFenceApplyError, SessionFenceInboxAttempt,
     SessionFenceInboxObservation, SessionFenceInboxOutcome, SessionFenceInvalidator,
 };
-pub(crate) use lifecycle::{relay_enabled_from_env, SessionFenceRelayWorker};
 pub use worker::{SessionFenceRelayRunner, SessionFenceRelayTick};
 
 const MAX_ATTEMPTS: u32 = 8;

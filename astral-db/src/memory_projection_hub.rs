@@ -28,9 +28,6 @@ use crate::grant_repository::{
 
 mod assembly_cache;
 mod invalidation;
-mod repository;
-
-pub use repository::MemoryMirroredRuleRepository;
 
 use assembly_cache::{AssemblyCache, AssemblyStamp};
 pub use invalidation::EvidenceInvalidationRequest;
@@ -61,8 +58,6 @@ pub fn acquire_source_guard() -> Result<Option<SourceTransactionGuard>, astral_t
     }
 }
 
-/// 装配侧便捷判定：单机入口据此决定是否用 [`MemoryMirroredRuleRepository`]
-/// 包裹既有仓储链。
 pub fn memory_mirror_is_installed() -> bool {
     memory_projection_hub().is_some()
 }
@@ -1853,8 +1848,7 @@ pub async fn refresh_from_durable(pool: &MySqlPool, identity: &ProjectionAggrega
 #[cfg(test)]
 mod tests {
     mod assembly_cache;
-    mod evaluate_experimental;
-    pub(crate) mod evaluate_performance;
+    mod evaluate_performance;
     mod performance;
 
     use super::*;
@@ -3916,75 +3910,6 @@ mod tests {
         assert!(hub.channel_is_suspect());
     }
 
-    /// 辅助镜像端口的装饰器回落：hub 未安装（多节点/Rabbit 模式）时
-    /// `MemoryMirroredRuleRepository` 必须把 org/GA 端口原样转发 inner，
-    /// 与既有 DB 链逐字节同语义（default-off 合同的一半，另一半由
-    /// auxiliary_authorization_mirror 的"镜像不适用返回 None"覆盖）。
-    #[tokio::test]
-    async fn auxiliary_ports_forward_to_inner_without_hub_or_mirror() {
-        use policy_engine::RuleRepository;
-
-        struct ForwardProbe {
-            org_called: std::sync::Arc<std::sync::Mutex<bool>>,
-            ga_called: std::sync::Arc<std::sync::Mutex<bool>>,
-        }
-
-        #[async_trait::async_trait]
-        impl policy_engine::RuleRepository for ForwardProbe {
-            async fn check_card_active(
-                &self,
-                _ctx: &astral_types::PolicyContext,
-            ) -> Result<bool, astral_types::PolicyError> {
-                Ok(false)
-            }
-
-            async fn load_published_card_authorization(
-                &self,
-                _scope: &astral_types::PublishedCardEvidenceScope,
-            ) -> Result<Option<Arc<PublishedCardAuthorization>>, astral_types::PolicyError>
-            {
-                Ok(None)
-            }
-
-            async fn load_org_authorization(
-                &self,
-                _ctx: &astral_types::PolicyContext,
-            ) -> Result<policy_engine::org_admission::OrgAuthorityRead, astral_types::PolicyError>
-            {
-                *self.org_called.lock().unwrap() = true;
-                Ok(policy_engine::org_admission::OrgAuthorityRead::Unmanaged)
-            }
-
-            async fn is_active_global_admin(
-                &self,
-                _user_id: i64,
-            ) -> Result<bool, astral_types::PolicyError> {
-                *self.ga_called.lock().unwrap() = true;
-                Ok(true)
-            }
-        }
-
-        let org_called = std::sync::Arc::new(std::sync::Mutex::new(false));
-        let ga_called = std::sync::Arc::new(std::sync::Mutex::new(false));
-        let repo = MemoryMirroredRuleRepository::new(ForwardProbe {
-            org_called: org_called.clone(),
-            ga_called: ga_called.clone(),
-        });
-        let context = astral_types::PolicyContext::builder()
-            .user_id(Some(11))
-            .identity_card_id(Some(111))
-            .card_id(Some(222))
-            .tenant_id(Some(100))
-            .action("read".to_owned())
-            .build();
-        assert!(matches!(
-            repo.load_org_authorization(&context).await,
-            Ok(policy_engine::org_admission::OrgAuthorityRead::Unmanaged)
-        ));
-        assert!(repo.is_active_global_admin(11).await.unwrap());
-        assert!(*org_called.lock().unwrap());
-        assert!(*ga_called.lock().unwrap());
-    }
     // ===== 供给链上限探针（release + --ignored）：安装→装配→serve→失效→再装配全周期 =====
 
     fn probe_grants(count: usize) -> Vec<CanonicalGrant> {

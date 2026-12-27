@@ -3,9 +3,37 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::task::JoinSet;
 
-// Measure continuous successful reads for longer than a whole writer term.
+// Measure continuous successful reads for across the entire idle window.
 // The publication phase is measured separately and may deliberately return 503.
 const STEADY: Duration = Duration::from_millis(4500);
+
+// No HTTP response can be substituted once the terminal has accepted
+// bytes. Count a cut socket as unavailable, never as a successful read.
+const INTERRUPTED: u16 = 0;
+
+fn interrupted(e: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    if e.is_connect() || e.is_timeout() {
+        return false;
+    }
+    let mut source = e.source();
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+            || error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                )
+            })
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
 
 struct Sample {
     status: u16,
@@ -61,7 +89,8 @@ fn report_cutover(
     }
     let percentile =
         |p: usize| latencies.get((latencies.len() * p).div_ceil(100).saturating_sub(1));
-    let unavailable = codes.get(&503).copied().unwrap_or_default();
+    let interrupted = codes.get(&INTERRUPTED).copied().unwrap_or_default();
+    let unavailable = codes.get(&503).copied().unwrap_or_default() + interrupted;
     let window_ms = elapsed_ms.saturating_sub(STEADY.as_millis()).max(1);
     println!(
         "CLUSTER {}",
@@ -69,7 +98,7 @@ fn report_cutover(
         "all_phase_successful_rps":success as f64 * 1000.0 / elapsed_ms as f64,
         "change_phase_successful_rps":codes.get(&200).copied().unwrap_or_default() as f64 * 1000.0 / window_ms as f64,
         "p50_us":percentile(50),"p95_us":percentile(95),"p99_us":percentile(99),"max_us":latencies.last(),
-        "worst_client_gap_us":longest_gap_us})
+        "interrupted":interrupted,"unavailable":unavailable,"worst_client_gap_us":longest_gap_us})
     );
     // In-flight responses may be invalidated once per publication. Repeated
     // 503 storms and hiding failure in a multi-second wait both fail.
@@ -111,9 +140,17 @@ async fn observed_detail(
     token: &str,
     id: &str,
 ) -> (u16, Option<u64>) {
-    let response = client.get(url).bearer_auth(token).send().await.unwrap();
+    let response = match client.get(url).bearer_auth(token).send().await {
+        Ok(r) => r,
+        Err(e) if interrupted(&e) => return (INTERRUPTED, None),
+        Err(e) => panic!("unexpected detail transport error: {}", e.without_url()),
+    };
     let status = response.status().as_u16();
-    let body = response.bytes().await.unwrap();
+    let body = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(e) if interrupted(&e) => return (INTERRUPTED, None),
+        Err(e) => panic!("unexpected detail body error: {}", e.without_url()),
+    };
     if status != 200 {
         return (status, None);
     }
@@ -129,22 +166,22 @@ impl Probe<'_> {
     async fn read_without_authority_tables(&self) {
         self.read_while_locked(
             "locked_authority_tables",
-            "LOCK TABLES unified_auth_user WRITE, unified_auth_identity_card WRITE,
-            unified_auth_tenant WRITE, unified_auth_user_card WRITE, unified_auth_session WRITE,
-            unified_auth_session_family WRITE, unified_auth_card_rule_set_binding WRITE,
+            "LOCK TABLES memory_user WRITE, memory_identity_card WRITE,
+            memory_tenant WRITE, memory_user_card WRITE, unified_auth_session WRITE,
+            unified_auth_session_family WRITE, memory_card_rule_set_binding WRITE,
             unified_auth_access_token WRITE, unified_auth_credential WRITE,
-            unified_auth_rule_set WRITE, unified_auth_rule_set_version WRITE,
+            memory_rule_set WRITE, memory_rule_set_version WRITE,
             unified_auth_registry_head WRITE, unified_auth_resource WRITE,
             unified_auth_resource_action WRITE, unified_auth_tenant_tree_head WRITE",
-            "SELECT generation FROM unified_auth_rule_set WHERE rule_set_id=?",
+            "SELECT generation FROM memory_rule_set WHERE rule_set_id=?",
             self.rule,
             async {
                 let [a, b] = self.details();
                 let id = self.rule.to_string();
                 let (contexts, first, second) = tokio::join!(
                     self.both(),
-                    detail(self.client, &a, self.access, &id),
-                    detail(self.client, &b, self.access, &id)
+                    detail(self.client, &a, self.access[0], &id),
+                    detail(self.client, &b, self.access[1], &id)
                 );
                 [contexts[0], contexts[1], first, second]
             },
@@ -155,16 +192,17 @@ impl Probe<'_> {
         // Both signed page requests must authorize without any actor reads.
         self.read_while_locked(
             "locked_collection_actor",
-            "LOCK TABLES unified_auth_user WRITE, unified_auth_identity_card WRITE,
-            unified_auth_user_card WRITE, unified_auth_session WRITE,
-            unified_auth_session_family WRITE, unified_auth_card_rule_set_binding WRITE,
+            "LOCK TABLES memory_user WRITE, memory_identity_card WRITE,
+            memory_user_card WRITE, unified_auth_session WRITE,
+            unified_auth_session_family WRITE, memory_card_rule_set_binding WRITE,
             unified_auth_access_token WRITE, unified_auth_credential WRITE,
             unified_auth_registry_head WRITE, unified_auth_resource WRITE,
             unified_auth_resource_action WRITE",
-            "SELECT CAST(COUNT(*) AS UNSIGNED) FROM unified_auth_user WHERE user_id=?",
+            "SELECT CAST(COUNT(*) AS UNSIGNED) FROM memory_user WHERE user_id=?",
             self.user,
             async {
-                let page = |base: &str, next: bool| {
+                let page = |index: usize, next: bool| {
+                    let base = self.bases[index];
                     let mut url = format!("{base}/main/api/v1/rule-sets");
                     if next {
                         url.push_str(&format!("?after={}", self.rule));
@@ -173,7 +211,7 @@ impl Probe<'_> {
                         let response = self
                             .client
                             .get(url)
-                            .bearer_auth(self.access)
+                            .bearer_auth(self.access[index])
                             .send()
                             .await
                             .unwrap();
@@ -192,9 +230,8 @@ impl Probe<'_> {
                         status
                     }
                 };
-                let [a, b] = self.bases;
                 let (first, second, third, fourth) =
-                    tokio::join!(page(a, false), page(b, false), page(a, true), page(b, true));
+                    tokio::join!(page(0, false), page(1, false), page(0, true), page(1, true));
                 [first, second, third, fourth]
             },
         )
@@ -206,7 +243,7 @@ impl Probe<'_> {
     async fn read_during_target_lock(&self) {
         let mut writer = self.pool.begin().await.unwrap();
         let generation: u64 = sqlx::query_scalar(
-            "SELECT generation FROM unified_auth_rule_set WHERE rule_set_id=? FOR UPDATE",
+            "SELECT generation FROM memory_rule_set WHERE rule_set_id=? FOR UPDATE",
         )
         .bind(self.rule.as_bytes().as_slice())
         .fetch_one(&mut *writer)
@@ -214,22 +251,24 @@ impl Probe<'_> {
         .unwrap();
         let start = Instant::now();
         let results = tokio::time::timeout(Duration::from_secs(8), async {
-            futures_util::future::join_all(self.details().into_iter().map(|url| async move {
-                let response = self
-                    .client
-                    .get(url)
-                    .bearer_auth(self.access)
-                    .send()
-                    .await
-                    .unwrap();
-                let status = response.status();
-                assert_eq!(status, reqwest::StatusCode::OK);
-                let body = response.json::<Value>().await.unwrap();
-                assert_eq!(body["ruleSetId"], self.rule.to_string());
-                assert_eq!(body["generation"], generation);
-                assert_eq!(body["version"], format!("v{generation}"));
-                status.as_u16()
-            }))
+            futures_util::future::join_all(self.details().into_iter().enumerate().map(
+                |(index, url)| async move {
+                    let response = self
+                        .client
+                        .get(url)
+                        .bearer_auth(self.access[index])
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    assert_eq!(status, reqwest::StatusCode::OK);
+                    let body = response.json::<Value>().await.unwrap();
+                    assert_eq!(body["ruleSetId"], self.rule.to_string());
+                    assert_eq!(body["generation"], generation);
+                    assert_eq!(body["version"], format!("v{generation}"));
+                    status.as_u16()
+                },
+            ))
             .await
         })
         .await;
@@ -248,9 +287,14 @@ impl Probe<'_> {
 
     pub(super) async fn warm_details(&self, generation: u64) -> Arc<[u8]> {
         let mut reference = None;
-        for url in self.details() {
-            let response =
-                initialized_get(self.client.get(url).bearer_auth(self.access), false).await;
+        for (index, url) in self.details().into_iter().enumerate() {
+            let response = self
+                .client
+                .get(url)
+                .bearer_auth(self.access[index])
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::OK);
             let bytes = response.bytes().await.unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
@@ -284,7 +328,7 @@ impl Probe<'_> {
         let id = self.rule.to_string();
         let start = Instant::now();
         let statuses = futures_util::future::join_all(
-            (0..count).map(|i| detail(self.client, &urls[i % 2], self.access, &id)),
+            (0..count).map(|i| detail(self.client, &urls[i % 2], self.access[i % 2], &id)),
         )
         .await;
         println!(
@@ -294,32 +338,33 @@ impl Probe<'_> {
         assert!(statuses.iter().all(|s| *s == 200));
     }
 
-    pub(super) async fn observed_term(
-        &self,
-        tenant: AuthorizationId,
-    ) -> (Vec<u8>, Vec<u8>, u64, u64, i64) {
-        let lease: (Vec<u8>, Vec<u8>, u64, u64, i64) = sqlx::query_as(
-            "SELECT node_id, incarnation_id, writer_epoch, source_generation, issued_us
-             FROM unified_auth_partition_lease WHERE tenant_id=?",
+    pub(super) async fn persistence_head(&self) -> (u64, Vec<u8>) {
+        // A durable head proves storage progress only. HTTP checks below
+        // separately prove the local result and delivery boundary.
+        let (source, rev, digest): (Vec<u8>, u64, Vec<u8>) = sqlx::query_as(
+            "SELECT source_authority,generation,source_commitment FROM unified_auth_rollback_head",
         )
-        .bind(tenant.as_bytes().as_slice())
         .fetch_one(self.pool)
         .await
         .unwrap();
-        assert!(self
-            .members
-            .iter()
-            .any(|(node, inc)| node.as_bytes().as_slice() == lease.0
-                && inc.as_bytes().as_slice() == lease.1));
-        lease
+        let observed:(u64,Vec<u8>)=sqlx::query_as(
+            "SELECT generation,source_commitment FROM unified_witness_head WHERE source_authority=? AND pending_operation IS NULL")
+            .bind(source).fetch_one(&self.c.witness.pool).await.unwrap();
+        assert_eq!((rev, digest), observed);
+        observed
     }
 
-    // Outlive the initial lease. No HTTP retry or fresh materialization is
-    // permitted during this stable interval, even on the follower.
-    async fn continuous_reads(&self, spec: &UnifiedInitialSpec, nodes: [&Service; 2]) {
-        for base in self.bases {
+    // No HTTP retries or fresh materialization are permitted.
+    async fn continuous_reads(&self, nodes: [&Service; 2]) {
+        for (index, base) in self.bases.iter().enumerate() {
             let url = format!("{base}/main/api/v1/rule-sets");
-            let page = initialized_get(self.client.get(&url).bearer_auth(self.access), true).await;
+            let page = self
+                .client
+                .get(&url)
+                .bearer_auth(self.access[index])
+                .send()
+                .await
+                .unwrap();
             assert_eq!(page.status(), reqwest::StatusCode::OK);
             let result = page.json::<Value>().await.unwrap();
             assert_eq!(result["items"].as_array().unwrap().len(), 1);
@@ -328,24 +373,23 @@ impl Probe<'_> {
             let next = self
                 .client
                 .get(format!("{url}?after={}", self.rule))
-                .bearer_auth(self.access)
+                .bearer_auth(self.access[index])
                 .send()
                 .await
                 .unwrap();
             assert_eq!(next.status(), reqwest::StatusCode::OK);
             assert_eq!(next.json::<Value>().await.unwrap()["items"], json!([]));
         }
-        let counts = || {
+        let old = self.persistence_head().await;
+        let baselines = || {
             nodes.map(|n| {
-                let log = std::fs::read_to_string(&n.log).unwrap();
-                [
-                    log.matches("partition read baseline").count(),
-                    log.matches("partition read lease observation").count(),
-                ]
+                std::fs::read_to_string(&n.log)
+                    .unwrap()
+                    .matches("verified generation baseline")
+                    .count()
             })
         };
-        let before = counts();
-        let old = self.observed_term(spec.tenant_id).await;
+        let before = baselines();
         let started = Instant::now();
         let mut samples = 0;
         while started.elapsed() < Duration::from_millis(4500) {
@@ -353,20 +397,14 @@ impl Probe<'_> {
             samples += 2;
             tokio::time::sleep(Duration::from_millis(160)).await;
         }
-        let new = self.observed_term(spec.tenant_id).await;
-        assert_eq!(
-            (&old.0, &old.1, old.2, old.3),
-            (&new.0, &new.1, new.2, new.3)
-        );
-        assert!(new.4 > old.4);
-        let after = counts();
+        let head = self.persistence_head().await;
+        assert_eq!(head, old);
+        assert_eq!(before, [1, 1]);
+        assert_eq!(baselines(), before);
         println!(
             "CLUSTER {}",
-            json!({"event":"continuous_memory","samples":samples,"epoch":new.2,"source_generation":new.3,"elapsed_ms":started.elapsed().as_millis(),"baseline_and_lease_before":before,"baseline_and_lease_after":after})
+            json!({"event":"continuous_memory","samples":samples,"witnessed":head.0,"elapsed_ns":started.elapsed().as_nanos(),"builds":before})
         );
-        for i in 0..2 {
-            assert!(before[i][0] >= 3 && after[i][0] == before[i][0] && after[i][1] > before[i][1]);
-        }
     }
 
     // Keep the original full JSON workload below. These separate steady
@@ -384,7 +422,7 @@ impl Probe<'_> {
             let client = self.client.clone();
             let url = urls[i % 2].clone();
             let reference = detail.clone();
-            let token = self.access.to_owned();
+            let token = self.access[i % 2].to_owned();
             let user = self.user.to_string();
             workers.spawn(async move {
                 let mut latencies = Vec::new();
@@ -433,9 +471,10 @@ impl Probe<'_> {
         spec: &UnifiedInitialSpec,
         nodes: [&Service; 2],
     ) {
+        let first_batch = self.batch;
         let count = worker_count();
         let reference = self.warm_details(1).await;
-        self.continuous_reads(spec, nodes).await;
+        self.continuous_reads(nodes).await;
         self.read_without_authority_tables().await;
         self.read_during_target_lock().await;
         self.stable_wave(nodes, "v1", count).await;
@@ -458,7 +497,7 @@ impl Probe<'_> {
         for i in 0..count {
             let client = self.client.clone();
             let url = urls[i % 2].clone();
-            let token = self.access.to_owned();
+            let token = self.access[i % 2].to_owned();
             let id = self.rule.to_string();
             let done = Arc::clone(&stop);
             let reached = reached_v3.clone();
@@ -549,26 +588,42 @@ impl Probe<'_> {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let end = rss_kib(nodes);
         let mut passed = true;
-        let mut early = [0; 2];
+        let mut decided = [0; 2];
         for (i, rows) in samples.iter_mut().enumerate() {
             rows.sort_unstable_by_key(|row| row.latency_us);
             passed &= report_steady(i + 1, rows);
             passed &= report_cutover(i + 1, rows, elapsed, gaps[i], count / 2);
             let runtime = std::fs::read_to_string(&nodes[i].log).unwrap();
-            let cutovers = runtime
-                .matches("partition publisher advanced after all applied")
-                .count();
-            early[i] = cutovers;
-            let waiting = runtime
-                .lines()
-                .filter(|line| {
-                    line.contains("partition read baseline") && line.contains("awaiting_publisher")
-                })
-                .count();
+            // The old partition leases no longer exist. Prove that both
+            // batches passed one issuer decision and all local activations.
+            let mut decisions = Vec::new();
+            let mut activations = Vec::new();
+            for line in runtime.lines() {
+                let Ok(log) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let fields = &log["fields"];
+                if fields["message"] != "generation timing" || fields["completed"] != true {
+                    continue;
+                }
+                let Some(op) = fields["operation"].as_str() else {
+                    continue;
+                };
+                match fields["phase"].as_str() {
+                    Some("finalize_commit") => decisions.push(op.to_owned()),
+                    Some("activate") => activations.push(op.to_owned()),
+                    _ => {}
+                }
+            }
+            let ids = [first_batch.to_string(), self.batch.to_string()];
+            let keep = |id: &String| ids.contains(id);
+            decisions.retain(keep);
+            activations.retain(keep);
+            decided[i] = decisions.len();
+            passed &= activations == ids && (decisions.is_empty() || decisions == ids);
             println!(
                 "CLUSTER {}",
-                json!({"event":"writer_progress","node":i+1,"early_cutovers":cutovers,"follower_observations":waiting,
-                    "confirmed_groups":runtime.matches("partition read group confirmed").count()})
+                json!({"event":"writer_progress","node":i+1,"decisions":decisions,"activations":activations})
             );
             let mut codes = std::collections::BTreeMap::new();
             let mut generations = std::collections::BTreeMap::new();
@@ -592,11 +647,12 @@ impl Probe<'_> {
             );
             passed &= base[i] > 0 && end[i] > 0;
             passed &= generations.keys().copied().eq(1..=3);
-            passed &=
-                codes.contains_key(&200) && codes.keys().all(|code| matches!(code, 200 | 503));
+            passed &= codes.contains_key(&200)
+                && codes
+                    .keys()
+                    .all(|code| matches!(*code, 200 | 503 | INTERRUPTED));
             // Both the verified V2 base and the exact V3 patch must be observed.
-            // A successful Arc::get_mut proves exclusive ownership. Otherwise
-            // require the weak reference to observe the old allocation retire.
+            // The old allocation must retire after the immutable root switch.
             let Some(patch) = evidence.iter().position(|s| *s == "RULE_INSTALL 3 1 true") else {
                 passed = false;
                 continue;
@@ -611,10 +667,7 @@ impl Probe<'_> {
             passed &= evidence[base_install + 1..patch].contains(&"RULE_SHARED 512 512");
             passed &= evidence[patch + 1..].contains(&"RULE_SHARED 512 512");
             passed &= evidence[patch + 1..].iter().any(|line| {
-                line.strip_prefix("RULE_IN_PLACE ")
-                    .is_some_and(|elapsed| elapsed.parse::<u64>().is_ok())
-                    || (line.starts_with("RULE_RELEASE 3 ")
-                        && line.split_whitespace().nth(3) == Some("0"))
+                line.starts_with("RULE_RELEASE 3 ") && line.split_whitespace().nth(3) == Some("0")
             });
         }
         if let Err(error) = result {
@@ -632,8 +685,8 @@ impl Probe<'_> {
             std::panic::resume_unwind(error);
         }
         assert!(
-            matches!(early, [0, 2] | [2, 0]),
-            "one publisher must advance both terms before expiry: {early:?}"
+            matches!(decided, [0, 2] | [2, 0]),
+            "one issuer must finalize both exact operations: {decided:?}"
         );
         assert!(
             passed,

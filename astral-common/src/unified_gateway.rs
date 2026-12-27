@@ -55,6 +55,7 @@ pub fn unified_identity_creation_enabled_from_env(
     }
 }
 /// Existing canonical collection path, reserved for unified rule-set creation.
+pub const MAX_RULE_SET_CREATION_BODY: usize = 2 * 1024 * 1024 + 65536;
 pub const UNIFIED_RULE_SET_CREATION_PATH: &str = "/main/api/v1/rule-sets";
 /// Read-only reconciliation of an exact original rule-set creation request.
 pub const UNIFIED_RULE_SET_CREATION_RECONCILE_PATH: &str =
@@ -94,27 +95,27 @@ pub const UNIFIED_RULE_SET_DETAIL_ROUTE: &str = "/main/api/v1/rule-sets/{id}";
 
 mod decision_http;
 mod governance;
+pub mod guarded_response;
 mod request;
 mod rule_set_route;
 mod token;
 mod user_card_route;
 mod wire;
-pub use decision_http::unified_policy_denial_response;
 pub use governance::{
-    bind_unified_governance_request, BoundUnifiedGovernanceAction, BoundUnifiedGovernanceRequest,
-    UnifiedGovernanceRequestError, MAX_UNIFIED_GOVERNANCE_BODY_BYTES,
+    bind_governance_receipt, bind_unified_governance_request, BoundUnifiedGovernanceAction,
+    BoundUnifiedGovernanceRequest, EditResolution, UnifiedGovernanceRequestError, WholeRuleSetEdit,
+    MAX_UNIFIED_GOVERNANCE_BODY_BYTES,
 };
 pub use request::{
     bind_verified_unified_sdk_request, prepare_unified_authorization_request,
-    prepare_unified_sdk_authorization_request, prepare_unified_sdk_recovery_request,
-    verify_unified_sdk_envelope, verify_unified_sdk_read_execution,
-    verify_unified_sdk_write_envelope, verify_unified_sdk_write_execution, BoundUnifiedRequest,
-    UnifiedAuthorizationRequestError, UnifiedSdkEnvelopeInput, UnifiedSdkMappedTarget,
-    UnifiedSdkRequestInput, UnifiedTargetCandidate, VerifiedUnifiedSdkEnvelope,
-    VerifiedUnifiedSdkWriteEnvelope, VerifiedUnifiedSdkWriteExecution,
+    prepare_unified_sdk_recovery_request, verify_unified_sdk_read_execution,
+    verify_unified_sdk_write_execution, BoundUnifiedRequest, UnifiedAuthorizationRequestError,
+    UnifiedSdkEnvelopeInput, UnifiedSdkMappedTarget, UnifiedTargetCandidate,
+    VerifiedUnifiedSdkEnvelope, VerifiedUnifiedSdkWriteEnvelope, VerifiedUnifiedSdkWriteExecution,
 };
 pub use rule_set_route::{
-    parse_unified_rule_set_collection_path, parse_unified_rule_set_detail_path,
+    parse_rule_set_review, parse_unified_rule_set_collection_path,
+    parse_unified_rule_set_detail_path,
 };
 pub use token::{
     HistoricalUnifiedRefresh, UnifiedAccessClaims, UnifiedAccessVerifier, UnifiedRefreshClaims,
@@ -122,7 +123,9 @@ pub use token::{
     UNIFIED_ACCESS_TYP, UNIFIED_REFRESH_TYP,
 };
 pub use user_card_route::parse_unified_user_card_detail_path;
-pub use wire::{encode_unified_gateway_headers, verify_unified_gateway_headers};
+pub use wire::{
+    encode_unified_gateway_headers, verify_unified_gateway_headers, HostedGatewayContext,
+};
 
 /// Facts that a Gateway intends to sign after validating the user's session.
 /// Their source remains the Identity/session authority, not client headers.
@@ -203,6 +206,7 @@ impl VerifiedUnifiedGatewayContext {
         let deadline = started
             .checked_add(Duration::from_millis(remaining))
             .ok_or(UnifiedGatewayError::InvalidTime)?;
+        let deadline = self.1.map_or(deadline, |first| deadline.min(first));
         if Instant::now() >= deadline {
             return Err(UnifiedGatewayError::InvalidTime);
         }
@@ -417,3 +421,11 @@ pub fn verify_unified_gateway_headers_local(
 
 #[cfg(test)]
 mod tests;
+
+/// In-process response extension only. No wire encoding or bearer secret.
+#[derive(Clone)]
+pub struct LocalSessionNotice(
+    pub astral_types::unified_authorization::CandidateIdentity,
+    pub policy_engine::unified_rules::CandidateTokenSession,
+    pub Option<policy_engine::unified_request_fence::LocalFenceObservation>,
+);

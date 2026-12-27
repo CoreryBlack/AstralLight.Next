@@ -13,7 +13,7 @@ use astral_sdk_contracts::{
 };
 use sqlx::MySqlPool;
 
-use astral_sdk_axum::{
+use astral_sdk::{
     UnifiedWriteRecoveryClaim, UnifiedWriteRecoveryClaimError, UnifiedWriteRecoveryStore,
 };
 
@@ -61,14 +61,7 @@ impl MySqlUnifiedWriteRecoveryStore {
         access_token: &AccessToken,
     ) -> Result<UnifiedSdkBusinessRecoveryObservation, MySqlHostRecoveryError> {
         let claim = self.load(operation_id).await?;
-        Ok(client
-            .observe_unified_business_recovery(
-                &claim.lookup,
-                &claim.operation_digest,
-                &claim.request_digest,
-                access_token,
-            )
-            .await?)
+        Ok(claim.observe(client, access_token).await?)
     }
 }
 

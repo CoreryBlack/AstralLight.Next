@@ -82,7 +82,7 @@ async fn session_operation_ids_reject_cross_kind_and_incomplete_records() {
         user_card_id: id(),
         ..f.identity
     };
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(target.user_card_id.as_bytes().as_slice()).bind(target.user_id.as_bytes().as_slice())
         .bind(target.tenant_id.as_bytes().as_slice()).execute(&f.pool).await.unwrap();
     let context =

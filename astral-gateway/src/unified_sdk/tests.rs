@@ -1,17 +1,28 @@
 use super::*;
+use astral_sdk_contracts::{
+    SignedUnifiedAuthorizationRequest, SignedUnifiedSdkBusinessReadRequest, MAX_REQUEST_BODY_BYTES,
+    MAX_UNIFIED_SDK_READ_RESPONSE_BYTES, UNIFIED_SDK_READ_EXECUTION_PATH,
+};
+use axum::{body::to_bytes, extract::State, http::header::AUTHORIZATION, routing::post, Router};
+use std::{sync::Arc, time::Duration};
+
 use std::{
     num::NonZeroU64,
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use astral_common::unified_gateway::{
     verify_unified_gateway_headers, ObservedGatewayRequest, UnifiedAccessClaims, UNIFIED_ACCESS_TYP,
 };
 use astral_sdk_contracts::{
-    ExternalSubject, ResourceOperation, SignedUnifiedWriteIntent, UnifiedAuthorizationRequest,
-    UnifiedResourceFacts, UnifiedWriteIntent, UNIFIED_AUTHORIZATION_SCHEMA_VERSION,
+    ExternalSubject, ResourceOperation, UnifiedAuthorizationRequest, UnifiedResourceFacts,
+    UnifiedWriteIntent, UNIFIED_AUTHORIZATION_SCHEMA_VERSION,
 };
-use axum::http::{header::HeaderValue, Request};
+use axum::http::{
+    header::{HeaderValue, ACCEPT_ENCODING},
+    Request,
+};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use tower::ServiceExt;
 
@@ -75,32 +86,23 @@ fn bearer(profile: &JwtTokenProfile) -> String {
 }
 
 #[test]
-fn injected_business_gateway_requires_explicit_cleartext_loopback() {
+fn injected_business_gateway_has_explicit_authority_and_isolated_wire_fixture() {
     let profile = profile();
-    let mut secret = uuid::Uuid::new_v4().as_bytes().to_vec();
-    secret.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let secret = uuid::Uuid::new_v4().to_string().into_bytes();
     let loopback = format!("http://{}:4321/", std::net::Ipv4Addr::LOCALHOST);
     assert!(crate::CandidateUnifiedSdkBusinessGateway::new(
         &profile,
         secret.clone(),
-        &loopback,
-        false
-    )
-    .is_err());
-    assert!(crate::CandidateUnifiedSdkBusinessGateway::new(
-        &profile,
-        secret.clone(),
-        &loopback,
-        true
+        Router::new(),
     )
     .is_ok());
     assert!(crate::CandidateUnifiedSdkBusinessGateway::new(
         &profile,
         secret,
-        "http://example.test/",
-        true
+        crate::GatewayTarget::loopback_fixture(&loopback).unwrap(),
     )
-    .is_err());
+    .is_ok());
+    assert!(crate::GatewayTarget::loopback_fixture("http://example.test/").is_err());
 }
 
 fn request() -> SignedUnifiedAuthorizationRequest {
@@ -138,10 +140,17 @@ fn request() -> SignedUnifiedAuthorizationRequest {
     }
 }
 
+fn read_request() -> SignedUnifiedSdkBusinessReadRequest {
+    SignedUnifiedSdkBusinessReadRequest {
+        authorization: request(),
+        execution_signature: "unverified-at-gateway".into(),
+    }
+}
+
 fn inbound(token: &str, body: Vec<u8>) -> Request<Body> {
     Request::builder()
         .method("POST")
-        .uri(AUTHORIZATION_PATH)
+        .uri(UNIFIED_SDK_READ_EXECUTION_PATH)
         .header(CONTENT_TYPE, "application/json")
         .header(AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::from(body))
@@ -200,7 +209,10 @@ async fn mock_upstream(State(state): State<Arc<Upstream>>, request: Request<Body
         2 => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(vec![b' '; MAX_RESPONSE_BODY_BYTES + 1]))
+            .body(Body::from(vec![
+                b' ';
+                MAX_UNIFIED_SDK_READ_RESPONSE_BYTES + 1
+            ]))
             .unwrap(),
         3 => Response::builder()
             .status(StatusCode::FOUND)
@@ -235,7 +247,7 @@ async fn mock_upstream(State(state): State<Arc<Upstream>>, request: Request<Body
             .header("x-authorization-audit-id", id(11).to_string())
             .body(Body::empty())
             .unwrap(),
-        10 => Response::builder()
+        9 | 10 => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
             .header("x-authorization-audit-id", id(10).to_string())
@@ -260,19 +272,25 @@ async fn setup(
         secret: secret.clone(),
         expected: body,
         calls: AtomicUsize::new(0),
-        mode: AtomicU8::new(0),
+        mode: AtomicU8::new(10),
     });
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
     let server = Router::new()
-        .route(AUTHORIZATION_PATH, post(mock_upstream))
+        .route(UNIFIED_SDK_READ_EXECUTION_PATH, post(mock_upstream))
         .with_state(state.clone());
     let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-    let gateway =
-        Arc::new(UnifiedSdkGateway::new(profile, secret, &format!("http://{address}/")).unwrap());
-    (gateway.router(), state, task)
+    let gateway = Arc::new(
+        UnifiedSdkGateway::new(
+            profile,
+            secret,
+            crate::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+        )
+        .unwrap(),
+    );
+    (gateway.read_execution_router(), state, task)
 }
 
 #[tokio::test]
@@ -312,8 +330,14 @@ async fn recovery_gateway_binds_exact_lookup_and_preserves_pending_audit_id() {
         .route(UNIFIED_SDK_BUSINESS_RECOVERY_PATH, post(mock_upstream))
         .with_state(state.clone());
     let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-    let gateway =
-        Arc::new(UnifiedSdkGateway::new(&profile, secret, &format!("http://{address}/")).unwrap());
+    let gateway = Arc::new(
+        UnifiedSdkGateway::new(
+            &profile,
+            secret,
+            crate::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+        )
+        .unwrap(),
+    );
     let router = gateway.recovery_router();
     let build = |value: Vec<u8>, bearer_value: &str| {
         Request::builder()
@@ -392,8 +416,14 @@ async fn business_read_gateway_requires_read_session_and_success_audit() {
         .route(UNIFIED_SDK_READ_EXECUTION_PATH, post(mock_upstream))
         .with_state(state.clone());
     let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-    let gateway =
-        Arc::new(UnifiedSdkGateway::new(&profile, secret, &format!("http://{address}/")).unwrap());
+    let gateway = Arc::new(
+        UnifiedSdkGateway::new(
+            &profile,
+            secret,
+            crate::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+        )
+        .unwrap(),
+    );
     let router = gateway.read_execution_router();
     let inbound = |value: Vec<u8>| {
         Request::builder()
@@ -491,8 +521,14 @@ async fn execution_gateway_binds_exact_body_and_original_session() {
         .route(UNIFIED_SDK_WRITE_EXECUTION_PATH, post(mock_upstream))
         .with_state(state.clone());
     let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-    let gateway =
-        Arc::new(UnifiedSdkGateway::new(&profile, secret, &format!("http://{address}/")).unwrap());
+    let gateway = Arc::new(
+        UnifiedSdkGateway::new(
+            &profile,
+            secret,
+            crate::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+        )
+        .unwrap(),
+    );
     let router = gateway.execution_router();
     let inbound = |body: Vec<u8>| {
         Request::builder()
@@ -503,6 +539,17 @@ async fn execution_gateway_binds_exact_body_and_original_session() {
             .body(Body::from(body))
             .unwrap()
     };
+    let mut mixed = execution.clone();
+    mixed.bundle.write.intent.request.operation_id = "different-op".into();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(inbound(serde_json::to_vec(&mixed).unwrap()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     let mut altered = serde_json::to_value(&execution).unwrap();
     altered["bodyBase64"] = "dGFtcGVy".into();
     assert_eq!(
@@ -550,7 +597,7 @@ async fn execution_gateway_binds_exact_body_and_original_session() {
 async fn binds_verified_dual_card_session_to_exact_request_bytes() {
     let profile = profile();
     let token = bearer(&profile);
-    let body = serde_json::to_vec_pretty(&request()).unwrap();
+    let body = serde_json::to_vec_pretty(&read_request()).unwrap();
     let (router, state, task) = setup(&profile, body.clone()).await;
     let mut request = inbound(&token, body);
     request
@@ -571,52 +618,10 @@ async fn binds_verified_dual_card_session_to_exact_request_bytes() {
 }
 
 #[tokio::test]
-async fn forwards_exact_write_bundle_and_rejects_mixed_or_wrong_sessions() {
+async fn forwards_a_business_response_after_a_slow_authority_read() {
     let profile = profile();
     let token = bearer(&profile);
-    let mut signed = request();
-    signed.request.method = "POST".into();
-    signed.request.action = "write".into();
-    let bundle = SignedUnifiedWriteBundle {
-        write: SignedUnifiedWriteIntent {
-            intent: UnifiedWriteIntent::from_actual(signed.request.clone(), b"body", b"etag:7")
-                .unwrap(),
-            // Gateway binds the wire; the authority verifies both app signatures.
-            signature: "unverified-at-gateway".into(),
-        },
-        authorization: signed,
-    };
-    let body = serde_json::to_vec_pretty(&bundle).unwrap();
-    let (router, state, task) = setup(&profile, body.clone()).await;
-    let mut mixed = bundle.clone();
-    mixed.write.intent.request.operation_id = "different-op".into();
-    let response = router
-        .clone()
-        .oneshot(inbound(&token, serde_json::to_vec(&mixed).unwrap()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let mut wrong_session = bundle.clone();
-    wrong_session.authorization.request.session_token_id = id(9).to_string();
-    wrong_session.write.intent.request.session_token_id = id(9).to_string();
-    let response = router
-        .clone()
-        .oneshot(inbound(&token, serde_json::to_vec(&wrong_session).unwrap()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(state.calls.load(Ordering::SeqCst), 0);
-    let response = router.oneshot(inbound(&token, body)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(state.calls.load(Ordering::SeqCst), 1);
-    task.abort();
-}
-
-#[tokio::test]
-async fn forwards_a_valid_decision_after_a_slow_authority_read() {
-    let profile = profile();
-    let token = bearer(&profile);
-    let body = serde_json::to_vec(&request()).unwrap();
+    let body = serde_json::to_vec(&read_request()).unwrap();
     let (router, state, task) = setup(&profile, body.clone()).await;
     state.mode.store(9, Ordering::SeqCst);
     let started = std::time::Instant::now();
@@ -631,9 +636,21 @@ async fn forwards_a_valid_decision_after_a_slow_authority_read() {
 async fn rejects_mismatched_or_ambiguous_requests_before_forwarding() {
     let profile = profile();
     let token = bearer(&profile);
-    let body = serde_json::to_vec(&request()).unwrap();
+    let body = serde_json::to_vec(&read_request()).unwrap();
     let (router, state, task) = setup(&profile, body.clone()).await;
     let mut requests = Vec::new();
+    requests.push((
+        inbound(&token, serde_json::to_vec(&request()).unwrap()),
+        StatusCode::BAD_REQUEST,
+    ));
+    let mut retired = inbound(&token, body.clone());
+    *retired.uri_mut() = "/main/api/v1/integrations/authorization-decisions"
+        .parse()
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(retired).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 
     let mut duplicate = inbound(&token, body.clone());
     duplicate
@@ -652,29 +669,31 @@ async fn rejects_mismatched_or_ambiguous_requests_before_forwarding() {
         .insert(CONTENT_ENCODING, "gzip".parse().unwrap());
     requests.push((compressed, StatusCode::BAD_REQUEST));
     let mut query = inbound(&token, body.clone());
-    *query.uri_mut() = format!("{AUTHORIZATION_PATH}?extra=1").parse().unwrap();
+    *query.uri_mut() = format!("{UNIFIED_SDK_READ_EXECUTION_PATH}?extra=1")
+        .parse()
+        .unwrap();
     requests.push((query, StatusCode::BAD_REQUEST));
-    let mut wrong_token = request();
-    wrong_token.request.session_token_id = id(9).to_string();
+    let mut wrong_token = read_request();
+    wrong_token.authorization.request.session_token_id = id(9).to_string();
     requests.push((
         inbound(&token, serde_json::to_vec(&wrong_token).unwrap()),
         StatusCode::BAD_REQUEST,
     ));
-    let mut unsigned_write_body = request();
-    unsigned_write_body.request.method = "POST".into();
-    unsigned_write_body.request.action = "write".into();
+    let mut unsigned_write_body = read_request();
+    unsigned_write_body.authorization.request.method = "POST".into();
+    unsigned_write_body.authorization.request.action = "write".into();
     requests.push((
         inbound(&token, serde_json::to_vec(&unsigned_write_body).unwrap()),
         StatusCode::BAD_REQUEST,
     ));
-    let mut stale = request();
-    stale.request.timestamp_ms -= 60_000;
+    let mut stale = read_request();
+    stale.authorization.request.timestamp_ms -= 60_000;
     requests.push((
         inbound(&token, serde_json::to_vec(&stale).unwrap()),
         StatusCode::BAD_REQUEST,
     ));
-    let mut legacy = serde_json::to_value(request()).unwrap();
-    legacy["request"]["facts"]["external_domain_id"] = "legacy".into();
+    let mut legacy = serde_json::to_value(read_request()).unwrap();
+    legacy["authorization"]["request"]["facts"]["external_domain_id"] = "legacy".into();
     requests.push((
         inbound(&token, serde_json::to_vec(&legacy).unwrap()),
         StatusCode::BAD_REQUEST,
@@ -698,7 +717,7 @@ async fn rejects_mismatched_or_ambiguous_requests_before_forwarding() {
 async fn rejects_unbounded_compressed_or_redirected_upstream_responses() {
     let profile = profile();
     let token = bearer(&profile);
-    let body = serde_json::to_vec(&request()).unwrap();
+    let body = serde_json::to_vec(&read_request()).unwrap();
     let (router, state, task) = setup(&profile, body.clone()).await;
     for mode in [1, 2, 3, 5, 6, 8] {
         state.mode.store(mode, Ordering::SeqCst);
@@ -738,7 +757,6 @@ async fn rejects_unbounded_compressed_or_redirected_upstream_responses() {
 #[test]
 fn configuration_rejects_untrusted_targets_and_reused_secret() {
     let profile = profile();
-    let secret = uuid::Uuid::new_v4().to_string().into_bytes();
     for target in [
         "http://example.test/",
         "http://localhost/",
@@ -746,12 +764,10 @@ fn configuration_rejects_untrusted_targets_and_reused_secret() {
         "http://127.0.0.1/?query=1",
         "https://user@example.test/",
     ] {
-        assert!(UnifiedSdkGateway::new(&profile, secret.clone(), target).is_err());
+        assert!(crate::GatewayTarget::loopback_fixture(target).is_err());
     }
-    assert!(UnifiedSdkGateway::new(
-        &profile,
-        profile.secret.as_bytes().to_vec(),
-        "http://127.0.0.1/"
-    )
-    .is_err());
+    assert!(
+        UnifiedSdkGateway::new(&profile, profile.secret.as_bytes().to_vec(), Router::new())
+            .is_err()
+    );
 }

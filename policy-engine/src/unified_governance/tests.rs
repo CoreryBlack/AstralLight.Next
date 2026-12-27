@@ -44,12 +44,12 @@ fn draft(operation: u8, generation: u64, action: GovernanceAction) -> PreparedGo
         message_id: id(operation + 40),
         actor: actor(),
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(10),
             generation: gen(1),
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: (!is_version).then_some(ExpectedBindingSet {
             user_card_id: id(9),
             generation: gen(generation),

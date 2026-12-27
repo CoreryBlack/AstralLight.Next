@@ -1,37 +1,25 @@
-//! Authorized creation of a tenant-owned, empty rule-set genesis.
+//! Authorized creation of a tenant-owned, confirmed rule-set genesis.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use astral_authorization_root::{memory_v1_db_rows::*, memory_v1_root::ManagementMutationV2};
 use astral_common::unified_gateway::{
-    prepare_unified_authorization_request, verify_unified_gateway_headers, ObservedGatewayRequest,
-    VerifiedUnifiedGatewayContext, UNIFIED_RULE_SET_CREATION_PATH,
-    UNIFIED_RULE_SET_CREATION_RECONCILE_PATH,
+    verify_unified_gateway_headers, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
+    UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_CREATION_RECONCILE_PATH,
 };
-use astral_db::{
-    unified_candidate::GovernanceBindingLockError,
-    unified_publication::{
-        reconcile_dynamic_rule_set_creation, reconcile_dynamic_rule_set_creation_in_transaction,
-        stage_dynamic_rule_set_creation, DynamicRuleSetBootstrapError,
-        DynamicRuleSetBootstrapMaterial,
-    },
-    unified_session_candidate::{lock_access_session_candidate, SessionCandidateError},
+use astral_db::unified_publication::InitialRuleSet;
+use astral_db::unified_rollback_request_guard::replica::{
+    AuthorityAccess, Creation, CreationError, RelationChange,
 };
-use astral_types::unified_authorization::{
-    AuthorizationId, PublicationBootstrapAnchor, PublicationScope, PublicationScopeKind,
-};
+use astral_types::unified_authorization::AuthorizationId;
 use axum::http::HeaderMap;
-use ed25519_dalek::Signer;
-use policy_engine::{
-    UnifiedMutationProbe, UnifiedMutationProbeDecision, UnifiedMutationRecheck,
-    UnifiedMutationRecheckDecision, UnifiedPolicyDecision,
-};
+use policy_engine::UnifiedPolicyDecision;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
 
 use super::UnifiedBootstrapSelfAuthority;
 
-pub(super) const MAX_RULE_SET_CREATION_BODY: usize = 4096;
+pub(super) use astral_common::unified_gateway::MAX_RULE_SET_CREATION_BODY;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +27,20 @@ struct RuleSetCreationCommand {
     schema_version: u16,
     operation_id: AuthorizationId,
     rule_set_id: AuthorizationId,
+    version: String,
+    content: String,
+    change_confirmation_id: AuthorizationId,
+    affected_scope: String,
+}
+impl RuleSetCreationCommand {
+    fn initial(&self) -> InitialRuleSet {
+        InitialRuleSet {
+            version: self.version.clone(),
+            content: self.content.clone(),
+            confirmation_id: self.change_confirmation_id,
+            affected_scope: self.affected_scope.clone(),
+        }
+    }
 }
 
 struct TrustedRuleSetCreation {
@@ -55,7 +57,8 @@ pub(super) struct RuleSetCreationReceipt {
     operation_id: AuthorizationId,
     rule_set_id: AuthorizationId,
     tenant_id: AuthorizationId,
-    initial_version: &'static str,
+    initial_version: String,
+    change_confirmation_id: AuthorizationId,
     initial_timestamp: String,
     initial_hash: String,
     initial_state: &'static str,
@@ -70,42 +73,11 @@ pub(super) enum RuleSetCreationError {
     Unknown,
 }
 
-fn session_error(error: SessionCandidateError) -> RuleSetCreationError {
-    match error {
-        SessionCandidateError::InvalidBudget
-        | SessionCandidateError::Missing
-        | SessionCandidateError::Invalid
-        | SessionCandidateError::Inactive => RuleSetCreationError::Conflict,
-        SessionCandidateError::Timeout
-        | SessionCandidateError::AuthorityUnavailable
-        | SessionCandidateError::Database(_) => RuleSetCreationError::Unknown,
-    }
-}
-
-fn lock_error(error: GovernanceBindingLockError) -> RuleSetCreationError {
-    match error {
-        GovernanceBindingLockError::InvalidRequest
-        | GovernanceBindingLockError::Conflict
-        | GovernanceBindingLockError::BudgetExceeded => RuleSetCreationError::Conflict,
-        GovernanceBindingLockError::Unknown => RuleSetCreationError::Unknown,
-    }
-}
-
-fn stage_error(error: DynamicRuleSetBootstrapError) -> RuleSetCreationError {
-    match error {
-        DynamicRuleSetBootstrapError::Invalid | DynamicRuleSetBootstrapError::Conflict => {
-            RuleSetCreationError::Conflict
-        }
-        DynamicRuleSetBootstrapError::Missing | DynamicRuleSetBootstrapError::Unknown => {
-            RuleSetCreationError::Unknown
-        }
-    }
-}
-
-fn audit_id(operation_id: AuthorizationId) -> AuthorizationId {
+fn audit_id(operation_id: AuthorizationId, action: &str) -> AuthorizationId {
     let mut hash = Sha256::new();
-    hash.update(b"astrallight/unified-authorization/rule-set-creation-audit/1\0");
+    hash.update(b"astrallight/unified-authorization/rule-set-creation-audit/2\0");
     hash.update(operation_id.as_bytes());
+    hash.update(action.as_bytes());
     let digest = hash.finalize();
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
@@ -139,6 +111,7 @@ impl UnifiedBootstrapSelfAuthority {
         let command: RuleSetCreationCommand =
             serde_json::from_slice(actual.body).map_err(|_| RuleSetCreationError::BadRequest)?;
         if command.schema_version != 1
+            || command.initial().validate().is_err()
             || [command.operation_id, command.rule_set_id]
                 .iter()
                 .any(|id| id.as_bytes() == &[0; 16])
@@ -181,7 +154,7 @@ impl UnifiedBootstrapSelfAuthority {
     ) -> Result<
         (
             RuleSetCreationReceipt,
-            Box<policy_engine::UnifiedMutationCandidate>,
+            Vec<policy_engine::UnifiedMutationCandidate>,
             Instant,
         ),
         RuleSetCreationError,
@@ -196,7 +169,7 @@ impl UnifiedBootstrapSelfAuthority {
     ) -> Result<
         (
             RuleSetCreationReceipt,
-            Box<policy_engine::UnifiedMutationCandidate>,
+            Vec<policy_engine::UnifiedMutationCandidate>,
             Instant,
         ),
         RuleSetCreationError,
@@ -212,7 +185,7 @@ impl UnifiedBootstrapSelfAuthority {
     ) -> Result<
         (
             RuleSetCreationReceipt,
-            Box<policy_engine::UnifiedMutationCandidate>,
+            Vec<policy_engine::UnifiedMutationCandidate>,
             Instant,
         ),
         RuleSetCreationError,
@@ -252,7 +225,7 @@ impl UnifiedBootstrapSelfAuthority {
     ) -> Result<
         (
             RuleSetCreationReceipt,
-            Box<policy_engine::UnifiedMutationCandidate>,
+            Vec<policy_engine::UnifiedMutationCandidate>,
             Instant,
         ),
         RuleSetCreationError,
@@ -262,247 +235,130 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(RuleSetCreationError::Conflict);
         }
-        let mut connection = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|_| RuleSetCreationError::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| RuleSetCreationError::Unknown)?;
-        let mut tx = connection
-            .begin()
-            .await
-            .map_err(|_| RuleSetCreationError::Unknown)?;
-        let staged: Result<
-            (
-                PublicationBootstrapAnchor,
-                DynamicRuleSetBootstrapMaterial,
-                bool,
-                Box<policy_engine::UnifiedMutationCandidate>,
-            ),
-            RuleSetCreationError,
-        > = async {
-            let context = trusted.gateway.context();
-            let mut session = lock_access_session_candidate(
-                &mut tx,
-                &self.database,
-                &trusted.gateway,
-                context.issued_at_ms / 1_000,
-                self.limits.timeout,
-            )
-            .await
-            .map_err(session_error)?;
-            let mut actor = session
-                .lock_actor_policy_scope(&self.database, self.limits.timeout)
-                .await
-                .map_err(session_error)?;
-            let mut scope = actor
-                .lock_rule_set_creation(
-                    &self.database,
-                    &trusted.gateway,
-                    trusted.command.rule_set_id,
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(|error| {
-                    if reconcile_only {
-                        RuleSetCreationError::Unknown
-                    } else {
-                        lock_error(error)
-                    }
-                })?;
-            let bound = prepare_unified_authorization_request(
-                &trusted.gateway,
-                "rule_set",
-                "create",
-                scope.target(),
-            )
-            .map_err(|_| RuleSetCreationError::Conflict)?;
-            let request = bound
-                .policy_request(audit_id(trusted.command.operation_id), self.limits.timeout)
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-            let engine = self
-                .policy_engine()
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-            let repository = self
-                .rule_set_creation_policy_repository(&mut scope, &trusted.gateway, &bound)
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-            let probe =
-                UnifiedMutationProbe::new(&request).map_err(|_| RuleSetCreationError::Unknown)?;
-            let candidate = match engine.evaluate(&probe, &repository).await {
-                UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
-                UnifiedMutationProbeDecision::Rejected(
-                    decision @ UnifiedPolicyDecision::Deny { .. },
-                ) => {
-                    return Err(RuleSetCreationError::Denied(
-                        Box::new(decision),
-                        trusted.gateway_deadline,
-                    ));
-                }
-                UnifiedMutationProbeDecision::Rejected(_) => {
-                    return Err(RuleSetCreationError::Unknown);
-                }
-            };
-            drop(repository);
-            let now = scope
-                .database_time(&self.database, self.limits.timeout)
-                .await
-                .map_err(lock_error)?;
-            if !candidate.matches_request_at(&request, now) {
-                return Err(RuleSetCreationError::Conflict);
-            }
-            let valid_until = candidate
-                .valid_until()
-                .min(now.checked_add(120).ok_or(RuleSetCreationError::Unknown)?);
-            if valid_until <= now {
-                return Err(RuleSetCreationError::Conflict);
-            }
-            let existing = scope.existing();
-            if reconcile_only && !existing {
-                return Err(RuleSetCreationError::Unknown);
-            }
-            let (anchor, material) = if existing {
-                let publication_scope = PublicationScope {
-                    tenant_id: context.identity.tenant_id,
-                    aggregate_id: trusted.command.rule_set_id,
-                    kind: PublicationScopeKind::SharedRuleSet,
-                };
-                let receipt = reconcile_dynamic_rule_set_creation_in_transaction(
-                    scope.transaction(),
-                    &self.database,
-                    publication_scope,
-                    self.signer.verifying_key().to_bytes(),
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-                let material = receipt.material();
-                if material.operation_id != trusted.command.operation_id
-                    || material.rule_set_id != trusted.command.rule_set_id
-                    || material.actor != context.identity
-                    || material.request_digest != context.body_digest
-                {
-                    return Err(RuleSetCreationError::Conflict);
-                }
-                (receipt.anchor().clone(), material.clone())
-            } else {
-                let mut decisions = Sha256::new();
-                decisions
-                    .update(b"astrallight/unified-authorization/rule-set-creation-decision/1\0");
-                decisions.update(trusted.command.operation_id.as_bytes());
-                decisions.update(scope.scope_id().as_bytes());
-                decisions.update(request.request_digest());
-                decisions.update(candidate.evidence_digest());
-                decisions.update(candidate.observed_at().to_be_bytes());
-                decisions.update(candidate.valid_until().to_be_bytes());
-                let material = DynamicRuleSetBootstrapMaterial {
-                    database_fingerprint: self.database.fingerprint(),
-                    operation_id: trusted.command.operation_id,
-                    tenant_id: context.identity.tenant_id,
-                    rule_set_id: trusted.command.rule_set_id,
-                    actor: context.identity,
-                    actor_session_id: context.session_id,
-                    scope_id: scope.scope_id(),
-                    request_digest: context.body_digest,
-                    decisions_digest: decisions.finalize().into(),
-                    issued_at: now,
-                    valid_until,
-                };
-                let signature = self
-                    .signer
-                    .sign(&material.signature_message().map_err(stage_error)?)
-                    .to_bytes();
-                let anchor = stage_dynamic_rule_set_creation(
-                    &mut scope,
-                    &self.database,
-                    &material,
-                    signature,
-                    self.signer.verifying_key().to_bytes(),
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(stage_error)?;
-                (anchor, material)
-            };
-            let repository = self
-                .rule_set_creation_policy_repository(&mut scope, &trusted.gateway, &bound)
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-            let recheck = UnifiedMutationRecheck::new(&request, &candidate)
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-            if engine.evaluate(&recheck, &repository).await
-                != UnifiedMutationRecheckDecision::Unchanged
-            {
-                return Err(RuleSetCreationError::Unknown);
-            }
-            drop(repository);
-            let later = scope
-                .database_time(&self.database, self.limits.timeout)
-                .await
-                .map_err(lock_error)?;
-            if later < now || later >= valid_until || !candidate.matches_request_at(&request, later)
-            {
-                return Err(RuleSetCreationError::Conflict);
-            }
-            Ok((anchor, material, existing, candidate))
-        }
-        .await;
-        let (anchor, material, existing, candidate) = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                return match tx.rollback().await {
-                    Ok(()) => Err(error),
-                    Err(_) => Err(RuleSetCreationError::Unknown),
-                };
-            }
+        let context = trusted.gateway.context();
+        let command = &trusted.command;
+        let operation_id = command.operation_id;
+        let tenant_id = context.identity.tenant_id;
+        use RuleSetCreationError as E;
+        let rule_set_id = command.rule_set_id;
+        let key = *rule_set_id.as_bytes();
+        let version_bytes = command.version.as_bytes().to_vec();
+        let content_bytes = command.content.as_bytes().to_vec();
+        let timestamp_bytes = (context.issued_at_ms / 1000).to_string().into_bytes();
+        let hash_input_bytes =
+            astral_types::unified_authorization::canonical_rule_set_version_bytes(
+                &version_bytes,
+                &content_bytes,
+                &timestamp_bytes,
+            );
+        let hash_bytes = Sha256::digest(&hash_input_bytes).to_vec();
+        let mutation = ManagementMutationV2::RuleSetCreate {
+            rule_set: RuleSetRow {
+                rule_set_id: key,
+                owner_tenant_id: *tenant_id.as_bytes(),
+                current_version_bytes: version_bytes.clone(),
+                status: RuleSetStatus::Active,
+            },
+            change_confirmation: RuleSetChangeConfirmationRow {
+                confirmation_id: *command.change_confirmation_id.as_bytes(),
+                rule_set_id: key,
+                version_bytes: version_bytes.clone(),
+                confirmer_user_id: *context.identity.user_id.as_bytes(),
+                affected_scope_bytes: command.affected_scope.as_bytes().to_vec(),
+                operation_id: operation_id.as_bytes().to_vec(),
+                confirmed_at_bytes: timestamp_bytes.clone(),
+                revoked_at: None,
+                revoked_by: None,
+            },
+            version: RuleSetVersionRow {
+                rule_set_id: key,
+                version_bytes,
+                content_bytes,
+                timestamp_bytes,
+                hash_input_bytes,
+                hash_bytes,
+            },
         };
-        if Instant::now() >= trusted.gateway_deadline || candidate.remaining().is_none() {
-            tx.rollback()
-                .await
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-            return Err(RuleSetCreationError::Unknown);
-        }
-        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
-            self.local_request_fence.as_ref(),
-        );
-        if existing {
-            tx.rollback()
-                .await
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-        } else {
-            pending_commit.arm();
-            tx.commit()
-                .await
-                .map_err(|_| RuleSetCreationError::Unknown)?;
-        }
-        drop(connection);
-        let receipt = reconcile_dynamic_rule_set_creation(
-            &self.pool,
-            &self.database,
-            anchor.scope(),
-            self.signer.verifying_key().to_bytes(),
-            self.limits.timeout,
-        )
-        .await
-        .map_err(|_| RuleSetCreationError::Unknown)?;
-        if receipt.anchor() != &anchor || receipt.material() != &material {
-            return Err(RuleSetCreationError::Unknown);
-        }
-        pending_commit.resolved();
+        let change = RelationChange::Object {
+            aggregate: rule_set_id,
+            before: 0,
+            mutation: Box::new(mutation),
+        };
+        let actions = ["create", "confirm-change"]
+            .into_iter()
+            .map(|action| (action, audit_id(operation_id, action)))
+            .collect();
+        let candidates = self
+            .create(Creation {
+                gateway: &trusted.gateway,
+                operation: operation_id,
+                change,
+                actions,
+                deadline: trusted.gateway_deadline,
+                reconcile: reconcile_only,
+            })
+            .await
+            .map_err(|e| match e {
+                CreationError::Conflict => E::Conflict,
+                CreationError::Unknown => E::Unknown,
+                CreationError::Denied(d) => E::Denied(d, trusted.gateway_deadline),
+            })?;
+        let current = self.current().ok_or(E::Unknown)?;
+        let version = current
+            .root()
+            .relations()
+            .objects()
+            .version(key, command.version.as_bytes())
+            .ok_or(E::Unknown)?;
         Ok((
             RuleSetCreationReceipt {
-                operation_id: trusted.command.operation_id,
-                rule_set_id: trusted.command.rule_set_id,
-                tenant_id: trusted.gateway.context().identity.tenant_id,
-                initial_version: "1",
-                initial_timestamp: material.issued_at.to_string(),
-                initial_hash: hex::encode(material.initial_version().hash),
-                initial_state: "EMPTY_UNCONFIRMED",
+                operation_id,
+                tenant_id,
+                rule_set_id,
+                initial_version: command.version.clone(),
+                change_confirmation_id: command.change_confirmation_id,
+                initial_timestamp: String::from_utf8(version.timestamp_bytes.clone())
+                    .map_err(|_| E::Unknown)?,
+                initial_hash: hex::encode(&version.hash_bytes),
+                initial_state: "CONFIRMED",
             },
-            candidate,
+            candidates,
             trusted.gateway_deadline,
         ))
+    }
+}
+#[cfg(test)]
+mod command_tests {
+    use super::RuleSetCreationCommand;
+    #[test]
+    fn creation_never_accepts_legacy_ownership_or_generated_fields() {
+        let command = serde_json::json!({
+            "schemaVersion":1,
+            "operationId":"00112233-4455-6677-8899-aabbccddeeff",
+            "ruleSetId":"11112233-4455-6677-8899-aabbccddeeff","version":"v1","content":r#"{"rules":[]}"#,"changeConfirmationId":"22222233-4455-6677-8899-aabbccddeeff","affectedScope":"tenant"
+        });
+        serde_json::from_value::<RuleSetCreationCommand>(command.clone()).unwrap();
+        for field in [
+            "sourceType",
+            "refType",
+            "sourceId",
+            "tenantId",
+            "code",
+            "name",
+            "description",
+            "id",
+            "enabled",
+            "createdAt",
+            "updatedAt",
+        ] {
+            for value in [serde_json::Value::Null, serde_json::json!("TEMPLATE")] {
+                let mut input = command.clone();
+                input[field] = value;
+                assert!(
+                    serde_json::from_value::<RuleSetCreationCommand>(input).is_err(),
+                    "{field}"
+                );
+            }
+        }
     }
 }

@@ -317,17 +317,14 @@ impl MonitorService {
         self.repository
             .insert_metric("system", "disk_usage", disk_percent.min(100.0))
             .await?;
-        let detail =
-            format!("CPU {cpu_percent:.0}% · 内存 {memory_percent:.0}% · 磁盘 {disk_percent:.0}%");
-        self.repository
-            .record_activity(
-                "system_collect",
-                "系统指标采集",
-                &detail,
-                "info",
-                "astral-monitor",
-            )
-            .await?;
+        // A host collection has no tenant owner. Keep this activity in the
+        // platform log instead of copying global measurements into tenant data.
+        tracing::info!(
+            cpu_percent,
+            memory_percent,
+            disk_percent,
+            "system metrics collected"
+        );
         Ok(())
     }
 

@@ -325,3 +325,110 @@ fn internal_header_wire_rejects_duplicates_mixed_editions_and_tampering() {
         Err(UnifiedGatewayError::InvalidHeaders)
     ));
 }
+
+#[tokio::test]
+async fn hosted_context_preserves_wire_checks_and_expires_on_return() {
+    use crate::unified_runtime::{with_admission_clock, TimeWindow};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+    let sampled = Instant::now();
+    let now_us = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros(),
+    )
+    .unwrap();
+    let window = TimeWindow {
+        lower_us: now_us - 500,
+        upper_us: now_us + 500,
+        sampled,
+        until: sampled + Duration::from_secs(10),
+    };
+    let mut issued = context();
+    issued.issued_at_ms = now_us / 1000;
+    issued.token_expires_at = now_us / 1_000_000 + 100;
+    let (headers, signed) = HostedGatewayContext::sign(&[42; 32], issued.clone()).unwrap();
+    assert_eq!(headers.len(), 1);
+    let check = |h: &axum::http::HeaderMap, body: &ObservedGatewayRequest<'_>| {
+        verify_unified_gateway_headers(&[42; 32], h, body, issued.issued_at_ms, 30_000, 1024)
+    };
+    signed
+        .dispatch(async {
+            assert!(matches!(
+                check(&headers, &observed()),
+                Err(UnifiedGatewayError::InvalidTime)
+            ));
+            with_admission_clock(Arc::new(|| None), async {
+                assert!(matches!(
+                    check(&headers, &observed()),
+                    Err(UnifiedGatewayError::InvalidTime)
+                ));
+            })
+            .await;
+            with_admission_clock(Arc::new(move || Some(window)), async {
+                assert!(check(&headers, &observed()).unwrap().context() == &issued);
+                let mut changed = observed();
+                changed.body = b"different";
+                assert!(check(&headers, &changed).is_err());
+                assert!(check(&axum::http::HeaderMap::new(), &observed()).is_err());
+                let encoded = encode_unified_gateway_headers(&[42; 32], &issued).unwrap();
+                assert!(check(&encoded, &observed()).is_err());
+                assert!(verify_unified_gateway_headers(
+                    &[43; 32],
+                    &headers,
+                    &observed(),
+                    issued.issued_at_ms,
+                    30_000,
+                    1024
+                )
+                .is_err());
+            })
+            .await;
+        })
+        .await;
+    assert!(check(&headers, &observed()).is_err());
+}
+
+#[test]
+fn withheld_denial_retains_audit_reference_but_never_creates_a_403_or_payload() {
+    use policy_engine::{
+        UnifiedDenyAuditIntent, UnifiedDenyReason, UnifiedPendingReason, UnifiedPolicyDecision,
+    };
+    let issued = context();
+    let intent = UnifiedDenyAuditIntent {
+        audit_id: id(11),
+        actor: issued.identity,
+        session_id: issued.session_id,
+        resource: "rule_set".into(),
+        action: "read".into(),
+        reason: UnifiedDenyReason::MatchingDeny,
+        request_digest: [5; 32],
+        evidence_digest: [10; 32],
+        decided_at: 101,
+    };
+    for cause in [
+        UnifiedPendingReason::AuditUnknown,
+        UnifiedPendingReason::Changed,
+    ] {
+        let decision = UnifiedPolicyDecision::WithheldDeny {
+            cause,
+            intent: Box::new(intent.clone()),
+        };
+        assert!(decision.is_denial());
+        let r = super::guarded_response::hold_denial_response(
+            decision,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(r.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            r.headers()["x-authorization-audit-id"],
+            intent.audit_id.to_string()
+        );
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert!(!r.headers().contains_key("content-type"));
+    }
+}

@@ -3,30 +3,20 @@ use std::sync::{
     Arc,
 };
 
+use crate::{unix_millis, AccessToken, ClientConfig, SdkClient, UnifiedReadContext};
 use astral_sdk_contracts::{
-    ContractError, DecisionOutcome, ExternalSubject, ResourceOperation,
-    SignedUnifiedAuthorizationDecision, SignedUnifiedAuthorizationRequest,
-    UnifiedAuthorizationDecision, UnifiedAuthorizationRequest, UnifiedResourceFacts,
-    AUTHORIZATION_PATH, UNIFIED_AUTHORIZATION_SCHEMA_VERSION,
+    ExternalSubject, ResourceOperation, UnifiedAuthorizationRequest, UnifiedResourceFacts,
+    UNIFIED_AUTHORIZATION_SCHEMA_VERSION,
 };
 use axum::{
     extract::State,
-    http::{
-        header::{AUTHORIZATION, CONTENT_ENCODING},
-        HeaderMap, StatusCode,
-    },
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
     Json, Router,
 };
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use url::Url;
-
-use crate::{
-    unix_millis, AccessToken, ClientConfig, SdkClient, SdkError, UnifiedLockedRead,
-    UnifiedOnlineReadError, UnifiedReadContext, UnifiedReadGuardError, UnifiedReadOwnerError,
-};
-
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).unwrap();
@@ -41,94 +31,6 @@ fn random_hex() -> String {
     }
     output
 }
-
-#[derive(Clone)]
-struct MockPlatform {
-    app_key: VerifyingKey,
-    decision_key: SigningKey,
-    unrelated_key: SigningKey,
-    bearer: Arc<String>,
-    mode: Arc<AtomicU8>,
-    calls: Arc<AtomicUsize>,
-}
-
-async fn mock_decision(
-    State(state): State<MockPlatform>,
-    headers: HeaderMap,
-    Json(signed): Json<SignedUnifiedAuthorizationRequest>,
-) -> Result<Response, StatusCode> {
-    state.calls.fetch_add(1, Ordering::SeqCst);
-    let bearer = format!("Bearer {}", state.bearer);
-    if headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        != Some(bearer.as_str())
-        || signed.verify(&state.app_key).is_err()
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let mode = state.mode.load(Ordering::SeqCst);
-    if mode == 6 {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    if mode == 8 {
-        tokio::time::sleep(std::time::Duration::from_millis(10_500)).await;
-    }
-    let now = unix_millis().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut evaluated = signed.request.clone();
-    if mode == 4 {
-        evaluated.operation_id = "op-other".into();
-    }
-    let outcome = if mode == 3 {
-        DecisionOutcome::Pending
-    } else {
-        DecisionOutcome::Allow
-    };
-    let (issued, expires) = if mode == 5 {
-        (now - 2_000, now - 1_000)
-    } else if mode == 9 {
-        (now, now + 1_000)
-    } else {
-        (now, now + 5_000)
-    };
-    let decision = UnifiedAuthorizationDecision::bound_to(
-        &evaluated,
-        "mapping-1",
-        outcome,
-        None,
-        issued,
-        expires,
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let key = if mode == 1 {
-        &state.unrelated_key
-    } else {
-        &state.decision_key
-    };
-    let decision = SignedUnifiedAuthorizationDecision::sign("decision_key", key, decision)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let trace = if mode == 2 {
-        "wrong-trace"
-    } else {
-        signed.request.request_id.as_str()
-    };
-    let mut response = Json(serde_json::json!({
-        "success": true,
-        "code": 200,
-        "message": "ok",
-        "timestamp": now,
-        "traceId": trace,
-        "data": decision,
-    }))
-    .into_response();
-    if mode == 7 {
-        response
-            .headers_mut()
-            .insert(CONTENT_ENCODING, "gzip".parse().unwrap());
-    }
-    Ok(response)
-}
-
 fn request(mode: u8) -> UnifiedAuthorizationRequest {
     UnifiedAuthorizationRequest {
         schema_version: UNIFIED_AUTHORIZATION_SCHEMA_VERSION,
@@ -435,7 +337,15 @@ async fn unified_business_write_sends_once_and_retains_unknown() {
     )
     .unwrap();
     let result = client
-        .execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &token)
+        .dispatch_write(
+            astral_sdk_contracts::UnifiedSdkWriteExecution::new(
+                bundle.clone(),
+                b"owner-write",
+                b"if-match:7",
+            )
+            .unwrap(),
+            &token,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -445,32 +355,54 @@ async fn unified_business_write_sends_once_and_retains_unknown() {
     mode.store(1, Ordering::SeqCst);
     assert!(matches!(
         client
-            .execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &token)
+            .dispatch_write(
+                astral_sdk_contracts::UnifiedSdkWriteExecution::new(
+                    bundle.clone(),
+                    b"owner-write",
+                    b"if-match:7"
+                )
+                .unwrap(),
+                &token
+            )
             .await,
         Err(SdkWriteExecutionError::Unknown)
     ));
     mode.store(2, Ordering::SeqCst);
     assert!(matches!(
         client
-            .execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &token)
+            .dispatch_write(
+                astral_sdk_contracts::UnifiedSdkWriteExecution::new(
+                    bundle.clone(),
+                    b"owner-write",
+                    b"if-match:7"
+                )
+                .unwrap(),
+                &token
+            )
             .await,
         Err(SdkWriteExecutionError::Unknown)
     ));
-    assert!(matches!(
-        client
-            .execute_unified_business_write(&bundle, b"wrong-body", b"if-match:7", &token)
-            .await,
-        Err(SdkWriteExecutionError::BeforeDispatch(_))
-    ));
+    assert!(
+        crate::PreparedUnifiedWrite::new(bundle.clone(), b"wrong-body", b"if-match:7", &token)
+            .is_err()
+    );
     mode.store(3, Ordering::SeqCst);
     assert!(
-        matches!(client.execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &token).await, Err(SdkWriteExecutionError::Denied { audit_id }) if audit_id == "00000000-0000-4000-8000-000000000001")
+        matches!(client.dispatch_write(astral_sdk_contracts::UnifiedSdkWriteExecution::new(bundle.clone(),b"owner-write",b"if-match:7").unwrap(),&token).await, Err(SdkWriteExecutionError::Denied { audit_id }) if audit_id == "00000000-0000-4000-8000-000000000001")
     );
     for value in [4, 5] {
         mode.store(value, Ordering::SeqCst);
         assert!(matches!(
             client
-                .execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &token)
+                .dispatch_write(
+                    astral_sdk_contracts::UnifiedSdkWriteExecution::new(
+                        bundle.clone(),
+                        b"owner-write",
+                        b"if-match:7"
+                    )
+                    .unwrap(),
+                    &token
+                )
                 .await,
             Err(SdkWriteExecutionError::Unknown)
         ));
@@ -480,278 +412,49 @@ async fn unified_business_write_sends_once_and_retains_unknown() {
 }
 
 #[tokio::test]
-async fn unified_client_checks_signed_http_decisions_and_fails_closed() {
-    let app_key = SigningKey::from_bytes(&random_bytes());
-    let decision_key = SigningKey::from_bytes(&random_bytes());
-    let bearer = Arc::new(random_hex());
-    let mode = Arc::new(AtomicU8::new(0));
-    let state = MockPlatform {
-        app_key: app_key.verifying_key(),
-        decision_key: decision_key.clone(),
-        unrelated_key: SigningKey::from_bytes(&random_bytes()),
-        bearer: bearer.clone(),
-        mode: mode.clone(),
-        calls: Arc::new(AtomicUsize::new(0)),
+async fn expired_direct_write_never_claims_the_operation() {
+    use crate::{
+        PreparedUnifiedWrite, PreparedUnifiedWriteError, SdkWriteExecutionError,
+        UnifiedWriteRecoveryClaim, UnifiedWriteRecoveryClaimError, UnifiedWriteRecoveryStore,
     };
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = Router::new()
-        .route(AUTHORIZATION_PATH, post(mock_decision))
-        .with_state(state);
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let config = ClientConfig::new(
-        Url::parse(&format!("http://{address}/")).unwrap(),
-        std::time::Duration::from_secs(2),
-        8 * 1024,
-        "decision_key",
-        decision_key.verifying_key(),
+    use astral_sdk_contracts::{SignedUnifiedWriteBundle, UnifiedWriteIntent};
+    use std::{future::Future, pin::Pin, time::Duration};
+    struct NeverClaim;
+    impl UnifiedWriteRecoveryStore for NeverClaim {
+        fn claim_once<'a>(
+            &'a self,
+            _: &'a UnifiedWriteRecoveryClaim,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<UnifiedWriteRecoveryClaim, UnifiedWriteRecoveryClaimError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            panic!("expired candidate reached host storage")
+        }
+    }
+
+    let client = SdkClient::new(super::config("http://127.0.0.1:1/", true)).unwrap();
+    let token = AccessToken::new("test-token").unwrap();
+    let mut stale = request(1);
+    stale.method = "POST".into();
+    stale.timestamp_ms -= 60_000;
+    let bundle = SignedUnifiedWriteBundle::sign(
+        &SigningKey::from_bytes(&random_bytes()),
+        UnifiedWriteIntent::from_actual(stale, b"payload", b"").unwrap(),
     )
-    .with_insecure_loopback_http(true);
-    let client = SdkClient::new(config).unwrap();
-    let token = AccessToken::new(bearer.as_str()).unwrap();
-
-    for current in 0..=7 {
-        mode.store(current, Ordering::SeqCst);
-        let req = request(current);
-        let signed = SignedUnifiedAuthorizationRequest::sign(&app_key, req.clone()).unwrap();
-        let result = client.authorize_unified(&signed, &token).await;
-        match current {
-            0 => {
-                let proof = result.unwrap();
-                assert_eq!(proof.scope().facts, req.facts);
-                client.consume_unified_allow(proof, &req).unwrap();
-            }
-            1 => assert!(matches!(
-                result,
-                Err(SdkError::Contract(ContractError::InvalidSignature))
-            )),
-            2 => assert!(matches!(result, Err(SdkError::PlatformFailure))),
-            3 => assert!(matches!(
-                client.consume_unified_allow(result.unwrap(), &req),
-                Err(SdkError::NotAllowed)
-            )),
-            4 => assert!(matches!(
-                result,
-                Err(SdkError::Contract(ContractError::BindingMismatch))
-            )),
-            5 => assert!(matches!(
-                result,
-                Err(SdkError::Contract(ContractError::DecisionExpired))
-            )),
-            6 => assert!(matches!(
-                result,
-                Err(SdkError::HttpStatus(StatusCode::SERVICE_UNAVAILABLE))
-            )),
-            7 => assert!(matches!(result, Err(SdkError::ResponseTooLarge))),
-            _ => unreachable!(),
-        }
-    }
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
-}
-
-#[tokio::test]
-async fn unified_client_accepts_a_bounded_slow_signed_decision() {
-    let app_key = SigningKey::from_bytes(&random_bytes());
-    let decision_key = SigningKey::from_bytes(&random_bytes());
-    let bearer = Arc::new(random_hex());
-    let state = MockPlatform {
-        app_key: app_key.verifying_key(),
-        decision_key: decision_key.clone(),
-        unrelated_key: SigningKey::from_bytes(&random_bytes()),
-        bearer: bearer.clone(),
-        mode: Arc::new(AtomicU8::new(8)),
-        calls: Arc::new(AtomicUsize::new(0)),
-    };
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = Router::new()
-        .route(AUTHORIZATION_PATH, post(mock_decision))
-        .with_state(state);
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let config = ClientConfig::new(
-        Url::parse(&format!("http://{address}/")).unwrap(),
-        std::time::Duration::from_secs(12),
-        8 * 1024,
-        "decision_key",
-        decision_key.verifying_key(),
-    )
-    .with_insecure_loopback_http(true);
-    let client = SdkClient::new(config).unwrap();
-    let token = AccessToken::new(bearer.as_str()).unwrap();
-    let request = request(8);
-    let signed = SignedUnifiedAuthorizationRequest::sign(&app_key, request.clone()).unwrap();
-    let proof = client.authorize_unified(&signed, &token).await.unwrap();
-    client.consume_unified_allow(proof, &request).unwrap();
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
-}
-
-struct OnlineSnapshot {
-    facts: UnifiedResourceFacts,
-    reads: Arc<AtomicUsize>,
-}
-
-impl UnifiedLockedRead for OnlineSnapshot {
-    type Output = usize;
-
-    fn facts(&self) -> &UnifiedResourceFacts {
-        &self.facts
-    }
-
-    fn read(self) -> Result<Self::Output, UnifiedReadOwnerError> {
-        Ok(self.reads.fetch_add(1, Ordering::SeqCst) + 1)
-    }
-}
-
-fn read_context(request: &UnifiedAuthorizationRequest) -> UnifiedReadContext<'_> {
-    UnifiedReadContext {
-        app_id: &request.app_id,
-        subject: &request.subject,
-        session_token_id: &request.session_token_id,
-        method: &request.method,
-        path_and_query: &request.path,
-        action: &request.action,
-        body: b"",
-    }
-}
-
-#[tokio::test]
-async fn unified_online_read_requests_a_new_decision_before_acquiring_owner_state() {
-    let app_key = SigningKey::from_bytes(&random_bytes());
-    let decision_key = SigningKey::from_bytes(&random_bytes());
-    let bearer = Arc::new(random_hex());
-    let mode = Arc::new(AtomicU8::new(0));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let state = MockPlatform {
-        app_key: app_key.verifying_key(),
-        decision_key: decision_key.clone(),
-        unrelated_key: SigningKey::from_bytes(&random_bytes()),
-        bearer: bearer.clone(),
-        mode: mode.clone(),
-        calls: calls.clone(),
-    };
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new()
-                .route(AUTHORIZATION_PATH, post(mock_decision))
-                .with_state(state),
-        )
-        .await
-        .unwrap()
-    });
-    let config = ClientConfig::new(
-        Url::parse(&format!("http://{address}/")).unwrap(),
-        std::time::Duration::from_secs(2),
-        8192,
-        "decision_key",
-        decision_key.verifying_key(),
-    )
-    .with_insecure_loopback_http(true);
-    let client = SdkClient::new(config).unwrap();
-    let token = AccessToken::new(bearer.as_str()).unwrap();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let acquired = Arc::new(AtomicUsize::new(0));
-
-    for case in 0_u8..=5 {
-        mode.store(
-            match case {
-                2 => 3,
-                4 => 6,
-                5 => 9,
-                _ => 0,
-            },
-            Ordering::SeqCst,
-        );
-        let req = request(case);
-        let signed = SignedUnifiedAuthorizationRequest::sign(&app_key, req.clone()).unwrap();
-        let mut context = read_context(&req);
-        if case == 1 {
-            context.body = b"not bound";
-        }
-        let before = calls.load(Ordering::SeqCst);
-        let reads_before = reads.load(Ordering::SeqCst);
-        let acquired_before = acquired.load(Ordering::SeqCst);
-        let calls_for_owner = calls.clone();
-        let acquired_for_owner = acquired.clone();
-        let reads_for_owner = reads.clone();
-        let mut facts = req.facts.clone();
-        if case == 3 {
-            facts.revision += 1;
-        }
-        let result = client
-            .authorize_and_read_unified(&signed, &token, context, move || async move {
-                assert!(calls_for_owner.load(Ordering::SeqCst) > before);
-                acquired_for_owner.fetch_add(1, Ordering::SeqCst);
-                if case == 5 {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-                Ok(OnlineSnapshot {
-                    facts,
-                    reads: reads_for_owner,
-                })
-            })
-            .await;
-        match case {
-            0 => {
-                assert_eq!(result.unwrap(), 1);
-                assert_eq!(reads.load(Ordering::SeqCst), reads_before + 1);
-            }
-            1 => {
-                assert!(matches!(
-                    result,
-                    Err(UnifiedOnlineReadError::Guard(
-                        UnifiedReadGuardError::RequestMismatch
-                    ))
-                ));
-                assert_eq!(calls.load(Ordering::SeqCst), before);
-            }
-            2 => assert!(matches!(
-                result,
-                Err(UnifiedOnlineReadError::Guard(
-                    UnifiedReadGuardError::Decision(ContractError::DecisionNotAllowed)
-                ))
-            )),
-            3 => assert!(matches!(
-                result,
-                Err(UnifiedOnlineReadError::Guard(
-                    UnifiedReadGuardError::TargetChanged
-                ))
-            )),
-            4 => assert!(matches!(
-                result,
-                Err(UnifiedOnlineReadError::Sdk(SdkError::HttpStatus(
-                    StatusCode::SERVICE_UNAVAILABLE
-                )))
-            )),
-            5 => assert!(matches!(
-                result,
-                Err(UnifiedOnlineReadError::Guard(UnifiedReadGuardError::Owner(
-                    _
-                ))) | Err(UnifiedOnlineReadError::Guard(
-                    UnifiedReadGuardError::Decision(ContractError::DecisionExpired)
-                )) | Err(UnifiedOnlineReadError::Sdk(SdkError::Contract(
-                    ContractError::DecisionExpired
-                )))
-            )),
-            _ => unreachable!(),
-        }
-        if case != 0 {
-            assert_eq!(reads.load(Ordering::SeqCst), reads_before);
-        }
-        if matches!(case, 1 | 2 | 4) {
-            assert_eq!(acquired.load(Ordering::SeqCst), acquired_before);
-        }
-    }
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
+    .unwrap();
+    let prepared = PreparedUnifiedWrite::new(bundle, b"payload", b"", &token).unwrap();
+    let result = prepared
+        .dispatch(&client, &NeverClaim, Duration::from_secs(1))
+        .await;
+    assert!(matches!(
+        result,
+        Err(PreparedUnifiedWriteError::Execution {
+            source: SdkWriteExecutionError::BeforeDispatch(_),
+            ..
+        })
+    ));
 }

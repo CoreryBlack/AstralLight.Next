@@ -37,6 +37,7 @@ fn public_key(value: &str) -> anyhow::Result<[u8; 32]> {
 pub(crate) async fn from_env(
     config: &AppConfig,
     login_enabled: bool,
+    login: Option<&crate::unified_login_http::UnifiedLoginRuntime>,
 ) -> anyhow::Result<Option<Router>> {
     if !unified_identity_creation_enabled_from_env()? {
         return Ok(None);
@@ -87,27 +88,35 @@ pub(crate) async fn from_env(
     let pool = MySqlPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&database_url)
-        .await
+        .connect_lazy(&database_url)
         .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
-    verify_identity_creation_schema(&pool, &manifest.database, Duration::from_secs(15))
-        .await
-        .map_err(|_| anyhow::anyhow!("unified Identity schema is not verified"))?;
     astral_types::ResourceRegistry::global().validate("identity_users", "create")?;
-    let registry = astral_db::unified_candidate::read_pinned_registry_candidate(
-        &pool,
-        &manifest.database,
-        manifest.registry_generation,
-        manifest.registry_hash,
-        Duration::from_secs(15),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("unified Identity registry is not verified"))?;
-    anyhow::ensure!(
-        registry.lookup("identity_users", "create") == RegistryLookup::Active,
-        "identity creation resource is not active in the unified registry"
-    );
-    let authority = UnifiedIdentityAuthority::new(
+    if login.is_none() || std::env::var("ASTRAL_GENERATION_GENESIS").as_deref() != Ok("false") {
+        let limit = Duration::from_secs(15);
+        let ((), registry) = tokio::try_join!(
+            async {
+                verify_identity_creation_schema(&pool, &manifest.database, limit)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("unified Identity schema is not verified"))
+            },
+            async {
+                astral_db::unified_candidate::read_pinned_registry_candidate(
+                    &pool,
+                    &manifest.database,
+                    manifest.registry_generation,
+                    manifest.registry_hash,
+                    limit,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("unified Identity registry is not verified"))
+            }
+        )?;
+        anyhow::ensure!(
+            registry.lookup("identity_users", "create") == RegistryLookup::Active,
+            "identity creation resource is not active in the unified registry"
+        );
+    }
+    let mut authority = UnifiedIdentityAuthority::new(
         pool,
         UnifiedIdentityAuthorityConfig {
             manifest,
@@ -125,7 +134,20 @@ pub(crate) async fn from_env(
             max_gateway_skew_ms: 30_000,
         },
     )?;
-    Ok(Some(Arc::new(authority).identity_creation_router()))
+    if let Some(login) = login {
+        authority = authority.with_security_writer(
+            login.service.clone(),
+            login.session_barrier.clone(),
+            config.region_id.clone(),
+        );
+    }
+    let owner = Arc::new(authority);
+    Ok(Some(
+        owner
+            .clone()
+            .identity_creation_router()
+            .merge(owner.security_router()),
+    ))
 }
 
 #[cfg(test)]
@@ -168,10 +190,10 @@ mod tests {
             .unwrap()
             .as_str()
         {
-            "ready" => assert!(from_env(&config, true).await.unwrap().is_some()),
-            "schema_mismatch" => assert!(from_env(&config, true).await.is_err()),
-            "login_disabled" => assert!(from_env(&config, false).await.is_err()),
-            "disabled" => assert!(from_env(&config, true).await.unwrap().is_none()),
+            "ready" => assert!(from_env(&config, true, None).await.unwrap().is_some()),
+            "schema_mismatch" => assert!(from_env(&config, true, None).await.is_err()),
+            "login_disabled" => assert!(from_env(&config, false, None).await.is_err()),
+            "disabled" => assert!(from_env(&config, true, None).await.unwrap().is_none()),
             _ => panic!("unexpected isolated startup case"),
         }
     }

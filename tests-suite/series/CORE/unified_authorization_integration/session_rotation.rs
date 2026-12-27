@@ -114,21 +114,21 @@ async fn fixture() -> Fixture {
         .verify(&signed)
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(source.user_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(source.tenant_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(source.identity_card_id.as_bytes().as_slice()).bind(source.user_id.as_bytes().as_slice())
         .execute(&mut *tx).await.unwrap();
     for card in [source, target, other_target] {
-        sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+        sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
             .bind(card.user_card_id.as_bytes().as_slice()).bind(card.user_id.as_bytes().as_slice())
             .bind(card.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     }
@@ -236,21 +236,19 @@ async fn bounded_target_window_is_rechecked_before_rotation() {
     let from = now - 10;
     let until = now + 300;
     let identity_until = now + 200;
-    sqlx::query("UPDATE unified_auth_identity_card SET valid_until=? WHERE identity_card_id=?")
+    sqlx::query("UPDATE memory_identity_card SET valid_until=? WHERE identity_card_id=?")
         .bind(identity_until)
         .bind(f.target.identity_card_id.as_bytes().as_slice())
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query(
-        "UPDATE unified_auth_user_card SET valid_from=?,valid_until=? WHERE user_card_id=?",
-    )
-    .bind(from)
-    .bind(until)
-    .bind(f.target.user_card_id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE memory_user_card SET valid_from=?,valid_until=? WHERE user_card_id=?")
+        .bind(from)
+        .bind(until)
+        .bind(f.target.user_card_id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
     let prepared = prepared(&f, f.target, id()).await;
     assert_eq!(
         prepared.intent().target_card_validity,
@@ -261,7 +259,7 @@ async fn bounded_target_window_is_rechecked_before_rotation() {
     );
     assert_eq!(prepared.access_claims().exp, identity_until as u64);
     assert_eq!(prepared.refresh_claims().exp, identity_until as u64);
-    sqlx::query("UPDATE unified_auth_identity_card SET valid_until=? WHERE identity_card_id=?")
+    sqlx::query("UPDATE memory_identity_card SET valid_until=? WHERE identity_card_id=?")
         .bind(identity_until + 1)
         .bind(f.target.identity_card_id.as_bytes().as_slice())
         .execute(&f.pool)
@@ -279,13 +277,13 @@ async fn bounded_target_window_is_rechecked_before_rotation() {
         .await,
         Err(SessionRotationCommitError::Changed)
     ));
-    sqlx::query("UPDATE unified_auth_identity_card SET valid_until=? WHERE identity_card_id=?")
+    sqlx::query("UPDATE memory_identity_card SET valid_until=? WHERE identity_card_id=?")
         .bind(identity_until)
         .bind(f.target.identity_card_id.as_bytes().as_slice())
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE unified_auth_user_card SET valid_until=? WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET valid_until=? WHERE user_card_id=?")
         .bind(until + 1)
         .bind(f.target.user_card_id.as_bytes().as_slice())
         .execute(&f.pool)
@@ -311,7 +309,7 @@ async fn bounded_target_window_is_rechecked_before_rotation() {
     .await
     .unwrap();
     assert_eq!(committed, 0);
-    sqlx::query("UPDATE unified_auth_user_card SET valid_until=? WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET valid_until=? WHERE user_card_id=?")
         .bind(until)
         .bind(f.target.user_card_id.as_bytes().as_slice())
         .execute(&f.pool)
@@ -346,13 +344,11 @@ async fn bounded_target_window_is_rechecked_before_rotation() {
 async fn source_card_expiry_during_switch_rolls_back_the_transaction() {
     let f = fixture().await;
     let prepared = prepared(&f, f.target, id()).await;
-    sqlx::query(
-        "UPDATE unified_auth_user_card SET valid_until=UNIX_TIMESTAMP()+8 WHERE user_card_id=?",
-    )
-    .bind(f.source.user_card_id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE memory_user_card SET valid_until=UNIX_TIMESTAMP()+8 WHERE user_card_id=?")
+        .bind(f.source.user_card_id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
     sqlx::raw_sql("CREATE TRIGGER unified_test_delay_switch BEFORE UPDATE ON unified_auth_session FOR EACH ROW DO SLEEP(10)")
         .execute(&f.pool).await.unwrap();
     let result = commit_session_rotation(
@@ -2028,7 +2024,7 @@ async fn session_fence_runner_discovers_tenants_and_never_replays_unknown_broker
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE unified_auth_tenant SET tenant_state='DISABLED' WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET tenant_state='DISABLED' WHERE tenant_id=?")
         .bind(third.target.tenant_id.as_bytes().as_slice())
         .execute(&third.pool)
         .await
@@ -2078,6 +2074,21 @@ async fn session_fence_runner_discovers_tenants_and_never_replays_unknown_broker
 #[tokio::test]
 #[ignore = "requires explicitly guarded, run-owned MySQL and RabbitMQ"]
 async fn session_fence_runner_publishes_to_two_rabbit_nodes_with_durable_receipts() {
+    runner_delivery(false).await;
+}
+
+#[path = "session_fence_peer.rs"]
+mod session_fence_peer;
+use session_fence_peer::{peer_node, runner_connection};
+
+#[tokio::test]
+#[ignore = "start the peer on the other host first with the same isolated database and vhost"]
+async fn cross_host_runner_sender() {
+    peer_node();
+    runner_delivery(true).await;
+}
+
+async fn runner_delivery(remote: bool) {
     use astral_mq::unified_session_fence::{
         LapinSessionFencePublisher, LapinSessionFenceSubscription,
     };
@@ -2095,22 +2106,10 @@ async fn session_fence_runner_publishes_to_two_rabbit_nodes_with_durable_receipt
     .await
     .unwrap();
 
-    let rabbit_url =
-        env::var("ASTRAL_UNIFIED_TEST_AMQP_URL").expect("isolated RabbitMQ URL required");
-    let uri: AMQPUri = rabbit_url.parse().unwrap();
-    assert!(
-        uri.authority.host == "localhost"
-            || uri
-                .authority
-                .host
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    );
-    let connection = Connection::connect(&rabbit_url, ConnectionProperties::default())
-        .await
-        .unwrap();
+    let connection = runner_connection().await;
     let mut subscribers = Vec::new();
-    for _ in 0..2 {
+    let local_nodes = if remote { 1 } else { 2 };
+    for _ in 0..local_nodes {
         let node = format!("runner-{}", Uuid::new_v4().simple());
         let identity = NodeIdentity::try_from_parts("test-region", node.clone()).unwrap();
         let subscription = LapinSessionFenceSubscription::connect(&connection, &identity, 1)
@@ -2175,7 +2174,22 @@ async fn session_fence_runner_publishes_to_two_rabbit_nodes_with_durable_receipt
         );
         subscription.close().await.unwrap();
     }
-    assert_eq!(invalidator.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(invalidator.calls.load(Ordering::SeqCst), local_nodes);
+    if remote {
+        let node = peer_node();
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                let applied: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM unified_auth_session_fence_inbox WHERE message_id=? AND tenant_id=? AND node_region=? AND node_id=? AND wire_sha256=? AND receipt_state='APPLIED'"
+                ).bind(rotation.intent().operation_id.as_bytes().as_slice())
+                 .bind(f.target.tenant_id.as_bytes().as_slice()).bind(b"test-region".as_slice())
+                 .bind(node.as_bytes()).bind(Sha256::digest(&expected).to_vec())
+                 .fetch_one(&f.pool).await.unwrap();
+                if applied == 1 { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("missing peer receipt");
+    }
     let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_session_fence_inbox WHERE message_id=? AND receipt_state='APPLIED'")
         .bind(rotation.intent().operation_id.as_bytes().as_slice()).fetch_one(&f.pool).await.unwrap();
     assert_eq!(receipts, 2);
@@ -2271,13 +2285,11 @@ async fn session_fence_runner_interrupted_page_advances_to_the_next_tenant() {
     for suffix in 0..7_u8 {
         let mut tenant = [0xff_u8; 16];
         tenant[15] = suffix;
-        sqlx::query(
-            "INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'DISABLED')",
-        )
-        .bind(tenant.as_slice())
-        .execute(&first.pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'DISABLED')")
+            .bind(tenant.as_slice())
+            .execute(&first.pool)
+            .await
+            .unwrap();
     }
     let first_id = first_rotation.intent().operation_id;
     let second_id = second_rotation.intent().operation_id;

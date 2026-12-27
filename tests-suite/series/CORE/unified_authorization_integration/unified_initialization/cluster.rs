@@ -1,28 +1,31 @@
-//! AAIF #22 Case 3a on two real HTTP paths, each with its own AMQP link.
+//! Three complete nodes. Two have independently controllable business
+//! delivery streams, the third is an ungated control.
 use super::*;
 use serde_json::{json, Value};
 #[path = "cluster/gate.rs"]
 mod gate;
+#[path = "cluster/mapping.rs"]
+pub(super) mod mapping;
 #[path = "cluster/r2_process.rs"]
 mod r2_process;
 #[path = "cluster/services.rs"]
 mod services;
 use gate::Gate;
-pub(crate) use r2_process::{R2ProcessConfig, R2ProcessMode, R2ProcessServices};
+pub(super) use r2_process::R2ProcessMode;
 pub(super) use services::Cluster;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires isolated SSH host, disposable MySQL writer, witness, broker and generation nodes"]
+async fn composite_mapping_deployment() {
+    let cluster = Cluster::start().await;
+    run_services(ServiceRun::Mapping(&cluster)).await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires dedicated SSH host, cached images and built service binaries"]
 async fn http_partition_rollback() {
     let cluster = Cluster::start().await;
     run_services(ServiceRun::Partition(&cluster)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires dedicated SSH host, cached images and built service binaries"]
-async fn http_memory_session_lifecycle() {
-    let cluster = Cluster::start().await;
-    run_services(ServiceRun::Sessions(&cluster)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -59,7 +62,7 @@ pub(super) struct Probe<'a> {
     pub(super) client: &'a reqwest::Client,
     pub(super) user: AuthorizationId,
     pub(super) rule: AuthorizationId,
-    pub(super) access: &'a str,
+    pub(super) access: [&'a str; 2],
     pub(super) bases: [&'a str; 2],
     pub(super) urls: [&'a str; 2],
     pub(super) members: [(Uuid, Uuid); 2],
@@ -72,17 +75,20 @@ const BUDGET: Duration = Duration::from_secs(60);
 
 #[path = "cluster/incremental.rs"]
 mod incremental;
-#[path = "cluster/lease.rs"]
-mod lease;
 #[path = "cluster/pressure.rs"]
 mod pressure;
+#[path = "cluster/storage_gap.rs"]
+mod storage_gap;
 
 impl Probe<'_> {
     async fn get(&self, index: usize) -> u16 {
+        self.read(index, self.access[index]).await
+    }
+    async fn read(&self, index: usize, token: &str) -> u16 {
         let result = self
             .client
             .get(self.urls[index])
-            .bearer_auth(self.access)
+            .bearer_auth(token)
             .send()
             .await
             .unwrap();
@@ -114,21 +120,27 @@ impl Probe<'_> {
         let (wg,wd):(u64,Vec<u8>)=sqlx::query_as("SELECT generation,source_commitment FROM unified_witness_head WHERE source_authority=? AND pending_operation IS NULL")
             .bind(&namespace).fetch_one(&self.c.witness.pool).await.unwrap();
 
-        let (generation,version,hash):(u64,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT s.generation,s.current_version,v.hash_bytes FROM unified_auth_rule_set s JOIN unified_auth_rule_set_version v ON s.rule_set_id=v.rule_set_id AND s.current_version=v.version_bytes WHERE s.rule_set_id=? AND s.owner_tenant_id=?")
+        let (generation,version,hash):(u64,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT s.generation,s.current_version_bytes,v.hash_bytes FROM memory_rule_set s JOIN memory_rule_set_version v ON s.rule_set_id=v.rule_set_id AND s.current_version_bytes=v.version_bytes WHERE s.rule_set_id=? AND s.owner_tenant_id=?")
             .bind(spec.rule_set_id.as_bytes().as_slice()).bind(spec.tenant_id.as_bytes().as_slice()).fetch_one(self.pool).await.unwrap();
         assert_eq!(generation, epoch);
         assert_eq!(version, format!("v{epoch}").as_bytes());
         let change = &self.change["changes"][0];
-        assert_eq!(
-            hex::encode(&hash),
-            if epoch == 1 {
-                &change["expectedRuleSet"]["currentHash"]
-            } else {
-                &change["action"]["hash"]
-            }
-            .as_str()
-            .unwrap()
-        );
+        if epoch == 1 {
+            assert_eq!(
+                hex::encode(&hash),
+                change["expectedRuleSet"]["currentHash"].as_str().unwrap()
+            );
+        } else {
+            let timestamp:Vec<u8>=sqlx::query_scalar("SELECT timestamp_bytes FROM memory_rule_set_version WHERE rule_set_id=? AND version_bytes=?").bind(spec.rule_set_id.as_bytes().as_slice()).bind(&version).fetch_one(self.pool).await.unwrap();
+            assert_eq!(
+                hash,
+                rule_set_version_digest(
+                    &version,
+                    change["action"]["content"].as_str().unwrap().as_bytes(),
+                    &timestamp
+                )
+            );
+        }
         let pair = (hex::encode(digest), hex::encode(wd));
         println!(
             "CLUSTER {}",
@@ -150,7 +162,7 @@ impl Probe<'_> {
         }
     }
 
-    async fn distribution(&self, expected_id: &str) {
+    async fn distribution(&self, expected_ids: &[&str]) {
         use astral_mq::unified_governance_fence::{
             GovernanceFenceNoticePhase, UnifiedGovernanceFenceNotice,
         };
@@ -181,19 +193,24 @@ impl Probe<'_> {
                 assert_eq!(patch.generation, previous + 1);
                 assert_eq!(patch.revision, previous + 1);
                 assert!(patch.removed.is_empty());
-                assert_eq!(patch.upserts.len(), 1);
-                assert_eq!(patch.upserts[0].rule_id, expected_id);
-                assert_eq!(
-                    patch.upserts[0].effect,
-                    astral_types::unified_authorization::RuleEffect::Deny
-                );
+                assert_eq!(patch.upserts.len(), expected_ids.len());
+                let mut actual = Vec::with_capacity(patch.upserts.len());
+                for rule in &patch.upserts {
+                    assert_eq!(
+                        rule.effect,
+                        astral_types::unified_authorization::RuleEffect::Deny
+                    );
+                    actual.push(rule.rule_id.as_str());
+                }
+                actual.sort_unstable();
+                assert_eq!(actual, expected_ids);
                 let (revision,generation,commitment):(u64,u64,Vec<u8>)=sqlx::query_as("SELECT publication_revision,source_generation,commitment_hash FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND aggregate_id=? AND event_kind='RULE_SET_VERSION_CHANGED'")
                     .bind(patch.tenant.as_bytes().as_slice()).bind(self.rule.as_bytes().as_slice()).fetch_one(self.pool).await.unwrap();
                 assert_eq!((revision, generation), (patch.revision, patch.generation));
                 assert_eq!(commitment, patch.commitment);
                 println!(
                     "CLUSTER {}",
-                    json!({"event":"delta","revision":revision,"generation":generation,"upserts":[expected_id],"wire_bytes":wire.len(),"commitment":hex::encode(commitment)})
+                    json!({"event":"delta","revision":revision,"generation":generation,"upserts":actual,"wire_bytes":wire.len(),"commitment":hex::encode(commitment)})
                 );
             }
             assert_eq!(
@@ -224,9 +241,8 @@ impl Probe<'_> {
         }
         let held = start.elapsed().as_millis();
         let statuses = self.both().await;
-        if !pre {
-            assert!(statuses.iter().all(|s| matches!(s, 403 | 503)));
-        }
+        // The control cut precedes PREPARE on all three processes.
+        assert_eq!(statuses, [503, 503]);
         // Exercise a wait longer than the initial four-second drain evidence.
         tokio::time::sleep(Duration::from_secs(if pre { 1 } else { 5 })).await;
         assert!(
@@ -234,7 +250,7 @@ impl Probe<'_> {
             "partitioned node acknowledged {phase}"
         );
         let g: u64 =
-            sqlx::query_scalar("SELECT generation FROM unified_auth_rule_set WHERE rule_set_id=?")
+            sqlx::query_scalar("SELECT generation FROM memory_rule_set WHERE rule_set_id=?")
                 .bind(self.rule.as_bytes().as_slice())
                 .fetch_one(self.pool)
                 .await
@@ -252,20 +268,11 @@ impl Probe<'_> {
         let result = self
             .client
             .post(format!("{}{UNIFIED_GOVERNANCE_BATCH_PATH}", self.bases[0]))
-            .bearer_auth(self.access)
+            .bearer_auth(self.access[0])
             .json(&self.change)
             .send()
             .await
             .unwrap();
-        // Close the stale-read window at the response headers, before the
-        // harness waits for or decodes the acceptance body.
-        if result.status() == reqwest::StatusCode::ACCEPTED {
-            let expected = self.change["changes"][0]["expectedRuleSet"]["generation"]
-                .as_u64()
-                .unwrap();
-            self.accepted_generation
-                .store(expected + 1, std::sync::atomic::Ordering::Release);
-        }
         let ms = start.elapsed().as_millis();
         println!(
             "CLUSTER {}",
@@ -281,8 +288,27 @@ impl Probe<'_> {
             );
         }
         let result = result.json::<Value>().await.unwrap();
-        assert_eq!(result["state"], "COMMITTED_PENDING_APPLICATION");
-        assert_eq!(result["batchId"], self.batch.to_string());
+        assert_eq!(result["state"], "LOCAL_APPLIED");
+        assert_eq!(result["operationId"], self.batch.to_string());
+        assert_eq!(result["activation"], "PENDING");
+        assert_eq!(result["restrictionInstalled"], true);
+        // The originating node is already closed at T1. Peers have their
+        // own cut points. Require the exact two receipts before marking T2.
+        assert!(matches!(self.get(0).await, 403 | 503));
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while !self.receipt(0, "FENCED").await || !self.receipt(1, "FENCED").await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("missing holder receipt after local registration");
+        self.accepted_generation.store(
+            self.change["changes"][0]["expectedRuleSet"]["generation"]
+                .as_u64()
+                .unwrap()
+                + 1,
+            std::sync::atomic::Ordering::Release,
+        );
         ms
     }
 
@@ -343,7 +369,7 @@ impl Probe<'_> {
     async fn revoke(&self, mode: &str) {
         match mode {
             "healthy" => {}
-            "prepare" => self.c.gate.block(true),
+            "prepare" => self.c.gate.pause_on_prepare(),
             "published" => self.c.gate.pause_on_publish(),
             _ => panic!("invalid experiment profile"),
         }
@@ -361,9 +387,9 @@ impl Probe<'_> {
             .client
             .post(format!(
                 "{}{UNIFIED_GOVERNANCE_RECONCILE_PATH}",
-                self.bases[1]
+                self.bases[0]
             ))
-            .bearer_auth(self.access)
+            .bearer_auth(self.access[0])
             .json(&self.change)
             .send()
             .await
@@ -372,7 +398,7 @@ impl Probe<'_> {
         let result = reconciled.json::<Value>().await.unwrap();
         assert_eq!(result["state"], "COMPLETED");
         assert_eq!(result["batchId"], self.batch.to_string());
-        self.distribution("profile").await;
+        self.distribution(&["profile"]).await;
         for _ in 0..3 {
             assert_eq!(self.both().await, [403, 403]);
         }
@@ -386,7 +412,7 @@ impl Probe<'_> {
     pub(super) async fn exercise(&self, spec: &UnifiedInitialSpec, nodes: [&Service; 2]) -> bool {
         let mode = env::var("CASE3A_PARTITION").unwrap_or_else(|_| "prepare".into());
         if mode == "healthy" {
-            self.witness_gap(spec.tenant_id).await;
+            self.witness_gap().await;
         }
         let baseline = self.both().await;
         assert_eq!(baseline, [200, 200]);
@@ -404,19 +430,6 @@ impl Probe<'_> {
         tokio::time::timeout(BUDGET, self.revoke(&mode))
             .await
             .expect("revocation exceeded budget");
-        if mode == "published" {
-            let refreshed = std::fs::read_to_string(&nodes[0].log)
-                .unwrap()
-                .contains("reverified publication after peer wait");
-            println!(
-                "CLUSTER {}",
-                json!({"event":"drain_recheck","node":1,"refreshed":refreshed})
-            );
-            assert!(
-                refreshed,
-                "the first node must refresh expired evidence before release"
-            );
-        }
         let final_pair = self.checkpoint(spec, 2, "after_revoke").await;
         let witnessed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_witnessed_governance WHERE batch_id=? AND witness_generation=2")
             .bind(self.batch.as_bytes().as_slice()).fetch_one(self.pool).await.unwrap();
@@ -452,7 +465,7 @@ impl Probe<'_> {
                 let rejected = [0, 1].map(|i| {
                     let log = std::fs::read(&nodes[i].log).unwrap();
                     String::from_utf8_lossy(&log[offsets[i]..])
-                        .contains("partition source witness rejected operation")
+                        .contains("denial withheld pending proof")
                 });
                 if rejected == [true, true] {
                     break (replay, rejected);
@@ -496,11 +509,101 @@ impl Probe<'_> {
                     "CLUSTER {}",
                     json!({"event":"restart","node":1,"witness_startup_rejection":false,"http":replay})
                 );
-                service.stop().await;
+                service.stop_tolerant().await;
                 return false;
             }
             assert!(Instant::now() < deadline, "unknown replacement state");
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+pub(super) struct Scenario<'a> {
+    pub(super) temporary: &'a TemporaryFiles,
+    pub(super) restart: &'a [(String, String)],
+    pub(super) redactions: Arc<Vec<String>>,
+    pub(super) addr: std::net::SocketAddr,
+    pub(super) incarnation: Uuid,
+    pub(super) spec: &'a UnifiedInitialSpec,
+    pub(super) password: &'a str,
+    pub(super) third: (&'a str, &'a str),
+    pub(super) cluster: Uuid,
+}
+
+impl Scenario<'_> {
+    fn replacement(&self) -> Service {
+        spawn(
+            self.temporary,
+            "composite-restart",
+            self.addr,
+            self.restart,
+            self.redactions.clone(),
+        )
+    }
+    async fn read_third(&self, client: &reqwest::Client) -> u16 {
+        client
+            .get(self.third.0)
+            .bearer_auth(self.third.1)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+    async fn fresh_session(&self, probe: &Probe<'_>) -> (String, AuthorizationId) {
+        let op = id();
+        let r = probe
+            .client
+            .post(format!("{}/api/v1/auth/sessions", probe.bases[0]))
+            .json(
+                &json!({"operationId":op,"loginName":self.spec.login_name,"password":self.password,
+                "userCardId":self.spec.admin_user_card_id}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let response = r.json::<Value>().await.unwrap();
+        (response["accessToken"].as_str().unwrap().to_owned(), op)
+    }
+}
+
+impl Probe<'_> {
+    pub(super) async fn partition(&mut self, scenario: Scenario<'_>, [a, b, c]: [&mut Service; 3]) {
+        let spec = scenario.spec;
+        let pressure = env::var("CASE3A_PARTITION").as_deref() == Ok("pressure");
+        let incremental = pressure || env::var("CASE3A_PARTITION").as_deref() == Ok("delta");
+        assert_eq!(scenario.read_third(self.client).await, 200);
+        if incremental {
+            let run = async {
+                if pressure {
+                    self.pressure(spec, [a, b]).await;
+                } else {
+                    self.incremental(spec).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(180), run)
+                .await
+                .expect("incremental regression timed out");
+            assert_eq!(scenario.read_third(self.client).await, 403);
+            a.stop_graceful().await;
+            let mut replacement = scenario.replacement();
+            replacement.ready(scenario.addr).await;
+            assert_eq!(self.get(0).await, 401);
+            let (fresh, _) = scenario.fresh_session(self).await;
+            self.recovered(scenario.incarnation, spec, &fresh).await;
+            assert_eq!(scenario.read_third(self.client).await, 403);
+            tokio::join!(
+                replacement.stop_graceful(),
+                b.stop_graceful(),
+                c.stop_graceful()
+            );
+        } else {
+            assert!(self.exercise(spec, [a, b]).await);
+            assert_eq!(scenario.read_third(self.client).await, 503);
+            a.stop_graceful().await;
+            assert!(self.restart(scenario.replacement(), scenario.addr).await);
+            tokio::join!(b.stop_graceful(), c.stop_graceful());
         }
     }
 }

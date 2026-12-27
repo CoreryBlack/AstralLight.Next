@@ -32,12 +32,12 @@ fn change(
             tenant_id: id(4),
         },
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(rule_set),
             generation: generation(1),
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(card),
             generation: generation(revision),
@@ -181,4 +181,21 @@ fn durable_batch_reconstruction_rejects_invalid_or_foreign_events() {
     event.schema_version = 1;
     event.operation_id = id(0);
     assert_eq!(verify(event), Err(GovernanceBatchError::InvalidEvent));
+}
+
+#[test]
+fn different_bindings_cannot_share_a_confirmation_identity() {
+    let first = change(10, 20, 30, 31, 1);
+    let mut next = change(11, 21, 33, 32, 1).draft().clone();
+    let GovernanceAction::BindRuleSet { confirmation, .. } = &mut next.action else {
+        panic!("fixture must bind")
+    };
+    confirmation.confirmation_id = first.draft().action.inserted_confirmation_id().unwrap();
+    assert_eq!(
+        GovernanceBatch::prepare(
+            id(9),
+            vec![first, PreparedGovernanceChange::prepare(next).unwrap()]
+        ),
+        Err(GovernanceBatchError::DuplicateIdentity)
+    );
 }

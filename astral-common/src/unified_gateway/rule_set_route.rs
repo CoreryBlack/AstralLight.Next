@@ -5,6 +5,26 @@ use astral_types::unified_authorization::AuthorizationId;
 const PREFIX: &str = "/main/api/v1/rule-sets/";
 const COLLECTION: &str = "/main/api/v1/rule-sets";
 
+/// The full URI is signed. Only a canonical view and one optional candidate
+/// are valid. No duplicate, abbreviated or decoded parameters are accepted.
+pub fn parse_rule_set_review(path: &str) -> Option<(AuthorizationId, Option<AuthorizationId>)> {
+    let (prefix, query) = path.split_once("?view=conflict")?;
+    let id = parse_unified_rule_set_detail_path(prefix)?;
+    let choice = if query.is_empty() {
+        None
+    } else {
+        let operation = query
+            .strip_prefix("&candidate=")?
+            .parse::<AuthorizationId>()
+            .ok()?;
+        if operation.as_bytes() == &[0; 16] {
+            return None;
+        }
+        Some(operation)
+    };
+    Some((id, choice))
+}
+
 /// This parses an identity candidate only, not target ownership or access.
 pub fn parse_unified_rule_set_detail_path(path_and_query: &str) -> Option<AuthorizationId> {
     let id = path_and_query

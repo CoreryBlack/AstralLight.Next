@@ -227,14 +227,14 @@ impl Payments {
             .with_insecure_loopback_http(true),
         )
         .unwrap();
-        let result = client
-            .execute_unified_business_write(
-                &bundle,
-                PAY,
-                metadata.as_bytes(),
-                &AccessToken::new(access.to_owned()).unwrap(),
-            )
-            .await;
+        let result = dispatch_from_independent_host(
+            &client,
+            &bundle,
+            PAY,
+            metadata.as_bytes(),
+            &AccessToken::new(access.to_owned()).unwrap(),
+        )
+        .await;
         let after = payment_state(pool).await;
         let (outcome, audit) = match result {
             Ok(_) => ("Applied", None),
@@ -242,22 +242,27 @@ impl Payments {
             Err(SdkWriteExecutionError::Unknown) => ("Unknown", None),
             Err(e) => panic!("payment failed before dispatch: {e}"),
         };
-        if let Some(id) = audit.as_ref() {
-            let parsed = id
-                .parse::<astral_types::unified_authorization::AuthorizationId>()
-                .unwrap();
-            let matched:i64=sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_deny_audit WHERE audit_id=? AND resource_type='purchase' AND action_code='pay'").bind(parsed.as_bytes().as_slice()).fetch_one(pool).await.unwrap();
-            assert_eq!(matched, 1);
-        }
         let evidence = serde_json::json!({"operation":op,"outcome":outcome,"audit":audit,"before":before,"after":after});
         println!("PAYMENT {evidence}");
-        assert_eq!(outcome, expected, "{evidence}");
+        let lost = expected == "CommittedWithoutReply";
+        assert_eq!(
+            outcome,
+            if lost { "Unknown" } else { expected },
+            "{evidence}"
+        );
+        if lost || expected == "Applied" {
+            let operation: Vec<u8> =
+                sqlx::query_scalar("SELECT operation_id FROM unified_rehearsal_sdk_business_audit")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(operation, op.as_bytes());
+        }
         match expected {
-            "Applied" => assert_eq!(after, (8, Some(175000), 1, 1, before.4)),
-            "Denied" => assert_eq!(
-                after,
-                (before.0, before.1, before.2, before.3, before.4 + 1)
-            ),
+            "CommittedWithoutReply" | "Applied" => {
+                assert_eq!(after, (8, Some(175000), 1, 1, before.4))
+            }
+            "Denied" => assert_eq!(after, (before.0, before.1, before.2, before.3, before.4)),
             "Unknown" => assert_eq!(before, after),
             _ => unreachable!(),
         }
@@ -283,50 +288,49 @@ async fn sdk_payment_host_child() {
             _ = term.recv() => {}
         }
     };
-    match std::env::var("PAYMENT_ROLE").unwrap().as_str() {
-        "astral-gateway" => {
-            astral_gateway::run_unified_with_sdk_and_shutdown(&addr, shutdown, true)
-                .await
-                .unwrap()
-        }
-        "astral-trustgraph" => {
-            let data = std::fs::read(Path::new("payment-test-keys")).unwrap();
-            let k = |i: usize| SigningKey::from_bytes(data[i..i + 32].try_into().unwrap());
-            let p = Payments {
-                server: None,
-                port: u16::from_be_bytes(data[128..].try_into().unwrap()),
-                app: k(0),
-                decision: k(32),
-                platform: k(64),
-                owner: k(96),
-            };
-            let registration = p.digest();
-            let config = UnifiedSdkBusinessRegistrationConfig {
-                target: p.target(),
-                target_owner: Some(Arc::new(LocalSqlOwner {
-                    registration,
-                    resource: "purchase".into(),
-                })),
-                write_owner: Some(Arc::new(Payment(registration))),
-                read_owner: None,
-                postcondition_reader: Some(Arc::new(LocalSqlPostcondition {
-                    app: p.manifest().app_id,
-                })),
-                decision_signer: UnifiedSdkDecisionSigningKey {
-                    key_id: "decision_key".into(),
-                    key: p.decision.clone(),
-                },
-            };
-            astral_trustgraph::run_unified_with_sdk_configs_and_shutdown_and_drain(
-                &addr,
-                shutdown,
-                async {},
-                vec![config],
-                Duration::from_secs(60),
-            )
-            .await
-            .unwrap();
-        }
-        _ => panic!("unexpected SDK host"),
+    let data = std::fs::read(Path::new("payment-test-keys")).unwrap();
+    let k = |i: usize| SigningKey::from_bytes(data[i..i + 32].try_into().unwrap());
+    let p = Payments {
+        server: None,
+        port: u16::from_be_bytes(data[128..].try_into().unwrap()),
+        app: k(0),
+        decision: k(32),
+        platform: k(64),
+        owner: k(96),
+    };
+    let registration = p.digest();
+    let config = UnifiedSdkBusinessRegistrationConfig {
+        target: p.target(),
+        target_owner: Some(Arc::new(LocalSqlOwner {
+            registration,
+            resource: "purchase".into(),
+        })),
+        write_owner: Some(Arc::new(Payment(registration))),
+        read_owner: None,
+        postcondition_reader: Some(Arc::new(LocalSqlPostcondition {
+            app: p.manifest().app_id,
+        })),
+        decision_signer: UnifiedSdkDecisionSigningKey {
+            key_id: "decision_key".into(),
+            key: p.decision.clone(),
+        },
+    };
+    use astral_common::config::{AppConfig, JwtValidationRole};
+    use astral_single_node::distributed::{serve, HostedSdk};
+    let app = AppConfig::from_files_for("application", JwtValidationRole::Identity).unwrap();
+    let sdk = HostedSdk {
+        registrations: vec![config],
+        preflight_budget: Duration::from_secs(60),
+    };
+    if let Ok(node) = std::env::var("AAD_RECOVERY_NODE") {
+        let rx = astral_generation::recovery::probe::subscribe();
+        tokio::spawn(recovery::run(node, rx));
     }
+    serve(app, &addr, Some(sdk), shutdown).await.unwrap();
+}
+
+#[path = "recovery.rs"]
+mod recovery;
+pub(crate) async fn state(pool: &MySqlPool) -> (u64, Option<i64>, i64, i64, i64) {
+    payment_state(pool).await
 }

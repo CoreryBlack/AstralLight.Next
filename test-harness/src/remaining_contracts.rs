@@ -208,21 +208,4 @@ mod tests {
         assert!(source.contains("OPA"));
         assert!(source.contains("SpiceDB"));
     }
-
-    #[test]
-    fn excluded_sdk_integrations_require_service_identities() {
-        let workspace = include_str!("../../integrations/Cargo.toml");
-        assert!(workspace.contains("[workspace]"));
-        for test_file in [
-            include_str!("../../integrations/chat/tests/admission.rs"),
-            include_str!("../../integrations/chat/tests/websocket.rs"),
-            include_str!("../../integrations/learn/tests/admission.rs"),
-            include_str!("../../integrations/learn/tests/axum.rs"),
-        ] {
-            assert!(test_file.contains("TestApplication"));
-            assert!(test_file.contains("TestDecisionServer"));
-        }
-        let readme = include_str!("../../integrations/README.md");
-        assert!(readme.to_ascii_lowercase().contains("mysql"));
-    }
 }

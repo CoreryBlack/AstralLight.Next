@@ -161,7 +161,7 @@ type ForeignKey = (
 const FOREIGN_KEYS: &[ForeignKey] = &[
     (
         "fk_unified_identity_create_actor_identity",
-        "unified_auth_identity_card",
+        "memory_identity_card",
         &[
             ("actor_identity_card_id", "identity_card_id"),
             ("actor_user_id", "user_id"),
@@ -169,7 +169,7 @@ const FOREIGN_KEYS: &[ForeignKey] = &[
     ),
     (
         "fk_unified_identity_create_actor_card",
-        "unified_auth_user_card",
+        "memory_user_card",
         &[
             ("actor_user_card_id", "user_card_id"),
             ("actor_user_id", "user_id"),
@@ -183,7 +183,7 @@ const FOREIGN_KEYS: &[ForeignKey] = &[
     ),
     (
         "fk_unified_identity_create_identity",
-        "unified_auth_identity_card",
+        "memory_identity_card",
         &[
             ("created_identity_card_id", "identity_card_id"),
             ("created_user_id", "user_id"),

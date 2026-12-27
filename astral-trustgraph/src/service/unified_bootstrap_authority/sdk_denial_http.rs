@@ -1,7 +1,6 @@
 //! A durable, current policy denial signed for one SDK business request.
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use astral_common::unified_gateway::unified_policy_denial_response;
 use astral_sdk_contracts::{SignedUnifiedSdkBusinessDenial, MAX_DECISION_TTL_MS};
 use axum::{
     http::{header::CACHE_CONTROL, StatusCode},
@@ -23,7 +22,8 @@ pub(super) fn response(
         audit_id, validity, ..
     } = decision
     else {
-        return unified_policy_denial_response(decision);
+        return super::guarded_response::hold_denial_response(decision.clone(), gateway_deadline)
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
     };
     let unavailable = || {
         let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();

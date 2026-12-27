@@ -90,6 +90,10 @@ pub struct ApplicationManifest {
 
 impl ApplicationManifest {
     pub fn validate(&self) -> Result<(), ContractError> {
+        self.validated_bytes().map(|_| ())
+    }
+
+    fn validated_bytes(&self) -> Result<Vec<u8>, ContractError> {
         identifier(&self.app_id).map_err(|_| invalid("manifest.app_id", "invalid identifier"))?;
         if self.app_id.len() > 64 {
             return Err(invalid(
@@ -178,30 +182,13 @@ impl ApplicationManifest {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(ContractError::PayloadTooLarge);
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// Stable lowercase SHA-256 digest; declaration order does not affect it.
     pub fn digest(&self) -> Result<String, ContractError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(&self.canonicalized()).map_err(serialize_error)?;
+        let bytes = self.validated_bytes()?;
         Ok(crate::signing::digest_hex(&bytes))
-    }
-
-    /// Validate and authorize a complete signed request against one exact route
-    /// declaration, including resolver-to-target equality.
-    pub fn permits_request(&self, request: &crate::AuthorizationRequest) -> bool {
-        if request.validate().is_err() {
-            return false;
-        }
-        self.permits_resolved_target(
-            &request.facts.resource_type,
-            &request.action,
-            &request.method,
-            &request.path,
-            request.facts.operation,
-            &request.facts.target_id,
-        )
     }
 
     /// Check the unified request against the exact approved app, manifest and
@@ -214,52 +201,43 @@ impl ApplicationManifest {
         {
             return false;
         }
-        self.permits_resolved_target(
-            &request.facts.resource_type,
-            &request.action,
-            &request.method,
-            &request.path,
-            request.facts.operation,
-            &request.facts.target_id,
-        )
+        self.resolve_target(&request.method, &request.path, &request.facts)
+            .is_some_and(|route| route.action == request.action)
     }
 
-    fn permits_resolved_target(
+    /// Look up the actual resolved target on an already validated manifest.
+    /// This is a route lookup only. Callers must authenticate the registration,
+    /// check the manifest digest and verify the actual resource independently.
+    pub fn resolve_target(
         &self,
-        resource_type: &str,
-        action: &str,
         method: &str,
         path: &str,
-        operation: ResourceOperation,
-        target_id: &str,
-    ) -> bool {
-        if !self.permits(resource_type, action, method, path, operation) {
-            return false;
-        }
-        let Some(route) = self.routes.iter().find(|route| {
-            route.resource_type == resource_type
-                && route.action == action
-                && route.method == method
-                && route.operation == operation
-                && route_path_matches(&route.path, path.split_once('?').map_or(path, |(p, _)| p))
-        }) else {
-            return false;
-        };
-        let resolver = match &route.resolver {
-            ResourceResolver::Object { target_id_path }
-            | ResourceResolver::ScopedCollection { target_id_path } => target_id_path,
-        };
-        let parameter = resolver.trim_start_matches("/{").trim_end_matches('}');
-        let template_segments: Vec<_> = route.path.split('/').collect();
-        let request_path = path.split_once('?').map_or(path, |(p, _)| p);
-        let path_segments: Vec<_> = request_path.split('/').collect();
-        template_segments
+        facts: &crate::UnifiedResourceFacts,
+    ) -> Option<&ManifestRoute> {
+        let path = path.split_once('?').map_or(path, |(p, _)| p);
+        let mut matches = self
+            .routes
             .iter()
-            .zip(path_segments.iter())
-            .find_map(|(template, actual)| {
-                (*template == format!("{{{parameter}}}")).then_some(*actual)
-            })
-            == Some(target_id)
+            .filter(|route| route.method == method && route_path_matches(&route.path, path));
+        let route = matches.next()?;
+        if matches.next().is_some()
+            || route.resource_type != facts.resource_type
+            || route.operation != facts.operation
+        {
+            return None;
+        }
+        let parameter = match &route.resolver {
+            ResourceResolver::Object { target_id_path }
+            | ResourceResolver::ScopedCollection { target_id_path } => {
+                target_id_path.strip_prefix('/')?
+            }
+        };
+        let target = route
+            .path
+            .split('/')
+            .zip(path.split('/'))
+            .find_map(|(pattern, value)| (pattern == parameter).then_some(value))?;
+        (target == facts.target_id).then_some(route)
     }
 
     /// Deny by default. Resource, action, method, template and operation must
@@ -325,19 +303,16 @@ fn route_templates_overlap(left: &str, right: &str) -> bool {
 }
 
 fn route_path_matches(template: &str, path: &str) -> bool {
-    let template_segments: Vec<_> = template.split('/').collect();
-    let path_segments: Vec<_> = path.split('/').collect();
-    template_segments.len() == path_segments.len()
-        && template_segments
-            .iter()
-            .zip(path_segments.iter())
-            .all(|(pattern, value)| {
-                if pattern.starts_with('{') && pattern.ends_with('}') {
-                    !value.is_empty()
-                } else {
-                    pattern == value
-                }
-            })
+    let mut parts = path.split('/');
+    template.split('/').all(|pattern| {
+        parts.next().is_some_and(|value| {
+            if pattern.starts_with('{') && pattern.ends_with('}') {
+                !value.is_empty()
+            } else {
+                pattern == value
+            }
+        })
+    }) && parts.next().is_none()
 }
 
 fn serialize_error(error: serde_json::Error) -> ContractError {

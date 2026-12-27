@@ -220,7 +220,7 @@ async fn recover_fence_ledger_in_transaction(
         if membership.active_barriers() == 0 {
             return Err(Error::Unknown);
         }
-        if published {
+        let (created_at, updated_at) = if published {
             verify_published_plan_under_membership(
                 &mut membership,
                 plan,
@@ -241,15 +241,7 @@ async fn recover_fence_ledger_in_transaction(
         }
         .map_err(|_| Error::Unknown)?;
         let tx = membership.transaction();
-        let row = sqlx::query(
-            "SELECT created_at,updated_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE",
-        )
-        .bind(plan.batch_id().as_bytes().as_slice())
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-        let created_at: i64 = row.try_get("created_at").map_err(|_| Error::Unknown)?;
-        let updated_at: i64 = row.try_get("updated_at").map_err(|_| Error::Unknown)?;
+
         let ledger = recover_signed_governance_in_transaction(
             tx,
             authority,
@@ -284,11 +276,8 @@ async fn recover_fence_ledger_in_transaction(
             deadline,
         )
         .await?;
-        let now = crate::unified_authority::database_time(tx)
-            .await
-            .map_err(|_| Error::Unknown)?;
-        authority
-            .verify_in_tx(tx)
+        let now = authority
+            .verified_time(tx)
             .await
             .map_err(|_| Error::Unknown)?;
         if now < updated_at {
@@ -445,7 +434,7 @@ async fn reconcile_in_state(
         if membership.active_barriers() == 0 {
             return Err(Error::Unknown);
         }
-        if published {
+        let (created_at, updated_at) = if published {
             verify_published_plan_under_membership(
                 &mut membership,
                 plan,
@@ -454,7 +443,7 @@ async fn reconcile_in_state(
                 governance,
             )
             .await
-            .map_err(|_| Error::Unknown)?;
+            .map_err(|_| Error::Unknown)?
         } else {
             verify_committed_plan_under_membership(
                 &mut membership,
@@ -464,18 +453,10 @@ async fn reconcile_in_state(
                 governance,
             )
             .await
-            .map_err(|_| Error::Unknown)?;
-        }
+            .map_err(|_| Error::Unknown)?
+        };
         let tx = membership.transaction();
-        let barrier = sqlx::query(
-            "SELECT created_at,updated_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE",
-        )
-        .bind(plan.batch_id().as_bytes().as_slice())
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-        let created_at: i64 = barrier.try_get("created_at").map_err(|_| Error::Unknown)?;
-        let updated_at: i64 = barrier.try_get("updated_at").map_err(|_| Error::Unknown)?;
+
         let ledger =
             reconcile_signed_governance_in_transaction(tx, authority, governance, batch, timeout)
                 .await
@@ -497,11 +478,8 @@ async fn reconcile_in_state(
             deadline,
         )
         .await?;
-        let now = crate::unified_authority::database_time(tx)
-            .await
-            .map_err(|_| Error::Unknown)?;
-        authority
-            .verify_in_tx(tx)
+        let now = authority
+            .verified_time(tx)
             .await
             .map_err(|_| Error::Unknown)?;
         if now < updated_at {
@@ -541,7 +519,17 @@ async fn verify_fenced_history(
         committed_at,
         published_at,
     } = times;
-    let rows = sqlx::query("SELECT p.node_id,p.incarnation_id,p.node_generation,p.fenced_evidence,p.fenced_signature,p.applied_evidence,p.applied_signature,CAST(p.participant_state AS CHAR) AS participant_state,p.row_generation,p.updated_at FROM unified_auth_gf_participant p WHERE p.batch_id=? ORDER BY p.node_id LIMIT ? FOR UPDATE")
+    // This historical observation already holds the barrier and ledger.
+    // A divergent action time invalidates the entire participant proof.
+    let rows = sqlx::query(
+        "SELECT p.node_id,p.incarnation_id,p.node_generation,p.fenced_evidence,p.fenced_signature,
+                p.applied_evidence,p.applied_signature,CAST(p.participant_state AS CHAR) AS participant_state,
+                p.row_generation,p.updated_at
+         FROM unified_auth_gf_participant p
+         JOIN unified_auth_gf_barrier b ON b.batch_id=p.batch_id
+         JOIN unified_auth_governance_batch g ON g.batch_id=b.batch_id AND g.action_at=b.action_at
+         WHERE p.batch_id=? ORDER BY p.node_id LIMIT ? FOR UPDATE",
+    )
             .bind(plan.batch_id().as_bytes().as_slice()).bind((plan.membership().members().len()+1) as u64)
             .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     if rows.len() != plan.membership().members().len() {

@@ -4,17 +4,18 @@ use std::time::Instant;
 
 use astral_common::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH;
 use astral_db::unified_governance_fence::{
-    lock_fence_membership_in_transaction, verify_preparing_participant_history_in_transaction,
+    lock_fence_membership_in_transaction, verify_preparing_histories,
     verify_preparing_plan_under_membership,
 };
-use astral_db::unified_session_candidate::lock_access_session_candidate;
+use astral_db::unified_session_candidate::lock_current_access_actor;
+use astral_db::UnifiedConnection;
 use astral_mq::{
     unified_governance_fence::{GovernanceFenceNoticePhase, UnifiedGovernanceFenceNotice},
     unified_session_fence::SessionFenceContext,
 };
 use astral_types::unified_authorization::{AuthorizationId, FencePlan};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, Row};
+use sqlx::Row;
 
 use super::{TrustedUnifiedGovernanceRequest, UnifiedBootstrapSelfAuthority};
 
@@ -101,15 +102,12 @@ impl UnifiedBootstrapSelfAuthority {
             .ok_or(Error::Invalid)?
             .min(trusted.gateway_deadline);
         let result = tokio::time::timeout_at(deadline.into(), async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *connection)
+            let mut connection = UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
             let observed = async {
-                let mut session = lock_access_session_candidate(
+                let mut actor = lock_current_access_actor(
                     &mut tx,
                     &self.database,
                     trusted.request().gateway(),
@@ -118,10 +116,6 @@ impl UnifiedBootstrapSelfAuthority {
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
-                let mut actor = session
-                    .lock_current_actor_identity(&self.database, self.limits.timeout)
-                    .await
-                    .map_err(|_| Error::Unknown)?;
                 if actor.actor() != trusted.request().batch().actor() {
                     return Err(Error::Invalid);
                 }
@@ -143,7 +137,7 @@ impl UnifiedBootstrapSelfAuthority {
                 if membership.active_barriers() == 0 {
                     return Err(Error::Unknown);
                 }
-                verify_preparing_plan_under_membership(
+                let (created_at, _) = verify_preparing_plan_under_membership(
                     &mut membership,
                     plan,
                     &trusted.request().gateway().context().body_digest,
@@ -153,13 +147,6 @@ impl UnifiedBootstrapSelfAuthority {
                 .await
                 .map_err(|_| Error::Unknown)?;
                 let tx = membership.transaction();
-                let created_at: i64 = sqlx::query_scalar(
-                    "SELECT created_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE",
-                )
-                .bind(plan.batch_id().as_bytes().as_slice())
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|_| Error::Unknown)?;
                 let context = super::governance_published::recover_prepare_context_in_transaction(
                     tx, plan, created_at,
                 )
@@ -177,6 +164,7 @@ impl UnifiedBootstrapSelfAuthority {
             }
             .await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             observed
         })
         .await
@@ -220,51 +208,33 @@ impl UnifiedBootstrapSelfAuthority {
             .ok_or(Error::Invalid)?
             .min(trusted.gateway_deadline);
         let result = tokio::time::timeout(self.limits.timeout, async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *connection).await.map_err(|_| Error::Unknown)?;
+            let mut connection = UnifiedConnection::acquire(&self.pool).await.map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
             let observed = async {
-                let mut session = lock_access_session_candidate(
+                let mut actor = lock_current_access_actor(
                     &mut tx, &self.database, trusted.request().gateway(),
                     trusted.request().gateway().context().issued_at_ms / 1_000,
                     self.limits.timeout,
                 ).await.map_err(|_| Error::Unknown)?;
-                let mut actor = session.lock_current_actor_identity(&self.database, self.limits.timeout)
-                    .await.map_err(|_| Error::Unknown)?;
                 if actor.actor() != trusted.request().batch().actor() { return Err(Error::Invalid); }
                 let verifier = self.governance_fence_verifier.as_ref().ok_or(Error::Invalid)?;
                 let governance = self.governance_admission_verifier().map_err(|_| Error::Unknown)?;
                 let mut membership = lock_fence_membership_in_transaction(actor.transaction(), &self.database, plan.membership(), self.limits.timeout)
                     .await.map_err(|_| Error::Unknown)?;
                 if membership.active_barriers() == 0 { return Err(Error::Unknown); }
-                verify_preparing_plan_under_membership(&mut membership, plan, &trusted.request().gateway().context().body_digest, verifier, &governance)
+                let (created_at, updated_at) = verify_preparing_plan_under_membership(&mut membership, plan, &trusted.request().gateway().context().body_digest, verifier, &governance)
                     .await.map_err(|_| Error::Unknown)?;
                 let tx = membership.transaction();
-                let barrier = sqlx::query("SELECT created_at,updated_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE")
-                    .bind(plan.batch_id().as_bytes().as_slice()).fetch_one(&mut **tx).await.map_err(|_| Error::Unknown)?;
-                let created_at: i64 = barrier.try_get("created_at").map_err(|_| Error::Unknown)?;
-                let updated_at: i64 = barrier.try_get("updated_at").map_err(|_| Error::Unknown)?;
                 if created_at != updated_at { return Err(Error::Unknown); }
-                let participants = sqlx::query("SELECT node_id FROM unified_auth_gf_participant WHERE batch_id=? ORDER BY node_id LIMIT ? FOR UPDATE")
-                    .bind(plan.batch_id().as_bytes().as_slice()).bind((plan.membership().members().len() + 1) as u64)
-                    .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-                if participants.len() != plan.membership().members().len() { return Err(Error::Unknown); }
-                for (row, member) in participants.iter().zip(plan.membership().members()) {
-                    let node: Vec<u8> = row.try_get("node_id").map_err(|_| Error::Unknown)?;
-                    if node.as_slice() != member.node_id().as_bytes() { return Err(Error::Unknown); }
-                    verify_preparing_participant_history_in_transaction(tx, plan, member.node_id(), verifier, history_deadline)
-                        .await.map_err(|_| Error::Unknown)?;
-                }
+                verify_preparing_histories(tx, plan, verifier, history_deadline)
+                    .await.map_err(|_| Error::Unknown)?;
                 let notice = UnifiedGovernanceFenceNotice::new(plan, GovernanceFenceNoticePhase::Prepare, 1, context, created_at)
                     .map_err(|_| Error::Unknown)?;
                 let expected = notice.encode().map_err(|_| Error::Unknown)?;
                 let digest: [u8; 32] = Sha256::digest(&expected).into();
-                let transitions = sqlx::query("SELECT transition_generation FROM unified_auth_gf_outbox WHERE batch_id=? LIMIT 2 FOR UPDATE")
+                let notices = sqlx::query("SELECT message_id,transition_generation,CAST(notice_kind AS CHAR) AS notice_kind,wire_bytes,wire_sha256,CAST(delivery_state AS CHAR) AS delivery_state,lease_owner,lease_token,lease_generation,lease_until,attempt_count,available_at FROM unified_auth_gf_outbox WHERE batch_id=? LIMIT 2 FOR UPDATE")
                     .bind(plan.batch_id().as_bytes().as_slice()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
-                if transitions.len()!=1 { return Err(Error::Unknown); }
-                let row = sqlx::query("SELECT message_id,transition_generation,CAST(notice_kind AS CHAR) AS notice_kind,LEFT(wire_bytes,8193) AS wire_bytes,wire_sha256,CAST(delivery_state AS CHAR) AS delivery_state,lease_owner,lease_token,lease_generation,lease_until,attempt_count,available_at FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=1 FOR UPDATE")
-                    .bind(plan.batch_id().as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
+                let [row] = notices.as_slice() else {return Err(Error::Unknown);};
                 let message_id: Vec<u8> = row.try_get("message_id").map_err(|_| Error::Unknown)?;
                 let wire: Vec<u8> = row.try_get("wire_bytes").map_err(|_| Error::Unknown)?;
                 let wire_digest: Vec<u8> = row.try_get("wire_sha256").map_err(|_| Error::Unknown)?;
@@ -307,6 +277,7 @@ impl UnifiedBootstrapSelfAuthority {
                     authority_instance: self.instance_id, request_digest: trusted.request().gateway().context().body_digest })
             }.await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             observed
         }).await.unwrap_or(Err(Error::Unknown));
         metrics::histogram!("astral_unified_governance_fence_prepare_reconcile_seconds")

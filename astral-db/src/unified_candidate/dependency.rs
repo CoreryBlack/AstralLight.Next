@@ -50,6 +50,21 @@ pub(super) struct ValidatedSources<'a> {
 }
 
 impl CardCandidateCapture {
+    /// Compute the immutable source commitment when installing a replica.
+    pub(crate) fn source_facts_hash(&self) -> Result<[u8; 32], CandidateDependencyBuildError> {
+        let (Some(user), Some(identity), Some(card), Some(tenant)) = (
+            self.user.as_ref(),
+            self.identity_card.as_ref(),
+            self.user_card.as_ref(),
+            self.tenant.as_ref(),
+        ) else {
+            return Err(CandidateDependencyBuildError::Missing);
+        };
+        Ok(super::dependency_digest::source_facts_hash(
+            self, user, identity, card, tenant,
+        ))
+    }
+
     /// Build a comparable candidate, without proving source or session authority.
     ///
     /// The caller supplies the exact request digest, session revisions, trusted
@@ -246,6 +261,27 @@ impl<'a> super::CapturedRules<'a> {
         tenant_path_hash: Option<[u8; 32]>,
         observed_at: i64,
     ) -> Result<CapturedDependencyCandidate, CandidateDependencyBuildError> {
+        self.dependency_candidate_with_hash(
+            request_digest,
+            session,
+            target,
+            tenant_path_hash,
+            observed_at,
+            None,
+        )
+    }
+
+    /// `source_hash` is only provided by the immutable published replica
+    /// that computed it from the same root during installation.
+    pub(crate) fn dependency_candidate_with_hash(
+        &self,
+        request_digest: [u8; 32],
+        session: &SessionDependencyCandidate,
+        target: TargetDependency,
+        tenant_path_hash: Option<[u8; 32]>,
+        observed_at: i64,
+        source_hash: Option<[u8; 32]>,
+    ) -> Result<CapturedDependencyCandidate, CandidateDependencyBuildError> {
         if session.identity != self.source().requested
             || observed_at >= session.dependency.valid_until
         {
@@ -262,13 +298,15 @@ impl<'a> super::CapturedRules<'a> {
                 identity_generation: source.identity_generation,
                 session: session.dependency,
                 binding_set_generation: source.binding_set_generation,
-                source_facts_hash: super::dependency_digest::source_facts_hash(
-                    self.source(),
-                    source.user,
-                    source.identity,
-                    source.card,
-                    source.tenant,
-                ),
+                source_facts_hash: source_hash.unwrap_or_else(|| {
+                    super::dependency_digest::source_facts_hash(
+                        self.source(),
+                        source.user,
+                        source.identity,
+                        source.card,
+                        source.tenant,
+                    )
+                }),
                 registry_generation: source.registry_generation,
                 registry_hash: *source.registry.content_hash(),
                 tenant_tree_generation: source.tenant_tree_generation,

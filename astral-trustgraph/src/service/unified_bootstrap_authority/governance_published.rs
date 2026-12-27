@@ -168,9 +168,10 @@ impl UnifiedBootstrapSelfAuthority {
         tx: &mut Transaction<'_, MySql>,
         batch: &GovernanceBatch,
         governance: &UnifiedGovernanceAdmissionVerifier,
-    ) -> Result<(), FencePublishedStageError> {
+    ) -> Result<i64, FencePublishedStageError> {
         self.verify_atomic_governance_batch(tx, batch.batch_id(), batch.digest(), governance)
             .await
+            .map(|observation| observation.observed_at())
     }
 
     pub(super) async fn verify_atomic_governance_plan(
@@ -181,15 +182,19 @@ impl UnifiedBootstrapSelfAuthority {
     ) -> Result<(), FencePublishedStageError> {
         self.verify_atomic_governance_batch(tx, plan.batch_id(), plan.batch_digest(), governance)
             .await
+            .map(|_| ())
     }
 
-    async fn verify_atomic_governance_batch(
+    pub(super) async fn verify_atomic_governance_batch(
         &self,
         tx: &mut Transaction<'_, MySql>,
         batch_id: AuthorizationId,
         batch_digest: &[u8; 32],
         governance: &UnifiedGovernanceAdmissionVerifier,
-    ) -> Result<(), FencePublishedStageError> {
+    ) -> Result<
+        astral_db::unified_atomic_commit::AtomicGovernanceObservation,
+        FencePublishedStageError,
+    > {
         use FencePublishedStageError as Error;
         let observed = observe_atomic_governance_metadata_in_transaction(
             tx,
@@ -206,7 +211,7 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Conflict);
         }
-        Ok(())
+        Ok(observed)
     }
 }
 
@@ -218,22 +223,21 @@ pub(super) async fn recover_prepare_context_in_transaction(
     created_at: i64,
 ) -> Result<SessionFenceContext, FencePublishedStageError> {
     use FencePublishedStageError as Error;
-    let row = sqlx::query("SELECT LEFT(wire_bytes,8193) AS wire_bytes FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=1 FOR UPDATE")
+    let row = sqlx::query("SELECT message_id,CAST(notice_kind AS CHAR) AS notice_kind,LEFT(wire_bytes,8193) AS wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=1 FOR UPDATE")
         .bind(plan.batch_id().as_bytes().as_slice()).fetch_optional(&mut **tx).await
         .map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
     let wire: Vec<u8> = row.try_get("wire_bytes").map_err(|_| Error::Unknown)?;
     let notice = UnifiedGovernanceFenceNotice::decode(&wire).map_err(|_| Error::Unknown)?;
     let context = notice.context().map_err(|_| Error::Unknown)?;
-    verify_notice_in_transaction(
-        tx,
+    verify_notice_row(
+        row,
         plan,
         GovernanceFenceNoticePhase::Prepare,
         1,
         &context,
         created_at,
         None,
-    )
-    .await?;
+    )?;
     Ok(context)
 }
 
@@ -287,6 +291,21 @@ pub(super) async fn verify_notice_in_transaction(
     published_key: Option<[u8; 32]>,
 ) -> Result<(UnifiedGovernanceFenceNotice, [u8; 32]), FencePublishedStageError> {
     use FencePublishedStageError as Error;
+    let stored = sqlx::query("SELECT message_id,CAST(notice_kind AS CHAR) AS notice_kind,LEFT(wire_bytes,8388609) AS wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=? FOR UPDATE")
+        .bind(plan.batch_id().as_bytes().as_slice()).bind(generation).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
+    verify_notice_row(stored, plan, phase, generation, context, at, published_key)
+}
+
+fn verify_notice_row(
+    stored: sqlx::mysql::MySqlRow,
+    plan: &FencePlan,
+    phase: GovernanceFenceNoticePhase,
+    generation: u64,
+    context: &SessionFenceContext,
+    at: i64,
+    published_key: Option<[u8; 32]>,
+) -> Result<(UnifiedGovernanceFenceNotice, [u8; 32]), FencePublishedStageError> {
+    use FencePublishedStageError as Error;
     let kind = match phase {
         GovernanceFenceNoticePhase::Prepare if generation == 1 => "PREPARE",
         GovernanceFenceNoticePhase::Published if generation == 3 => "PUBLISHED",
@@ -294,8 +313,6 @@ pub(super) async fn verify_notice_in_transaction(
     };
     let expected = UnifiedGovernanceFenceNotice::new(plan, phase, generation, context, at)
         .map_err(|_| Error::Conflict)?;
-    let stored = sqlx::query("SELECT message_id,CAST(notice_kind AS CHAR) AS notice_kind,LEFT(wire_bytes,8388609) AS wire_bytes,wire_sha256 FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=? FOR UPDATE")
-        .bind(plan.batch_id().as_bytes().as_slice()).bind(generation).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
     let id: Vec<u8> = stored.try_get("message_id").map_err(|_| Error::Unknown)?;
     let actual_kind: String = stored.try_get("notice_kind").map_err(|_| Error::Unknown)?;
     let wire: Vec<u8> = stored.try_get("wire_bytes").map_err(|_| Error::Unknown)?;
@@ -339,7 +356,7 @@ mod tests {
             id(1),
             [2; 32],
             NonZeroU64::MIN,
-            [FenceMember::new(id(3), [4; 32]).unwrap()],
+            [FenceMember::new(id(3), id(3), [4; 32]).unwrap()],
         )
         .unwrap();
         let scopes = FenceScopes::recover([FenceScope::SharedRuleSet { rule_set: id(5) }]).unwrap();

@@ -6,7 +6,7 @@ use astral_common::{middleware::constant_time_eq, unified_gateway::VerifiedUnifi
 use astral_db::unified_session_candidate::{lock_session_switch_candidate, SessionCandidateError};
 use astral_mq::unified_session_fence::SessionFenceContext;
 use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
-use sqlx::{Connection, MySql, Row, Transaction};
+use sqlx::{MySql, Row, Transaction};
 
 use super::{
     claim_session_writer_in_tx, database_time, decode_generation, decode_id, id, operation_error,
@@ -21,7 +21,7 @@ use crate::auth::unified::{
     SessionRotationCommitError,
 };
 
-fn switch_error(error: SessionCandidateError) -> UnifiedLoginError {
+pub(super) fn switch_error(error: SessionCandidateError) -> UnifiedLoginError {
     match error {
         SessionCandidateError::Missing
         | SessionCandidateError::Invalid
@@ -49,6 +49,19 @@ impl UnifiedLoginService {
         target_tenant: AuthorizationId,
         context: &SessionFenceContext,
     ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
+        if astral_generation::request_control().is_some() {
+            return self
+                .live_change(
+                    operation,
+                    refresh_token,
+                    astral_generation::Change::Rotation,
+                    Some((target_card, target_tenant)),
+                    true,
+                )
+                .await?
+                .ok_or(UnifiedLoginError::Unknown);
+        }
+
         if [operation, target_card, target_tenant]
             .into_iter()
             .any(|id| id.as_bytes() == &[0; 16])
@@ -85,6 +98,7 @@ impl UnifiedLoginService {
                 return Err(UnifiedLoginError::Unknown);
             }
             Ok(IssuedUnifiedSession {
+                issuance: None,
                 identity: rotation.identity,
                 access,
                 refresh,
@@ -159,8 +173,9 @@ impl UnifiedLoginService {
         target_tenant: AuthorizationId,
         context: &SessionFenceContext,
     ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
-        let mut connection = self.pool.acquire().await.map_err(unknown)?;
-        connection.close_on_drop();
+        let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+            .await
+            .map_err(unknown)?;
         let mut tx = connection.begin().await.map_err(unknown)?;
         let staged = self
             .stage_switch(
@@ -179,10 +194,11 @@ impl UnifiedLoginService {
                 return Err(error);
             }
         };
-        tx.commit().await.map_err(unknown)?;
-        drop(connection);
+        self.commit_rotation(tx).await.map_err(unknown)?;
+        connection.release();
         self.verify_switch(&rotation, context).await?;
         Ok(IssuedUnifiedSession {
+            issuance: None,
             identity: rotation.identity,
             access,
             refresh,
@@ -198,7 +214,6 @@ impl UnifiedLoginService {
         target_tenant: AuthorizationId,
         context: &SessionFenceContext,
     ) -> Result<(Rotation, PreparedUnifiedAccess, PreparedUnifiedRefresh), UnifiedLoginError> {
-        self.authority.verify_in_tx(tx).await.map_err(unknown)?;
         let claims = previous.claims();
         let claim = claim_session_writer_in_tx(
             tx,
@@ -233,6 +248,19 @@ impl UnifiedLoginService {
         let credential = decode_id(session.try_get("credential_id").map_err(unknown)?)?;
         let credential_generation =
             decode_generation(session.try_get("credential_generation").map_err(unknown)?)?;
+        if !astral_db::unified_session_candidate::family_has_assurance(
+            tx,
+            claims.family_id,
+            credential,
+            claims.user_id,
+            credential_generation,
+            true,
+        )
+        .await
+        .map_err(unknown)?
+        {
+            return Err(UnifiedLoginError::InvalidCredentials);
+        }
         let is_switch = Self::switch_record_exists(tx, operation, true).await?;
         let stored = match (
             claim,
@@ -336,20 +364,11 @@ impl UnifiedLoginService {
         rotation: &Rotation,
         context: &SessionFenceContext,
     ) -> Result<(), UnifiedLoginError> {
-        let mut connection = self.pool.acquire().await.map_err(unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
+        let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
             .await
             .map_err(unknown)?;
-        let mut tx = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            .await
-            .map_err(unknown)?;
-        self.authority
-            .verify_in_tx(&mut tx)
-            .await
-            .map_err(unknown)?;
+        let mut tx = connection.snapshot().await.map_err(unknown)?;
+        // The first operation verifies the writer, time and exact source shape.
         verify_session_writer_in_tx(
             &mut tx,
             &self.authority,
@@ -387,6 +406,7 @@ impl UnifiedLoginService {
             .await
             .map_err(unknown)?;
         tx.rollback().await.map_err(unknown)?;
+        connection.release();
         Ok(())
     }
 }

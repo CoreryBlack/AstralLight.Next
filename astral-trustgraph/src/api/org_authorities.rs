@@ -11,7 +11,7 @@
 //!    （unset/false）时 main 不 merge 任何 router（fail-closed 404）；非法值由
 //!    main 拒绝启动。路由合并由 main 完成（本文件不持有 AppState 构造）。
 //!
-//! 资源/动作映射（main 登记 registry + `TRUSTGRAPH_PATH_RESOURCE_MAP`）：
+//! 资源/动作映射（registry + `protected_routes::GOVERNANCE`）：
 //! - `org_authority_edge`：read/create/update/bootstrap（bootstrap 为 ROOT_INIT /
 //!   ROOT_GRANT 审批的治理元能力，经 PolicyEngine 放行）
 //! - `org_unit_card`：read/create/update
@@ -48,7 +48,6 @@ pub use crate::service::org_authorities::org_authorities_config_from_env as org_
 fn org_service(state: &AppState) -> OrgAuthoritiesService {
     OrgAuthoritiesService::new(
         state.db.clone(),
-        state.engine.clone(),
         state.org_scope_enabled,
         state.org_scope_tenant_allowlist.clone(),
     )

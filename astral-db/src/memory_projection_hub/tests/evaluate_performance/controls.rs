@@ -1,6 +1,7 @@
 use super::super::*;
 use super::fixture::*;
-use policy_engine::{PolicyEngine, RuleRepository};
+use crate::ProjectionEvidenceReader;
+use policy_engine::PolicyEngine;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 pub(crate) async fn verify_controls() {
@@ -30,23 +31,15 @@ pub(crate) async fn verify_controls() {
             EvidenceClock::Production,
         ] {
             let (decision, counts) = checked_decision(&engine, &hub, clock, target).await;
-            let allow = target != 999_999;
-            assert_eq!(decision.allowed, allow);
-            assert_eq!(
-                decision.reason,
-                if allow {
-                    "PUBLISHED_EVIDENCE_ALLOW"
-                } else {
-                    "DEFAULT_DENY"
-                }
-            );
-            assert_eq!(counts.card_checks, 1);
-            assert_eq!(counts.org_reads, 1);
-            assert_eq!(counts.evidence_reads, if allow { 2 } else { 1 });
+            assert!(!decision.allowed);
+            assert_eq!(decision.reason, "AUTHORIZATION_PENDING");
+            assert_eq!(counts.card_checks, 0);
+            assert_eq!(counts.org_reads, 0);
+            assert_eq!(counts.evidence_reads, 0);
             assert_eq!(counts.scoped_reads, counts.evidence_reads);
             assert_eq!(counts.evidence_grants, counts.evidence_reads * 8);
-            assert!(counts.initial_evidence_ns > 0);
-            assert_eq!(counts.final_evidence_ns > 0, allow);
+            assert_eq!(counts.initial_evidence_ns, 0);
+            assert_eq!(counts.final_evidence_ns, 0);
             if let Some(expected) = &baseline {
                 assert!(decisions_match(&decision, expected));
             } else {
@@ -71,7 +64,7 @@ pub(crate) async fn verify_controls() {
         let (decision, counts) = checked_decision(&engine, &pending_hub, clock, targets[0]).await;
         assert!(!decision.allowed);
         assert_eq!(decision.reason, "AUTHORIZATION_PENDING");
-        assert_eq!(counts.evidence_reads, 1);
+        assert_eq!(counts.evidence_reads, 0);
         assert_eq!(counts.evidence_grants, 0);
         assert_eq!(counts.final_evidence_ns, 0);
     }
@@ -82,8 +75,9 @@ pub(crate) async fn verify_controls() {
     }]);
     let (before, counts) =
         checked_decision(&engine, &expiry_hub, EvidenceClock::Fixed(FIXED_SECOND), 1).await;
-    assert!(before.allowed);
-    assert_eq!(counts.evidence_reads, 2);
+    assert!(!before.allowed);
+    assert_eq!(before.reason, "AUTHORIZATION_PENDING");
+    assert_eq!(counts.evidence_reads, 0);
     let (after, counts) = checked_decision(
         &engine,
         &expiry_hub,
@@ -92,8 +86,8 @@ pub(crate) async fn verify_controls() {
     )
     .await;
     assert!(!after.allowed);
-    assert_eq!(after.reason, "DEFAULT_DENY");
-    assert_eq!(counts.evidence_reads, 1);
+    assert_eq!(after.reason, "AUTHORIZATION_PENDING");
+    assert_eq!(counts.evidence_reads, 0);
     let (crossing, counts) = checked_decision(
         &engine,
         &expiry_hub,
@@ -103,7 +97,7 @@ pub(crate) async fn verify_controls() {
     .await;
     assert!(!crossing.allowed);
     assert_eq!(crossing.reason, "AUTHORIZATION_PENDING");
-    assert_eq!(counts.evidence_reads, 2);
+    assert_eq!(counts.evidence_reads, 0);
 
     for clock in [
         EvidenceClock::Cached,
@@ -121,8 +115,8 @@ pub(crate) async fn verify_controls() {
         let decision = engine.evaluate(&context(targets[0]), &repo).await;
         assert!(!decision.allowed);
         assert_eq!(decision.reason, "AUTHORIZATION_PENDING");
-        assert_eq!(repo.reads.load(Ordering::Relaxed), 2);
-        assert_eq!(repo.inner.counts().evidence_reads, 2);
+        assert_eq!(repo.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(repo.inner.counts().evidence_reads, 0);
     }
 }
 
@@ -133,14 +127,7 @@ struct RevokeBeforeFinal<'a> {
 }
 
 #[async_trait::async_trait]
-impl RuleRepository for RevokeBeforeFinal<'_> {
-    async fn is_active_global_admin(
-        &self,
-        user_id: i64,
-    ) -> Result<bool, astral_types::PolicyError> {
-        self.inner.is_active_global_admin(user_id).await
-    }
-
+impl ProjectionEvidenceReader for RevokeBeforeFinal<'_> {
     async fn check_card_active(
         &self,
         ctx: &astral_types::PolicyContext,
@@ -151,7 +138,7 @@ impl RuleRepository for RevokeBeforeFinal<'_> {
     async fn load_org_authorization(
         &self,
         ctx: &astral_types::PolicyContext,
-    ) -> Result<policy_engine::org_admission::OrgAuthorityRead, astral_types::PolicyError> {
+    ) -> Result<crate::OrgAuthorityRead, astral_types::PolicyError> {
         self.inner.load_org_authorization(ctx).await
     }
 
@@ -167,6 +154,6 @@ impl RuleRepository for RevokeBeforeFinal<'_> {
 }
 
 #[tokio::test]
-async fn policy_evaluate_benefit_controls_preserve_decisions_and_fences() {
+async fn retired_context_never_reads_warm_cold_expired_or_revoking_evidence() {
     verify_controls().await;
 }

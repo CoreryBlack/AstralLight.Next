@@ -1,21 +1,8 @@
 //! 组织行政树与共享单元治理服务（org scope authority）。
 //!
-//! 设计依据：`Docs/架构/Rust架构设计/Rust多租户聚合分区与组织层级设计_V0.1.md` §4/§7
-//! 与 MT 运行 `implementation-contract.md`。本模块是 HTTP 与权威存储之间的编排层：
-//!
-//! - 共享类型**直接使用** `astral_types::org_scope`（types owner 冻结合同；本模块
-//!   不新造平行 DTO）；durable 读写**直接使用** DB owner 的统一仓储
-//!   `astral_db::org_scope_repository::SqlxOrgScopeRepository`（无自造 store trait、
-//!   无 501 占位实现），全部公开端点都落到真实仓储原语。
-//! - actor 只来自 Gateway 验签 + permission_check 中间件注入的签名
-//!   [`PolicyContext`]；HTTP mutation DTO 一律 `deny_unknown_fields`，任何请求体
-//!   身份字段都不是授权来源（input claim 不当批准）。
-//! - server-side tenant scope：本地操作（mask/membership/grant revoke）限定签名
-//!   actor tenant；请求载荷的 requesting/root tenant 由服务端从 ctx 填充；审批授权
-//!   按 kind 从持久行政状态推导（probe node / 载荷对侧），并按 kind 追加
-//!   PolicyEngine 治理检查：ROOT_INIT / ROOT_GRANT 要求已注册的
-//!   `org_authority_edge:bootstrap` 元能力 + actor 已持有被申请 scope 的
-//!   published 证据（上限证明）；不能用 tenant 不等代替授权。
+//! 保留待设计的业务实现。分布式节点不注册这些 HTTP 处理器。
+//! 旧元权限检查始终返回 PENDING。组织关系不产生 DarkStar 用户卡绑定。
+//! 以下仅记录保留业务的数据约束。
 //! - 幂等：mutation 必带显式 `operationId`（1..=64/128 字节、alnum 与 `-_.:/`，
 //!   与仓储 `validated_operation_id` 同规则）；审批/撤销带 `expectedRevision`；
 //!   operation_id × 输入摘要 dedupe 由仓储负责。
@@ -26,11 +13,8 @@
 //! - 成员资格调岗：无独立 request kind，按合同由调用方执行两个明确动作——
 //!   旧单元管理员 `revoke_membership`，新单元管理员 `create_membership`。
 
-use std::sync::Arc;
-
 use astral_types::org_scope::{OrgGrantRef, OrgRequestKind, OrgRequestPayload, OrgSubject};
-use astral_types::{AstralError, PolicyContext, ResourceOwnershipScope};
-use policy_engine::PolicyEngine;
+use astral_types::{AstralError, PolicyContext};
 
 use crate::repository::audit_log_repository::validated_request_operation_id;
 
@@ -41,7 +25,6 @@ use astral_db::org_scope_repository::{
     OrgRequestView, OrgScopeGateState, OrgScopeRepository, SqlxOrgScopeRepository,
     ORG_MAX_ROOT_INIT_GRANTS,
 };
-use astral_db::{CachedPublishedEvidenceRuleRepository, SqlxRuleRepository};
 
 /// ROOT_INIT 请求可携带的初始 grant 数上限（取 DB 更严界；types 上限 1000）。
 pub const MAX_ROOT_INIT_SEEDS: usize = ORG_MAX_ROOT_INIT_GRANTS;
@@ -654,12 +637,10 @@ impl RequestViewInfo {
 
 // ===== 服务 =====
 
-/// 组织治理编排服务。内部持有 DB 统一仓储与共享 `PolicyEngine`
-/// （评估仍走唯一授权入口；本服务只做 kind 级治理检查，不旁路 evaluate）。
+/// 保留的组织治理编排只持有仓储和业务配置，没有授权引擎。
 pub struct OrgAuthoritiesService {
     repo: SqlxOrgScopeRepository,
     db: sqlx::MySqlPool,
-    engine: Arc<PolicyEngine>,
     org_scope_enabled: bool,
     /// Frozen projector ownership boundary copied from startup configuration.
     /// It is never parsed from a request and is checked before a mutation can
@@ -674,14 +655,12 @@ impl OrgAuthoritiesService {
     /// alter an in-flight authorization decision or strand newly managed work.
     pub fn new(
         db: sqlx::MySqlPool,
-        engine: Arc<PolicyEngine>,
         org_scope_enabled: bool,
         org_scope_tenant_allowlist: Vec<i64>,
     ) -> Self {
         Self {
             repo: SqlxOrgScopeRepository::new(db.clone()),
             db,
-            engine,
             org_scope_enabled,
             org_scope_tenant_allowlist,
         }
@@ -1174,45 +1153,19 @@ impl OrgAuthoritiesService {
         })
     }
 
-    /// 经 `PolicyEngine.evaluate()`（唯一授权入口）评估 actor 对
-    /// resource:action 的持权；评估失败/拒绝一律 Err（fail-closed，不旁路）。
-    /// `resource_tenant_id`/`resource_domain_id` 是权威解析的目标资源事实：
-    /// root kind 场景下 resource tenant 已约束为签名 actor tenant，domain 来自
-    /// 被 eval 的 scope（或 actor 签名 domain），绝不信任任意请求头。
+    /// 旧元能力不能代替统一治理批次中的已确认用户卡绑定。
     async fn evaluate_meta(
         &self,
-        actor: &OrgActorContext,
-        resource: &str,
-        action: &str,
-        resource_tenant_id: i64,
-        resource_domain_id: Option<i64>,
+        _: &OrgActorContext,
+        _: &str,
+        _: &str,
+        _: i64,
+        _: Option<i64>,
     ) -> Result<(), AstralError> {
-        let ctx = PolicyContext::builder()
-            .user_id(Some(actor.user_id))
-            .principal_kind(Some("PLATFORM_USER".to_owned()))
-            .identity_card_id(Some(actor.identity_card_id))
-            .card_id(Some(actor.card_id))
-            .tenant_id(Some(actor.tenant_id))
-            .domain_id(Some(actor.domain_id))
-            .resource_tenant_id(Some(resource_tenant_id))
-            .resource_domain_id(resource_domain_id)
-            .resource_ownership_scope(ResourceOwnershipScope::TenantScoped)
-            .resource(Some(resource.to_owned()))
-            .action(action.to_owned())
-            .build();
-        let repo = CachedPublishedEvidenceRuleRepository::new(
-            SqlxRuleRepository::new(self.db.clone()).with_org_scope_enabled(self.org_scope_enabled),
-            self.db.clone(),
-        );
-        let decision = self.engine.evaluate(&ctx, &repo).await;
-        if decision.allowed {
-            Ok(())
-        } else {
-            Err(AstralError::Permission(format!(
-                "org governance meta permission denied for {resource}:{action} (reason {})",
-                decision.reason
-            )))
-        }
+        // Integer organization relationships cannot constitute a confirmed user-card binding.
+        Err(AstralError::Pending(
+            "legacy_authorization_profile.retired".into(),
+        ))
     }
 }
 

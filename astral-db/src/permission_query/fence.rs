@@ -1,8 +1,11 @@
 use std::collections::BTreeSet;
 
-use astral_types::{PublicationSeal, PublicationStamp, PublishedCardAuthorization};
+#[cfg(test)]
+use astral_types::PublishedCardAuthorization;
+use astral_types::{PublicationSeal, PublicationStamp};
 use time::PrimitiveDateTime;
 
+#[cfg(test)]
 use crate::authorization_projection_repository::AuthorizationEvidenceError;
 use crate::DbError;
 
@@ -15,6 +18,7 @@ pub struct CardScopeFenceSnapshot {
     pub card_source_pending: bool,
 }
 
+#[cfg(test)]
 impl CardScopeFenceSnapshot {
     pub(crate) fn is_valid(&self) -> bool {
         self.manifest_versions
@@ -55,6 +59,7 @@ impl PermissionCacheManifestVersion {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn evidence_manifest_versions(
     evidence: &PublishedCardAuthorization,
 ) -> Result<Vec<PermissionCacheManifestVersion>, AuthorizationEvidenceError> {
@@ -100,6 +105,7 @@ pub(crate) fn evidence_manifest_versions(
 }
 
 /// Only a strict, source-fresh read may establish a baseline with no pending work.
+#[cfg(test)]
 pub(crate) fn evidence_fence_baseline(
     evidence: &PublishedCardAuthorization,
 ) -> Result<CardScopeFenceSnapshot, AuthorizationEvidenceError> {

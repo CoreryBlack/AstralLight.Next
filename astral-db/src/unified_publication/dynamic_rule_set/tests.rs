@@ -13,7 +13,7 @@ fn fixture() -> (
 ) {
     let authority = UnifiedDatabaseAuthority::new(id(1), "isolated_test".into()).unwrap();
     let signer = SigningKey::from_bytes(&[3; 32]);
-    let material = DynamicRuleSetBootstrapMaterial {
+    let material = DynamicRuleSetBootstrapMaterial {initial:InitialRuleSet{version:"v1".into(),confirmation_id:id(14),affected_scope:"tenant".into(),content:r#"{"rules":[{"ruleId":"read","resource":"invoice","action":"read","effect":"ALLOW"}]}"#.into()},
         database_fingerprint: authority.fingerprint(),
         operation_id: id(2),
         tenant_id: id(4),
@@ -35,7 +35,7 @@ fn fixture() -> (
 }
 
 #[test]
-fn signed_genesis_contains_no_rules_or_confirmation() {
+fn signed_genesis_binds_rules_and_confirmation() {
     let (authority, signer, material) = fixture();
     let source = material.initial_source();
     let version = source.current_version.as_ref().unwrap();
@@ -47,12 +47,16 @@ fn signed_genesis_contains_no_rules_or_confirmation() {
         &version.hash,
     )
     .unwrap();
-    assert!(checked.rules().rules().is_empty());
-    assert!(RuleSetContent::parse(&version.content)
+    assert_eq!(checked.rules().rules().len(), 1);
+    assert!(!RuleSetContent::parse(&version.content)
         .unwrap()
         .rules()
         .is_empty());
-    assert!(source.change_confirmations.is_empty());
+    assert_eq!(source.change_confirmations.len(), 1);
+    assert_eq!(
+        source.change_confirmations[0].confirmation_id,
+        material.initial.confirmation_id
+    );
     assert_eq!(source.generation, Some(NonZeroU64::MIN));
     assert_eq!(
         material.initial_artifact_hash(),
@@ -65,7 +69,12 @@ fn signed_genesis_contains_no_rules_or_confirmation() {
     let anchor = material.anchor(signature).unwrap();
     assert_eq!(anchor.evidence_reference().len(), EVIDENCE_LEN);
     assert_eq!(
-        verify_dynamic_rule_set_bootstrap(&anchor, &authority, signer.verifying_key().to_bytes()),
+        verify_dynamic_rule_set_bootstrap(
+            &material.initial,
+            &anchor,
+            &authority,
+            signer.verifying_key().to_bytes()
+        ),
         Ok(material)
     );
 }
@@ -78,6 +87,18 @@ fn signature_rejects_changed_writer_actor_request_or_genesis() {
         .to_bytes();
     let anchor = original.anchor(signature).unwrap();
     let mut variants = Vec::new();
+    let mut changed = original.clone();
+    changed.initial.version = "different".into();
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed.initial.content = r#"{"rules":[]}"#.into();
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed.initial.affected_scope = "different".into();
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed.initial.confirmation_id = id(40);
+    variants.push(changed);
     let mut changed = original.clone();
     changed.operation_id = id(20);
     variants.push(changed);
@@ -115,6 +136,7 @@ fn signature_rejects_changed_writer_actor_request_or_genesis() {
         let changed_anchor = changed.anchor(signature).unwrap();
         assert_ne!(
             verify_dynamic_rule_set_bootstrap(
+                &changed.initial,
                 &changed_anchor,
                 &authority,
                 signer.verifying_key().to_bytes(),
@@ -125,6 +147,7 @@ fn signature_rejects_changed_writer_actor_request_or_genesis() {
     let other_writer = UnifiedDatabaseAuthority::new(id(21), "isolated_test".into()).unwrap();
     assert_ne!(
         verify_dynamic_rule_set_bootstrap(
+            &original.initial,
             &anchor,
             &other_writer,
             signer.verifying_key().to_bytes()
@@ -134,11 +157,12 @@ fn signature_rejects_changed_writer_actor_request_or_genesis() {
     let other_key = SigningKey::from_bytes(&[4; 32]);
     assert_ne!(
         verify_dynamic_rule_set_bootstrap(
+            &original.initial,
             &anchor,
             &authority,
             other_key.verifying_key().to_bytes()
         ),
-        Ok(original),
+        Ok(original.clone()),
     );
     let nonempty = PublicationBootstrapAnchor::prepare(
         anchor.scope(),
@@ -150,7 +174,12 @@ fn signature_rejects_changed_writer_actor_request_or_genesis() {
     )
     .unwrap();
     assert_eq!(
-        verify_dynamic_rule_set_bootstrap(&nonempty, &authority, signer.verifying_key().to_bytes()),
+        verify_dynamic_rule_set_bootstrap(
+            &original.initial,
+            &nonempty,
+            &authority,
+            signer.verifying_key().to_bytes()
+        ),
         Err(DynamicRuleSetBootstrapError::Conflict),
     );
 }
@@ -188,6 +217,7 @@ fn rejects_cross_tenant_wrong_scope_and_invalid_time() {
     .unwrap();
     assert_eq!(
         verify_dynamic_rule_set_bootstrap(
+            &material.initial,
             &wrong_scope,
             &authority,
             signer.verifying_key().to_bytes()

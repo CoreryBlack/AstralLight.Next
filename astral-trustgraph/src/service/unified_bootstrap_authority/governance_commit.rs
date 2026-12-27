@@ -43,10 +43,13 @@ pub(super) fn session_error(error: SessionCandidateError) -> UnifiedGovernanceCo
 pub(super) fn preflight_error(
     error: UnifiedGovernancePreflightError,
 ) -> UnifiedGovernanceCommitError {
+    if let UnifiedGovernancePreflightError::Policy(decision) = &error {
+        if let UnifiedPolicyDecision::Pending { reason, .. } = decision.as_ref() {
+            tracing::warn!(?reason, "governance authorization pending");
+        }
+    }
     match error {
-        UnifiedGovernancePreflightError::Policy(decision)
-            if matches!(*decision, UnifiedPolicyDecision::Deny { .. }) =>
-        {
+        UnifiedGovernancePreflightError::Policy(decision) if decision.is_denial() => {
             UnifiedGovernanceCommitError::Denied(decision)
         }
         UnifiedGovernancePreflightError::Delegation(_) => UnifiedGovernanceCommitError::Conflict,

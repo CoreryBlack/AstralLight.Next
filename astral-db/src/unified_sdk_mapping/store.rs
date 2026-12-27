@@ -53,6 +53,10 @@ impl SdkMappingStore {
         })
     }
 
+    pub fn with_replica(mut self, provider: super::ReplicaProvider) -> Self {
+        self.verifier = self.verifier.with_replica(provider);
+        self
+    }
     pub fn database_fingerprint(&self) -> [u8; 32] {
         self.verifier.authority().fingerprint()
     }

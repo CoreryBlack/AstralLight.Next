@@ -39,18 +39,6 @@ pub struct UserListItem {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateUserRequest {
-    pub username: String,
-    pub password: String,
-    pub real_name: Option<String>,
-    pub email: Option<String>,
-    pub phone: Option<String>,
-    pub domain_id: Option<i64>,
-    pub tenant_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct UpdateUserRequest {
     pub display_name: Option<String>,
     pub email: Option<String>,
@@ -106,44 +94,6 @@ impl UserService {
             })
             .collect();
         Ok(PageResponse::new(users, total, page, size))
-    }
-
-    pub async fn create_user(
-        &self,
-        _state: &AppState,
-        req: &CreateUserRequest,
-    ) -> Result<serde_json::Value, AppError> {
-        if req.username.trim().is_empty() || req.password.len() < 8 {
-            return Err(AppError(AstralError::Validation(
-                "username required, password min 8 chars".into(),
-            )));
-        }
-        if self.auth.check_login_name_exists(&req.username).await? {
-            return Err(AppError(AstralError::Validation(
-                "Username already exists".into(),
-            )));
-        }
-        let password_hash = hash_password(&req.password)
-            .map_err(|e| AppError(AstralError::Internal(e.to_string())))?;
-        let (_uid, card_id) = self
-            .auth
-            .insert_register_user(
-                &req.username,
-                &password_hash,
-                req.real_name.as_deref(),
-                req.email.as_deref(),
-                req.phone.as_deref(),
-            )
-            .await
-            .map_err(AppError)?;
-
-        tracing::info!(username = %req.username, card_id, "user created");
-        Ok(serde_json::json!({
-            "cardId": card_id,
-            "username": req.username,
-            "displayName": req.real_name,
-            "status": "ACTIVE",
-        }))
     }
 
     pub async fn get_user(
@@ -554,32 +504,11 @@ mod tests {
         assert_eq!(page.items[0].username.as_deref(), Some("alice"));
     }
 
-    #[tokio::test]
-    async fn create_user_rejects_duplicate_login_name() {
-        let service = service();
-        let result = service
-            .create_user(
-                &state(),
-                &CreateUserRequest {
-                    username: "taken".into(),
-                    password: "secret123".into(),
-                    real_name: None,
-                    email: None,
-                    phone: None,
-                    domain_id: None,
-                    tenant_id: None,
-                },
-            )
-            .await;
-        assert!(result.is_err());
-    }
-
     fn state() -> AppState {
         let db = sqlx::MySqlPool::connect_lazy("mysql://localhost:1/identity").unwrap();
         AppState {
             config: Arc::new(astral_common::config::AppConfig::default()),
             db,
-            engine: Arc::new(policy_engine::PolicyEngine::new()),
             me_service: Arc::new(crate::srv::me_service::MeService::new(Arc::new(
                 SqlxMeRepositoryLazy,
             ))),
@@ -609,7 +538,6 @@ mod tests {
             password_reset_notifier: Arc::new(
                 crate::srv::password::UnavailablePasswordResetNotifier,
             ),
-            org_scope_enabled: false,
         }
     }
 

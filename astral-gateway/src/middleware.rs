@@ -1,27 +1,11 @@
-//! Gateway 专属认证中间件
-//!
-//! - `sanitize_internal_auth_headers` — 剥离客户端伪造的身份头
-//! - `jwt_auth_middleware` — JWT 验证 + 公共路径放行 + 租户状态拦截 + 身份头注入
-//! - `route_credential_policy` / `RouteCredentialPolicy` — 路由凭证策略（Gateway 本地）
-//!
-//! 本模块只承载 Gateway 运行时的认证职责；`JwtClaims`、`decode_v2_token` 及其
-//! claims 校验辅助仍由 `astral-common::middleware` 持有（Identity 仍直接调用）。
-
-use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use std::sync::OnceLock;
-
-use astral_common::config::AppConfig;
-use astral_common::middleware::{decode_v2_token, JwtClaims};
-use astral_common::session_projection_store::SessionProjectionDecision;
-use astral_common::token_contract::{
-    PrincipalKind, TokenUse, CLAIMS_VERSION_HEADER, IDENTITY_CARD_ID_HEADER, PRINCIPAL_KIND_HEADER,
-    TOKEN_USE_HEADER, USER_CARD_DOMAIN_ID_HEADER, USER_CARD_ID_HEADER, USER_CARD_TENANT_ID_HEADER,
+//! Shared header sanitization and single-node memory session authentication.
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderName, Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
 };
-
 /// 内部身份头列表（客户端伪造的可能来源）
 const INTERNAL_AUTH_HEADERS: &[&str] = &[
     "x-user-id",
@@ -64,6 +48,7 @@ const INTERNAL_AUTH_HEADERS: &[&str] = &[
 
 /// Return true for client-controlled authentication, identity, or gateway
 /// headers. The prefix checks keep newly-added security headers fail-closed.
+/// memory—v1: Classify client-controlled credentials and internal identity headers.
 pub(crate) fn is_sensitive_auth_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "authorization"
@@ -75,7 +60,10 @@ pub(crate) fn is_sensitive_auth_header(name: &str) -> bool {
         || name.starts_with("x-action-")
         || name.starts_with("x-permission-")
         || name.starts_with("x-gateway-")
-        || name.starts_with("x-internal-service-")
+        || name.starts_with("x-internal-")
+        || name.starts_with("x-tenant-")
+        || name.starts_with("x-resource-")
+        || name == "forwarded"
         || matches!(
             name.as_str(),
             "x-claims-version"
@@ -84,6 +72,7 @@ pub(crate) fn is_sensitive_auth_header(name: &str) -> bool {
                 | "x-template-id"
                 | "x-tenant-status"
                 | "x-original-path"
+                | "cookie"
                 | "x-perms-ref"
                 | "x-permissions-truncated"
                 | "x-org-id"
@@ -111,353 +100,7 @@ pub(crate) fn is_proxy_forbidden_header(name: &str) -> bool {
         )
 }
 
-// ===== Strict 会话判定（MySQL durable facts + bounded in-process mirror） =====
-
-/// strict 会话判定数据面：MySQL 连接池（启动期由 runtime 装配一次）。
-static GATEWAY_SESSION_DB: OnceLock<sqlx::MySqlPool> = OnceLock::new();
-
-/// 安装 strict 会话判定面（Gateway 启动期调用一次）。
-///
-/// - `pool`：strict MySQL source 的连接池（`auth_session_jti_index` ×
-///   `auth_device_session` × `auth_token_family` × `user_card` ×
-///   `identity_card` 单条 JOIN）。
-/// - `mirror`：可选的有界镜像加速器。**positive allow 只在单写者组合进程
-///   且显式配置下启用**（`policy`）；独立多写者 Gateway 必须传
-///   [`astral_common::session_projection_store::MirrorPolicy::DenyOnly`]——撤销 marker 仍可加速 deny，ALLOW 每请求
-///   strict DB，直到自身拥有完整 channel proof/watermark。
-/// - `disable_mirror_positive`：显式配置开关——置 true 时对镜像调用
-///   `mark_suspect_permanent()`，positive cache 全部旁路（deny marker 加速
-///   保留）。
-pub fn install_gateway_session_auth(
-    pool: sqlx::MySqlPool,
-    mirror: Option<astral_common::session_projection_store::SessionProjectionMirror>,
-    policy: astral_common::session_projection_store::MirrorPolicy,
-    disable_mirror_positive: bool,
-) -> Result<(), String> {
-    if astral_common::session_projection_store::global_session_projection_store().is_some() {
-        return Err("gateway session auth already initialized".into());
-    }
-    if disable_mirror_positive {
-        if let Some(mirror) = &mirror {
-            mirror.mark_suspect_permanent();
-            tracing::warn!(
-                "session grant mirror positive cache permanently disabled by configuration; allows are strict-DB only"
-            );
-        }
-    }
-    if astral_db::install_global_mysql_session_projection_store(pool.clone(), mirror, policy) {
-        GATEWAY_SESSION_DB
-            .set(pool)
-            .map_err(|_| "gateway session db already initialized".to_owned())
-    } else {
-        Err("gateway session auth already initialized".into())
-    }
-}
-
-/// strict 判定面的连接池句柄；未安装（无 DB 的测试/组合）返回 `None`。
-fn gateway_session_db() -> Option<&'static sqlx::MySqlPool> {
-    GATEWAY_SESSION_DB.get()
-}
-
-fn validated_subject(claims: &JwtClaims) -> Result<&str, &'static str> {
-    claims
-        .sub
-        .parse::<i64>()
-        .ok()
-        .filter(|value| *value > 0)
-        .map(|_| claims.sub.as_str())
-        .ok_or("invalid subject")
-}
-
-fn optional_tenant_id(claims: &JwtClaims) -> Result<Option<i64>, &'static str> {
-    // 租户上下文来自 user-card（组织归属唯一承载点，问题 1 修正）。
-    match claims.user_card_tenant_id {
-        Some(tenant_id) if tenant_id > 0 => Ok(Some(tenant_id)),
-        Some(_) => Err("INVALID_TENANT_CONTEXT"),
-        None => Ok(None),
-    }
-}
-
-/// 把 JWT claims 换算成 strict 会话判定的绑定上下文（与 durable 事实逐项
-/// 比对）。principal_kind 无法解析时留空：任何 durable 评估都不会匹配空
-/// principal，天然 fail-closed。
-fn session_bind_context(
-    claims: &JwtClaims,
-) -> astral_common::session_projection_store::SessionBindContext {
-    astral_common::session_projection_store::SessionBindContext {
-        user_id: claims.sub.parse::<i64>().unwrap_or(0),
-        session_id: claims.sid.unwrap_or(0),
-        session_version: claims.session_version.unwrap_or(0),
-        session_epoch: claims.sev.unwrap_or(0),
-        token_family_id: claims.family_id.unwrap_or(0),
-        principal_kind: PrincipalKind::parse(&claims.principal_kind)
-            .map(|kind| kind.as_str())
-            .unwrap_or(""),
-        identity_card_id: claims.identity_card_id,
-        user_card_id: claims.user_card_id,
-        user_card_tenant_id: claims.user_card_tenant_id,
-        user_card_domain_id: claims.user_card_domain_id,
-        expires_at_epoch_second: claims.exp as i64,
-    }
-}
-
-// ===== 组合进程 positive 判定面强门 + JWT admission 栅栏（gateway-read-final） =====
-
-/// strict 租户状态 DB 读取的硬 deadline：超时按依赖不可用 503 fail-closed，
-/// 绝不无限等待（对齐签发侧复核 3s 预算）。
-const TENANT_STATUS_DEADLINE_SECS: u64 = 3;
-
-/// 组合进程 positive 判定面强条件（**观测事实，绝非 invented bool**；
-/// 安装门与逐请求复验共用同一实现，条件缺一不可）：
-///
-/// 1. `LocalBus` 已安装且 `owners_ready()`——四个必需队列（含
-///    auth.session.revocation / authorization.invalidation）的进程内 owner
-///    全部注册且通道存活，撤销/失效 fanout 有真实消费者；
-/// 2. **同一进程已安装**的 `memory_projection_hub` 通道健康（非 warming/
-///    suspect/健康面失效）。hub 健康**不是**启动自然保证——warm 完成仍可能
-///    suspect、本地 supervisor 初始 reconcile 异步；组合 main 的 readiness
-///    等待持有租约要求 hub healthy + projection owner alive 后才 spawn
-///    gateway，故组合内安装时刻本条件确定成立；
-/// 3. aux marker：`auxiliary_authorization_mirror` 已安装——它只是**装配
-///    资格**标记（其生产装配方要求启动期租约+warm-up 完成），绝不等于
-///    运行期租约存活证明。
-///
-/// 运行期租约/健康存活不由本函数担保，而由 canonical verifier 的实时门
-/// 承担：hub 辅助/strict 读取令牌（含 `runtime_owner_failed` 与健康推进；
-/// 租约失联由组合 main 以 `mark_runtime_owner_failed` 关闭全部写/strict 读，
-/// 先于 abort，而非普通 suspect）——即 admission 栅栏捕获与 `next.run` 前
-/// 同栅栏复验。为假只降级（DenyOnly/strict DB + deadline），绝不 fail
-/// startup，也绝不自造"我是组合进程"布尔。
-pub(crate) fn composite_positive_ready() -> bool {
-    match (
-        astral_mq::local_bus::global_local_bus(),
-        astral_db::memory_projection_hub(),
-    ) {
-        (Some(bus), Some(hub)) => {
-            bus.owners_ready()
-                && hub.channel_is_healthy()
-                && astral_db::auxiliary_authorization_mirror().is_some()
-        }
-        _ => false,
-    }
-}
-
-/// JWT 全链路 admission 栅栏：token 解码后、任何会话事实 await 之前捕获
-/// 一次，`next.run` 之前**同栅栏复验**。栅栏失配一律 503 fail-closed；
-/// 绝不重采样 token、绝不按 claims/flag 重新推导放行。
-enum AuthorityFence {
-    /// 组合进程：hub 权威读栅栏。捕获值是 hub 在"无活跃 source writer、
-    /// 源未处于 unknown、健康/纪元未失效"时刻的 opaque 戳；复验通过才允许
-    /// 携带捕获期证明的 admission 进入下游。
-    Hub(astral_db::memory_projection_hub::AuthorityReadFence),
-    /// 独立进程（hub 未安装）：判定面只有全局会话 store（positive 镜像
-    /// 策略未安装 → Allow 只能来自 strict DB）。复验确认 hub 未在中途出现。
-    Standalone,
-}
-
-impl AuthorityFence {
-    /// 捕获点：session 判定之前调用恰好一次。hub 在位但栅栏不可用（活跃
-    /// writer / unknown 源 / 健康面失效）返回 `None`——此时 canonical
-    /// verifier 同样只会 `Unavailable`，语义一致。
-    fn capture() -> Option<Self> {
-        match astral_db::memory_projection_hub() {
-            Some(hub) => hub.capture_authority_fence().map(Self::Hub),
-            None => Some(Self::Standalone),
-        }
-    }
-
-    /// `next.run` 前的同栅栏复验：hub 戳必须仍然匹配（期间任何 source
-    /// writer begin/drop、纪元/健康推进都使旧戳失配）；独立进程必须仍是
-    /// 无 hub 形态。失配 = 捕获期权威事实不再可信 → 503，绝不续用。
-    fn still_valid(&self) -> bool {
-        match self {
-            Self::Hub(fence) => astral_db::memory_projection_hub()
-                .is_some_and(|hub| hub.authority_fence_matches(*fence)),
-            Self::Standalone => astral_db::memory_projection_hub().is_none(),
-        }
-    }
-}
-
-/// Step 6 租户状态检查模式（纯函数，fail-closed）。
-///
-/// `Warmed` = strict 会话判定 canonical verifier **实际返回 Allow**、claims
-/// 租户上下文与卡绑定一致、组合 positive 强条件在请求时刻复观测为真、且
-/// admission 栅栏为 hub 栅栏——此时 strict 会话 JOIN（tenant ×
-/// tenant_domain_map 均 ACTIVE，绑定完整）或其 verified-only 镜像命中已经
-/// 覆盖租户状态，跳过逐请求 duplicate tenant SQL。任一条件缺失即
-/// `StrictDeadline`（保留 strict DB 读取 + 硬 deadline）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TenantStatusMode {
-    Warmed,
-    StrictDeadline,
-}
-
-fn tenant_status_mode(
-    canonical_allow: bool,
-    claims_tenant_bound: bool,
-    composite_positive_ready: bool,
-    fence_is_hub: bool,
-) -> TenantStatusMode {
-    if canonical_allow && claims_tenant_bound && composite_positive_ready && fence_is_hub {
-        TenantStatusMode::Warmed
-    } else {
-        TenantStatusMode::StrictDeadline
-    }
-}
-
-/// claims 租户与**本次判定所用的 bind** 的卡/租户绑定一致性（纯函数）。
-///
-/// 跳过 duplicate tenant SQL 的绑定前提：claims 租户（tid）必须等于 bind
-/// 携带的租户，且 bind 真实携带 user_card（平台用户卡绑定）。两者不同——
-/// 即使仅在未来 bind 构造与 claims 解耦时才可能出现——一律拒绝快路径回落
-/// strict DB。durable 事实侧的 tenant 一致性由 canonical verifier 的
-/// 逐项绑定评估（Allow 即证明 fact tenant == bind tenant）承担，本检查
-/// 只钉住 claims ↔ bind 这一段。缺少租户绑定的 claims 不进入本检查所在分支，
-/// 因而天然保留 DB 路径。
-fn claims_tenant_matches_bind(
-    tenant_id: Option<i64>,
-    bind: &astral_common::session_projection_store::SessionBindContext,
-) -> bool {
-    matches!(
-        (tenant_id, bind.user_card_id, bind.user_card_tenant_id),
-        (Some(tid), Some(card), Some(bound)) if bound == tid && card > 0
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteCredentialPolicy {
-    PublicOnly,
-    AccessOnly,
-    RefreshOnly,
-    AccessOrRefresh,
-}
-
-impl RouteCredentialPolicy {
-    pub const fn accepts(self, token_use: Option<TokenUse>) -> bool {
-        match self {
-            // Public routes bypass authentication only when Authorization is
-            // absent. A supplied Bearer must still be a validated access token.
-            Self::PublicOnly => token_use.is_none() || matches!(token_use, Some(TokenUse::Access)),
-            Self::AccessOnly => matches!(token_use, Some(TokenUse::Access)),
-            Self::RefreshOnly => matches!(token_use, Some(TokenUse::Refresh)),
-            Self::AccessOrRefresh => {
-                matches!(token_use, Some(TokenUse::Access | TokenUse::Refresh))
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ApprovedPublicRoute {
-    method: &'static str,
-    pattern: &'static str,
-}
-
-/// Gateway-owned registry of routes that may be reached without credentials.
-/// Configuration can enable only entries already present here.
-const APPROVED_PUBLIC_ROUTES: &[ApprovedPublicRoute] = &[
-    ApprovedPublicRoute {
-        method: "POST",
-        pattern: "/api/v1/auth/sessions",
-    },
-    ApprovedPublicRoute {
-        method: "POST",
-        pattern: "/api/v1/auth/register",
-    },
-    ApprovedPublicRoute {
-        method: "POST",
-        pattern: "/api/v1/auth/password/forgot",
-    },
-    ApprovedPublicRoute {
-        method: "POST",
-        pattern: "/api/v1/auth/password/reset/*",
-    },
-    ApprovedPublicRoute {
-        method: "POST",
-        pattern: "/api/v1/auth/verification/send",
-    },
-    ApprovedPublicRoute {
-        method: "POST",
-        pattern: "/api/v1/auth/verification/verify",
-    },
-];
-
-/// Segment-aware glob matching for the Gateway route registry.
-/// `*` matches one path segment and `**` matches zero or more segments.
-pub(crate) fn segment_glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern_segments: Vec<_> = pattern
-        .trim_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    let path_segments: Vec<_> = path
-        .trim_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-
-    fn matches(pattern: &[&str], path: &[&str]) -> bool {
-        match (pattern.split_first(), path.split_first()) {
-            (None, None) => true,
-            (Some((segment, rest)), _) if *segment == "**" => {
-                matches(rest, path) || (!path.is_empty() && matches(pattern, &path[1..]))
-            }
-            (Some((segment, rest)), Some((_, path_rest))) if *segment == "*" => {
-                matches(rest, path_rest)
-            }
-            (Some((expected, rest)), Some((actual, path_rest))) if expected == actual => {
-                matches(rest, path_rest)
-            }
-            _ => false,
-        }
-    }
-
-    matches(&pattern_segments, &path_segments)
-}
-
-fn approved_public_route(method: &Method, path: &str) -> bool {
-    APPROVED_PUBLIC_ROUTES
-        .iter()
-        .any(|route| route.method == method.as_str() && segment_glob_matches(route.pattern, path))
-}
-
-fn configured_public_route(config: &AppConfig, method: &Method, path: &str) -> bool {
-    approved_public_route(method, path)
-        && (config.public_paths.is_empty()
-            || config
-                .public_paths
-                .iter()
-                .any(|configured| segment_glob_matches(configured, path)))
-}
-
-fn route_credential_policy_inner(
-    method: &Method,
-    path: &str,
-    configured_public: bool,
-) -> RouteCredentialPolicy {
-    if configured_public {
-        return RouteCredentialPolicy::PublicOnly;
-    }
-
-    match (method, path) {
-        (&Method::POST, "/api/v1/auth/sessions/refresh")
-        | (&Method::POST, "/api/v1/auth/sessions/switch-card") => {
-            RouteCredentialPolicy::RefreshOnly
-        }
-        (&Method::POST, "/api/v1/auth/sessions/logout")
-        | (&Method::POST, "/api/v1/auth/sessions/revoke") => RouteCredentialPolicy::AccessOrRefresh,
-        _ => RouteCredentialPolicy::AccessOnly,
-    }
-}
-
-fn route_credential_policy_with_config(
-    config: &AppConfig,
-    method: &Method,
-    path: &str,
-) -> RouteCredentialPolicy {
-    route_credential_policy_inner(method, path, configured_public_route(config, method, path))
-}
-
+/// memory—v1: Remove untrusted identity fields before authentication.
 pub async fn sanitize_internal_auth_headers(mut req: Request, next: Next) -> Response {
     let headers = req.headers_mut();
     for name in INTERNAL_AUTH_HEADERS {
@@ -474,28 +117,79 @@ pub async fn sanitize_internal_auth_headers(mut req: Request, next: Next) -> Res
     next.run(req).await
 }
 
-/// JWT 认证中间件：公共路径放行 → JWT 校验 → 租户状态拦截 → 身份头注入
+/// memory—v1: Authenticate an opaque memory—v1 access session for in-process dispatch.
 ///
-/// 对齐 Java `JwtGlobalFilter.filter()`
-pub async fn jwt_auth_middleware(
-    State(config): State<AppConfig>,
-    mut req: Request,
+/// Accepted only on access routes of the composed process, whose dispatcher then
+/// rechecks the credential and binds the same session to the request's root
+/// scope. No legacy identity header is injected: identity reaches the engine
+/// only through the bound session facts. Unknown, malformed, expired or revoked
+/// credentials are 401; an unavailable authority is 503. There is no fallback to
+/// the JWT decoder, the MySQL session path or client-supplied identity.
+async fn memory_v1_session_authentication(
+    req: Request,
     next: Next,
+    path: &str,
+    credential: &str,
 ) -> Response {
-    let path = req.uri().path().to_owned();
-
-    // Step 0: CORS 预检直通
-    if req.method() == "OPTIONS" {
-        return next.run(req).await;
+    // A memory—v1 session cannot cross a network hop: only the composed process
+    // can bind it to a request root, so other Gateway modes reject it.
+    let verification = match req.extensions().get::<crate::proxy::InProcessTargets>() {
+        Some(targets) => targets.session_verifier().verify_now(credential),
+        None => {
+            return json_error(
+                req.method().as_str(),
+                path,
+                request_trace_id(&req),
+                401,
+                "memory-v1 sessions require the in-process composition",
+                "UNAUTHORIZED",
+                "AUTHENTICATION_REQUIRED",
+            )
+        }
+    };
+    match verification {
+        Ok(_) => next.run(req).await,
+        Err(astral_authorization_root::memory_v1_session_authority::MemoryV1SessionAuthorityError::Unavailable) => {
+            json_error(
+                req.method().as_str(),
+                path,
+                request_trace_id(&req),
+                503,
+                "Session authority unavailable",
+                "SERVICE_UNAVAILABLE",
+                "AUTH_STATE_UNAVAILABLE",
+            )
+        }
+        Err(_) => json_error(
+            req.method().as_str(),
+            path,
+            request_trace_id(&req),
+            401,
+            "Invalid, expired or revoked session",
+            "UNAUTHORIZED",
+            "AUTHENTICATION_REQUIRED",
+        ),
     }
+}
 
-    // Route classification is performed before credential decoding. Unknown
-    // routes are never treated as anonymous or refresh endpoints.
-    let policy = route_credential_policy_with_config(&config, req.method(), &path);
-    let auth_header = req
-        .headers()
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok());
+/// The composed gateway only accepts the opaque credential of this process.
+pub(super) async fn memory_session_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let login = req.method() == Method::POST && path == "/api/v1/auth/sessions";
+    let mut auth_values = req.headers().get_all("authorization").iter();
+    let first_auth = auth_values.next();
+    if auth_values.next().is_some() || first_auth.is_some_and(|value| value.to_str().is_err()) {
+        return json_error(
+            req.method().as_str(),
+            &path,
+            request_trace_id(&req),
+            401,
+            "Invalid Authorization header",
+            "UNAUTHORIZED",
+            "AUTHENTICATION_REQUIRED",
+        );
+    }
+    let auth_header = first_auth.and_then(|value| value.to_str().ok());
     let token = match auth_header {
         Some(header) => match header
             .strip_prefix("Bearer ")
@@ -514,7 +208,7 @@ pub async fn jwt_auth_middleware(
                 )
             }
         },
-        None if matches!(policy, RouteCredentialPolicy::PublicOnly) => {
+        None if login => {
             return next.run(req).await;
         }
         None => {
@@ -530,371 +224,23 @@ pub async fn jwt_auth_middleware(
         }
     };
 
-    let (claims, token_use) = match decode_v2_token(token, &config) {
-        Ok(value) => value,
-        Err(reason) => {
-            return json_error(
-                req.method().as_str(),
-                &path,
-                request_trace_id(&req),
-                401,
-                reason,
-                "UNAUTHORIZED",
-                reason,
-            )
-        }
-    };
-    if !policy.accepts(Some(token_use)) {
+    if login
+        || !astral_authorization_root::memory_v1_session_authority::is_memory_v1_credential(token)
+    {
         return json_error(
             req.method().as_str(),
             &path,
             request_trace_id(&req),
             401,
-            "Token type is not accepted on this route",
+            "This route does not accept this credential",
             "UNAUTHORIZED",
             "TOKEN_ROUTE_MISMATCH",
         );
     }
-    if token_use == TokenUse::Refresh {
-        // Refresh credentials are session capabilities only. They never carry
-        // or produce business identity headers and never consult access grants.
-        return next.run(req).await;
-    }
-
-    let subject = match validated_subject(&claims) {
-        Ok(subject) => subject,
-        Err(reason) => {
-            return json_error(
-                req.method().as_str(),
-                &path,
-                request_trace_id(&req),
-                401,
-                reason,
-                "UNAUTHORIZED",
-                "AUTHENTICATION_REQUIRED",
-            )
-        }
-    };
-
-    let tenant_id = match optional_tenant_id(&claims) {
-        Ok(tenant_id) => tenant_id,
-        Err(reason) => {
-            return json_error(
-                req.method().as_str(),
-                &path,
-                request_trace_id(&req),
-                401,
-                reason,
-                "UNAUTHORIZED",
-                reason,
-            )
-        }
-    };
-
-    // JWT 全链路 admission 栅栏捕获点：在任何会话事实 await 之前捕获一次。
-    // hub 在位但栅栏不可用（活跃 writer / unknown 源）时 canonical verifier
-    // 同样只会 Unavailable，此处提前 503 语义一致（fail-closed）。
-    let bind = session_bind_context(&claims);
-    let authority_fence = match AuthorityFence::capture() {
-        Some(fence) => fence,
-        None => {
-            return dependency_unavailable(req.method().as_str(), &path, request_trace_id(&req))
-        }
-    };
-    let fence_is_hub = matches!(authority_fence, AuthorityFence::Hub(_));
-
-    // Any Bearer credential, including one on a public path, must represent a
-    // live access session. Public paths only bypass authentication when no
-    // credentials were supplied at all.
-    //
-    // canonical store verifier 的 Allow 是全 middleware 唯一可复用的会话/
-    // 租户复合证明源（strict JOIN 已含 tenant × tenant_domain_map ACTIVE +
-    // 完整绑定；镜像命中 verified-only + hub fanout 失效）。
-    let canonical_session_allow = {
-        // 单机组合进程加速器：进程内注册表命中即撤销（写入方是同进程
-        // Identity 的已证明撤销事实）。未命中/未安装一律继续下方权威检查，
-        // 不以注册表未命中推导 ACTIVE，fail-closed 语义不变。
-        if let Some(registry) =
-            astral_common::session_revocation_registry::global_session_revocation_registry()
-        {
-            if registry.is_revoked(&claims.jti) {
-                return json_error(
-                    req.method().as_str(),
-                    &path,
-                    request_trace_id(&req),
-                    401,
-                    "Token has been revoked",
-                    "UNAUTHORIZED",
-                    "TOKEN_REVOKED",
-                );
-            }
-        }
-        if astral_common::session_projection_store::global_session_projection_store().is_some() {
-            // Canonical path: strict MySQL durable facts (optionally with a verified mirror
-            // accelerator). Allow comes only from bound durable/proven facts; Deny,
-            // miss, suspect, or DB errors map to 401/503 and never fall back to allow.
-            match astral_db::verify_access_via_global_store(&claims.jti, &bind).await {
-                SessionProjectionDecision::Allow => true,
-                SessionProjectionDecision::Deny(reason) => {
-                    let message = match reason {
-                        "TOKEN_REVOKED" => "Token has been revoked",
-                        "SESSION_NOT_FOUND" => "Access session not found",
-                        _ => "Access session state rejected",
-                    };
-                    return json_error(
-                        req.method().as_str(),
-                        &path,
-                        request_trace_id(&req),
-                        401,
-                        message,
-                        "UNAUTHORIZED",
-                        reason,
-                    );
-                }
-                SessionProjectionDecision::Unavailable => {
-                    return dependency_unavailable(
-                        req.method().as_str(),
-                        &path,
-                        request_trace_id(&req),
-                    )
-                }
-            }
-        } else {
-            // No MySQL durable reader is installed: missing authority is unavailable,
-            // never an opportunity to fall back to a process cache or source snapshot.
-            return dependency_unavailable(req.method().as_str(), &path, request_trace_id(&req));
-        }
-    };
-
-    // Step 4: 注入身份头
-    if let Ok(v) = HeaderValue::from_str(subject) {
-        req.headers_mut()
-            .insert(HeaderName::from_static("x-user-id"), v);
-    }
-    if let Some(cid) = &claims.identity_card_id {
-        if let Ok(v) = HeaderValue::from_str(&cid.to_string()) {
-            req.headers_mut()
-                .insert(HeaderName::from_static(IDENTITY_CARD_ID_HEADER), v);
-        }
-    }
-    if let Some(cid) = &claims.user_card_id {
-        if let Ok(v) = HeaderValue::from_str(&cid.to_string()) {
-            req.headers_mut()
-                .insert(HeaderName::from_static(USER_CARD_ID_HEADER), v);
-        }
-    }
-    if let Some(tid) = &claims.user_card_tenant_id {
-        if let Ok(v) = HeaderValue::from_str(&tid.to_string()) {
-            req.headers_mut()
-                .insert(HeaderName::from_static(USER_CARD_TENANT_ID_HEADER), v);
-        }
-    }
-    if let Some(did) = &claims.user_card_domain_id {
-        if let Ok(v) = HeaderValue::from_str(&did.to_string()) {
-            req.headers_mut()
-                .insert(HeaderName::from_static(USER_CARD_DOMAIN_ID_HEADER), v);
-        }
-    }
-    if let Some(tid) = &claims.template_id {
-        if let Ok(v) = HeaderValue::from_str(&tid.to_string()) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-template-id"), v);
-        }
-    }
-    if let Some(ref status) = claims.tenant_status {
-        if let Ok(v) = HeaderValue::from_str(status) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-tenant-status"), v);
-        }
-    }
-    if let Ok(v) = HeaderValue::from_str(&claims.jti) {
-        req.headers_mut()
-            .insert(HeaderName::from_static("x-token-id"), v);
-    }
-    if let Ok(v) = HeaderValue::from_str(token_use.as_str()) {
-        req.headers_mut()
-            .insert(HeaderName::from_static(TOKEN_USE_HEADER), v);
-    }
-    if let Ok(v) = HeaderValue::from_str(
-        PrincipalKind::parse(&claims.principal_kind)
-            .unwrap()
-            .as_str(),
-    ) {
-        req.headers_mut()
-            .insert(HeaderName::from_static(PRINCIPAL_KIND_HEADER), v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&claims.claims_version.to_string()) {
-        req.headers_mut()
-            .insert(HeaderName::from_static(CLAIMS_VERSION_HEADER), v);
-    }
-    if !claims.roles.is_empty() {
-        let roles_str = claims.roles.join(",");
-        if let Ok(v) = HeaderValue::from_str(&roles_str) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-user-roles"), v);
-        }
-    }
-
-    // Step 4.5: 权限动作码头注入（对齐 Java JwtGlobalFilter 权限头逻辑）
-    // 从 JWT claims 中的 roles 推导 action codes（对齐 Java shouldForwardPermissions）
-    // Java 基线: JwtGlobalFilter.java — 根据 roles 映射为 action codes 注入 X-Action-Codes
-    if !claims.roles.is_empty() {
-        let action_codes = derive_action_codes(&claims.roles);
-        if !action_codes.is_empty() {
-            // 权限头截断保护（对齐 Java maxPermissionHeaderLength）
-            let max_len = config.max_permission_header_length;
-            if action_codes.len() > max_len {
-                if let Ok(v) = HeaderValue::from_str(&action_codes[..max_len]) {
-                    req.headers_mut()
-                        .insert(HeaderName::from_static("x-action-codes"), v);
-                }
-                if let Ok(v) = HeaderValue::from_bytes(b"true") {
-                    req.headers_mut()
-                        .insert(HeaderName::from_static("x-permissions-truncated"), v);
-                }
-            } else if let Ok(v) = HeaderValue::from_str(&action_codes) {
-                req.headers_mut()
-                    .insert(HeaderName::from_static("x-action-codes"), v);
-            }
-        }
-    }
-
-    // Step 4.6: X-Perms-Ref 注入（对齐 Java permRefEnabled 逻辑）
-    // 权限引用头，供下游服务校验权限评估结果引用
-    if let Some(card_id) = claims.user_card_id {
-        let perms_ref = format!("user-card:{}", card_id);
-        if let Ok(v) = HeaderValue::from_str(&perms_ref) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-perms-ref"), v);
-        }
-    }
-
-    // Step 4.7: X-Request-Id / X-Trace-Id 透传
-    if !req.headers().contains_key("x-request-id") {
-        if let Ok(v) = HeaderValue::from_str(&format!("req-{}", uuid::Uuid::new_v4())) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-request-id"), v);
-        }
-    }
-    if !req.headers().contains_key("x-trace-id") {
-        if let Ok(v) = HeaderValue::from_str(&claims.jti) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-trace-id"), v);
-        }
-    }
-
-    // Step 5: 租户状态检查（SUSPENDED / TERMINATED → 拒绝）
-    // 先检查 JWT claims 中的状态
-    if let Some(ref status) = claims.tenant_status {
-        let upper = status.to_uppercase();
-        if upper == "SUSPENDED" || upper == "TERMINATED" {
-            tracing::warn!(tenant_status = %status, path = %path, "tenant is {status}");
-            return json_error(
-                req.method().as_str(),
-                &path,
-                request_trace_id(&req),
-                401,
-                &format!("tenant {status}"),
-                "UNAUTHORIZED",
-                "TENANT_NOT_ACTIVE",
-            );
-        }
-    }
-
-    // Step 6: 租户状态检查（SUSPENDED / TERMINATED → 拒绝）。
-    // Warmed 快路径：strict 会话判定 canonical verifier **实际 Allow**（strict
-    // JOIN 已含 tenant × tenant_domain_map ACTIVE 与完整卡/租户绑定；镜像命中
-    // 为 verified-only + hub fanout 失效面）、claims 卡/租户绑定一致、组合
-    // positive 强条件逐请求复观测为真——此时租户状态已被会话复合 ALLOW 事实
-    // 覆盖，跳过逐请求 duplicate tenant SQL（warmed 会话检查零 DB）。缺少租户
-    // 绑定的 claims 天然进不了本快路径。任一条件缺失即保留 strict DB 读取并
-    // 加硬 deadline（超时 503）；仅按 claims/flag 跳过是被
-    // 禁止的。
-    if let Some(tid) = tenant_id {
-        let claims_tenant_bound = claims_tenant_matches_bind(Some(tid), &bind);
-        match tenant_status_mode(
-            canonical_session_allow,
-            claims_tenant_bound,
-            composite_positive_ready(),
-            fence_is_hub,
-        ) {
-            TenantStatusMode::Warmed => {}
-            TenantStatusMode::StrictDeadline => {
-                let tid_str = tid.to_string();
-                let cached_status: Option<String> = if let Some(pool) = gateway_session_db() {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(TENANT_STATUS_DEADLINE_SECS),
-                        astral_db::load_tenant_status_strict(pool, tid),
-                    )
-                    .await
-                    {
-                        Ok(Ok(status)) => status,
-                        Ok(Err(_)) | Err(_) => {
-                            return dependency_unavailable(
-                                req.method().as_str(),
-                                &path,
-                                request_trace_id(&req),
-                            )
-                        }
-                    }
-                } else {
-                    return dependency_unavailable(
-                        req.method().as_str(),
-                        &path,
-                        request_trace_id(&req),
-                    );
-                };
-                let Some(status) = cached_status else {
-                    tracing::warn!(tenant_id = %tid_str, "tenant status unavailable");
-                    return dependency_unavailable(
-                        req.method().as_str(),
-                        &path,
-                        request_trace_id(&req),
-                    );
-                };
-                let upper = status.to_uppercase();
-                if upper == "SUSPENDED" || upper == "TERMINATED" {
-                    tracing::warn!(tenant_id = %tid_str, tenant_status = %upper, "tenant status check: rejected");
-                    return json_error(
-                        req.method().as_str(),
-                        &path,
-                        request_trace_id(&req),
-                        401,
-                        &format!("Tenant is {upper}"),
-                        "UNAUTHORIZED",
-                        "TENANT_NOT_ACTIVE",
-                    );
-                }
-            }
-        }
-    }
-
-    // 同栅栏复验（final）：捕获期的 hub 权威戳必须仍然匹配（期间任何 source
-    // writer begin/drop、纪元/健康推进都使旧戳失配）；独立进程必须仍无 hub。
-    // 失配 = 捕获期权威事实不再可信 → 503 fail-closed。绝不重采样 token、
-    // 绝不按 claims/flag 重新推导放行。
-    if !authority_fence.still_valid() {
-        return dependency_unavailable(req.method().as_str(), &path, request_trace_id(&req));
-    }
-
-    next.run(req).await
+    let credential = token.to_owned();
+    memory_v1_session_authentication(req, next, &path, &credential).await
 }
 
-/// 推导权限动作码（对齐 Java JwtGlobalFilter 权限映射逻辑）
-///
-/// JWT roles 已统一为 `["USER"]`（对齐 project_memory 角色统一策略与 §0.12
-/// 特权通道禁令：禁止从 cardType 推导 SUPER_ADMIN/ADMIN 等角色）。
-/// X-Action-Codes 头仅作为兼容透传注入下游，不作为 Rust 授权放行条件
-/// （设计 §4）。因此不再按角色字符串特判动作码，统一返回 "read"。
-fn derive_action_codes(_roles: &[String]) -> String {
-    "read".to_string()
-}
-
-/// 统一 JSON 错误响应（对齐 Java `JwtGlobalFilter.writeErrorResponse`）
-///
-/// 响应体：code/message/traceId/requestPath/requestMethod/errorType/decision/reasonCode，
-/// 并回写 `X-Trace-Id` 响应头。traceId 优先复用入站 `x-request-id`（JWT 中间件
-/// Step 4.7 已注入），缺失时生成网关自有值。
 fn json_error(
     method: &str,
     path: &str,
@@ -931,7 +277,7 @@ fn json_error(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// 从请求上下文提取 traceId（JWT 中间件 Step 4.7 已注入 x-request-id）。
+/// 读取请求关联标识。
 fn request_trace_id(req: &Request) -> Option<&str> {
     req.headers()
         .get("x-request-id")
@@ -939,202 +285,132 @@ fn request_trace_id(req: &Request) -> Option<&str> {
         .filter(|value| !value.trim().is_empty())
 }
 
-/// Authentication authority is unavailable: return 503 SERVICE_UNAVAILABLE with
-/// Retry-After so clients can retry a transient dependency failure.
-fn dependency_unavailable(method: &str, path: &str, trace_id: Option<&str>) -> Response {
-    let trace_id = trace_id.map(str::to_string).unwrap_or_else(|| {
-        format!(
-            "req-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        )
-    });
-    let body = serde_json::json!({
-        "code": 503,
-        "message": "Authentication dependency unavailable",
-        "traceId": trace_id,
-        "requestPath": path,
-        "requestMethod": method,
-        "errorType": "DEPENDENCY_UNAVAILABLE",
-        "decision": "AUTH_STATE_UNAVAILABLE",
-        "reasonCode": "AUTH_STATE_UNAVAILABLE",
-    });
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("Retry-After", "3")
-        .header("X-Trace-Id", &trace_id)
-        .header("Content-Type", "application/json;charset=UTF-8")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astral_common::token_contract::CLAIMS_VERSION;
+    use astral_common::config::AppConfig;
+    use axum::http::HeaderValue;
 
-    /// strict 判定的绑定上下文必须与 JWT claims 逐项对应；
-    /// principal_kind 不可解析时映射为空串（durable 评估 fail-closed 拒绝）。
-    #[test]
-    fn session_bind_context_maps_claims_verbatim() {
-        let mapped = session_bind_context(&claims("42"));
-        assert_eq!(mapped.user_id, 42);
-        assert_eq!(mapped.session_id, 1);
-        assert_eq!(mapped.session_epoch, 1);
-        assert_eq!(mapped.token_family_id, 1);
-        assert_eq!(mapped.principal_kind, "PLATFORM_USER");
-        assert_eq!(mapped.identity_card_id, Some(10));
-        assert_eq!(mapped.user_card_id, Some(40));
-        assert_eq!(mapped.user_card_tenant_id, Some(20));
-        assert_eq!(mapped.user_card_domain_id, Some(30));
+    // memory—v1: Exercise the real sanitizer before any identity can be injected.
+    #[tokio::test]
+    async fn sanitizer_removes_all_forged_variants_and_keeps_bearer() {
+        use axum::{middleware, routing::get, Router};
+        use tower::ServiceExt;
 
-        let mut unknown = claims("42");
-        unknown.principal_kind = "SOMETHING_ELSE".into();
-        assert_eq!(session_bind_context(&unknown).principal_kind, "");
-    }
-
-    fn claims(sub: &str) -> JwtClaims {
-        JwtClaims {
-            claims_version: CLAIMS_VERSION,
-            issuer: "identity".into(),
-            audience: "astral-api".into(),
-            sub: sub.into(),
-            jti: "jti".into(),
-            roles: vec![],
-            token_use: "ACCESS".into(),
-            principal_kind: "PLATFORM_USER".into(),
-            identity_card_id: Some(10),
-            user_card_id: Some(40),
-            user_card_tenant_id: Some(20),
-            user_card_domain_id: Some(30),
-            template_id: None,
-            structure_node_id: None,
-            tenant_status: None,
-            permissions: None,
-            sid: Some(1),
-            session_version: Some(1),
-            sev: Some(1),
-            family_id: Some(1),
-            exp: usize::MAX,
-            iat: 0,
-            nbf: 0,
-        }
-    }
-
-    #[test]
-    fn validated_subject_requires_matching_numeric_user_id() {
-        assert_eq!(validated_subject(&claims("42")), Ok("42"));
-        assert!(validated_subject(&claims("0")).is_err());
-        assert!(validated_subject(&claims("-1")).is_err());
-        assert!(validated_subject(&claims("not-a-number")).is_err());
-    }
-
-    #[test]
-    fn tenant_context_requires_positive_user_card_tenant() {
-        let mut claims = claims("42");
-        assert_eq!(optional_tenant_id(&claims), Ok(Some(20)));
-        claims.user_card_tenant_id = Some(0);
-        assert_eq!(optional_tenant_id(&claims), Err("INVALID_TENANT_CONTEXT"));
-    }
-
-    #[test]
-    fn tenant_context_rejects_non_positive_claim() {
-        let mut claims = claims("42");
-        claims.user_card_tenant_id = Some(0);
-        assert_eq!(optional_tenant_id(&claims), Err("INVALID_TENANT_CONTEXT"));
-        claims.user_card_tenant_id = Some(-1);
-        assert_eq!(optional_tenant_id(&claims), Err("INVALID_TENANT_CONTEXT"));
-    }
-
-    #[test]
-    fn tenant_context_accepts_positive_claim() {
-        let mut claims = claims("42");
-        claims.user_card_tenant_id = Some(42);
-        assert_eq!(optional_tenant_id(&claims), Ok(Some(42)));
-    }
-
-    #[test]
-    fn dependency_unavailable_is_service_unavailable() {
-        let response = dependency_unavailable("GET", "/api/v1/auth/profile", Some("trace-1"));
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers().get("Retry-After").unwrap(), "3");
-    }
-
-    #[test]
-    fn derive_action_codes_ignores_role_strings_and_returns_read() {
-        // JWT roles 已统一为 ["USER"]，X-Action-Codes 仅兼容透传不作放行条件（设计 §4）。
-        // 无论传入何种角色字符串，都不得派生特权动作码，统一返回 "read"。
-        assert_eq!(derive_action_codes(&[]), "read");
-        assert_eq!(derive_action_codes(&["USER".to_string()]), "read");
-        // 即使传入残留的 SUPER_ADMIN/ADMIN 角色字符串，也不得派生特权动作码。
-        assert_eq!(derive_action_codes(&["SUPER_ADMIN".to_string()]), "read");
-        assert_eq!(derive_action_codes(&["ADMIN".to_string()]), "read");
-        assert_eq!(derive_action_codes(&["TEACHER".to_string()]), "read");
-        assert_eq!(derive_action_codes(&["STUDENT".to_string()]), "read");
-    }
-
-    #[test]
-    fn segment_glob_is_segment_bounded() {
-        assert!(segment_glob_matches(
-            "/api/v1/auth/password/reset/*",
-            "/api/v1/auth/password/reset/token"
-        ));
-        assert!(!segment_glob_matches(
-            "/api/v1/auth/password/reset/*",
-            "/api/v1/auth/password/reset/token/extra"
-        ));
-        assert!(!segment_glob_matches(
-            "/api/v1/auth/password/reset/*",
-            "/api/v1/auth/password/reset-extra"
-        ));
-    }
-
-    #[test]
-    fn public_policy_does_not_accept_refresh_or_mfa() {
-        assert!(!RouteCredentialPolicy::PublicOnly.accepts(Some(TokenUse::Refresh)));
+        let app = Router::new()
+            .route(
+                "/",
+                get(|headers: axum::http::HeaderMap| async move {
+                    assert!(!headers.contains_key("x-user-id"));
+                    assert!(!headers.contains_key("x-user-future"));
+                    assert!(!headers.contains_key("x-internal-future"));
+                    assert!(!headers.contains_key("x-tenant-future"));
+                    assert!(!headers.contains_key("cookie"));
+                    assert_eq!(headers.get("authorization").unwrap(), "Bearer credential");
+                    assert_eq!(headers.get("accept-language").unwrap(), "en");
+                    StatusCode::NO_CONTENT
+                }),
+            )
+            .layer(middleware::from_fn(sanitize_internal_auth_headers));
+        let request = Request::builder()
+            .uri("/")
+            .header("X-User-Id", "one")
+            .header("x-user-id", "two")
+            .header("X-User-Future", "forged")
+            .header("X-Internal-Future", "forged")
+            .header("X-Tenant-Future", "forged")
+            .header("Cookie", "session=secret")
+            .header("Authorization", "Bearer credential")
+            .header("Accept-Language", "en")
+            .body(Body::empty())
+            .unwrap();
         assert_eq!(
-            route_credential_policy_inner(
-                &Method::GET,
-                "/api/v1/auth/mfa/status",
-                approved_public_route(&Method::GET, "/api/v1/auth/mfa/status")
-            ),
-            RouteCredentialPolicy::AccessOnly
-        );
-        assert_eq!(
-            route_credential_policy_inner(
-                &Method::POST,
-                "/api/v1/auth/mfa/verify",
-                approved_public_route(&Method::POST, "/api/v1/auth/mfa/verify")
-            ),
-            RouteCredentialPolicy::AccessOnly
+            app.oneshot(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
         );
     }
 
-    #[test]
-    fn configured_public_paths_cannot_register_unknown_routes() {
-        let config = AppConfig {
-            public_paths: vec!["/api/v1/auth/not-registered".into()],
-            ..Default::default()
-        };
+    // memory—v1: Public and protected routes reject ambiguous credentials and bare OPTIONS.
+    #[tokio::test]
+    async fn authentication_rejects_ambiguous_headers_and_uncredentialed_options() {
+        use axum::{middleware, routing::any, Router};
+        use tower::ServiceExt;
+
+        let config = AppConfig::default();
+        let app = Router::new()
+            .route(
+                "/api/v1/auth/sessions",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route("/protected", any(|| async { StatusCode::NO_CONTENT }))
+            .route_layer(middleware::from_fn(memory_session_middleware))
+            .with_state(config);
+        let duplicate = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/sessions")
+            .header("authorization", "Bearer one")
+            .header("authorization", "Bearer two")
+            .body(Body::empty())
+            .unwrap();
         assert_eq!(
-            route_credential_policy_with_config(
-                &config,
-                &Method::POST,
-                "/api/v1/auth/not-registered"
-            ),
-            RouteCredentialPolicy::AccessOnly
+            app.clone().oneshot(duplicate).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
         );
+
+        let invalid = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/sessions")
+            .header("authorization", HeaderValue::from_bytes(&[0xff]).unwrap())
+            .body(Body::empty())
+            .unwrap();
         assert_eq!(
-            route_credential_policy_with_config(
-                &config,
-                &Method::POST,
-                "/api/v1/auth/password/reset/token"
-            ),
-            RouteCredentialPolicy::AccessOnly
+            app.clone().oneshot(invalid).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let options = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/protected")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(options).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
         );
     }
+
+    // memory—v1: The outer CORS layer still answers valid browser preflights.
+    #[tokio::test]
+    async fn cors_preflight_completes_before_authentication() {
+        use axum::{middleware, routing::any, Router};
+        use tower::ServiceExt;
+        use tower_http::cors::{Any, CorsLayer};
+
+        let config = AppConfig::default();
+        let app = Router::new()
+            .route("/protected", any(|| async { StatusCode::NO_CONTENT }))
+            .route_layer(middleware::from_fn(memory_session_middleware))
+            .layer(
+                CorsLayer::new()
+                    .allow_origin(Any)
+                    .allow_methods(Any)
+                    .allow_headers(Any),
+            )
+            .with_state(config);
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/protected")
+            .header("origin", "https://example.test")
+            .header("access-control-request-method", "GET")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response
+            .headers()
+            .contains_key("access-control-allow-origin"));
+    }
+
     #[test]
     fn sensitive_header_filter_preserves_business_headers() {
         assert!(is_proxy_forbidden_header("x-claims-version"));
@@ -1144,215 +420,5 @@ mod tests {
         assert!(!is_proxy_forbidden_header("accept"));
         assert!(!is_proxy_forbidden_header("idempotency-key"));
         assert!(!is_proxy_forbidden_header("x-request-id"));
-    }
-
-    #[test]
-    fn route_matrix_is_strict() {
-        let cases = [
-            (
-                Method::POST,
-                "/api/v1/auth/sessions",
-                RouteCredentialPolicy::PublicOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/register",
-                RouteCredentialPolicy::PublicOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/password/forgot",
-                RouteCredentialPolicy::PublicOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/password/reset/abc",
-                RouteCredentialPolicy::PublicOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/verification/send",
-                RouteCredentialPolicy::PublicOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/verification/verify",
-                RouteCredentialPolicy::PublicOnly,
-            ),
-            (
-                Method::GET,
-                "/api/v1/auth/mfa/status",
-                RouteCredentialPolicy::AccessOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/mfa/verify",
-                RouteCredentialPolicy::AccessOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/sessions/refresh",
-                RouteCredentialPolicy::RefreshOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/sessions/switch-card",
-                RouteCredentialPolicy::RefreshOnly,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/sessions/logout",
-                RouteCredentialPolicy::AccessOrRefresh,
-            ),
-            (
-                Method::POST,
-                "/api/v1/auth/sessions/revoke",
-                RouteCredentialPolicy::AccessOrRefresh,
-            ),
-        ];
-        for (method, path, expected) in cases {
-            assert_eq!(
-                route_credential_policy_inner(&method, path, approved_public_route(&method, path)),
-                expected,
-                "{method} {path}"
-            );
-        }
-        assert_eq!(
-            route_credential_policy_inner(
-                &Method::POST,
-                "/api/v1/auth/sessions/refresh-extra",
-                approved_public_route(&Method::POST, "/api/v1/auth/sessions/refresh-extra")
-            ),
-            RouteCredentialPolicy::AccessOnly
-        );
-        assert_eq!(
-            route_credential_policy_inner(
-                &Method::POST,
-                "/api/v1/auth/token/refresh",
-                approved_public_route(&Method::POST, "/api/v1/auth/token/refresh")
-            ),
-            RouteCredentialPolicy::AccessOnly
-        );
-        assert!(!RouteCredentialPolicy::RefreshOnly.accepts(Some(TokenUse::Access)));
-        assert!(RouteCredentialPolicy::RefreshOnly.accepts(Some(TokenUse::Refresh)));
-        assert!(RouteCredentialPolicy::PublicOnly.accepts(None));
-        assert!(RouteCredentialPolicy::PublicOnly.accepts(Some(TokenUse::Access)));
-        assert!(!RouteCredentialPolicy::PublicOnly.accepts(Some(TokenUse::Refresh)));
-    }
-
-    // ---- gateway-read-final：租户检查模式与 admission 栅栏契约 -------------
-
-    /// 源形状断言只检查生产代码（截去本测试模块，防止锚点命中测试自身）。
-    fn source_without_tests() -> &'static str {
-        include_str!("middleware.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("test module marker must exist")
-    }
-
-    /// 跳过 duplicate tenant SQL 的资格是**全有或全无**的证明束：canonical
-    /// Allow、claims 卡/租户绑定、组合强条件复观测、hub 栅栏缺一即回落
-    /// strict DB + deadline。仅按 claims/flag 跳过被本钉子拒绝。
-    #[test]
-    fn tenant_status_mode_requires_the_full_proof_bundle() {
-        let warmed = tenant_status_mode(true, true, true, true);
-        assert_eq!(warmed, TenantStatusMode::Warmed);
-        for (allow, bound, composite, hub) in [
-            (false, true, true, true),
-            (true, false, true, true),
-            (true, true, false, true),
-            (true, true, true, false),
-            (false, false, false, false),
-        ] {
-            assert_eq!(
-                tenant_status_mode(allow, bound, composite, hub),
-                TenantStatusMode::StrictDeadline,
-                "any missing proof must keep strict DB tenant checks"
-            );
-        }
-    }
-
-    /// 非组合进程（测试进程未安装 LocalBus/hub）恒为 false：强条件是观测
-    /// 事实，绝不是恒真布尔；standalone 因此永远走 strict DB + deadline。
-    #[test]
-    fn composite_positive_ready_is_false_without_observed_composite_state() {
-        assert!(astral_mq::local_bus::global_local_bus().is_none());
-        assert!(astral_db::memory_projection_hub().is_none());
-        assert!(!composite_positive_ready());
-    }
-
-    /// 卡/租户绑定一致性：claims 租户必须等于本次判定 bind 携带的租户，且
-    /// bind 真实携带正 user_card。claims 租户与 bind 租户漂移（bind 构造
-    /// 与 claims 解耦时的形态）、卡缺失/非正、租户缺失一律拒绝快路径，
-    /// 保留 strict DB + deadline。
-    #[test]
-    fn tenant_skip_binding_requires_claims_tenant_to_match_bind_tenant() {
-        let bind = session_bind_context(&claims("42"));
-        let tenant_id = optional_tenant_id(&claims("42"))
-            .expect("platform claims carry tenant context")
-            .expect("platform tenant id present");
-        assert!(claims_tenant_matches_bind(Some(tenant_id), &bind));
-
-        let mut drifted = bind.clone();
-        drifted.user_card_tenant_id = Some(tenant_id + 10);
-        assert!(!claims_tenant_matches_bind(Some(tenant_id), &drifted));
-
-        let mut cardless = bind.clone();
-        cardless.user_card_id = None;
-        assert!(!claims_tenant_matches_bind(Some(tenant_id), &cardless));
-
-        let mut bad_card = bind.clone();
-        bad_card.user_card_id = Some(0);
-        assert!(!claims_tenant_matches_bind(Some(tenant_id), &bad_card));
-
-        assert!(!claims_tenant_matches_bind(None, &bind));
-    }
-
-    /// 无 hub 进程的栅栏形态：捕获成功（Standalone）且在无 hub 状态下复验
-    /// 通过；进程内出现 hub 后同一栅栏立即失配（fail-closed，不续用）。
-    #[test]
-    fn standalone_fence_captures_and_reverifies_without_hub() {
-        assert!(astral_db::memory_projection_hub().is_none());
-        let fence = AuthorityFence::capture().expect("standalone capture must succeed");
-        assert!(matches!(fence, AuthorityFence::Standalone));
-        assert!(fence.still_valid());
-    }
-
-    /// JWT admission 栅栏的源形状钉子：捕获点先于 canonical 会话判定，判定
-    /// 先于 Step 6 租户模式决策，`next.run` 前必须同栅栏复验；栅栏捕获之后
-    /// 不允许再出现 token 重采样（decode 只发生在捕获之前）。strict tenant
-    /// 路径必须带硬 deadline。
-    #[test]
-    fn jwt_admission_fences_order_capture_verify_reverify_before_next_run() {
-        let source = source_without_tests();
-        let capture = source
-            .find("let authority_fence = match AuthorityFence::capture()")
-            .expect("admission fence capture must exist before session facts");
-        let session_verify = source
-            .find("verify_access_via_global_store(")
-            .expect("canonical session verifier must remain");
-        let tenant_mode = source
-            .find("match tenant_status_mode(")
-            .expect("tenant status mode decision must remain");
-        let reverify = source
-            .find("authority_fence.still_valid()")
-            .expect("same-fence reverify must exist");
-        let final_next = source
-            .rfind("next.run(req).await")
-            .expect("a final next.run must exist");
-        assert!(capture < session_verify);
-        assert!(session_verify < tenant_mode);
-        assert!(tenant_mode < reverify && reverify < final_next);
-        // 栅栏捕获之后绝不再解码 token（无重采样）。
-        let last_decode = source
-            .rfind("decode_v2_token(")
-            .expect("token decode must exist exactly on the admission path");
-        assert!(
-            last_decode < capture,
-            "token must be decoded once, before the fence capture"
-        );
-        // strict tenant 路径保留且带硬 deadline。
-        assert!(source.contains("load_tenant_status_strict("));
-        assert!(source.contains("TENANT_STATUS_DEADLINE_SECS"));
     }
 }

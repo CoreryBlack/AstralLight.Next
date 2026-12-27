@@ -1,6 +1,7 @@
 use super::super::*;
+use crate::{OrgAuthorityRead, ProjectionEvidenceReader};
 use astral_types::{PolicyContext, PolicyDecision, PolicyError, ResourceOwnershipScope};
-use policy_engine::{org_admission::OrgAuthorityRead, PolicyEngine, RuleRepository};
+use policy_engine::PolicyEngine;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) const FIXED_SECOND: i64 = 1_000_000_000;
@@ -24,18 +25,6 @@ pub(crate) struct ReadCounts {
     pub evidence_grants: usize,
     pub initial_evidence_ns: u64,
     pub final_evidence_ns: u64,
-}
-
-impl ReadCounts {
-    pub fn add(&mut self, next: Self) {
-        self.card_checks += next.card_checks;
-        self.org_reads += next.org_reads;
-        self.evidence_reads += next.evidence_reads;
-        self.scoped_reads += next.scoped_reads;
-        self.evidence_grants += next.evidence_grants;
-        self.initial_evidence_ns += next.initial_evidence_ns;
-        self.final_evidence_ns += next.final_evidence_ns;
-    }
 }
 
 pub(crate) struct EvaluationProbe<'a> {
@@ -73,10 +62,6 @@ impl<'a> EvaluationProbe<'a> {
         self.phase.store(0, Ordering::Relaxed);
     }
 
-    pub fn decision_reads(&self) -> usize {
-        self.phase.load(Ordering::Relaxed)
-    }
-
     pub fn counts(&self) -> ReadCounts {
         ReadCounts {
             card_checks: self.card_checks.load(Ordering::Relaxed),
@@ -91,11 +76,7 @@ impl<'a> EvaluationProbe<'a> {
 }
 
 #[async_trait::async_trait]
-impl RuleRepository for EvaluationProbe<'_> {
-    async fn is_active_global_admin(&self, _user_id: i64) -> Result<bool, PolicyError> {
-        Ok(false)
-    }
-
+impl ProjectionEvidenceReader for EvaluationProbe<'_> {
     async fn check_card_active(&self, ctx: &PolicyContext) -> Result<bool, PolicyError> {
         self.card_checks.fetch_add(1, Ordering::Relaxed);
         Ok(ctx.user_id == Some(42)

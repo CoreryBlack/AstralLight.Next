@@ -1,6 +1,63 @@
-# SDK V1 实施证据
+# SDK 实施证据
 
-> 历史证据快照：本记录描述 2026-10-05/06 的 SDK 实施与验证，不是当前 Chat/Learn 服务清单。记录时 `astral-chat` / `astral-learn` 生产源码仍存在于 workspace 外；这些生产 runtime crates、Gateway routes/proxies 与 API contracts 现已退役并已从本 checkout 物理移除。`integrations/` 的独立 Chat/Learn SDK consumer samples 保留为示例/测试应用，不是生产服务或其 API 的替代实现。以下历史执行范围与结果保留为当时证据。
+## 公共 SDK 生命周期测试
+
+任务 `sdk-generic-303` 由主 Agent 在 `exp/isolated-main` 上独立执行。按用户要求不开子代理。清点与依赖核对为 Exec-L0，Rust 构建及回环测试为 Exec-L1。本次只迁移测试、依赖声明、测试清单和接入文档，未改动 SDK 生产代码、授权规则或暂停的业务。
+
+旧独立工作区、两个样例和专属支持包已删除。公共 SDK 的 [sdk_lifecycle](../astral-sdk-axum/tests/sdk_lifecycle.rs) 属于主工作区。测试清单 `sdk-lifecycle` 用真实 Rust 行为检查替换旧源码字符串检查。根锁文件复用通用依赖，WebSocket 客户端及相关功能只在适配器的开发依赖中启用。
+
+| 覆盖范围 | 可复核的行为 |
+| --- | --- |
+| 调用链 | 实际 Axum 请求中的未登记方法、错误目标或非法正文在派发前被拒绝。回环 WebSocket 分别检查握手、每帧及撤权后重连。 |
+| 逻辑链 | 校验签名密钥、令牌、主体、会话、目标及集合范围。对象移出租户后，旧版本不得读写。 |
+| 事故链 | 签名错误、跟踪 ID 错误、拒绝、不可用、丢失成功响应和队列满时验证效果次数。队列确认释放容量且保留原操作登记。 |
+| 数据链 | 并发共享登记和两个独立登记端各自申请时只产生一次效果。读取重放被拒绝，未知写入仅按首次摘要对账。 |
+| 审计链 | 经过 SDK 签名响应核验，按主体与操作 ID 检查回执、原请求摘要和目标事实摘要。测试内存账本不证明持久审计或跨节点恢复。 |
+
+2026-12-27 UTC 03:06:30 至 03:06:33，`rustup run 1.99.0 cargo test --locked --offline -p astral-sdk-axum --test sdk_lifecycle -j3` 在隔离工作树退出 0，11 项通过、0 项忽略。原 9 个场景之外，新增独立登记端去重和四类身份错配验证。测试只使用回环地址、临时密钥和进程内状态。未启动真实数据库、消息或集群服务。原始执行日志位于本机临时目录，前缀为 `sdk-generic-303-`。
+
+## 统一业务执行合同（旧工作区历史验收）
+
+下方旧工作区、样例路径及命令仅用于复核当时执行范围。当前入口见[接入说明](SDK接入V1.md)。
+
+
+本轮任务 `sdk-unify-127` 由主 Agent 在 `AstralLight.Next-isolated` 的 `exp/isolated-main` 上独立完成。用户要求不开子代理，调查为 Exec-L0，本地编译和一次性回环测试为 Exec-L1。范围包括四个 SDK 包、Common、Gateway、TrustGraph、DB 的 SDK 接口、对应 Rust 测试、独立 integrations 工作区和[接入说明](SDK接入V1.md)。未调整暂停业务，未更改其他工作树、远程环境或生产数据。
+
+| 审查项 | 处理与可复核入口 |
+| --- | --- |
+| 调用链 | `ApplicationBinding::new` 固定清单。Axum 与直接客户端共用 `PreparedUnifiedWrite`。读、写、对账共用有界 HTTP 传输。旧的独立决定类型、路由与客户端消费逻辑已删除。 |
+| 逻辑链 | 绑定应用、主体、会话、清单、目标及其版本。跨路径或旧域签名、错配正文、错误范围及未声明方法均不得派发或释放结果。 |
+| 事故链 | 过期候选在登记前被拒绝。登记冲突、超时或回读不符不得发出写入。丢失回复后只查询原操作。独立测试宿主可分别提交同一输入，以检验服务端重放控制。 |
+| 数据链 | 业务记录与宿主登记分别由对应写端负责。SDK 核心只依赖登记接口。MySQL 宿主适配器不再依赖 Axum。旧永久身份绑定的撤销规则不同，仅保留离线测试夹具。 |
+| 审计链 | 受保护读取和显式拒绝须校验审计 ID。写入及对账核对签名、原始请求字节、应用与操作标识。历史平台决定审计入口已移除。 |
+
+防护对象包括不可信的请求字段、错误会话、重复帧、并发调用方和响应丢失。误放行可能泄露业务数据或重复产生效果。证据不完整时，宿主可暂时无法读取或写入，并须保留原操作以待核对。内存样例不能证明持久登记、真实主库围栏或崩溃恢复。
+
+### 本地验证
+
+在独立工作树根目录使用本机 Rust 工具链与已缓存依赖。编译目录按任务隔离，关闭增量编译及开发、测试调试信息。下表时间为 2026-12-27 UTC 墙钟时间。原始标准输出和错误合并保存在本机临时目录的 `sdk-unify-127-<日志名>.log`，仓内只记录摘要。
+
+| 日志名 | 命令 | 执行结果 |
+| --- | --- | --- |
+| core3 | `cargo test --offline --locked -p astral-sdk -p astral-sdk-axum -p astral-sdk-contracts -j2 --no-fail-fast` | 02:44:38 至 02:44:42，退出 0，36 项通过，含外部候选 7 类字段不一致的拒绝检查 |
+| samples2-final | `cargo test --offline --manifest-path integrations/Cargo.toml --workspace --locked --no-fail-fast -j2` | 02:43:57 至 02:44:07，退出 0，Chat 4 项、Learn 5 项通过 |
+| iclippy2-final | `cargo clippy --offline --manifest-path integrations/Cargo.toml --workspace --locked --all-targets -j2 -- -D warnings` | 02:44:47 至 02:44:50，退出 0 |
+| clippy2 | `cargo clippy --workspace --offline --locked -j2 -- -D warnings` | 02:45:06 至 02:45:54，退出 0 |
+| alltargets | `cargo check --workspace --all-targets --locked --offline -j3` | 02:46:04 至 02:46:06，退出 0 |
+| format2 | `cargo fmt --all -- --check`、`cargo fmt --manifest-path integrations/Cargo.toml --all -- --check`、`git diff --check` | 02:45:06 至 02:45:27，退出 0 |
+| clippy-sdk | `cargo clippy --offline --locked -p astral-sdk -p astral-sdk-contracts -p astral-sdk-axum -p astral-sdk-mysql --all-targets --no-deps -j2 -- -D warnings` | 02:46:10 至 02:47:03，退出 0 |
+| doc | `rustup run 1.99.0 cargo test --workspace --locked --offline --doc --no-fail-fast -j2` | 02:50:11 至 02:50:47，退出 0，19 个文档测试目标共 17 项通过 |
+| pinned | `rustup run 1.99.0 cargo test --workspace --locked --offline --no-fail-fast -j3` | 02:50:02 至 03:00:19，退出 0，117 个目标合计 4,575 项通过、0 失败、449 项忽略 |
+
+Rust 汇总器按 Cargo 每个目标的最终结果统计，排除 1 条嵌套子进程的重复汇总。主仓总数包含上述 36 项 SDK 用例及 17 项文档测试，独立样例的 9 项另计。高层读写在构造候选时只解析一次路由，显式传入的候选在签名前须重新比对原请求与注册信息。读写共享 `UnifiedSigningInput` 和 `UnifiedSigningError`。
+
+首次构建发现历史文件锚点、条件编译属性和离线映射模块可见性问题，已同步调用方和回归测试。中间全量运行 `final` 退出 101。运行中更新接入文件触发 `source changed after freeze`，机器的默认 Rust 版本随后从 1.99.0 切换为 1.101.0，导致旧依赖的文档测试报 E0514。源码固定后同一分阶段校验通过。已中断的中间构建和回归（退出 130）均不计入验收。最终用已安装的 Rust 1.99.0、同版本隔离产物和锁文件完成全量验证，未修改全局工具链设置或放宽校验。各命令墙钟区间有重叠，不能累加。已清理本轮隔离构建目录和临时统计程序。
+
+未开启强制外部集成模式，HTTP 测试仅在本机回环执行。未启动独立 MySQL、见证库、RabbitMQ 和三节点环境，未运行依赖这些设施的真实停库、持久恢复和跨节点排空测试。未重发外部业务请求、提交、推送或部署。既有工作树中的其他变更保持原状。
+
+## SDK V1 历史实施证据
+
+> 历史证据快照：本记录描述 2026-10-05/06 的 SDK 实施与验证，不是当前 Chat/Learn 服务清单。记录时 `astral-chat` / `astral-learn` 生产源码仍存在于 workspace 外；这些生产 runtime crates、Gateway routes/proxies 与 API contracts 现已退役并已从本 checkout 物理移除。当时的独立 SDK 样例随后也已退役。以下历史执行范围与结果保留为当时证据。
 
 ## 任务与状态
 
@@ -9,7 +66,7 @@
 - 用户批准范围: 分支内 SDK/平台接入实现、最小身份映射设计与 migration 文件、独立业务样板、文档及隔离测试。未提交、未推送、未发放真实凭据、未创建真实映射、未迁移、未部署或生产启用。
 - 执行动作: 静态检索/复核为 Exec-L0；隔离构建和回环测试为 Exec-L1，使用本任务临时 target 和有界 runner。实际 source mutation、migration、外部发布和部署的 Exec-L3 门禁没有启动，也未被本次代码批准替代。
 - 本地命令门禁已通过，真实环境验收未完成。下表的 `PASS` 只表示对应命令和断言实际执行通过；86 项 ignored 不计 PASS，不能据此宣布整体生产接入 PASS。
-- 设计/使用合同见 [SDK 接入 V1](SDK接入V1.md)；迁移/恢复见 [操作说明](迁移/SDK身份映射迁移与恢复_V1.0.md)；样板见 [integrations](../integrations/README.md)。
+- 设计/使用合同见 [SDK 接入 V1](SDK接入V1.md)；迁移/恢复见 [操作说明](迁移/SDK身份映射迁移与恢复_V1.0.md)。旧样例已移除。
 
 ## 目标文件与职责
 

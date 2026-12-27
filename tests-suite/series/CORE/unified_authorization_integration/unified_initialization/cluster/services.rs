@@ -48,7 +48,11 @@ impl Container {
             &name,
             "--label",
             &format!("al3a.run={run}"),
-            "--memory=768m",
+            if database.is_some() {
+                "--memory=1280m"
+            } else {
+                "--memory=512m"
+            },
             "--cpus=1",
             "--pids-limit=256",
             "--security-opt=no-new-privileges",
@@ -68,6 +72,11 @@ impl Container {
             }
             server_args.extend([
                 "--innodb-buffer-pool-size=64M".to_string(),
+                "--max-connections=160".to_string(),
+                "--table-open-cache=256".to_string(),
+                "--table-definition-cache=400".to_string(),
+                "--temptable-max-ram=64M".to_string(),
+                "--innodb-redo-log-capacity=32M".to_string(),
                 "--performance-schema=OFF".to_string(),
                 "--mysqlx=OFF".to_string(),
             ]);
@@ -159,6 +168,64 @@ pub(in super::super) struct Database {
 }
 
 impl Database {
+    /// Separate an ephemeral trigger inspector from the restricted writer.
+    /// The accounts exist only inside this run's disposable source container.
+    pub(super) async fn mapping_accounts(&self) -> (String, MySqlPool) {
+        assert_eq!(self.name, "astral_rehearsal_cluster");
+        let user = format!("ut_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let password = Uuid::new_v4().simple().to_string();
+        let inspector = format!("ui_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let inspection = Uuid::new_v4().simple().to_string();
+        let grants = crate::mapping_writer_grants(&self.pool, &self.name, &user).await;
+        let mut script = format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{password}';\n");
+        for grant in grants {
+            script.push_str(&grant);
+            script.push_str(";\n");
+        }
+        script.push_str(&format!(
+            "CREATE USER '{inspector}'@'%' IDENTIFIED BY '{inspection}';\nGRANT TRIGGER ON *.* TO '{inspector}'@'%';\n"
+        ));
+        let mut cmd = docker();
+        let mut child = cmd
+            .env("MYSQL_PWD", &self.server.root_password)
+            .args([
+                "exec",
+                "-i",
+                "-e",
+                "MYSQL_PWD",
+                &self.server.id,
+                "mysql",
+                "-uroot",
+                "--batch",
+                &self.name,
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "isolated mapping grants were rejected"
+        );
+        let writer = format!(
+            "mysql://{user}:{password}@{}/{}",
+            self.server.addr, self.name
+        );
+        let observer = MySqlPool::connect(&format!(
+            "mysql://{inspector}:{inspection}@{}/{}",
+            self.server.addr, self.name
+        ))
+        .await
+        .unwrap();
+        (writer, observer)
+    }
+
     async fn open(server: Container, name: &str) -> Self {
         let url = server.url("mysql", server.addr, name);
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -222,7 +289,7 @@ impl Database {
         {
             let table = line.split_whitespace().next().unwrap();
             assert!(
-                table.starts_with("unified_auth_")
+                (table.starts_with("unified_auth_") || table.starts_with("memory_"))
                     && table
                         .bytes()
                         .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit())

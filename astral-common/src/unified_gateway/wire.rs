@@ -191,6 +191,32 @@ pub fn encode_unified_gateway_headers(
     Ok(headers)
 }
 
+/// Signed, in-process envelope. Only the operation correlation field is
+/// materialized for handlers which extract it before parsing the request.
+pub struct HostedGatewayContext(UnifiedGatewayContext, [u8; 32]);
+tokio::task_local! {static HOSTED:HostedGatewayContext;}
+impl HostedGatewayContext {
+    /// Scheduling hint only. It cannot authenticate a user or select
+    /// evidence. The receiver must still verify the entire signed request.
+    pub fn admission_tenant() -> Option<AuthorizationId> {
+        HOSTED.try_with(|signed| signed.0.identity.tenant_id).ok()
+    }
+    pub fn sign(
+        secret: &[u8],
+        context: UnifiedGatewayContext,
+    ) -> Result<(HeaderMap, Self), UnifiedGatewayError> {
+        let signature = sign_unified_gateway_context(secret, &context)?;
+        let mut headers = HeaderMap::new();
+        if let Some(id) = context.operation_id {
+            insert(&mut headers, OPERATION, id.to_string())?;
+        }
+        Ok((headers, Self(context, signature)))
+    }
+    pub async fn dispatch<F: std::future::Future>(self, handler: F) -> F::Output {
+        HOSTED.scope(self, handler).await
+    }
+}
+
 /// Decode exactly one value for each field and verify it against the actual
 /// request. Neither v3 fallback nor a mixture of v3 and this edition is allowed.
 /// `actual.operation_id` must be extracted independently from the actual write
@@ -210,8 +236,51 @@ pub fn verify_unified_gateway_headers(
             name.as_str().starts_with("x-gateway-context-")
                 && !CONTEXT_HEADERS.contains(&name.as_str())
         })
-        || required(headers, VERSION)? != "1"
     {
+        return Err(UnifiedGatewayError::InvalidHeaders);
+    }
+    if let Ok(result) = HOSTED.try_with(|signed| {
+        if CONTEXT_HEADERS
+            .iter()
+            .any(|name| *name != OPERATION && headers.contains_key(*name))
+            || one(headers, OPERATION)?.map(parse_id).transpose()? != signed.0.operation_id
+        {
+            return Err(UnifiedGatewayError::InvalidHeaders);
+        }
+        // The issuing instance samples one clock for the entire hosted
+        // chain. Bound both endpoints while verifying the MAC only once.
+        let started = std::time::Instant::now();
+        let (lower, upper) = match crate::unified_runtime::admission_time() {
+            Some(Some((lo, hi))) if lo > 0 && lo <= hi => (
+                i64::try_from(lo).map_err(|_| UnifiedGatewayError::InvalidTime)?,
+                i64::try_from(hi).map_err(|_| UnifiedGatewayError::InvalidTime)?,
+            ),
+            _ => return Err(UnifiedGatewayError::InvalidTime),
+        };
+        if lower.abs_diff(signed.0.issued_at_ms) > max_clock_skew_ms {
+            return Err(UnifiedGatewayError::InvalidTime);
+        }
+        let mut verified = verify_unified_gateway_context(
+            secret,
+            signed.0.clone(),
+            &signed.1,
+            actual,
+            upper,
+            max_clock_skew_ms,
+            max_body_bytes,
+        )?;
+        let deadline = verified.transport_deadline(started, upper, max_clock_skew_ms)?;
+        let span = deadline.saturating_duration_since(started);
+        verified.1 = Some(
+            deadline
+                .checked_sub(span / 1000)
+                .ok_or(UnifiedGatewayError::InvalidTime)?,
+        );
+        Ok(verified)
+    }) {
+        return result;
+    }
+    if required(headers, VERSION)? != "1" {
         return Err(UnifiedGatewayError::InvalidHeaders);
     }
     if max_body_bytes == 0 || max_body_bytes > MAX_BODY_BYTES || actual.body.len() > max_body_bytes

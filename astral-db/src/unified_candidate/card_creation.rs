@@ -23,6 +23,7 @@ use crate::{unified_session_candidate::identity_lock, UnifiedDatabaseAuthority};
 
 pub struct LockedCardCreationScope<'a, 'db> {
     transaction: &'a mut Transaction<'db, MySql>,
+    reads: crate::unified_policy_snapshot::LockedActorRows,
     scope_id: AuthorizationId,
     context: UnifiedGatewayContext,
     token: CandidateTokenSession,
@@ -74,7 +75,7 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
                 // This discovery is not trusted until lock_identity_rows locks
                 // the user and the exact identity and checks their association.
                 let raw: Option<Vec<u8>> = sqlx::query_scalar(
-                    "SELECT LEFT(identity_card_id,17) FROM unified_auth_identity_card WHERE user_id=? LIMIT 1",
+                    "SELECT LEFT(identity_card_id,17) FROM memory_identity_card WHERE user_id=? LIMIT 1",
                 )
                 .bind(beneficiary_user_id.as_bytes().as_slice())
                 .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?;
@@ -95,7 +96,7 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
                 identity_lock::lock_tenant_row(tx, target.tenant_id)
                     .await.map_err(identity_lock_error)?;
                 let existing = sqlx::query(
-                    "SELECT LEFT(user_id,17) AS user_id, LEFT(tenant_id,17) AS tenant_id FROM unified_auth_user_card WHERE user_card_id=? FOR UPDATE",
+                    "SELECT LEFT(user_id,17) AS user_id, LEFT(tenant_id,17) AS tenant_id FROM memory_user_card WHERE user_card_id=? FOR UPDATE",
                 )
                 .bind(user_card_id.as_bytes().as_slice())
                 .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?;
@@ -127,6 +128,7 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
         ).await.map_err(|_| Error::Unknown)??;
         Ok(LockedCardCreationScope {
             transaction: tx,
+            reads: Default::default(),
             scope_id: AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
             context,
             token,
@@ -170,7 +172,18 @@ impl<'db> LockedCardCreationScope<'_, 'db> {
         self.existing
     }
     pub fn transaction(&mut self) -> &mut Transaction<'db, MySql> {
+        self.reads = Default::default();
         self.transaction
+    }
+
+    /// Retain locked actor rows only for this evaluation phase. Returning
+    /// the transaction to a writer discards every previously read row.
+    pub fn policy_reader(&mut self) -> crate::unified_policy_snapshot::LockedPolicyReader<'_, 'db> {
+        crate::unified_policy_snapshot::LockedPolicyReader {
+            transaction: self.transaction,
+            rows: &mut self.reads,
+            context: &self.context,
+        }
     }
 
     /// Target ownership and revision are derived from the locked beneficiary

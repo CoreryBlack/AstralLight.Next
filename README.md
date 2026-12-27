@@ -41,30 +41,90 @@ User / application
 - **Identity and sessions:** account-facing identity and session lifecycle, including the identity-card and user-card context used by protected requests.
 - **Gateway boundary:** external request authentication and signed context propagation to backend services. Downstream services verify the signature instead of trusting client-provided internal headers.
 - **Policy evaluation:** shared resource/action validation and authorization decisions with tenant and card scope. Missing or inconsistent facts do not silently widen access.
-- **Authorization projection:** database-backed source records, versioned published evidence, and workers that materialize approved permission changes. This separates a durable permission change from the read model used to make fast decisions.
+- Each member serves one immutable authorization root. Approved changes update only the affected paths and indexes.
 - **Governance and operations:** TrustGraph services for authorization administration and governance, with audit and monitoring support. Published diagnostics and simulation remain non-authorizing; neither is an alternate path for granting normal requests.
-- **Application integration:** Rust SDK contract, client, and Axum helper crates for services that need to request signed authorization decisions. SDK integration uses explicitly approved application scope and identity mapping; it does not automatically import an application's roles as platform permissions.
+- **Application integration:** Rust SDK contracts, client, Axum adapter and optional MySQL host store cover protected reads, single-dispatch writes and read-only reconciliation. Each application needs a registered scope, trusted identity mappings and a business owner.
 - **Development and validation:** workspace crates, schemas, test harnesses, validation tools, and benchmark sources for inspecting and checking the implementation. Their presence is not a claim that every real database, message-broker, migration, or deployment scenario has passed acceptance.
 
 ### Permission changes and fail-closed behavior
 
-Permission changes follow a durable lifecycle: the source change and its audit/outbox correlation are recorded first; projection workers then publish versioned authorization evidence; the decision path checks that the evidence is current, complete, and ready. This helps keep permission updates, revocation, and authorization reads aligned even when asynchronous work is delayed or fails. If required evidence is missing, stale, failed, or unproven, the result is `PENDING` or `DENY`. The normal production decision path does not fall back to raw source rows, an old snapshot, or a cache entry to grant access.
+A restriction blocks affected deliveries as soon as its local cut is installed.
+Every required holder and effect executor must drain before revocation can be
+reported complete. The [decision log](astral-generation/src/book.rs) orders
+small decisions. [Body replication](astral-generation/src/data.rs) independently
+collects signed storage receipts for the exact bytes. A hosted rule-set change
+can return HTTP 202 `LOCAL_APPLIED` after the originating node has installed
+its local reservation and flushed the intent. Only matching installations and
+committed activation publish the successor. Reconcile by the original operation
+ID and body. Missing evidence yields `PENDING` or `DENY`.
 
-### CURRENT V6 cleanup boundary
+The [archive relay](astral-generation/src/cluster/archive.rs) retains unconfirmed
+obligations in the local WAL. The primary and independent witness queues use
+mandatory delivery and publisher confirms. Queue handoff, cold SQL commit,
+and activation have separate evidence. After genesis, members validate the
+signed delta and activation against the decision log and their in-memory roots.
+Archive consumers verify persistence independently before acknowledging
+delivery. A protected SDK write still requires its own business transaction.
+
+### Distributed startup
+
+The first SDK transaction endpoint installs existing cuts under the recovery
+slot. Registration is permanent for the cluster. An unavailable registered
+executor withholds the corresponding drain. A new delivery epoch requires
+ordered readmission. Both `ASTRAL_GENERATION_REBUILD_AFTER_MS` and
+`ASTRAL_GENERATION_MAX_GAP_ENTRIES` must be positive to reuse local indexes
+after a brief interruption. Outside that budget the member rebuilds its
+indexes against the verified checkpoint. A missing checkpoint or unresolved
+boot remains isolated.
+
+Gateway, Identity, TrustGraph and Monitor require the unified distributed runtime.
+Configure the [required authorities, login and relay](Docs/迁移/主线统一授权迁移方案_V0.1.md) together.
+Missing prerequisites or `ASTRAL_UNIFIED_DISTRIBUTED_RUNTIME_ENABLED=false` stop startup.
+Integer policy contexts return `AUTHORIZATION_PENDING` without reading V6 evidence.
+Old Identity mapping, organization and standalone SDK decision endpoints are retired.
+See the [current routes](Docs/API/后端接口参考_V1.md) for replacements.
+The distributed and single-node paths share the
+[DarkStar card evaluator](policy-engine/src/memory_v1_formal/card.rs) and version-local rule index.
+
+**BREAKING CHANGE** — Use one `astral-single-node` process per distributed member
+with `ASTRAL_MESSAGE_TRANSPORT=rabbit`. Configure the three service profiles in
+that process. Only Gateway binds the application listener. Use load-balancer
+affinity for login, access, refresh and logout. A different process or a restarted
+issuer requires a new login. Each member must have its own pinned identity.
+
+Genesis requires a verified database seed and an independent witness.
+On restart a member verifies its local decision log, obtains the current
+state from a peer and checks the root before accepting traffic.
+The initial roster joins in full. Later, an ineligible member stops serving.
+An unreachable holder remains in its existing barriers until its exact drain
+or isolation is proved. A replacement boot cannot speak for it.
+
+Self-context, rule-set details and pages use the local root and issuer session.
+Missing facts fail closed. Ordinary authorization performs no lease renewal,
+SQL query or peer call. Card details, conflict views and edit receipts require
+a local WAL audit before delivery. The archive consumer commits the exact
+attempt and its signed envelope together. Protected business transactions
+retain their own durable checks. Use a fresh isolated schema and distinct durable storage
+per member. A rollback must preserve the committed prefix, pending restrictions,
+effect receipts and independently verified recovery anchors.
+
+List the DarkStar test plan without running external fixtures with
+`cargo run --locked --offline -p test-harness --bin test-campaign -- --darkstar --list`.
+
+### Retired services
 
 The former Chat/Learn runtime paths and service crates are historical baseline
 material only. They are retired, physically absent from this checkout, and not
-current Rust Gateway routes, supported APIs, or runtime dependencies. The
-independent SDK consumer samples under `integrations/` do not restore those
-services. Retained Redis fixtures and reports are historical comparisons or
+current Rust Gateway routes, supported APIs, or runtime dependencies.
+The [public SDK lifecycle tests](astral-sdk-axum/tests/sdk_lifecycle.rs) run in
+the root workspace with per-test loopback HTTP and WebSocket servers.
+Run `cargo test --locked -p astral-sdk-axum --test sdk_lifecycle` for this suite.
+Retained Redis fixtures and reports are historical comparisons or
 retired compatibility evidence only; they are not current runtime dependencies,
 authorization gates, or real-integration `PASS` evidence.
 
-Monitor health has two distinct contracts: service-direct health probes are
-operational observations, while the protected Monitor routes remain the signed
-and permission-checked monitor contract. A direct health response does not prove
-authorization, deployment readiness, or end-to-end acceptance. Resource
-retirement remains fail-closed until canonical revoke, generation, and
+The Monitor process exposes operational probes only. TrustGraph handles Monitor business requests.
+Resource retirement remains fail-closed until canonical revoke, generation, and
 published-evidence barriers are proven. Password-reset token creation does not
 prove password delivery; delivery is unavailable or `PENDING` unless a notifier
 handoff is proven. `UNKNOWN` and `PENDING` are never success states, and
@@ -114,10 +174,7 @@ logs, frozen evidence archives, host routes, binaries, and build output.
 The production Rust runtime crates `astral-chat` and `astral-learn`, their
 Gateway route registrations/proxies, and their production API contracts are
 retired and physically removed from this checkout. They are not current
-supported services or API contracts. Independent public SDK consumer samples
-under [`integrations/`](integrations/README.md) remain available for reference
-and testing; they are not replacements for or deployments of those production
-services. The active members and dependency policy are defined in
+supported services or API contracts. The active members and dependency policy are defined in
 [`Cargo.toml`](Cargo.toml).
 
 ## Quick start
@@ -127,7 +184,7 @@ Requirements for the local workspace checks:
 - Rust toolchain compatible with the checked-in workspace and `Cargo.lock`;
 - a working Cargo registry/cache; and
 - no database, RabbitMQ, Docker, or external service for the default
-  unit/check commands. Redis is not part of the CURRENT V6 runtime contract.
+  unit/check commands. The distributed runtime has no Redis dependency.
 
 Run the default workspace gate from the repository root:
 
@@ -168,8 +225,8 @@ Real integration requires an approved, already migrated loopback database on por
 Native transport is local; Rabbit transport is an explicit profile and requires
 loopback port 5673 with an explicit vhost. Redis compatibility is not a current
 AstralLight runtime profile; any retained comparative Redis fixture is isolated from
-the V6 runtime and does not supply equivalent cross-instance performance or metrics.
-The dedicated identity-mapping suite uses
+the active runtime and supplies no distributed acceptance evidence.
+The historical offline identity-mapping fixture uses
 `INTEGRATION_IDENTITY_MAPPING_DATABASE_URL` and a matching
 `INTEGRATION_IDENTITY_MAPPING_TEST_DATABASE` with the `sdk_identity_mapping_test_*`
 prefix. Provisioning and destructive migration approval remain separate operations.
@@ -216,7 +273,9 @@ of the default test commands.
 
 ## Workspace layout
 
-- `policy-engine/`: policy evaluation, authorization compiler, strict published-evidence gate, and semantic tests.
+- `policy-engine/`: policy evaluation, rule indexes, request registration and terminal delivery checks.
+- `astral-generation/` owns the distributed decision log, generation barriers, priority restrictions, body replication and recovery.
+- `astral-authorization-root/` builds and updates the immutable authorization graph.
 - `astral-types/`: shared domain and wire types.
 - `astral-common/`: configuration, errors, middleware, audit, signatures, and observability.
 - `astral-db/`: SQLx repositories, migrations, projection persistence, evidence, and tenant-scoped access.
@@ -225,7 +284,7 @@ of the default test commands.
 - `astral-identity/`: identity and session lifecycle.
 - `astral-trustgraph/`: governance, authority, audit, and projection services.
 - `astral-monitor/`: monitoring and alerting.
-- `astral-single-node/`: composite single-process runtime assembled from the Gateway, Identity, and TrustGraph services.
+- `astral-single-node/`: distributed member process and DarkStar loopback runtime with a [shared authorization root](Docs/memory-v1/单机唯一共享根设计.md), journal and signed startup evidence.
 - `astral-sdk-contracts/`, `astral-sdk/`, and `astral-sdk-axum/`: signed authorization-manifest contracts, a Rust client, and Axum integration helpers for application services.
 - `e2e-bootstrap/`: isolated bootstrap entry point.
 - `bench/`: Rust comparison and load-generation crates, each outside the default members when documented by its manifest.

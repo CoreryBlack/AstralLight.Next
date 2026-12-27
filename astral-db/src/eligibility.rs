@@ -1340,15 +1340,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl policy_engine::RuleRepository for PhysicalPositiveWithoutEvidence {
+    impl crate::ProjectionEvidenceReader for PhysicalPositiveWithoutEvidence {
         async fn check_card_active(&self, _ctx: &PolicyContext) -> Result<bool, PolicyError> {
             self.card_checks
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(true)
-        }
-
-        async fn is_active_global_admin(&self, _user_id: i64) -> Result<bool, PolicyError> {
-            Ok(false)
         }
 
         async fn load_published_card_authorization(
@@ -1363,8 +1359,8 @@ mod tests {
         async fn load_org_authorization(
             &self,
             _ctx: &PolicyContext,
-        ) -> Result<policy_engine::OrgAuthorityRead, PolicyError> {
-            Ok(policy_engine::OrgAuthorityRead::Unmanaged)
+        ) -> Result<crate::OrgAuthorityRead, PolicyError> {
+            Ok(crate::OrgAuthorityRead::Unmanaged)
         }
     }
 
@@ -1391,14 +1387,14 @@ mod tests {
         assert_eq!(decision.reason, "AUTHORIZATION_PENDING");
         assert_eq!(
             repo.card_checks.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "physical eligibility positive must be observed first"
+            0,
+            "retired contexts skip physical eligibility"
         );
         assert_eq!(
             repo.evidence_reads
                 .load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "formal authorization must still request CURRENT V6 evidence"
+            0,
+            "retired contexts cannot request V6 evidence"
         );
     }
 

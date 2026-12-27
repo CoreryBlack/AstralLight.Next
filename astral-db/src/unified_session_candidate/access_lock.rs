@@ -9,7 +9,7 @@ use astral_types::unified_authorization::{
 };
 use sqlx::{MySql, Transaction};
 
-use super::{load_access_rows, SessionCandidateError, SessionDependencyCandidate, MAX_TIMEOUT};
+use super::{lock_access_rows, SessionCandidateError, SessionDependencyCandidate, MAX_TIMEOUT};
 use crate::UnifiedDatabaseAuthority;
 
 /// Transaction-bound candidate only. It proves neither Gateway sender identity,
@@ -51,11 +51,8 @@ impl<'db> LockedCurrentActorIdentity<'_, 'db> {
             return Err(SessionCandidateError::InvalidBudget);
         }
         tokio::time::timeout(timeout, async {
-            authority
-                .verify_in_tx(self.transaction)
-                .await
-                .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
-            let now = crate::unified_authority::database_time(self.transaction)
+            let now = authority
+                .verified_time(self.transaction)
                 .await
                 .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
             if now < self.observed_at || now >= self.session_valid_until {
@@ -134,27 +131,16 @@ impl<'db> LockedAccessSessionCandidate<'_, 'db> {
         let actor = self.dependency.identity;
         let session_valid_until = self.dependency.dependency.valid_until;
         let (identity_card, user_card, now) = tokio::time::timeout(timeout, async {
-            authority
-                .verify_in_tx(self.transaction)
-                .await
-                .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
-            let now = crate::unified_authority::database_time(self.transaction)
+            let now = authority
+                .verified_time(self.transaction)
                 .await
                 .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
             if now < self.observed_at || now >= session_valid_until {
                 return Err(SessionCandidateError::Inactive);
             }
-            let identity =
-                super::identity_lock::lock_identity_rows(self.transaction, actor).await?;
-            super::identity_lock::lock_tenant_row(self.transaction, actor.tenant_id).await?;
-            let (card, _) = super::identity_lock::lock_user_card_row(
-                self.transaction,
-                actor,
-                &identity.identity_card,
-                now,
-            )
-            .await?;
-            Ok::<_, SessionCandidateError>((identity.identity_card, card, now))
+            let (identity, card) =
+                super::identity_lock::lock_access_identity(self.transaction, actor, now).await?;
+            Ok::<_, SessionCandidateError>((identity, card, now))
         })
         .await
         .map_err(|_| SessionCandidateError::Timeout)??;
@@ -184,11 +170,8 @@ impl<'db> LockedAccessSessionCandidate<'_, 'db> {
             return Err(SessionCandidateError::InvalidBudget);
         }
         tokio::time::timeout(timeout, async {
-            authority
-                .verify_in_tx(self.transaction)
-                .await
-                .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
-            let now = crate::unified_authority::database_time(self.transaction)
+            let now = authority
+                .verified_time(self.transaction)
                 .await
                 .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
             if now < self.observed_at || now >= self.dependency.dependency.valid_until {
@@ -196,16 +179,7 @@ impl<'db> LockedAccessSessionCandidate<'_, 'db> {
             }
             let actor = self.dependency.identity;
             let token = self.dependency.dependency.token;
-            let identity =
-                super::identity_lock::lock_identity_rows(self.transaction, actor).await?;
-            super::identity_lock::lock_tenant_row(self.transaction, actor.tenant_id).await?;
-            super::identity_lock::lock_user_card_row(
-                self.transaction,
-                actor,
-                &identity.identity_card,
-                now,
-            )
-            .await?;
+            super::identity_lock::lock_access_identity(self.transaction, actor, now).await?;
             let scope = crate::unified_candidate::lock_actor_policy_scope(
                 self.transaction,
                 authority,
@@ -269,18 +243,15 @@ pub async fn lock_access_session_candidate<'a, 'db>(
             .verify_in_tx(transaction)
             .await
             .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
-        let capture = load_access_rows(
+        let (capture, _) = lock_access_rows(
             transaction,
+            authority,
             gateway.context().identity,
             gateway.candidate_token_session(),
-            true,
+            false,
         )
         .await?;
         let dependency = capture.dependency_candidate(observed_at)?;
-        authority
-            .verify_in_tx(transaction)
-            .await
-            .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
         Ok::<_, SessionCandidateError>(dependency)
     })
     .await
@@ -305,5 +276,62 @@ pub async fn lock_access_session_candidate<'a, 'db>(
         transaction,
         dependency: result?,
         observed_at,
+    })
+}
+
+/// Hold session and identity for a signed reconciliation in one lock batch.
+/// The actor comes only from the verified gateway. Check the writer both
+/// before locking and after all results, then validate time after lock waits.
+pub async fn lock_current_access_actor<'a, 'db>(
+    transaction: &'a mut Transaction<'db, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    gateway: &VerifiedUnifiedGatewayContext,
+    observed_at: i64,
+    timeout: Duration,
+) -> Result<LockedCurrentActorIdentity<'a, 'db>, SessionCandidateError> {
+    if timeout.is_zero() || timeout > MAX_TIMEOUT {
+        return Err(SessionCandidateError::InvalidBudget);
+    }
+    if observed_at <= 0 {
+        return Err(SessionCandidateError::Invalid);
+    }
+    let actor = gateway.context().identity;
+    let (identity_card, user_card, session_valid_until, now) =
+        tokio::time::timeout(timeout, async {
+            authority
+                .verify_in_tx(transaction)
+                .await
+                .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
+            let (session, rows) = lock_access_rows(
+                transaction,
+                authority,
+                actor,
+                gateway.candidate_token_session(),
+                true,
+            )
+            .await?;
+            let until = session
+                .dependency_candidate(observed_at)?
+                .dependency
+                .valid_until;
+            let now = authority
+                .verified_time(transaction)
+                .await
+                .map_err(|_| SessionCandidateError::AuthorityUnavailable)?;
+            if now < observed_at || now >= until {
+                return Err(SessionCandidateError::Inactive);
+            }
+            let (identity, card) = super::identity_lock::decode_access_identity(&rows, actor, now)?;
+            Ok((identity, card, until, now))
+        })
+        .await
+        .map_err(|_| SessionCandidateError::Timeout)??;
+    Ok(LockedCurrentActorIdentity {
+        transaction,
+        actor,
+        identity_card,
+        user_card,
+        session_valid_until,
+        observed_at: now,
     })
 }

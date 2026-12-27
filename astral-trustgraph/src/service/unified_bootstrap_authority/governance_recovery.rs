@@ -5,7 +5,6 @@
 
 use std::{
     collections::BTreeMap,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,13 +24,11 @@ use super::governance_published::{
 };
 use super::{UnifiedBootstrapSelfAuthority, UnifiedGovernanceReconcileError as Error};
 use crate::service::unified_governance_fence_node::{
-    GovernanceFenceNode, GovernanceFenceNodeOwnership, GovernanceFenceNodeWorker,
-    GovernanceFenceOwnershipObservation, NodeSubscriptionObservation, RecoveredNodeFenceSet,
+    GovernanceFenceNode, GovernanceFenceOwnershipObservation, RecoveredNodeFenceSet,
 };
 use astral_db::unified_governance_fence::{RecoveredPreparingAcksReceipt, RecoveryFenceSetReceipt};
 use astral_mq::unified_governance_fence::GovernanceFenceNoticePhase;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 /// Captured while the first verified barrier transaction remains locked.
 pub struct FencedRecoveryBoundary {
@@ -79,8 +76,6 @@ pub struct LockedCandidateNodeRecovery<'c, 'a, 'db> {
     preparing_receipt: Option<RecoveredPreparingAcksReceipt>,
     content_commitment: [u8; 32],
     advanced_count: usize,
-    completed: Vec<(AuthorizationId, [u8; 32])>,
-    replacements: Vec<(AuthorizationId, [u8; 32])>,
 }
 
 impl LockedCandidateNodeRecovery<'_, '_, '_> {
@@ -128,17 +123,15 @@ impl LockedCandidateNodeRecovery<'_, '_, '_> {
             })
     }
 
-    /// Test-only unowned candidate lease while both locked observations remain
+    /// Test-only unowned candidate recovery window while both locked observations remain
     /// current. It does not set READY or clear isolation.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn install_candidate_service_lease(&self, valid_for: Duration) -> Result<(), Error> {
+    pub fn install_fixture_recovery_window(&self, valid_for: Duration) -> Result<(), Error> {
         if !self.is_current() {
             return Err(Error::Unknown);
         }
-        self.comparison.install_candidate_service_lease_inner(
-            self.comparison.comparison.capture_started_at,
-            valid_for,
-        )?;
+        self.comparison
+            .install_recovery_deadline(self.comparison.comparison.capture_started_at, valid_for)?;
         if !self.is_current() {
             let _ = self.comparison.fence.isolate();
             return Err(Error::Unknown);
@@ -146,12 +139,11 @@ impl LockedCandidateNodeRecovery<'_, '_, '_> {
         Ok(())
     }
 
-    /// Bind the candidate deadline to a fresh session-ownership observation
-    /// after content and barrier verification. The capture started before the
-    /// observation, so a successor's full previous-owner wait also covers this
-    /// deadline. This does not mark READY or prove complete writer, ingress,
+    /// Bind the startup deadline to this boot's replicated recovery slot
+    /// after content and barrier verification. No deadline can transfer
+    /// ownership to a successor. This does not mark READY or prove complete writer, ingress,
     /// in-flight-effect or failover coverage.
-    pub fn install_owned_candidate_service_lease(
+    pub fn install_owned_recovery_window(
         &self,
         ownership: &GovernanceFenceOwnershipObservation,
         valid_for: Duration,
@@ -165,19 +157,19 @@ impl LockedCandidateNodeRecovery<'_, '_, '_> {
                 capture_precedes_ownership,
                 ownership_is_current,
                 recovery_is_current,
-                "candidate recovery rejected before service lease installation"
+                "candidate recovery rejected before recovery window installation"
             );
             return Err(Error::Unknown);
         }
         self.comparison
-            .install_candidate_service_lease_inner(ownership.observed_at(), valid_for)?;
+            .install_recovery_deadline(ownership.observed_at(), valid_for)?;
         let ownership_is_current = ownership.is_current_for(self.node);
         let recovery_is_current = self.is_current();
         if !ownership_is_current || !recovery_is_current {
             tracing::error!(
                 ownership_is_current,
                 recovery_is_current,
-                "candidate recovery lost its verified owner after service lease installation"
+                "candidate recovery lost its verified owner after recovery window installation"
             );
             let _ = self.comparison.fence.isolate();
             return Err(Error::Unknown);
@@ -279,8 +271,6 @@ impl RecoveryRules {
 
 struct AdvancedRecovery {
     count: usize,
-    completed: Vec<(AuthorizationId, [u8; 32])>,
-    replacements: Vec<(AuthorizationId, [u8; 32])>,
     content_commitment: [u8; 32],
 }
 
@@ -406,8 +396,6 @@ async fn verify_advanced_recovery(
         .filter(|item| item.phase() != ActiveFencePhase::Preparing)
         .map(|item| (item.phase(), item.plan().clone(), *item.request_digest()))
         .collect();
-    let mut completed = Vec::new();
-    let mut replacements = Vec::new();
     let mut scope_proofs = Vec::new();
     for (phase, plan, request_digest) in &plans {
         let remaining = deadline
@@ -531,11 +519,6 @@ async fn verify_advanced_recovery(
                     rules.add(checked)?;
                 }
                 scope_proofs.push((plan.batch_id(), commitment));
-                if ledger.all_historically_applied() {
-                    completed.push((plan.batch_id(), *plan.batch_digest()));
-                } else {
-                    replacements.push((plan.batch_id(), *plan.batch_digest()));
-                }
             }
             ActiveFencePhase::Preparing => return Err(Error::Unknown),
         }
@@ -578,8 +561,6 @@ async fn verify_advanced_recovery(
     }
     Ok(AdvancedRecovery {
         count: plans.len(),
-        completed,
-        replacements,
         content_commitment: commitment.finalize().into(),
     })
 }
@@ -684,8 +665,6 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
             preparing_receipt,
             content_commitment,
             advanced_count: advanced.count,
-            completed: advanced.completed,
-            replacements: advanced.replacements,
         })
     }
     pub fn is_current(&self) -> bool {
@@ -709,11 +688,11 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
     /// Test-only unowned candidate deadline. It never changes durable
     /// membership or clears isolation and is not an admission capability.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn install_candidate_service_lease(&self, valid_for: Duration) -> Result<(), Error> {
-        self.install_candidate_service_lease_inner(self.comparison.capture_started_at, valid_for)
+    pub fn install_fixture_recovery_window(&self, valid_for: Duration) -> Result<(), Error> {
+        self.install_recovery_deadline(self.comparison.capture_started_at, valid_for)
     }
 
-    fn install_candidate_service_lease_inner(
+    fn install_recovery_deadline(
         &self,
         observed_at: Instant,
         valid_for: Duration,
@@ -730,18 +709,18 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
                     .recovery_requests_drained(&self.comparison.boundary.checkpoint)
                     .unwrap_or(false),
                 barrier_current = self.snapshot.matches(&self.comparison.boundary.stamp),
-                "candidate recovery preconditions changed before service lease installation"
+                "candidate recovery preconditions changed before recovery window installation"
             );
             return Err(Error::Unknown);
         }
-        if let Err(error) = self.fence.install_recovery_service_lease(
+        if let Err(error) = self.fence.install_recovery_window(
             &self.comparison.boundary.checkpoint,
             observed_at,
             valid_for,
         ) {
             tracing::error!(
                 ?error,
-                "candidate recovery service lease installation was rejected"
+                "candidate recovery recovery window installation was rejected"
             );
             return Err(Error::Unknown);
         }
@@ -756,16 +735,16 @@ impl<'a, 'db> LockedRecoveryComparison<'a, 'db> {
                     .recovery_requests_drained(&self.comparison.boundary.checkpoint)
                     .unwrap_or(false),
                 barrier_current = self.snapshot.matches(&self.comparison.boundary.stamp),
-                "candidate recovery changed while installing its service lease"
+                "candidate recovery changed while installing its recovery window"
             );
             // The candidate was installed, so invalidate its checkpoint even
             // if the lock boundary changed concurrently.
             let _ = self.fence.isolate();
             return Err(Error::Unknown);
         }
-        metrics::histogram!("astral_unified_recovery_candidate_lease_install_seconds")
+        metrics::histogram!("astral_unified_recovery_window_install_seconds")
             .record(started.elapsed().as_secs_f64());
-        metrics::counter!("astral_unified_recovery_candidate_lease_install_total").increment(1);
+        metrics::counter!("astral_unified_recovery_window_install_total").increment(1);
         Ok(())
     }
 }
@@ -1052,147 +1031,5 @@ impl UnifiedBootstrapSelfAuthority {
             return Err(Error::Unknown);
         }
         Ok(result)
-    }
-}
-
-impl UnifiedBootstrapSelfAuthority {
-    /// Own this node, prove its active-set/current-scope recovery, transition
-    /// the pinned member to READY, and release only this verified local fence.
-    /// A failure or cancellation leaves the fence isolated; an uncertain commit
-    /// is never replayed by the next startup.
-    pub(crate) async fn recover_owned_session_fence_node(
-        &self,
-        node: &Arc<GovernanceFenceNode>,
-        worker: &GovernanceFenceNodeWorker,
-    ) -> anyhow::Result<Arc<GovernanceFenceNodeOwnership>> {
-        use anyhow::Context;
-        self.check_rollback_witness()
-            .await
-            .map_err(|_| anyhow::anyhow!("independent rollback witness is unavailable"))?;
-        let started = Instant::now();
-        let deadline = started
-            .checked_add(Duration::from_secs(90))
-            .ok_or(Error::Unknown)?;
-        if *worker.observation().borrow() != NodeSubscriptionObservation::WaitingRecovery {
-            return Err(Error::Conflict.into());
-        }
-        let ownership = Arc::new(
-            GovernanceFenceNodeOwnership::acquire(node, Duration::from_secs(10))
-                .await
-                .context("ownership")?,
-        );
-        let operation_id = AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes());
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
-        let active = lock_active_fence_snapshot(
-            &mut tx,
-            &self.database,
-            node.membership(),
-            self.governance_fence_verifier
-                .as_ref()
-                .ok_or(Error::Conflict)?,
-            &self
-                .governance_admission_verifier()
-                .map_err(|_| Error::Unknown)?,
-            Duration::from_secs(30),
-        )
-        .await
-        .context("active_snapshot")?;
-        let boundary = self
-            .begin_active_fenced_recovery(
-                &active,
-                node.node_id(),
-                node.incarnation(),
-                Duration::from_secs(30),
-            )
-            .context("recovery_boundary")?;
-        let observed = node
-            .observe_recovered_fences(&active, operation_id, Duration::from_secs(30))
-            .context("observe_fences")?;
-        drop(active);
-        tx.rollback().await.map_err(|_| Error::Unknown)?;
-        node.persist_recovered_fences(&observed, Duration::from_secs(30))
-            .await
-            .context("persist_fences")?;
-        if observed.preparing_acknowledgements().next().is_some() {
-            node.persist_recovered_preparing_acks(&observed, Duration::from_secs(30))
-                .await
-                .context("preparing_ack")?;
-        }
-        let comparison = self
-            .capture_fenced_recovery_proof(boundary)
-            .await
-            .context("verify_current_scopes")?;
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Unknown)?;
-        let mut locked = self
-            .lock_unchanged_fenced_recovery(&mut tx, &comparison)
-            .await
-            .context("relock")?;
-        let mut verified = locked
-            .verify_candidate_node_recovery(node, &observed, Duration::from_secs(30))
-            .await
-            .context("verify_candidate")?;
-        // This bounded lease must be anchored after current-scope verification.
-        // It also has to cover the durable READY
-        // transition and the first mixed-state renewal on a remote writer.
-        let ownership_observation = ownership
-            .observe(node, Duration::from_secs(1))
-            .await
-            .context("ownership_recheck")?;
-        verified
-            .install_owned_candidate_service_lease(&ownership_observation, Duration::from_secs(4))
-            .context("install_lease")?;
-        let completion = verified.prepare_recovery_completion(&observed)?;
-        let replacements = verified.replacements;
-        let completed = verified.completed;
-        drop(locked);
-        tx.rollback().await.map_err(|_| Error::Unknown)?;
-        self.check_rollback_witness()
-            .await
-            .map_err(|_| Error::Unknown)?;
-        node.persist_member_transition(&completion, Duration::from_secs(30))
-            .await
-            .context("ready_transition")?;
-        if self.check_rollback_witness().await.is_err() {
-            let _ = node.fence_isolate();
-            return Err(Error::Unknown.into());
-        }
-        node.release_recovered_fences(&observed, &completion)
-            .context("release_recovered")?;
-        // Replacement proofs only cover this exact locally installed snapshot.
-        // Keep the overlay until the signed original publication is rechecked.
-        if !replacements.is_empty()
-            && self
-                .recovered_publications
-                .set(super::RecoveredPublications {
-                    incarnation: node.incarnation(),
-                    generation: node.runtime_generation().get(),
-                    plans: replacements,
-                })
-                .is_err()
-        {
-            let _ = node.fence_isolate();
-            return Err(Error::Conflict.into());
-        }
-        // Only after READY and the new incarnation's verified snapshot, retire
-        // the local overlays whose original participants all signed APPLIED.
-        // Missing proofs retain their scopes. Never mint an ack on restart.
-        let local = self.local_request_fence.as_ref().ok_or(Error::Conflict)?;
-        for (operation, digest) in completed {
-            if local
-                .finish_after_external_reconciliation(operation, digest)
-                .is_err()
-            {
-                let _ = node.fence_isolate();
-                return Err(Error::Unknown.into());
-            }
-        }
-        if Instant::now() >= deadline || !node.fence_requires_service_lease() {
-            let _ = node.fence_isolate();
-            return Err(Error::Unknown.into());
-        }
-        metrics::histogram!("astral_unified_session_fence_recovery_seconds")
-            .record(started.elapsed().as_secs_f64());
-        metrics::counter!("astral_unified_session_fence_recovery_total").increment(1);
-        Ok(ownership)
     }
 }

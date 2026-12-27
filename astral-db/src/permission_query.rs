@@ -13,11 +13,7 @@
 //!    校验卡作用域全部已发布聚合，只有 accepted（已进入有效授权集合）的
 //!    verified 记录参与派生；`NotReady`/`Corrupt` 一律 fail-closed。
 //!
-//! 进程内 evidence 缓存：本模块两处卡级 evidence 读取统一经
-//! [`crate::evidence_cache::cached_load_published_card_grant_evidence`] ——命中前
-//! 逐项复读当前指针版本组、pending delta 位及严格读栅栏；miss/漂移回源唯一的
-//! 来源是严格 published-evidence reader。正确性论证与失效语义见
-//! `crate::evidence_cache` 模块文档。
+//! 保留业务的诊断读取只使用锁定的已发布证据，失败时拒绝。
 //! 2. 读侧纵深防御：RULE_SET 来源的 grant 在读取时按 `rule_set.enabled = 1` 和
 //!    租户戳过滤；缺失、禁用或租户戳不匹配的 rule set 不参与权限派生。
 //!
@@ -34,11 +30,12 @@ use astral_types::{
 };
 use sqlx::{MySqlPool, QueryBuilder};
 
+use crate::authorization_projection_repository::load_published_card_grant_evidence;
 use crate::authorization_projection_repository::AuthorizationEvidenceError;
-use crate::evidence_cache::cached_load_published_card_grant_evidence;
 use crate::DbError;
 
 mod fence;
+#[cfg(test)]
 pub(crate) use fence::evidence_fence_baseline;
 use fence::{decode_pointer_fence_rows, PointerFenceSqlRow, POINTER_FENCE_VERSIONS_SQL};
 pub use fence::{CardScopeFenceSnapshot, PermissionCacheManifestVersion};
@@ -90,9 +87,9 @@ async fn find_effective_permissions_for_tenant(
         user_filter: None,
         domain: DomainScopeRequirement::Unconstrained,
     };
-    // 进程内 evidence 缓存读取：命中由指针对牌保证，miss/漂移回源严格 reader
+    // 锁定并验证已发布证据
     // （错误族与严格 reader 完全一致，fail-closed 语义不变）。
-    let evidence = match cached_load_published_card_grant_evidence(pool, &scope).await {
+    let evidence = match load_published_card_grant_evidence(pool, &scope).await {
         Ok(evidence) => evidence,
         Err(AuthorizationEvidenceError::NotReady(detail)) => {
             tracing::debug!(
@@ -358,7 +355,7 @@ pub async fn load_card_permission_summaries(
             user_filter: None,
             domain: DomainScopeRequirement::Unconstrained,
         };
-        match cached_load_published_card_grant_evidence(pool, &scope).await {
+        match load_published_card_grant_evidence(pool, &scope).await {
             Ok(evidence) => {
                 if evidence.validate().is_err() {
                     tracing::warn!(
@@ -574,12 +571,7 @@ fn log_e1_fence_observation(
     );
 }
 
-/// 轻读卡作用域缓存栅栏快照（缓存命中校验的栅栏输入；无锁）。
-///
-/// 该读不是授权事实：进程内 evidence 缓存（`crate::evidence_cache`）的命中校验
-/// 以它为对牌基准——快照逐字段相等（版本组含集合形状与 pending 位）才允许
-/// 命中，且命中前还会复核一次栅栏未漂移；miss 时一律
-/// 回到严格 evidence reader（锁定 + 整链校验 + source-freshness 门）取数。
+/// RQ3 观测用的发布清单与待处理位。不能用于授权或发布证明。
 pub async fn load_card_scope_fence_snapshot(
     pool: &MySqlPool,
     tenant_id: i64,

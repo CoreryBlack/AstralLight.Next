@@ -26,6 +26,7 @@ pub enum PreparingParticipantState {
     },
 }
 pub struct PreparingParticipantHistory {
+    pub(super) verified: Option<SignedFenceAck>,
     state: PreparingParticipantState,
     row_generation: u64,
     updated_at: i64,
@@ -68,6 +69,93 @@ pub async fn verify_preparing_participant_history_in_transaction(
     let row = sqlx::query("SELECT CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_evidence,p.fenced_signature,p.applied_evidence,p.applied_signature,p.row_generation,p.updated_at,b.created_at FROM unified_auth_gf_participant p JOIN unified_auth_gf_barrier b ON b.batch_id=p.batch_id WHERE p.batch_id=? AND p.node_id=? FOR UPDATE")
         .bind(plan.batch_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice())
         .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
+    let now = crate::unified_authority::database_time(tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    let history = sqlx::query("SELECT incarnation_id,node_generation,evidence_digest,signature,recorded_at,CAST(ack_phase AS CHAR) AS ack_phase FROM unified_auth_gf_ack_history WHERE batch_id=? AND node_id=? ORDER BY node_generation,ack_phase LIMIT 4097 FOR UPDATE")
+        .bind(plan.batch_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice())
+        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
+    verify_rows(plan, node_id, verifier, deadline, &row, &history, now)
+}
+
+/// Lock the complete participant set before any history, then bound each
+/// ordered history range to four nodes. Keep the 4096 limit per node.
+pub async fn verify_preparing_histories(
+    tx: &mut Transaction<'_, MySql>,
+    plan: &FencePlan,
+    verifier: &GovernanceFenceVerifier,
+    deadline: Instant,
+) -> Result<Vec<PreparingParticipantHistory>, Error> {
+    if Instant::now() >= deadline || !verifier.matches_membership(plan.membership()) {
+        return Err(Error::Unknown);
+    }
+    let members = plan.membership().members();
+    let rows = sqlx::query("SELECT p.node_id,CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_evidence,p.fenced_signature,p.applied_evidence,p.applied_signature,p.row_generation,p.updated_at,b.created_at FROM unified_auth_gf_participant p JOIN unified_auth_gf_barrier b ON b.batch_id=p.batch_id WHERE p.batch_id=? ORDER BY p.node_id LIMIT ? FOR UPDATE")
+        .bind(plan.batch_id().as_bytes().as_slice()).bind((members.len()+1) as u64)
+        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
+    if rows.len() != members.len() || rows.is_empty() {
+        return Err(Error::Unknown);
+    }
+    for (row, member) in rows.iter().zip(members) {
+        if row
+            .try_get::<Vec<u8>, _>("node_id")
+            .map_err(|_| Error::Unknown)?
+            .as_slice()
+            != member.node_id().as_bytes()
+        {
+            return Err(Error::Unknown);
+        }
+    }
+    let mut results = Vec::with_capacity(rows.len());
+    for (batch, group) in rows.chunks(4).zip(members.chunks(4)) {
+        if Instant::now() >= deadline {
+            return Err(Error::Unknown);
+        }
+        let history=sqlx::query("SELECT node_id,incarnation_id,node_generation,evidence_digest,signature,recorded_at,CAST(ack_phase AS CHAR) AS ack_phase FROM unified_auth_gf_ack_history WHERE batch_id=? AND node_id BETWEEN ? AND ? ORDER BY node_id,node_generation,ack_phase LIMIT ? FOR UPDATE")
+            .bind(plan.batch_id().as_bytes().as_slice()).bind(group[0].node_id().as_bytes().as_slice())
+            .bind(group[group.len()-1].node_id().as_bytes().as_slice()).bind((MAX_HISTORY*group.len()+1) as u64)
+            .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
+        let now = crate::unified_authority::database_time(tx)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        let mut cursor = 0;
+        for (row, member) in batch.iter().zip(group) {
+            let start = cursor;
+            while cursor < history.len()
+                && history[cursor]
+                    .try_get::<Vec<u8>, _>("node_id")
+                    .map_err(|_| Error::Unknown)?
+                    .as_slice()
+                    == member.node_id().as_bytes()
+            {
+                cursor += 1;
+            }
+            results.push(verify_rows(
+                plan,
+                member.node_id(),
+                verifier,
+                deadline,
+                row,
+                &history[start..cursor],
+                now,
+            )?);
+        }
+        if cursor != history.len() {
+            return Err(Error::Unknown);
+        }
+    }
+    Ok(results)
+}
+
+fn verify_rows(
+    plan: &FencePlan,
+    node_id: AuthorizationId,
+    verifier: &GovernanceFenceVerifier,
+    deadline: Instant,
+    row: &sqlx::mysql::MySqlRow,
+    history: &[sqlx::mysql::MySqlRow],
+    now: i64,
+) -> Result<PreparingParticipantHistory, Error> {
     let state: String = row
         .try_get("participant_state")
         .map_err(|_| Error::Unknown)?;
@@ -86,9 +174,6 @@ pub async fn verify_preparing_participant_history_in_transaction(
     let row_generation: u64 = row.try_get("row_generation").map_err(|_| Error::Unknown)?;
     let updated_at: i64 = row.try_get("updated_at").map_err(|_| Error::Unknown)?;
     let created_at: i64 = row.try_get("created_at").map_err(|_| Error::Unknown)?;
-    let now = crate::unified_authority::database_time(tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
     if created_at <= 0
         || updated_at < created_at
         || now < updated_at
@@ -99,9 +184,6 @@ pub async fn verify_preparing_participant_history_in_transaction(
     {
         return Err(Error::Unknown);
     }
-    let history = sqlx::query("SELECT incarnation_id,node_generation,evidence_digest,signature,recorded_at,CAST(ack_phase AS CHAR) AS ack_phase FROM unified_auth_gf_ack_history WHERE batch_id=? AND node_id=? ORDER BY node_generation,ack_phase LIMIT 4097 FOR UPDATE")
-        .bind(plan.batch_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice())
-        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     if history.len() > MAX_HISTORY {
         return Err(Error::Unknown);
     }
@@ -120,6 +202,7 @@ pub async fn verify_preparing_participant_history_in_transaction(
             return Err(Error::Unknown);
         }
         return Ok(PreparingParticipantHistory {
+            verified: None,
             state: PreparingParticipantState::Waiting,
             row_generation,
             updated_at,
@@ -132,6 +215,7 @@ pub async fn verify_preparing_participant_history_in_transaction(
     let expected_generation = generation.ok_or(Error::Unknown)?;
     let expected_evidence = fixed::<32>(evidence.ok_or(Error::Unknown)?)?;
     let expected_signature = fixed::<64>(signature.ok_or(Error::Unknown)?)?;
+    let mut verified = None;
     let mut previous_generation = 0u64;
     let mut previous_incarnation = None;
     let mut previous_time = created_at;
@@ -183,6 +267,7 @@ pub async fn verify_preparing_participant_history_in_transaction(
         {
             return Err(Error::Unknown);
         }
+        verified = Some(signed);
         previous_generation = generation.get();
         previous_incarnation = Some(inc);
         previous_time = recorded;
@@ -191,6 +276,7 @@ pub async fn verify_preparing_participant_history_in_transaction(
         return Err(Error::Unknown);
     }
     Ok(PreparingParticipantHistory {
+        verified,
         state: PreparingParticipantState::Fenced {
             incarnation: AuthorizationId::from_bytes(expected_inc),
             generation: NonZeroU64::new(expected_generation).ok_or(Error::Unknown)?,

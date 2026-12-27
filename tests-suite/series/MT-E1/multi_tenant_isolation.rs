@@ -48,14 +48,12 @@
 use astral_db::{
     check_card_active_cached_with_options, connect_and_validate_schema,
     load_published_card_grant_evidence, load_published_card_state_bundle,
-    AuthorizationEvidenceError, CardActiveContext, SqlxRuleRepository,
+    AuthorizationEvidenceError, CardActiveContext,
 };
 use astral_trustgraph::service::rule_set_write_service::AddEntryRequest;
 use astral_types::{
-    DomainScopeRequirement, GrantEffect, PolicyError, PublishedCardEvidenceScope,
-    PublishedEvidenceGateStatus,
+    DomainScopeRequirement, GrantEffect, PublishedCardEvidenceScope, PublishedEvidenceGateStatus,
 };
-use policy_engine::RuleRepository;
 use sqlx::MySqlPool;
 use std::collections::BTreeSet;
 use testsuite::{publish_card_manifest, PROJECTION_TABLES};
@@ -1119,22 +1117,6 @@ async fn test_published_segment_payload_tampering_is_corrupt_fail_closed() {
         PublishedEvidenceGateStatus::Corrupt,
         "payload integrity failure must map to Corrupt (deny + manual reconciliation)"
     );
-
-    // Production repository maps the integrity failure to PolicyError::Repository.
-    let repo = SqlxRuleRepository::new(pool.clone());
-    let policy_error = repo
-        .load_published_card_authorization(&fixture.card_scope(tenant_a, tenant_a.card_id))
-        .await
-        .unwrap_err();
-    match policy_error {
-        PolicyError::Repository(message) => {
-            assert!(
-                message.contains("published_card_evidence_corrupt"),
-                "unexpected policy error family: {message}"
-            );
-        }
-        other => panic!("repository port must surface the corrupt family, got: {other:?}"),
-    }
 
     cleanup_multi_tenant_data(&pool, &fixture).await.unwrap();
 }

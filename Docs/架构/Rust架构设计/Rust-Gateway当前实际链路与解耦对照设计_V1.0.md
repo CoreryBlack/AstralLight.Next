@@ -6,7 +6,7 @@
 > 读者：负责 Rust 服务边界重构、网关解耦的开发者与架构评审。
 > 文档性质：**2026-08-11 当前态历史快照 + 解耦目标对照**。本文档记录该日期代码边界内的链路与耦合；目标态一律显式标注"目标态，非当前实现"，不代表 2026-08-22 已对全文重新核验。
 >
-> **现状更新（2026-10-29）**：本文中 Chat/Learn 运行时、Gateway 转发、WebSocket 桥、路由、内部会话和相关耦合均是 2026-08-11 的历史源码证据，不是现行服务或 API 声明。Rust `astral-chat`、`astral-learn` 生产 runtime crates 及其 Gateway routes/proxies 已退役并已从本 checkout 物理移除。`integrations/` 下独立 SDK consumer samples 仅供示例/测试，不是生产服务替代品。
+> **现状更新（2026-10-29）**：本文中 Chat/Learn 运行时、Gateway 转发、WebSocket 桥、路由、内部会话和相关耦合均是 2026-08-11 的历史源码证据，不是现行服务或 API 声明。Rust `astral-chat`、`astral-learn` 生产 runtime crates 及其 Gateway routes/proxies 已退役并已从本 checkout 物理移除。对应独立样例也已移除。
 >
 > **CURRENT V6 证据边界**：本文中的 Chat/Learn、Redis session/cache、WS bridge 和旧 route/proxy 叙述均为历史 baseline 或 retired compatibility evidence；保留的路径、key、依赖和阶段门禁不属于当前 Rust runtime、当前 API 或真实集成 `PASS`。CURRENT V6 不恢复这些生产 crate/routes，也不以历史源码存在、旧报告或局部静态测试证明解冻。资源退役仍须 canonical revoke、generation 与 published-evidence barriers；密码 delivery 无 proven notifier handoff 时保持 unavailable/`PENDING`，`UNKNOWN`/`PENDING` 需先独立对账。
 

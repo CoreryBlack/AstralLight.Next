@@ -29,7 +29,6 @@ reqwest = { workspace = true }
 sysinfo = { workspace = true }
 async-trait = "0.1"
 astral-db = { path = "../astral-db" }
-policy-engine = { path = "../policy-engine" }
 
 [dev-dependencies]
 sqlx = { workspace = true }

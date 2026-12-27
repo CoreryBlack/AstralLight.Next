@@ -60,7 +60,8 @@ pub enum StartedGovernanceAdvance {
 
 impl UnifiedBootstrapSelfAuthority {
     /// Prepare once, dispatch at most once, then attempt the separately fenced
-    /// source commit. The caller must retain the original plan, request,
+    /// source commit. PREPARE and advance have separate bounded I/O budgets.
+    /// Both consume the original gateway deadline. The caller must retain the original plan, request,
     /// context and lease identity across cancellation or UNKNOWN and reconcile
     /// before retrying. A pending result may include an ambiguous COMMIT: it
     /// must never be interpreted as proof that no source mutation occurred.
@@ -77,11 +78,7 @@ impl UnifiedBootstrapSelfAuthority {
         if readiness.timeout > self.limits.timeout {
             return Err(UnifiedGovernanceCommitError::Conflict);
         }
-        let started = Instant::now();
-        let deadline = started
-            .checked_add(readiness.timeout)
-            .ok_or(UnifiedGovernanceCommitError::Conflict)?
-            .min(trusted.gateway_deadline);
+        governance_phase!("prepare_start");
         let prepare = self
             .start_distributed_governance(
                 trusted,
@@ -92,7 +89,9 @@ impl UnifiedBootstrapSelfAuthority {
                 transport,
             )
             .await?;
-        let Some(remaining) = deadline
+        governance_phase!("prepare_dispatched");
+        let Some(remaining) = trusted
+            .gateway_deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
         else {

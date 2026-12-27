@@ -1,0 +1,37 @@
+[package]
+name = "policy-engine-tests"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish = false
+
+# Explicit target only. The normal workspace run already tests this crate.
+# cargo test -p policy-engine-tests --test policy_engine
+[[test]]
+name = "policy_engine"
+path = "../src/lib.rs"
+test = false
+bench = false
+
+[features]
+test-support = []
+e1-observability = []
+
+[dev-dependencies]
+astral-authorization-root = { path = "../../astral-authorization-root", features = ["test-support"] }
+crossbeam-utils.workspace = true
+astral-types = { path = "../../astral-types" }
+arc-swap.workspace = true
+async-trait = "0.1"
+ed25519-dalek.workspace = true
+im.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
+tracing.workspace = true
+uuid.workspace = true

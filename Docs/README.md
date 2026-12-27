@@ -24,6 +24,8 @@ This directory contains documentation selected for the standalone Rust backend r
 
 ## Architecture
 
+- [节点可信时间与 chrony 部署](迁移/主线统一授权迁移方案_V0.1.md#节点可信时间与-chrony-部署) 覆盖宿主多源配置、启动等待、运行期失时隔离及恢复。
+- [DarkStar 分布式代际栅栏与单进程组合节点](架构/Rust架构设计/Rust主线统一访问控制与分布式简化设计_V0.1.md#分布式访问控制) 说明当前授权、增量发布和交付边界。部署与恢复参见[组合节点合同](迁移/主线统一授权迁移方案_V0.1.md#代际栅栏-v03-的组合节点)。
 - [Rust architecture index](架构/Rust架构设计/README.md)
 - [项目架构与接口图集](架构/图集/index.html): 22 个组件、279 条 endpoint 全集与单接口调用链。
 - [Access-control overview and adjustment route](架构/Rust架构设计/Rust访问控制总览与调整路线_V1.0.md)
@@ -41,8 +43,8 @@ This directory contains documentation selected for the standalone Rust backend r
 
 ## SDK Integration
 
-- [SDK 接入 V1](SDK接入V1.md): independent SDK, mandatory identity mapping, registered application scope, and Chat/Learn contract samples. Not a production cutover acceptance record.
-- [SDK V1 实施证据](SDK接入V1_实施证据.md): five-chain review, isolated verification commands, ignored tests and acceptance limits.
+- [统一 SDK 接入](SDK接入V1.md) covers protected reads, business writes and recovery across the SDK, Axum and MySQL host adapter.
+- [SDK 实施证据](SDK接入V1_实施证据.md): five-chain review, isolated verification commands, ignored tests and acceptance limits.
 
 ## Migration and Operations
 
@@ -52,9 +54,11 @@ This directory contains documentation selected for the standalone Rust backend r
 
 ## Schema
 
-- [`full_schema_v4.sql`](sql/full_schema_v4.sql) is the isolated integration-test baseline. It contains schema definitions only; credentials are supplied through environment variables.
+- [Unified authorization](../astral-db/fresh-schema/unified_authorization.sql), [Monitor](../astral-db/fresh-schema/monitor.sql) and [Monitor operations](../astral-db/fresh-schema/monitor_operation.sql) are the ordered inputs for `astral-unified-fresh-schema` and test Compose. See [database setup](迁移/README.md) for the separate witness and historical fixtures.
 
 ## Tests and Evidence
+
+- [AAIF Issue 22 证据包](issue-22/README.md) 收录 14 批历史档案、29 份 0.3.1 记录、三节点故障与授时复测及 RFC 3161 离线复核入口。
 
 All tracked Rust test assets are published with the standalone workspace: crate unit/integration tests, organization-scope and projection integration tests, policy-engine oracle fixtures, benchmarks, test runners, migration preflight checks, the local login probe, and historical integration-test reports. Reports are historical artifacts only; current verification must be rerun from the target checkout with the required isolated infrastructure.
 

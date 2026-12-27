@@ -165,24 +165,12 @@ for i in $(seq 1 10); do
     sleep 1
 done
 
-SCHEMA_FILE="${SCRIPT_DIR}/full_schema_v4.sql"
 # 等待 MySQL 完全就绪（healthcheck 通过后可能还有短暂窗口）
 sleep 5
 TABLE_COUNT=$(docker exec astral_bench_mysql mysql -u root -p"${BENCHMARK_MYSQL_ROOT_PASSWORD}" -sN "${DB_NAME}" -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}'" 2>/dev/null | tr -d '[:space:]' || echo "0")
 if [[ "$TABLE_COUNT" -lt 10 ]]; then
-    echo "  Schema empty (${TABLE_COUNT} tables), importing from ${SCHEMA_FILE}..."
-    if [[ ! -f "$SCHEMA_FILE" ]]; then
-        echo "[FATAL] Schema file not found: $SCHEMA_FILE"
-        exit 1
-    fi
-    bash "${SCRIPT_DIR}/import-schema.sh" "$SCHEMA_FILE" "${DB_NAME}"
-    sleep 2
-    TABLE_COUNT=$(docker exec astral_bench_mysql mysql -u root -p"${BENCHMARK_MYSQL_ROOT_PASSWORD}" -sN "${DB_NAME}" -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}'" 2>/dev/null | tr -d '[:space:]' || echo "0")
-    echo "  Final table count: ${TABLE_COUNT}"
-    if [[ "$TABLE_COUNT" -lt 10 ]]; then
-        echo "[FATAL] Schema import failed — too few tables (${TABLE_COUNT})"
-        exit 1
-    fi
+    echo "[FATAL] Existing historical benchmark schema required. Automatic imports were retired." >&2
+    exit 78
 else
     echo "  Schema already loaded: ${TABLE_COUNT} tables"
 fi

@@ -108,7 +108,7 @@ async fn process_rule_set(
             .await
     };
     match result {
-        Ok((receipt, candidate, deadline)) => {
+        Ok((receipt, candidates, deadline)) => {
             let code = if reconcile_only {
                 StatusCode::OK
             } else {
@@ -118,7 +118,7 @@ async fn process_rule_set(
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-            super::guarded_response::hold_mutation_response(response, *candidate, deadline)
+            super::guarded_response::hold_mutation_responses(response, candidates, deadline)
                 .unwrap_or_else(|_| unknown(operation_id))
         }
         Err(RuleSetCreationError::BadRequest) => status(StatusCode::BAD_REQUEST),

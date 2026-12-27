@@ -98,7 +98,7 @@ impl CandidateUnifiedSdkRecoveryApi {
             || !admission.has_independent_decision_key(&decision_key)
             || reader.app_id() != admission.application_id()
             || !admission.matches_policy_pins(
-                authority.database.fingerprint(),
+                authority.sdk_database().fingerprint(),
                 &authority.gateway_secret,
                 authority.signer.verifying_key().to_bytes(),
             )
@@ -130,14 +130,14 @@ impl CandidateUnifiedSdkRecoveryApi {
             return Err("SDK recovery resource or action is not active");
         }
         UnifiedSdkBusinessOperationStore::open(
-            &authority.pool,
-            &authority.database,
+            authority.sdk_pool(),
+            authority.sdk_database(),
             authority.limits.timeout,
         )
         .await
         .map_err(|_| "SDK recovery schema unavailable")?;
         authority
-            .verify_sensitive_read_schema()
+            .verify_sdk_audit()
             .await
             .map_err(|_| "sensitive audit schema unavailable")?;
         Ok(Self {
@@ -200,8 +200,8 @@ pub(super) async fn handle(
         _ => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
     let ledger = match UnifiedSdkBusinessOperationStore::open(
-        &api.authority.pool,
-        &api.authority.database,
+        api.authority.sdk_pool(),
+        api.authority.sdk_database(),
         remaining,
     )
     .await

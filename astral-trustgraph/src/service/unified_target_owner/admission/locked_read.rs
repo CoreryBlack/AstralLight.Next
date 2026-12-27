@@ -1,6 +1,5 @@
 //! Transaction-bound SDK read mapping and nonce guards; not a read permit.
 use astral_db::{
-    unified_candidate::LockedAuthenticatedActorPolicyScope,
     unified_sdk_mapping::{LockedSdkMappingSources, SdkMappingCaptureInput},
     unified_sdk_replay::LockedUnifiedSdkReplay,
 };
@@ -60,10 +59,10 @@ fn is_read(request: &UnifiedSdkAdmittedRequest) -> bool {
 impl UnifiedSdkMappedAdmission {
     /// Start from the exact session and actor already locked by the caller;
     /// do not use an external mapping snapshot or a write request as a read.
-    pub async fn lock_read_mapping_sources<'a, 'db, 'r>(
+    pub async fn lock_read_mapping_sources<'a, 'db: 'a, 'r>(
         &'r self,
         request: &'r UnifiedSdkAdmittedRequest,
-        actor: &'a mut LockedAuthenticatedActorPolicyScope<'_, 'db>,
+        actor: &'a mut impl astral_db::unified_sdk_mapping::SdkActor<'db>,
     ) -> Result<UnifiedSdkReadMappingLock<'a, 'db, 'r>, Error> {
         if request.instance_id != self.inner.instance_id
             || !is_read(request)

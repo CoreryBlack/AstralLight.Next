@@ -71,3 +71,12 @@ CREATE TABLE unified_witness_key (
         OR (key_status = 'COMPROMISED' AND first_epoch IS NULL AND last_epoch IS NULL)
     )
 ) ENGINE=InnoDB;
+
+-- Independent cold commitments. These receipts cannot grant membership.
+CREATE TABLE unified_auth_generation_witness (
+    cluster_id BINARY(32) NOT NULL,
+    message_id BINARY(32) NOT NULL,
+    operation_id BINARY(16) NOT NULL,
+    content_digest BINARY(32) NOT NULL,
+    PRIMARY KEY (cluster_id, message_id)
+) ENGINE=InnoDB;

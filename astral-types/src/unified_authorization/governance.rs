@@ -46,6 +46,26 @@ pub struct ExpectedBindingSet {
 /// their own complete before-image, confirmation and revision requirements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GovernanceAction {
+    ConfirmBinding {
+        beneficiary_user_id: AuthorizationId,
+        binding: BindingRecord,
+        confirmation_set_digest: [u8; 32],
+        confirmation: BindingConfirmationRecord,
+    },
+    RevokeConfirmation {
+        beneficiary_user_id: AuthorizationId,
+        binding_before: BindingRecord,
+        confirmation_set_digest: [u8; 32],
+        confirmation_id: AuthorizationId,
+        revoked_at: i64,
+    },
+    RetireRuleSet,
+    SetUserCardState {
+        beneficiary_user_id: AuthorizationId,
+        user_card_id: AuthorizationId,
+        enable: bool,
+        rule_sets: Vec<ExpectedRuleSet>,
+    },
     BindRuleSet {
         beneficiary_user_id: AuthorizationId,
         binding: BindingRecord,
@@ -72,7 +92,7 @@ pub struct GovernanceDraft {
     pub message_id: AuthorizationId,
     pub actor: CandidateIdentity,
     pub target_tenant_id: AuthorizationId,
-    pub expected_rule_set: ExpectedRuleSet,
+    pub expected_rule_set: Option<ExpectedRuleSet>,
     pub expected_binding_set: Option<ExpectedBindingSet>,
     pub action: GovernanceAction,
 }
@@ -212,17 +232,47 @@ fn next_generation(generation: NonZeroU64) -> Result<NonZeroU64, GovernanceDraft
     NonZeroU64::new(next).ok_or(GovernanceDraftError::ExhaustedGeneration)
 }
 
+impl GovernanceAction {
+    /// The new confirmation inserted by this change. A revocation references an
+    /// existing row through its canonical change material and inserts no new row.
+    pub fn inserted_confirmation_id(&self) -> Option<AuthorizationId> {
+        match self {
+            Self::BindRuleSet { confirmation, .. } | Self::ConfirmBinding { confirmation, .. } => {
+                Some(confirmation.confirmation_id)
+            }
+            Self::ReplaceRuleSetVersion { confirmation, .. } => Some(confirmation.confirmation_id),
+            Self::SetUserCardState { .. }
+            | Self::RetireRuleSet
+            | Self::RevokeConfirmation { .. }
+            | Self::UnbindRuleSet { .. } => None,
+        }
+    }
+}
+
+impl GovernanceDraft {
+    pub fn rule_sets(&self) -> &[ExpectedRuleSet] {
+        match &self.action {
+            GovernanceAction::SetUserCardState { rule_sets, .. } => rule_sets,
+            _ => self.expected_rule_set.as_slice(),
+        }
+    }
+}
+
 impl PreparedGovernanceChange {
     pub fn prepare(mut draft: GovernanceDraft) -> Result<Self, GovernanceDraftError> {
         match &mut draft.action {
-            GovernanceAction::BindRuleSet { binding, .. } => {
+            GovernanceAction::ConfirmBinding { binding, .. }
+            | GovernanceAction::BindRuleSet { binding, .. } => {
                 binding.validity = ValidityWindow::normalize_optional(binding.validity);
             }
-            GovernanceAction::UnbindRuleSet { binding_before, .. } => {
+            GovernanceAction::RevokeConfirmation { binding_before, .. }
+            | GovernanceAction::UnbindRuleSet { binding_before, .. } => {
                 binding_before.validity =
                     ValidityWindow::normalize_optional(binding_before.validity);
             }
-            GovernanceAction::ReplaceRuleSetVersion { .. } => {}
+            GovernanceAction::SetUserCardState { .. }
+            | GovernanceAction::RetireRuleSet
+            | GovernanceAction::ReplaceRuleSetVersion { .. } => {}
         }
         if [
             draft.operation_id,
@@ -232,24 +282,83 @@ impl PreparedGovernanceChange {
             draft.actor.user_card_id,
             draft.actor.tenant_id,
             draft.target_tenant_id,
-            draft.expected_rule_set.rule_set_id,
         ]
         .into_iter()
         .any(|id| !nonzero(id))
         {
             return Err(GovernanceDraftError::InvalidId);
         }
-        if !field_valid(&draft.expected_rule_set.current_version, MAX_FIELD) {
-            return Err(GovernanceDraftError::InvalidField);
+        if matches!(&draft.action,GovernanceAction::ConfirmBinding{confirmation_set_digest,..} if *confirmation_set_digest==[0;32])
+        {
+            return Err(GovernanceDraftError::InvalidConfirmation);
         }
-        // A binding mutation reads the rule-set generation as a dependency but
-        // does not advance it. A version mutation advances the rule-set itself.
-        if draft.expected_rule_set.generation.get() == u64::MAX {
-            return Err(GovernanceDraftError::ExhaustedGeneration);
+        let card_change = matches!(draft.action, GovernanceAction::SetUserCardState { .. });
+        if draft.expected_rule_set.is_some() == card_change
+            || draft.rule_sets().len() > 64
+            || draft
+                .rule_sets()
+                .windows(2)
+                .any(|w| w[0].rule_set_id >= w[1].rule_set_id)
+        {
+            return Err(GovernanceDraftError::RevisionMismatch);
         }
-
+        for set in draft.rule_sets() {
+            if !nonzero(set.rule_set_id) {
+                return Err(GovernanceDraftError::InvalidId);
+            }
+            if !field_valid(&set.current_version, MAX_FIELD) {
+                return Err(GovernanceDraftError::InvalidField);
+            }
+            if set.generation.get() == u64::MAX {
+                return Err(GovernanceDraftError::ExhaustedGeneration);
+            }
+        }
+        let head = || {
+            draft
+                .expected_rule_set
+                .as_ref()
+                .ok_or(GovernanceDraftError::RevisionMismatch)
+        };
         let (kind, aggregate_id, previous_generation, next_generation) = match &draft.action {
-            GovernanceAction::BindRuleSet {
+            GovernanceAction::SetUserCardState {
+                beneficiary_user_id,
+                user_card_id,
+                ..
+            } => {
+                let expected = draft
+                    .expected_binding_set
+                    .ok_or(GovernanceDraftError::RevisionMismatch)?;
+                if !nonzero(*beneficiary_user_id)
+                    || !nonzero(*user_card_id)
+                    || expected.user_card_id != *user_card_id
+                {
+                    return Err(GovernanceDraftError::InvalidAction);
+                }
+                (
+                    GovernanceEventKind::CardBindingChanged,
+                    *user_card_id,
+                    expected.generation,
+                    next_generation(expected.generation)?,
+                )
+            }
+            GovernanceAction::RetireRuleSet => {
+                if draft.expected_binding_set.is_some() {
+                    return Err(GovernanceDraftError::RevisionMismatch);
+                }
+                (
+                    GovernanceEventKind::RuleSetVersionChanged,
+                    head()?.rule_set_id,
+                    head()?.generation,
+                    next_generation(head()?.generation)?,
+                )
+            }
+            GovernanceAction::ConfirmBinding {
+                beneficiary_user_id,
+                binding,
+                confirmation,
+                ..
+            }
+            | GovernanceAction::BindRuleSet {
                 beneficiary_user_id,
                 binding,
                 confirmation,
@@ -265,9 +374,9 @@ impl PreparedGovernanceChange {
                 {
                     return Err(GovernanceDraftError::InvalidId);
                 }
-                if binding.rule_set_id != draft.expected_rule_set.rule_set_id
+                if binding.rule_set_id != head()?.rule_set_id
                     || binding.user_card_id != expected.user_card_id
-                    || confirmation.observed_version != draft.expected_rule_set.current_version
+                    || confirmation.observed_version != head()?.current_version
                 {
                     return Err(GovernanceDraftError::RevisionMismatch);
                 }
@@ -305,14 +414,12 @@ impl PreparedGovernanceChange {
                 if !nonzero(*rule_set_id) || !nonzero(confirmation.confirmation_id) {
                     return Err(GovernanceDraftError::InvalidId);
                 }
-                if *rule_set_id != draft.expected_rule_set.rule_set_id
-                    || draft.expected_binding_set.is_some()
-                {
+                if *rule_set_id != head()?.rule_set_id || draft.expected_binding_set.is_some() {
                     return Err(GovernanceDraftError::RevisionMismatch);
                 }
                 // Reuse of an older non-current version is checked by the
                 // transactional version history/allocator, not this comparison.
-                if version.version() == draft.expected_rule_set.current_version {
+                if version.version() == head()?.current_version {
                     return Err(GovernanceDraftError::InvalidAction);
                 }
                 if confirmation.confirmer_user_id != draft.actor.user_id
@@ -331,8 +438,38 @@ impl PreparedGovernanceChange {
                 (
                     GovernanceEventKind::RuleSetVersionChanged,
                     *rule_set_id,
-                    draft.expected_rule_set.generation,
-                    next_generation(draft.expected_rule_set.generation)?,
+                    head()?.generation,
+                    next_generation(head()?.generation)?,
+                )
+            }
+            GovernanceAction::RevokeConfirmation {
+                beneficiary_user_id,
+                binding_before,
+                confirmation_id,
+                confirmation_set_digest,
+                revoked_at,
+            } => {
+                let expected = draft
+                    .expected_binding_set
+                    .ok_or(GovernanceDraftError::RevisionMismatch)?;
+                if !nonzero(*beneficiary_user_id)
+                    || !nonzero(*confirmation_id)
+                    || !nonzero(binding_before.binding_id)
+                    || !nonzero(expected.user_card_id)
+                    || binding_before.user_card_id != expected.user_card_id
+                    || binding_before.rule_set_id != head()?.rule_set_id
+                    || binding_before.removal.is_some()
+                    || binding_before.validity.is_some_and(|w| !w.is_valid())
+                    || *confirmation_set_digest == [0; 32]
+                    || *revoked_at <= 0
+                {
+                    return Err(GovernanceDraftError::InvalidAction);
+                }
+                (
+                    GovernanceEventKind::CardBindingChanged,
+                    expected.user_card_id,
+                    expected.generation,
+                    next_generation(expected.generation)?,
                 )
             }
             GovernanceAction::UnbindRuleSet {
@@ -352,7 +489,7 @@ impl PreparedGovernanceChange {
                 {
                     return Err(GovernanceDraftError::InvalidId);
                 }
-                if binding_before.rule_set_id != draft.expected_rule_set.rule_set_id
+                if binding_before.rule_set_id != head()?.rule_set_id
                     || binding_before.user_card_id != expected.user_card_id
                 {
                     return Err(GovernanceDraftError::RevisionMismatch);
@@ -555,6 +692,13 @@ fn binding_part(hash: &mut impl ByteSink, binding: &BindingRecord) {
     );
 }
 
+fn encode_head(hash: &mut impl ByteSink, head: &ExpectedRuleSet) {
+    id_part(hash, head.rule_set_id);
+    part(hash, &head.generation.get().to_be_bytes());
+    part(hash, &head.current_version);
+    part(hash, &head.current_hash);
+}
+
 fn encode_draft(mut hash: impl ByteSink, draft: &GovernanceDraft) {
     hash.append(CHANGE_DOMAIN);
     for id in [
@@ -565,16 +709,14 @@ fn encode_draft(mut hash: impl ByteSink, draft: &GovernanceDraft) {
         draft.actor.user_card_id,
         draft.actor.tenant_id,
         draft.target_tenant_id,
-        draft.expected_rule_set.rule_set_id,
     ] {
         id_part(&mut hash, id);
     }
-    part(
-        &mut hash,
-        &draft.expected_rule_set.generation.get().to_be_bytes(),
-    );
-    part(&mut hash, &draft.expected_rule_set.current_version);
-    part(&mut hash, &draft.expected_rule_set.current_hash);
+    if let Some(head) = &draft.expected_rule_set {
+        encode_head(&mut hash, head);
+    } else {
+        part(&mut hash, &[]);
+    }
     match draft.expected_binding_set {
         None => part(&mut hash, &[0]),
         Some(expected) => {
@@ -584,12 +726,57 @@ fn encode_draft(mut hash: impl ByteSink, draft: &GovernanceDraft) {
         }
     }
     match &draft.action {
-        GovernanceAction::BindRuleSet {
+        GovernanceAction::SetUserCardState {
+            beneficiary_user_id,
+            user_card_id,
+            enable,
+            rule_sets,
+        } => {
+            part(&mut hash, b"set-user-card-state");
+            id_part(&mut hash, *beneficiary_user_id);
+            id_part(&mut hash, *user_card_id);
+            part(&mut hash, &[u8::from(*enable)]);
+            part(&mut hash, &(rule_sets.len() as u64).to_be_bytes());
+            for head in rule_sets {
+                encode_head(&mut hash, head);
+            }
+        }
+        GovernanceAction::RetireRuleSet => part(&mut hash, b"retire-rule-set"),
+        GovernanceAction::RevokeConfirmation {
+            beneficiary_user_id,
+            binding_before,
+            confirmation_id,
+            confirmation_set_digest,
+            revoked_at,
+        } => {
+            part(&mut hash, b"revoke-confirmation");
+            id_part(&mut hash, *beneficiary_user_id);
+            binding_part(&mut hash, binding_before);
+            id_part(&mut hash, *confirmation_id);
+            part(&mut hash, confirmation_set_digest);
+            part(&mut hash, &revoked_at.to_be_bytes());
+        }
+        GovernanceAction::ConfirmBinding {
+            beneficiary_user_id,
+            binding,
+            confirmation,
+            ..
+        }
+        | GovernanceAction::BindRuleSet {
             beneficiary_user_id,
             binding,
             confirmation,
         } => {
-            part(&mut hash, b"bind-rule-set");
+            if let GovernanceAction::ConfirmBinding {
+                confirmation_set_digest,
+                ..
+            } = &draft.action
+            {
+                part(&mut hash, b"confirm-binding");
+                part(&mut hash, confirmation_set_digest);
+            } else {
+                part(&mut hash, b"bind-rule-set");
+            }
             id_part(&mut hash, *beneficiary_user_id);
             binding_part(&mut hash, binding);
             id_part(&mut hash, confirmation.confirmation_id);

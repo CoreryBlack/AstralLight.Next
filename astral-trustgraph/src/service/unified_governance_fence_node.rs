@@ -38,21 +38,18 @@ use sqlx::{Connection, MySqlPool, Row};
 
 mod advanced_prepare;
 mod fenced_notice;
-mod lease_worker;
 mod lifecycle;
 mod member_transition;
 mod ownership;
 mod published;
 mod recovery_completion;
 mod recovery_fences;
-mod service_lease;
-mod service_lease_mixed;
+mod replica;
 mod session_content;
 mod session_delivery;
 mod session_prepare;
 mod session_published;
 pub use advanced_prepare::AdvancedPrepareObservation;
-pub use lease_worker::{GovernanceFenceLeaseWorker, LeaseWorkerObservation};
 pub use lifecycle::{
     FullSessionWorkerConfig, GovernanceFenceNodeWorker, NodeSubscriptionObservation,
 };
@@ -126,8 +123,65 @@ enum PrepareDeliveryProof {
 // acknowledgement is in flight. Never leave that node serving in that case.
 struct UnsettledDeliveryGuard<'a> {
     fence: &'a LocalRequestFence,
+    deadline: Instant,
+    generation: u64,
     acknowledged: bool,
 }
+
+impl<'a> UnsettledDeliveryGuard<'a> {
+    fn begin(
+        fence: &'a LocalRequestFence,
+        timeout: Duration,
+    ) -> Result<Self, GovernanceFenceNodeError> {
+        let started = Instant::now();
+        let result = (|| {
+            validate_timeout(timeout)?;
+            let deadline = started
+                .checked_add(timeout)
+                .ok_or(GovernanceFenceNodeError::Invalid)?;
+            let generation = fence
+                .delivery_generation()
+                .map_err(|_| GovernanceFenceNodeError::Unknown)?;
+            Ok(Self {
+                fence,
+                generation,
+                deadline,
+                acknowledged: false,
+            })
+        })();
+        result.inspect_err(|_| {
+            let _ = fence.isolate();
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        Instant::now() < self.deadline && self.fence.delivery_generation() == Ok(self.generation)
+    }
+
+    /// A timely broker error and an elapsed timeout both leave ownership
+    /// unsettled. The owner's final proof must still hold after the ACK.
+    async fn acknowledge(
+        mut self,
+        ack: impl std::future::Future<Output = Result<(), astral_mq::MqError>>,
+        verify: impl FnOnce() -> Result<(), GovernanceFenceNodeError>,
+    ) -> Result<(), GovernanceFenceNodeError> {
+        use GovernanceFenceNodeError as Error;
+        if !self.is_current() {
+            return Err(Error::Unknown);
+        }
+        tokio::time::timeout_at(self.deadline.into(), ack)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .map_err(|_| Error::Unknown)?;
+        verify()?;
+        if !self.is_current() {
+            return Err(Error::Unknown);
+        }
+        self.acknowledged = true;
+        Ok(())
+    }
+}
+
 impl Drop for UnsettledDeliveryGuard<'_> {
     fn drop(&mut self) {
         if !self.acknowledged {
@@ -148,7 +202,7 @@ impl GovernanceFenceNode {
     /// A normal service node must use a fence with bounded service deadlines.
     /// Ownership, ingress coverage and recovery remain separate requirements.
     pub fn new_owned(config: GovernanceFenceNodeConfig) -> Result<Self, GovernanceFenceNodeError> {
-        if !config.fence.requires_service_lease() {
+        if !config.fence.requires_generation() {
             return Err(GovernanceFenceNodeError::Invalid);
         }
         Self::new_inner(config)
@@ -228,8 +282,8 @@ impl GovernanceFenceNode {
                 || payload.database_fingerprint != *self.membership.database_fingerprint()
                 || payload.membership_generation != self.membership.generation().get()
                 || payload.membership_digest != *self.membership.digest() { return Err(Error::Invalid); }
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
+            let mut connection = astral_db::UnifiedConnection::acquire(&self.pool).await.map_err(|_| Error::Unknown)?;
+
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
             let observed = async {
                 let mut membership = lock_fence_membership_in_transaction(&mut tx, &self.database, &self.membership, timeout)
@@ -262,6 +316,7 @@ impl GovernanceFenceNode {
                 Ok::<_, Error>((plan, participant == "FENCED"))
             }.await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             let (plan, already_recorded) = observed?;
             let evidence = loop {
                 match self.fence.drain_active_plan(&plan) {
@@ -277,7 +332,7 @@ impl GovernanceFenceNode {
                 phase: FenceAckPhase::Fenced, evidence_digest: *evidence.digest() };
             let signature = self.signer.sign(&material.signature_message(&plan).map_err(|_| Error::Unknown)?).to_bytes();
             let signed = SignedFenceAck { material, signature };
-            self.fence.recheck_drain_evidence(&evidence, &plan).map_err(|_| Error::Unknown)?;
+            self.fence.confirm_delivery_drain(&evidence, &plan).map_err(|_| Error::Unknown)?;
             Ok(PreparedNodeFence { owner: Arc::clone(&self.owner), plan, signed, evidence, already_recorded, write_started: AtomicBool::new(false) })
         }).await.unwrap_or(Err(Error::Unknown));
         report("prepare", started, result.is_ok());
@@ -305,8 +360,10 @@ impl GovernanceFenceNode {
         let started = Instant::now();
         let result = tokio::time::timeout(timeout, async {
             if !prepared.already_recorded {
-                let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-                connection.close_on_drop();
+                let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+
                 let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
                 stage_fenced_ack_in_transaction(
                     &mut tx,
@@ -321,6 +378,7 @@ impl GovernanceFenceNode {
                 .map_err(|_| Error::Unknown)?;
                 self.check_prepared(prepared)?;
                 tx.commit().await.map_err(|_| Error::Unknown)?;
+                connection.release();
             }
             self.reconcile_ack_inner(prepared, timeout).await
         })
@@ -398,7 +456,7 @@ impl GovernanceFenceNode {
             return Err(GovernanceFenceNodeError::Invalid);
         }
         self.fence
-            .recheck_drain_evidence(&prepared.evidence, &prepared.plan)
+            .confirm_delivery_drain(&prepared.evidence, &prepared.plan)
             .map_err(|_| GovernanceFenceNodeError::Unknown)
     }
 
@@ -428,21 +486,15 @@ impl GovernanceFenceNode {
         delivery: GovernanceFenceBrokerDelivery,
         timeout: Duration,
     ) -> Result<(), GovernanceFenceNodeError> {
-        let mut guard = UnsettledDeliveryGuard {
-            fence: &self.fence,
-            acknowledged: false,
-        };
-        validate_timeout(timeout)?;
+        let guard = UnsettledDeliveryGuard::begin(&self.fence, timeout)?;
         if is_deferred_transition(delivery.bytes()) {
             // A PUBLISHED/CANCELLED message is not a malformed PREPARE. It
             // cannot be acknowledged before local application and recovery.
             let _ = self.fence.isolate();
             return Err(GovernanceFenceNodeError::Unknown);
         }
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(GovernanceFenceNodeError::Invalid)?;
-        let result = tokio::time::timeout(timeout, async {
+        let deadline = guard.deadline;
+        let result = tokio::time::timeout_at(deadline.into(), async {
             match self
                 .prepare_message(delivery.bytes(), delivery.message_id(), timeout)
                 .await
@@ -475,24 +527,10 @@ impl GovernanceFenceNode {
         .unwrap_or(Err(GovernanceFenceNodeError::Unknown));
         match result {
             Ok(proof) => {
-                let Some(remaining) = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|v| !v.is_zero())
-                else {
-                    let _ = self.fence.isolate();
-                    return Err(GovernanceFenceNodeError::Unknown);
-                };
                 self.check_delivery_proof(&proof)?;
-                let result = tokio::time::timeout(remaining, delivery.ack())
+                guard
+                    .acknowledge(delivery.ack(), || self.check_delivery_proof(&proof))
                     .await
-                    .map_err(|_| GovernanceFenceNodeError::Unknown)
-                    .and_then(|result| result.map_err(|_| GovernanceFenceNodeError::Unknown));
-                if result.is_err() || self.check_delivery_proof(&proof).is_err() {
-                    let _ = self.fence.isolate();
-                    return Err(GovernanceFenceNodeError::Unknown);
-                }
-                guard.acknowledged = true;
-                Ok(())
             }
             Err(error) => {
                 let _ = self.fence.isolate();
@@ -523,6 +561,13 @@ fn validate_timeout(timeout: Duration) -> Result<(), GovernanceFenceNodeError> {
     }
 }
 fn report(operation: &'static str, started: Instant, ok: bool) {
+    if !ok {
+        tracing::error!(
+            operation,
+            elapsed_ms = started.elapsed().as_millis(),
+            "governance delivery proof unavailable"
+        );
+    }
     metrics::histogram!("astral_unified_governance_node_fence_seconds", "operation" => operation)
         .record(started.elapsed().as_secs_f64());
     metrics::counter!("astral_unified_governance_node_fence_total", "operation" => operation, "outcome" => if ok { "verified" } else { "unknown" }).increment(1);

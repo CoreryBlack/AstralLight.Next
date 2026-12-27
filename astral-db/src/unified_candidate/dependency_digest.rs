@@ -232,7 +232,7 @@ pub(crate) fn shared_rule_set_hash(
 
 /// Relationship digest excludes the shared rule-set version/body; those are
 /// independently referenced and checked at request time.
-pub(super) fn card_relation_hash(
+pub(crate) fn card_relation_hash(
     capture: &CardCandidateCapture,
     card: &UserCardRecord,
 ) -> [u8; 32] {

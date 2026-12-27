@@ -13,9 +13,7 @@ use crate::{
         lock_active_fence_snapshot, ActiveFenceSnapshotStamp, GovernanceFenceVerifier,
         RecoveredActiveFence, SessionFenceVerifier,
     },
-    unified_session_barrier::{
-        lock_active_session_barriers, lock_session_barrier_state, LockedActiveSessionBarriers,
-    },
+    unified_session_barrier::LockedActiveSessionBarriers,
     UnifiedDatabaseAuthority,
 };
 
@@ -88,12 +86,14 @@ pub async fn lock_combined_recovery_fences<'a, 'db>(
         .map_err(|_| Error::Unknown)?;
         let (membership_lock, governance, governance_stamp) =
             governance.into_session_recovery_parts();
-        let state = lock_session_barrier_state(membership_lock, authority, timeout)
-            .await
-            .map_err(|_| Error::Unknown)?;
-        let sessions = lock_active_session_barriers(state, authority, sessions, timeout)
-            .await
-            .map_err(|_| Error::Unknown)?;
+        let sessions = super::active_snapshot::lock_session_inventory(
+            membership_lock,
+            authority,
+            sessions,
+            timeout,
+        )
+        .await
+        .map_err(|_| Error::Unknown)?;
         Ok(LockedCombinedRecoveryFences {
             governance,
             governance_stamp,

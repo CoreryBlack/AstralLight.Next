@@ -40,9 +40,9 @@ fn fixture() -> (TemporarySpec, String) {
         "bindingOwnerScope": "all", "bindingTenantScope": "self", "confirmedAt": 100,
         "evidenceReference": "isolated-review", "resources": [
             {"resource":"user_profile","actions":["read"]},
-            {"resource":"binding","actions":["create","confirm","remove","create-overlay-only"]},
-            {"resource":"rule_set","actions":["version-publish","confirm-change","create","read"]},
-            {"resource":"user_card","actions":["create","read"]}
+            {"resource":"binding","actions":["create","confirm","remove","create-overlay-only","revoke-confirmation"]},
+            {"resource":"rule_set","actions":["version-publish","confirm-change","create","read","retire"]},
+            {"resource":"user_card","actions":["create","read","enable","disable"]}
         ]
     });
     let verifier = value["passwordHash"].as_str().unwrap().to_owned();
@@ -206,7 +206,7 @@ async fn actual_cli_initializes_guarded_empty_database() {
     );
     let recovered: serde_json::Value = serde_json::from_slice(&reconciled.stdout).unwrap();
     assert_eq!(receipt, recovered);
-    let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)")
+    let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM memory_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (2, 2, 2));
     pool.close().await;

@@ -14,10 +14,10 @@ use std::{
 use astral_types::unified_authorization::{
     AuthorizationId, FenceAckPhase, FencePlan, SignedFenceAck,
 };
-use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
+use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use super::{
-    fenced_ack::verify_stored_plan, lock_fence_membership_in_transaction, FenceNodeState,
+    fenced_ack::verify_fenced_receipt_plan, lock_fence_membership_in_transaction, FenceNodeState,
     GovernanceFenceVerifier, LockedFenceMembership,
 };
 use crate::{
@@ -85,10 +85,7 @@ pub async fn reconcile_fenced_ack(
     verifier.verify(plan, signed).map_err(|_| Error::Invalid)?;
     let started = Instant::now();
     let result = tokio::time::timeout(timeout, async {
-        let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
+        let mut connection = crate::UnifiedConnection::acquire(pool)
             .await
             .map_err(|_| Error::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
@@ -97,6 +94,7 @@ pub async fn reconcile_fenced_ack(
         )
         .await;
         tx.rollback().await.map_err(|_| Error::Unknown)?;
+        connection.release();
         result
     })
     .await
@@ -121,16 +119,15 @@ async fn read_exact(
         lock_fence_membership_in_transaction(tx, authority, plan.membership(), timeout)
             .await
             .map_err(|_| Error::Unknown)?;
-    read_exact_locked(&mut membership, plan, signed, verifier, governance, false).await
+    read_exact_locked(&mut membership, plan, signed, verifier, governance).await
 }
 
-pub(super) async fn read_exact_locked(
+async fn read_exact_locked(
     membership: &mut LockedFenceMembership<'_, '_>,
     plan: &FencePlan,
     signed: &SignedFenceAck,
     verifier: &GovernanceFenceVerifier,
     governance: &UnifiedGovernanceAdmissionVerifier,
-    plan_verified: bool,
 ) -> Result<FenceAckReceipt, FenceAckReconcileError> {
     use FenceAckReconcileError as Error;
     if !membership.matches_membership(plan.membership())
@@ -138,7 +135,7 @@ pub(super) async fn read_exact_locked(
     {
         return Err(Error::Invalid);
     }
-    verifier.verify(plan, signed).map_err(|_| Error::Invalid)?;
+    // The public entry already verified these same immutable inputs.
     let node = membership
         .nodes()
         .iter()
@@ -151,11 +148,9 @@ pub(super) async fn read_exact_locked(
         return Err(Error::Unknown);
     }
     let transaction = membership.transaction();
-    if !plan_verified {
-        verify_stored_plan(transaction, plan, verifier, governance)
-            .await
-            .map_err(|_| Error::Unknown)?;
-    }
+    verify_fenced_receipt_plan(transaction, plan, verifier, governance)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let row = sqlx::query("SELECT CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_evidence,p.fenced_signature,p.applied_evidence,p.applied_signature,p.row_generation,p.updated_at,h.incarnation_id AS history_incarnation,h.evidence_digest AS history_evidence,h.signature AS history_signature,h.recorded_at FROM unified_auth_gf_participant p JOIN unified_auth_gf_ack_history h ON h.batch_id=p.batch_id AND h.node_id=p.node_id AND h.node_generation=p.node_generation AND h.ack_phase='FENCED' WHERE p.batch_id=? AND p.node_id=? FOR UPDATE")
         .bind(plan.batch_id().as_bytes().as_slice()).bind(signed.material.node_id.as_bytes().as_slice())
         .fetch_optional(&mut **transaction).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;

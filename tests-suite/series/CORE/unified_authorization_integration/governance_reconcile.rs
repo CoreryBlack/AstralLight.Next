@@ -43,12 +43,12 @@ fn batch(actor: CandidateIdentity) -> (GovernanceBatch, Vec<Option<Authorization
             message_id: id(),
             actor,
             target_tenant_id: actor.tenant_id,
-            expected_rule_set: ExpectedRuleSet {
+            expected_rule_set: Some(ExpectedRuleSet {
                 rule_set_id: rule_set,
                 generation: NonZeroU64::MIN,
                 current_version: b"v1".to_vec(),
                 current_hash: [9; 32],
-            },
+            }),
             expected_binding_set: Some(ExpectedBindingSet {
                 user_card_id: card,
                 generation: NonZeroU64::new(generation).unwrap(),
@@ -94,7 +94,7 @@ async fn insert_ledger(
     // Deliberately writes only ledger rows in this disposable fixture. It does
     // not model an approved source mutation or prove source/ledger atomicity.
     let actor = batch.actor();
-    sqlx::query("INSERT INTO unified_auth_governance_batch (batch_id,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,operation_count,batch_digest,admission_digest,scope_digest,committed_at) VALUES (?,?,?,?,?,?,?,?,?,?,100)")
+    sqlx::query("INSERT INTO unified_auth_governance_batch (batch_id,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,operation_count,batch_digest,admission_digest,scope_digest,action_at,committed_at) VALUES (?,?,?,?,?,?,?,?,?,?,100,100)")
         .bind(batch.batch_id().as_bytes().as_slice()).bind(actor.user_id.as_bytes().as_slice()).bind(actor.identity_card_id.as_bytes().as_slice()).bind(actor.user_card_id.as_bytes().as_slice())
         .bind(actor.tenant_id.as_bytes().as_slice()).bind(batch.target_tenant_id().as_bytes().as_slice()).bind(batch.changes().len() as u16)
         .bind(batch.digest().as_slice()).bind([16u8;32].as_slice()).bind([17u8;32].as_slice()).execute(&mut **tx).await.unwrap();

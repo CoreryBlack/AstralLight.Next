@@ -17,7 +17,6 @@ use astral_db::{
     unified_candidate::{capture_card_candidates, CaptureBudget, CaptureCoverage},
     unified_deny_audit::{
         persist_deny_audit, reconcile_deny_audit, DenyAuditError, DenyAuditInput, DenyAuditIntent,
-        DenyReason,
     },
     unified_governance_ledger::{capture_batch_ledger, BatchLedgerError},
     unified_session_candidate::{
@@ -82,12 +81,12 @@ fn synthetic_governance_change(
         message_id: id(),
         actor,
         target_tenant_id: actor.tenant_id,
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id,
             generation: NonZeroU64::MIN,
             current_version: b"v1".to_vec(),
             current_hash: [1; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id,
             generation: NonZeroU64::new(generation).unwrap(),
@@ -188,6 +187,42 @@ async fn fresh_test_pool() -> MySqlPool {
     pool
 }
 
+/// Exact grants for the isolated mapping writer. Never install broad schema
+/// privileges or an audit/history mutation grant in a deployed writer.
+async fn mapping_writer_grants(pool: &MySqlPool, database: &str, user: &str) -> Vec<String> {
+    for name in [database, user] {
+        assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        );
+    }
+    assert!(database.starts_with("astral_rehearsal_") && user.starts_with("ut_"));
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE'",
+    ).bind(database).fetch_all(pool).await.unwrap();
+    assert!(!tables.is_empty());
+    tables
+        .into_iter()
+        .map(|table| {
+            assert!(table
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+            let access = match table.as_str() {
+                "unified_auth_sdk_mapping_history"
+                | "unified_auth_sdk_mapping_change"
+                | "unified_auth_deny_audit"
+                | "unified_auth_governance_audit"
+                | "unified_auth_identity_security_audit" => "SELECT,INSERT",
+                table if table.ends_with("_run") => "SELECT",
+                _ => "SELECT,INSERT,UPDATE",
+            };
+            format!("GRANT {access} ON `{database}`.`{table}` TO '{user}'@'%'")
+        })
+        .collect()
+}
+
 async fn isolated_pool() -> MySqlPool {
     assert_eq!(env::var("RUST_INTEGRATION_REQUIRED").as_deref(), Ok("1"));
     let database =
@@ -243,56 +278,54 @@ async fn schema_constraints_enforce_single_identity_and_overlay() {
     let first = id();
     let second = id();
     let mut tx = pool.begin().await.unwrap();
+    assert!(sqlx::query("INSERT INTO memory_user (user_id) VALUES (?)")
+        .bind(id().as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .is_err());
     assert!(
-        sqlx::query("INSERT INTO unified_auth_user (user_id) VALUES (?)")
+        sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'REVOKED')")
             .bind(id().as_bytes().as_slice())
             .execute(&mut *tx)
             .await
             .is_err()
     );
     assert!(
-        sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'REVOKED')")
+        sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'REVOKED')")
             .bind(id().as_bytes().as_slice())
             .execute(&mut *tx)
             .await
             .is_err()
     );
-    assert!(sqlx::query(
-        "INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'REVOKED')"
-    )
-    .bind(id().as_bytes().as_slice())
-    .execute(&mut *tx)
-    .await
-    .is_err());
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(user.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(tenant.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    assert!(sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state,valid_from,valid_until) VALUES (?,?,1,'ACTIVE',20,10)")
+    assert!(sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state,valid_from,valid_until) VALUES (?,?,1,'ACTIVE',20,10)")
         .bind(id().as_bytes().as_slice()).bind(user.as_bytes().as_slice()).execute(&mut *tx).await.is_err());
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(id().as_bytes().as_slice()).bind(user.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    let duplicate_identity = sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    let duplicate_identity = sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(id().as_bytes().as_slice()).bind(user.as_bytes().as_slice()).execute(&mut *tx).await.unwrap_err();
     assert!(duplicate_identity
         .as_database_error()
         .is_some_and(|e| e.is_unique_violation()));
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(card.as_bytes().as_slice()).bind(user.as_bytes().as_slice()).bind(tenant.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     for rule_set in [first, second] {
-        sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)")
+        sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)")
             .bind(rule_set.as_bytes().as_slice()).bind(tenant.as_bytes().as_slice()).bind(b"v1".as_slice()).execute(&mut *tx).await.unwrap();
     }
     let insert_binding = |binding: AuthorizationId,
                           rule_set: AuthorizationId,
                           layer: &'static str| {
-        sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,?,'self','self')")
+        sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,?,'SELF','SELF')")
             .bind(binding.into_bytes().to_vec()).bind(card.into_bytes().to_vec()).bind(rule_set.into_bytes().to_vec()).bind(layer)
     };
     insert_binding(id(), first, "OVERLAY")
@@ -326,19 +359,19 @@ async fn candidate_capture_preserves_dual_card_and_tenant_boundary() {
     let pool = isolated_pool().await;
     let identity = actor();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(identity.user_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(identity.tenant_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let budget = CaptureBudget::new(64, CAPTURE_DEADLINE).unwrap();
@@ -386,7 +419,7 @@ async fn candidate_reads_registry_binding_and_shared_ruleset_from_mysql() {
     .execute(&mut *tx)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(confirmer.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
@@ -398,18 +431,18 @@ async fn candidate_reads_registry_binding_and_shared_ruleset_from_mysql() {
     .execute(&mut *tx)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(identity.user_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(identity.tenant_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     for (set, binding, effect) in [
         (rule_set, binding, "DENY"),
         (allow_set, allow_binding, "ALLOW"),
@@ -417,12 +450,12 @@ async fn candidate_reads_registry_binding_and_shared_ruleset_from_mysql() {
         let content = format!(r#"{{"rules":[{{"ruleId":"one","resource":"{resource}","action":"read","effect":"{effect}"}}]}}"#).into_bytes();
         let hash_input = canonical_rule_set_version_bytes(version, &content, timestamp);
         let hash = rule_set_version_digest(version, &content, timestamp);
-        sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)").bind(set.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).bind(version.as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)").bind(set.as_bytes().as_slice()).bind(version.as_slice()).bind(&content).bind(timestamp.as_slice()).bind(&hash_input).bind(hash.as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE','self','self')").bind(binding.as_bytes().as_slice()).bind(identity.user_card_id.as_bytes().as_slice()).bind(set.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_binding_confirmation (confirmation_id,binding_id,rule_set_id,observed_version,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)").bind(set.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).bind(version.as_slice()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO memory_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)").bind(set.as_bytes().as_slice()).bind(version.as_slice()).bind(&content).bind(timestamp.as_slice()).bind(&hash_input).bind(hash.as_slice()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE','SELF','SELF')").bind(binding.as_bytes().as_slice()).bind(identity.user_card_id.as_bytes().as_slice()).bind(set.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO memory_binding_confirmation (confirmation_id,binding_id,rule_set_id,version_bytes,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)")
             .bind(id().as_bytes().as_slice()).bind(binding.as_bytes().as_slice()).bind(set.as_bytes().as_slice()).bind(version.as_slice()).bind(confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO unified_auth_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO memory_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)")
             .bind(id().as_bytes().as_slice()).bind(set.as_bytes().as_slice()).bind(version.as_slice()).bind(confirmer.as_bytes().as_slice()).bind(b"scope".as_slice()).bind(id().as_bytes().as_slice()).bind(timestamp.as_slice()).execute(&mut *tx).await.unwrap();
     }
     tx.commit().await.unwrap();
@@ -451,8 +484,14 @@ async fn candidate_reads_registry_binding_and_shared_ruleset_from_mysql() {
     assert_eq!(result.analysis.outcome, CandidateOutcome::MatchingDeny);
     assert_eq!(result.coverage, CaptureCoverage::Unknown);
     let before = capture.projection_candidate(request.observed_at).unwrap();
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET revoked_at=200,revoked_by=? WHERE binding_id=?")
-        .bind(confirmer.as_bytes().as_slice()).bind(binding.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE memory_binding_confirmation SET revoked_at=200,revoked_by=? WHERE binding_id=?",
+    )
+    .bind(confirmer.as_bytes().as_slice())
+    .bind(binding.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     let withdrawn = capture_card_candidates(
         &pool,
         identity,
@@ -479,18 +518,18 @@ async fn session_capture_observes_token_revocation_without_granting_coverage() {
     let token_id = id();
     let token_digest: [u8; 32] = Sha256::digest(Uuid::new_v4().as_bytes()).into();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(identity.user_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(identity.tenant_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_session_family (family_id,user_id,generation,family_state,expires_at) VALUES (?,?,1,'ACTIVE',400)").bind(family.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     let credential = insert_credential(&mut tx, identity.user_id).await;
     sqlx::query("INSERT INTO unified_auth_session (session_id,user_id,identity_card_id,user_card_id,tenant_id,family_id,credential_id,credential_generation,session_version,session_epoch,session_state,expires_at) VALUES (?,?,?,?,?,?,?,1,8,9,'ACTIVE',450)").bind(session.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).bind(family.as_bytes().as_slice()).bind(credential.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
@@ -591,20 +630,20 @@ async fn refresh_capture_validates_the_stored_credential_and_revocation() {
         .verify(&signed)
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(identity.user_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(identity.tenant_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(target.user_card_id.as_bytes().as_slice()).bind(target.user_id.as_bytes().as_slice()).bind(target.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'DISABLED',1)").bind(disabled_target.user_card_id.as_bytes().as_slice()).bind(disabled_target.user_id.as_bytes().as_slice()).bind(disabled_target.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')").bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(target.user_card_id.as_bytes().as_slice()).bind(target.user_id.as_bytes().as_slice()).bind(target.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'DISABLED',1)").bind(disabled_target.user_card_id.as_bytes().as_slice()).bind(disabled_target.user_id.as_bytes().as_slice()).bind(disabled_target.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_session_family (family_id,user_id,generation,family_state,expires_at) VALUES (?,?,1,'ACTIVE',?)").bind(family.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind((now + 1800) as i64).execute(&mut *tx).await.unwrap();
     let credential = insert_credential(&mut tx, identity.user_id).await;
     sqlx::query("INSERT INTO unified_auth_session (session_id,user_id,identity_card_id,user_card_id,tenant_id,family_id,credential_id,credential_generation,session_version,session_epoch,session_state,expires_at) VALUES (?,?,?,?,?,?,?,1,8,9,'ACTIVE',?)").bind(session.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice()).bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.tenant_id.as_bytes().as_slice()).bind(family.as_bytes().as_slice()).bind(credential.as_bytes().as_slice()).bind((now + 1200) as i64).execute(&mut *tx).await.unwrap();
@@ -738,11 +777,9 @@ async fn refresh_capture_validates_the_stored_credential_and_revocation() {
         let card_updater = tokio::spawn(async move {
             tokio::time::timeout(
                 CAPTURE_DEADLINE,
-                sqlx::query(
-                    "UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?",
-                )
-                .bind(target.user_card_id.into_bytes().to_vec())
-                .execute(&card_updater_pool),
+                sqlx::query("UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?")
+                    .bind(target.user_card_id.into_bytes().to_vec())
+                    .execute(&card_updater_pool),
             )
             .await
         });
@@ -752,7 +789,7 @@ async fn refresh_capture_validates_the_stored_credential_and_revocation() {
                     "SELECT COUNT(*) FROM information_schema.innodb_trx \
                  WHERE trx_state = 'LOCK WAIT' AND \
                  (trx_query LIKE 'UPDATE unified_auth_refresh_token%' OR \
-                  trx_query LIKE 'UPDATE unified_auth_user_card%')",
+                  trx_query LIKE 'UPDATE memory_user_card%')",
                 )
                 .fetch_one(&pool)
                 .await
@@ -894,7 +931,7 @@ async fn deny_audit_concurrent_idempotency_and_conflict() {
         session_id: id(),
         resource: "invoice".into(),
         action: "read".into(),
-        reason: DenyReason::MatchingDeny,
+        reason: policy_engine::UnifiedDenyReason::MatchingDeny,
         target_digest: [7; 32],
         dependencies_digest: [8; 32],
         decided_at: 100,
@@ -954,7 +991,7 @@ async fn blocked_deny_audit_returns_unknown_without_a_second_record() {
         session_id: id(),
         resource: "invoice".into(),
         action: "read".into(),
-        reason: DenyReason::NoMatchingAllow,
+        reason: policy_engine::UnifiedDenyReason::NoMatchingAllow,
         target_digest: [3; 32],
         dependencies_digest: [4; 32],
         decided_at: 100,
@@ -1049,7 +1086,7 @@ async fn ledger_capture_rejects_missing_audit_from_atomic_batch() {
     let admission = [11u8; 32];
     let scope = [12u8; 32];
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_governance_batch (batch_id,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,operation_count,batch_digest,admission_digest,scope_digest,committed_at) VALUES (?,?,?,?,?,?,2,?,?,?,100)")
+    sqlx::query("INSERT INTO unified_auth_governance_batch (batch_id,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,operation_count,batch_digest,admission_digest,scope_digest,action_at,committed_at) VALUES (?,?,?,?,?,?,2,?,?,?,100,100)")
         .bind(batch_id.as_bytes().as_slice()).bind(actor.user_id.as_bytes().as_slice()).bind(actor.identity_card_id.as_bytes().as_slice()).bind(actor.user_card_id.as_bytes().as_slice())
         .bind(actor.tenant_id.as_bytes().as_slice()).bind(actor.tenant_id.as_bytes().as_slice()).bind(digest.as_slice()).bind(admission.as_slice()).bind(scope.as_slice()).execute(&mut *tx).await.unwrap();
     for (ordinal, (event, change)) in events.iter().zip(&changes).enumerate() {

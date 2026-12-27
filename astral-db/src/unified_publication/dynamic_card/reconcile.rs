@@ -89,7 +89,7 @@ pub async fn reconcile_dynamic_card_creation_in_transaction(
         let verifier = UnifiedGovernanceAdmissionVerifier::new(authority.clone(), pinned_key)
             .map_err(|_| Error::Invalid)?;
         chain.verify_governance_admissions(&verifier).map_err(|_| Error::Conflict)?;
-        let row = sqlx::query("SELECT LEFT(user_id,17) AS user_id, LEFT(tenant_id,17) AS tenant_id FROM unified_auth_user_card WHERE user_card_id=?")
+        let row = sqlx::query("SELECT LEFT(user_id,17) AS user_id, LEFT(tenant_id,17) AS tenant_id FROM memory_user_card WHERE user_card_id=?")
             .bind(scope.aggregate_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await
             .map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
         let user: Vec<u8> = row.try_get("user_id").map_err(|_| Error::Unknown)?;

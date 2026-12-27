@@ -100,7 +100,7 @@ impl UnifiedSdkRecoveryTicket {
         original: UnifiedSdkOriginalBusinessOperation,
         client_request_digest: [u8; 32],
     ) -> Result<Self, UnifiedSdkRecoveryTicketError> {
-        let writer = authority.database.fingerprint();
+        let writer = authority.sdk_database().fingerprint();
         let registration = admission.registration_digest();
         if registration == [0; 32]
             || client_request_digest == [0; 32]
@@ -185,7 +185,7 @@ impl UnifiedBootstrapSelfAuthority {
         let writer = digest32(&wire.writer_fingerprint)?;
         let registration = digest32(&wire.registration_digest)?;
         let client_request_digest = digest32(&wire.client_request_digest)?;
-        if writer != self.database.fingerprint()
+        if writer != self.sdk_database().fingerprint()
             || registration != admission.registration_digest()
             || !admission.matches_policy_pins(
                 writer,

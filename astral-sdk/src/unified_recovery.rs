@@ -1,16 +1,13 @@
 //! Read-only lookup of a historical SDK business outcome.
 
 use astral_sdk_contracts::{
-    ApiResponseEnvelope, SignedUnifiedSdkBusinessObservation, UnifiedSdkBusinessRecoveryLookup,
+    SignedUnifiedSdkBusinessObservation, UnifiedSdkBusinessRecoveryLookup,
     UnifiedSdkBusinessRecoveryObservation, UnifiedSdkBusinessRecoveryRequest,
     UNIFIED_SDK_BUSINESS_RECOVERY_PATH,
 };
-use reqwest::{
-    header::{HeaderValue, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE},
-    StatusCode,
-};
+use reqwest::StatusCode;
 
-use crate::{read_bounded_response, AccessToken, SdkClient, SdkError};
+use crate::{transport, AccessToken, SdkClient, SdkError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SdkRecoveryError {
@@ -18,18 +15,6 @@ pub enum SdkRecoveryError {
     Sdk(#[from] SdkError),
     #[error("recovery outcome is pending; retain the original operation and audit id")]
     Pending { audit_id: Option<String> },
-}
-
-pub(super) fn canonical_audit_id(value: &str) -> bool {
-    value.len() == 36
-        && value != "00000000-0000-0000-0000-000000000000"
-        && value.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-            }
-        })
 }
 
 impl SdkClient {
@@ -55,66 +40,22 @@ impl SdkClient {
         )
         .map_err(SdkError::Contract)?;
         let body = serde_json::to_vec(&request).map_err(|_| SdkError::ResponseFormat)?;
-        let url = self
-            .endpoint
-            .join(UNIFIED_SDK_BUSINESS_RECOVERY_PATH)
-            .map_err(|_| SdkError::Configuration("invalid recovery endpoint path"))?;
+        let body = bytes::Bytes::from(body);
         let response = self
-            .http
-            .post(url)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .bearer_auth(access_token.expose())
-            .body(body.clone())
+            .post_once(UNIFIED_SDK_BUSINESS_RECOVERY_PATH, access_token, &body)?
             .send()
             .await
             .map_err(|_| SdkError::Transport)?;
         if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-            let mut ids = response
-                .headers()
-                .get_all("x-authorization-audit-id")
-                .iter();
-            let id = ids
-                .next()
-                .and_then(|value| value.to_str().ok())
-                .filter(|value| canonical_audit_id(value))
-                .map(str::to_owned);
             return Err(SdkRecoveryError::Pending {
-                audit_id: if ids.next().is_none() { id } else { None },
+                audit_id: transport::audit_id(response.headers()),
             });
         }
         if response.status() != StatusCode::OK {
             return Err(SdkError::HttpStatus(response.status()).into());
         }
-        let mut cache = response.headers().get_all(CACHE_CONTROL).iter();
-        if cache.next().and_then(|value| value.to_str().ok()) != Some("no-store")
-            || cache.next().is_some()
-        {
-            return Err(SdkError::ResponseFormat.into());
-        }
-        let mut types = response.headers().get_all(CONTENT_TYPE).iter();
-        if types.next().and_then(|value| value.to_str().ok()) != Some("application/json")
-            || types.next().is_some()
-        {
-            return Err(SdkError::ResponseFormat.into());
-        }
-        let mut encodings = response.headers().get_all(CONTENT_ENCODING).iter();
-        if encodings
-            .next()
-            .is_some_and(|value| value.as_bytes() != b"identity")
-            || encodings.next().is_some()
-        {
-            return Err(SdkError::ResponseFormat.into());
-        }
-        let bytes = read_bounded_response(response, self.max_response_bytes).await?;
-        let envelope: ApiResponseEnvelope<SignedUnifiedSdkBusinessObservation> =
-            serde_json::from_slice(&bytes).map_err(|_| SdkError::ResponseFormat)?;
-        if !envelope.success
-            || envelope.code != 200
-            || envelope.trace_id.as_deref() != Some(lookup.operation_id.as_str())
-        {
-            return Err(SdkError::PlatformFailure.into());
-        }
-        let observation = envelope.data.ok_or(SdkError::PlatformFailure)?;
+        let observation: SignedUnifiedSdkBusinessObservation =
+            transport::success(response, self.max_response_bytes, &lookup.operation_id).await?;
         observation
             .verify_current(
                 &self.decision_key,
@@ -134,7 +75,10 @@ mod tests {
     use axum::{
         body::Bytes,
         extract::State,
-        http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+        http::{
+            header::{AUTHORIZATION, CACHE_CONTROL},
+            HeaderMap, StatusCode,
+        },
         response::{IntoResponse, Response},
         routing::post,
         Json, Router,

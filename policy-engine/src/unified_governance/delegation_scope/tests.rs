@@ -78,12 +78,12 @@ fn plan_fixture_start(
             tenant_id: id(4),
         },
         target_tenant_id: id(tenant),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(5),
             generation: NonZeroU64::MIN,
             current_version: old.version().to_vec(),
             current_hash: *old.hash(),
-        },
+        }),
         expected_binding_set: None,
         action: GovernanceAction::ReplaceRuleSetVersion {
             rule_set_id: id(5),
@@ -422,12 +422,12 @@ fn retained_self_outcome(
         message_id: id(11),
         actor,
         target_tenant_id: actor.tenant_id,
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(5),
             generation: NonZeroU64::MIN,
             current_version: old.version().to_vec(),
             current_hash: *old.hash(),
-        },
+        }),
         expected_binding_set: None,
         action: GovernanceAction::ReplaceRuleSetVersion {
             rule_set_id: id(5),

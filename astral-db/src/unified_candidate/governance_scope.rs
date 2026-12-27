@@ -24,8 +24,8 @@ use sqlx::{MySql, Transaction};
 use uuid::Uuid;
 
 use super::{
-    capture_card_for_observation, lock_governance_binding_candidates, CaptureBudget,
-    CardCandidateCapture, GovernanceBindingLockError, GovernanceDelegationCaptureRequest,
+    capture_card_for_observation, lock_batch_rows, CaptureBudget, CardCandidateCapture,
+    GovernanceBindingLockError, GovernanceDelegationCaptureRequest,
     LockedAuthenticatedActorPolicyScope,
 };
 use crate::{unified_tenant_tree::UnifiedTenantRelationObservation, UnifiedDatabaseAuthority};
@@ -47,6 +47,7 @@ impl LockedDelegationObservation {
 /// This guard neither authorizes a mutation nor proves complete writer coverage.
 pub struct LockedGovernanceScope<'a, 'db> {
     transaction: &'a mut Transaction<'db, MySql>,
+    reads: crate::unified_policy_snapshot::LockedActorRows,
     scope_id: AuthorizationId,
     context: UnifiedGatewayContext,
     actor: CandidateIdentity,
@@ -88,11 +89,8 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
         let tx = self.transaction();
         let (observed_at, relation, binding_steps, steps, plan) =
             tokio::time::timeout(timeout, async {
-                authority
-                    .verify_in_tx(tx)
-                    .await
-                    .map_err(|_| GovernanceBindingLockError::Unknown)?;
-                let observed_at = crate::unified_authority::database_time(tx)
+                let observed_at = authority
+                    .verified_time(tx)
                     .await
                     .map_err(|_| GovernanceBindingLockError::Unknown)?;
                 let relation = crate::unified_tenant_tree::capture_in_tx(
@@ -102,18 +100,8 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
                 )
                 .await
                 .map_err(|_| GovernanceBindingLockError::Conflict)?;
-                let mut cards =
-                    lock_governance_binding_candidates(tx, authority, batch, observed_at, timeout)
-                        .await?;
-                let binding_steps = cards.steps().to_vec();
-                let mut sets = cards.lock_rule_sets(authority, batch, timeout).await?;
-                let versions = sets.versions().to_vec();
-                let mut confirmations = sets
-                    .lock_binding_confirmations(authority, batch, observed_at, timeout)
-                    .await?;
-                let impacts = confirmations
-                    .lock_affected_bindings(authority, batch, timeout)
-                    .await?;
+                let (binding_steps, versions, impacts) =
+                    lock_batch_rows(tx, authority, batch, observed_at).await?;
                 let steps = impacts.steps().to_vec();
                 let plan = plan_governance_rule_impacts(batch, &steps, &versions)
                     .map_err(|_| GovernanceBindingLockError::Conflict)?;
@@ -129,6 +117,7 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
             .map_err(|_| GovernanceBindingLockError::Unknown)??;
         Ok(LockedGovernanceScope {
             transaction: tx,
+            reads: Default::default(),
             scope_id: AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
             context,
             actor,
@@ -208,7 +197,18 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
         self.observed_at
     }
     pub fn transaction(&mut self) -> &mut Transaction<'db, MySql> {
+        // A caller with raw transaction access can issue DML, even under
+        // repeatable read. No actor rows may survive that handoff.
+        self.reads = Default::default();
         self.transaction
+    }
+
+    pub fn policy_reader(&mut self) -> crate::unified_policy_snapshot::LockedPolicyReader<'_, 'db> {
+        crate::unified_policy_snapshot::LockedPolicyReader {
+            transaction: self.transaction,
+            rows: &mut self.reads,
+            context: &self.context,
+        }
     }
 
     /// Read the selected writer's time while retaining the same locks. This is
@@ -223,10 +223,7 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
         }
         let now = tokio::time::timeout(timeout, async {
             authority
-                .verify_in_tx(self.transaction)
-                .await
-                .map_err(|_| GovernanceBindingLockError::Unknown)?;
-            crate::unified_authority::database_time(self.transaction)
+                .verified_time(self.transaction)
                 .await
                 .map_err(|_| GovernanceBindingLockError::Unknown)
         })
@@ -300,7 +297,17 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
             .ok_or(GovernanceBindingLockError::Conflict)?;
         let relation = self.relation.candidate_relation();
         let target = match requirement.target() {
-            GovernanceTarget::Binding {
+            GovernanceTarget::Confirmation {
+                tenant_id,
+                confirmation_id: binding_id,
+                beneficiary_user_id,
+            }
+            | GovernanceTarget::UserCard {
+                tenant_id,
+                user_card_id: binding_id,
+                beneficiary_user_id,
+            }
+            | GovernanceTarget::Binding {
                 tenant_id,
                 binding_id,
                 beneficiary_user_id,
@@ -328,7 +335,12 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
                 object_key: rule_set_id.as_bytes().to_vec(),
                 tenant: tenant_id,
                 relation,
-                revision: change.draft().expected_rule_set.generation,
+                revision: change
+                    .draft()
+                    .expected_rule_set
+                    .as_ref()
+                    .ok_or(GovernanceBindingLockError::Conflict)?
+                    .generation,
                 valid_until: None,
             },
         };
@@ -343,6 +355,7 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
         request: &BoundUnifiedGovernanceRequest,
         timeout: Duration,
     ) -> Result<LockedDelegationObservation, GovernanceBindingLockError> {
+        self.reads.begin_phase();
         let source = self
             .delegation_source(request, timeout, RuleVersionRead::Full)
             .await?;
@@ -359,6 +372,7 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
         let digest = rules
             .delegation_digest(self.scope_digest())
             .map_err(|_| GovernanceBindingLockError::Conflict)?;
+        self.reads.full = Some(Box::new(source));
         Ok(LockedDelegationObservation { digest, outcome })
     }
 
@@ -368,13 +382,28 @@ impl<'db> LockedGovernanceScope<'_, 'db> {
         prior: &LockedDelegationObservation,
         timeout: Duration,
     ) -> Result<bool, GovernanceBindingLockError> {
-        let source = self
-            .delegation_source(request, timeout, RuleVersionRead::Metadata)
-            .await?;
+        if !self.matches_request(request) || timeout.is_zero() || timeout > Duration::from_secs(30)
+        {
+            return Err(GovernanceBindingLockError::InvalidRequest);
+        }
+        // Only immutable actor data from this locked phase can be reused.
+        // Raw transaction access clears both slots. Publication heads, actor
+        // validity and writer time are checked again by the recheck below.
+        let source = match self.reads.slot(RuleVersionRead::Metadata).take() {
+            Some(source) => *source,
+            None => {
+                self.delegation_source(request, timeout, RuleVersionRead::Metadata)
+                    .await?
+            }
+        };
+        self.reads.begin_phase();
         let digest = source
             .captured_rules()
             .delegation_digest(self.scope_digest())
             .map_err(|_| GovernanceBindingLockError::Conflict)?;
+        if prior.digest == digest {
+            self.reads.metadata = Some(Box::new(source));
+        }
         Ok(prior.digest == digest)
     }
 

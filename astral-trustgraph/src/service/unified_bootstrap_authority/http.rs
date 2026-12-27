@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use astral_common::unified_gateway::{unified_policy_denial_response, ObservedGatewayRequest};
+use astral_common::unified_gateway::ObservedGatewayRequest;
 use astral_types::unified_authorization::AuthorizationId;
 use axum::{
     body::to_bytes,
@@ -32,10 +32,11 @@ struct SelfContext {
 
 #[derive(Clone)]
 enum SelfReads {
+    #[cfg(any(test, feature = "test-support"))]
     Durable(Arc<UnifiedBootstrapSelfAuthority>),
     Memory(
         Arc<UnifiedBootstrapSelfAuthority>,
-        super::partition_reads::Reads,
+        super::replica_reads::Reads,
     ),
 }
 
@@ -43,6 +44,7 @@ impl UnifiedBootstrapSelfAuthority {
     /// The handler returns only the authenticated user's own verified context.
     /// It performs Gateway verification and PolicyEngine authorization itself;
     /// it must not be used as a middleware for other business handlers.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn self_read_router(self: Arc<Self>) -> Router {
         let path = self.route.path.clone();
         Router::new()
@@ -50,21 +52,15 @@ impl UnifiedBootstrapSelfAuthority {
             .with_state(SelfReads::Durable(self))
     }
 
-    pub(crate) fn partition_read_router(
-        self: Arc<Self>,
-        node: Arc<crate::service::unified_governance_fence_node::GovernanceFenceNode>,
-        sessions: astral_db::unified_governance_fence::SessionFenceVerifier,
-    ) -> Result<(Router, tokio::task::JoinHandle<()>), policy_engine::UnifiedPolicyRepositoryError>
-    {
-        let (reads, worker) = self.start_partition_reads(node, sessions)?;
-        Ok((self.memory_router(reads), worker))
-    }
-
-    pub(super) fn memory_router(self: Arc<Self>, reads: super::partition_reads::Reads) -> Router {
+    pub(super) fn memory_router(self: Arc<Self>, reads: super::replica_reads::Reads) -> Router {
         Router::new()
             .route(&self.route.path, get(self_context))
             .with_state(SelfReads::Memory(self.clone(), reads.clone()))
-            .merge(self.rule_set_reads(Some(reads)))
+            .merge(
+                self.clone()
+                    .card_reads(super::rule_set_read::ReadSource::Replica(reads.clone())),
+            )
+            .merge(self.rule_set_reads(super::rule_set_read::ReadSource::Replica(reads)))
     }
 
     /// Isolated rehearsal only. No production route or configuration can
@@ -81,13 +77,18 @@ impl UnifiedBootstrapSelfAuthority {
             return Err(Error);
         }
         let bound = self.bind(headers, actual).map_err(|_| Error)?;
-        let reads = self.fixture_partition(bound.bound, deadline).await?;
-        Ok(self.memory_router(reads))
+        let reads = self.fixture_replica(bound.bound, deadline).await?;
+        Ok(astral_common::unified_runtime::scoped_requests(
+            self.memory_router(reads),
+        ))
     }
 }
 
 async fn self_context(State(reads): State<SelfReads>, request: Request) -> Response {
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "handler", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let authority = match &reads {
+        #[cfg(any(test, feature = "test-support"))]
         SelfReads::Durable(authority) => authority,
         SelfReads::Memory(authority, _) => authority,
     };
@@ -109,10 +110,14 @@ async fn self_context(State(reads): State<SelfReads>, request: Request) -> Respo
         body: &body,
         operation_id: None,
     };
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "bind", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let bound = match authority.bind(&parts.headers, &actual) {
         Ok(bound) => bound,
         Err(_) => return response(StatusCode::UNAUTHORIZED),
     };
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "policy_request", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let audit_id = AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes());
     let policy_request = match bound.policy_request(audit_id, Duration::from_secs(30)) {
         Ok(request) => request,
@@ -122,7 +127,10 @@ async fn self_context(State(reads): State<SelfReads>, request: Request) -> Respo
         }
     };
     let decision = match &reads {
+        #[cfg(any(test, feature = "test-support"))]
         SelfReads::Durable(_) => {
+            #[cfg(feature = "test-support")]
+            tracing::event!(name: "durable_engine", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
             let Ok(engine) = authority.policy_engine() else {
                 tracing::error!("unified self-context policy engine unavailable");
                 return response(StatusCode::SERVICE_UNAVAILABLE);
@@ -130,22 +138,22 @@ async fn self_context(State(reads): State<SelfReads>, request: Request) -> Respo
             engine.evaluate(&policy_request, &bound).await
         }
         SelfReads::Memory(_, directory) => {
-            let Some(slot) = directory.acquire(&bound.bound).await else {
+            #[cfg(feature = "test-support")]
+            tracing::event!(name: "directory", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+            let Some(slot) = directory.acquire(bound.bound.gateway()) else {
                 return super::rule_set_read::read_error_response(
-                    super::rule_set_read::ReadError::Cold,
+                    super::rule_set_read::ReadError::Unknown,
                 );
             };
-            slot.evaluate_read(
-                directory.engine(),
-                &policy_request,
-                bound.bound.gateway().candidate_token_session(),
-                &bound,
-            )
-            .await
+            #[cfg(feature = "test-support")]
+            tracing::event!(name: "slot", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+            slot.evaluate(directory, &policy_request, &bound).await
         }
     };
     match decision {
         UnifiedPolicyDecision::Allow { validity, .. } => {
+            #[cfg(feature = "test-support")]
+            tracing::event!(name: "serialize", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
             let identity = bound.identity();
             let mut response = Json(SelfContext {
                 user_id: identity.user_id,
@@ -171,6 +179,8 @@ async fn self_context(State(reads): State<SelfReads>, request: Request) -> Respo
                 );
                 return self::response(StatusCode::SERVICE_UNAVAILABLE);
             }
+            #[cfg(feature = "test-support")]
+            tracing::event!(name: "guard_body", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
             super::guarded_response::hold_buffered_response(response, validity, deadline)
                 .unwrap_or_else(|_| {
                     tracing::error!(
@@ -180,12 +190,9 @@ async fn self_context(State(reads): State<SelfReads>, request: Request) -> Respo
                     self::response(StatusCode::SERVICE_UNAVAILABLE)
                 })
         }
-        decision @ UnifiedPolicyDecision::Deny { .. } => {
-            let result = unified_policy_denial_response(&decision);
+        decision @ (UnifiedPolicyDecision::Deny { .. }
+        | UnifiedPolicyDecision::WithheldDeny { .. }) => {
             if bound.transport_is_current() {
-                let UnifiedPolicyDecision::Deny { validity, .. } = decision else {
-                    unreachable!("matched denial")
-                };
                 let Some(deadline) = bound.bound.gateway().local_transport_deadline() else {
                     tracing::error!(
                         elapsed_ms = started.elapsed().as_millis(),
@@ -193,14 +200,15 @@ async fn self_context(State(reads): State<SelfReads>, request: Request) -> Respo
                     );
                     return response(StatusCode::SERVICE_UNAVAILABLE);
                 };
-                super::guarded_response::hold_buffered_response(result, validity, deadline)
-                    .unwrap_or_else(|_| {
+                super::guarded_response::hold_denial_response(decision, deadline).unwrap_or_else(
+                    |_| {
                         tracing::error!(
                             elapsed_ms = started.elapsed().as_millis(),
                             "unified self-context response guard rejected deny"
                         );
                         response(StatusCode::SERVICE_UNAVAILABLE)
-                    })
+                    },
+                )
             } else {
                 let mut result = response(StatusCode::SERVICE_UNAVAILABLE);
                 if let Ok(value) = audit_id.to_string().parse() {
@@ -211,35 +219,9 @@ async fn self_context(State(reads): State<SelfReads>, request: Request) -> Respo
                 result
             }
         }
-        UnifiedPolicyDecision::Pending { reason, audit } => {
-            let mut result = response(StatusCode::SERVICE_UNAVAILABLE);
-            tracing::error!(elapsed_ms = started.elapsed().as_millis(), pending_reason = ?reason, has_audit_intent = audit.is_some(), "unified self-context policy decision pending");
-            if let Some(intent) = audit {
-                // This log is a recovery hint, not durable audit proof. The
-                // same exact intent must be reconciled before any retry.
-                tracing::error!(
-                    pending_reason = ?reason,
-                    audit_id = %intent.audit_id,
-                    actor_user_id = %intent.actor.user_id,
-                    identity_card_id = %intent.actor.identity_card_id,
-                    user_card_id = %intent.actor.user_card_id,
-                    tenant_id = %intent.actor.tenant_id,
-                    session_id = %intent.session_id,
-                    resource = %intent.resource,
-                    action = %intent.action,
-                    deny_reason = ?intent.reason,
-                    request_digest = %hex::encode(intent.request_digest),
-                    evidence_digest = %hex::encode(intent.evidence_digest),
-                    decided_at = intent.decided_at,
-                    "unified deny audit needs reconciliation"
-                );
-                if let Ok(value) = intent.audit_id.to_string().parse() {
-                    result
-                        .headers_mut()
-                        .insert("x-authorization-audit-id", value);
-                }
-            }
-            result
+        UnifiedPolicyDecision::Pending { reason } => {
+            tracing::error!(elapsed_ms = started.elapsed().as_millis(), pending_reason = ?reason, "unified self-context policy decision pending");
+            response(StatusCode::SERVICE_UNAVAILABLE)
         }
     }
 }

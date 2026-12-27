@@ -1,4 +1,4 @@
-//! PolicyEngine tenant-isolation tests for the strict published-evidence path.
+//! PolicyEngine tenant-isolation tests for the retired integer context.
 
 #[path = "support/published.rs"]
 mod published;
@@ -7,13 +7,10 @@ use std::sync::Arc;
 
 use astral_types::{PolicyContext, ResourceOwnershipScope};
 use policy_engine::{DataScopeFilter, DataScopeFilterResolver, PolicyEngine};
-use published::{
-    assert_allow, assert_deny, canonical_grant, ready_evidence, strict_context, strict_scope,
-    PublishedRepo,
-};
+use published::{assert_deny, canonical_grant, ready_evidence, strict_context, PublishedRepo};
 
 #[tokio::test]
-async fn test_multi_tenant_same_resource_allow_and_deny() {
+async fn retired_matching_and_nonmatching_tenants_are_both_pending() {
     let engine = PolicyEngine::new();
     let repo = PublishedRepo::from_evidence(vec![
         ready_evidence(
@@ -38,7 +35,7 @@ async fn test_multi_tenant_same_resource_allow_and_deny() {
             &repo,
         )
         .await;
-    assert_allow(&allow);
+    assert_deny(&allow, "AUTHORIZATION_PENDING");
 
     let deny = engine
         .evaluate(
@@ -46,17 +43,8 @@ async fn test_multi_tenant_same_resource_allow_and_deny() {
             &repo,
         )
         .await;
-    assert_deny(&deny, "DEFAULT_DENY");
-    assert_eq!(
-        repo.published_reads(),
-        3,
-        "ALLOW reads initial/final; DENY reads initial"
-    );
-    let scopes = repo.scopes();
-    assert_eq!(scopes.len(), 3);
-    assert_eq!(scopes[0], strict_scope(100, 1000, 2000, Some(10)));
-    assert_eq!(scopes[1], strict_scope(100, 1000, 2000, Some(10)));
-    assert_eq!(scopes[2], strict_scope(200, 2000, 3000, Some(20)));
+    assert_deny(&deny, "AUTHORIZATION_PENDING");
+    assert!(repo.scopes().is_empty());
 }
 
 #[tokio::test]
@@ -74,17 +62,11 @@ async fn test_tenant_id_in_context_preserved() {
     let ctx = strict_context(1, 42, 42, Some(10), "test", "read");
 
     let decision = engine.evaluate(&ctx, &repo).await;
-    assert_allow(&decision);
+    assert_deny(&decision, "AUTHORIZATION_PENDING");
     assert_eq!(ctx.tenant_id, Some(42));
     assert_eq!(ctx.domain_id, Some(10));
-    assert_eq!(repo.published_reads(), 2);
-    assert_eq!(
-        repo.scopes(),
-        vec![
-            strict_scope(42, 42, 1, Some(10)),
-            strict_scope(42, 42, 1, Some(10)),
-        ]
-    );
+    assert_eq!(repo.published_reads(), 0);
+    assert!(repo.scopes().is_empty());
 }
 
 #[tokio::test]
@@ -113,7 +95,7 @@ async fn test_cross_tenant_rule_no_cross_talk() {
             &repo,
         )
         .await;
-    assert_allow(&tenant_a);
+    assert_deny(&tenant_a, "AUTHORIZATION_PENDING");
 
     let tenant_b = engine
         .evaluate(
@@ -121,7 +103,7 @@ async fn test_cross_tenant_rule_no_cross_talk() {
             &repo,
         )
         .await;
-    assert_deny(&tenant_b, "DEFAULT_DENY");
+    assert_deny(&tenant_b, "AUTHORIZATION_PENDING");
 }
 
 #[tokio::test]
@@ -144,8 +126,8 @@ async fn test_same_card_wrong_tenant_is_pending_without_leakage() {
         )
         .await;
     assert_deny(&decision, "AUTHORIZATION_PENDING");
-    assert_eq!(repo.published_reads(), 1);
-    assert_eq!(repo.scopes(), vec![strict_scope(200, 1000, 1, Some(10))]);
+    assert_eq!(repo.published_reads(), 0);
+    assert!(repo.scopes().is_empty());
 }
 
 #[tokio::test]
@@ -167,7 +149,7 @@ async fn test_same_card_wrong_user_or_domain_fails_closed() {
             &repo,
         )
         .await;
-    assert_deny(&wrong_user, "DEFAULT_DENY");
+    assert_deny(&wrong_user, "AUTHORIZATION_PENDING");
 
     let wrong_domain = engine
         .evaluate(
@@ -175,15 +157,9 @@ async fn test_same_card_wrong_user_or_domain_fails_closed() {
             &repo,
         )
         .await;
-    assert_deny(&wrong_domain, "DEFAULT_DENY");
-    assert_eq!(repo.published_reads(), 2);
-    assert_eq!(
-        repo.scopes(),
-        vec![
-            strict_scope(100, 1000, 2, Some(10)),
-            strict_scope(100, 1000, 1, Some(20)),
-        ]
-    );
+    assert_deny(&wrong_domain, "AUTHORIZATION_PENDING");
+    assert_eq!(repo.published_reads(), 0);
+    assert!(repo.scopes().is_empty());
 }
 
 #[tokio::test]
@@ -194,17 +170,14 @@ async fn test_missing_or_unpublished_evidence_is_pending() {
     let missing = PublishedRepo::missing();
     let missing_decision = engine.evaluate(&ctx, &missing).await;
     assert_deny(&missing_decision, "AUTHORIZATION_PENDING");
-    assert_eq!(missing.published_reads(), 1);
-    assert_eq!(missing.scopes(), vec![strict_scope(100, 1000, 1, Some(10))]);
+    assert_eq!(missing.published_reads(), 0);
+    assert!(missing.scopes().is_empty());
 
     let unpublished = PublishedRepo::unpublished(100, 1000);
     let unpublished_decision = engine.evaluate(&ctx, &unpublished).await;
     assert_deny(&unpublished_decision, "AUTHORIZATION_PENDING");
-    assert_eq!(unpublished.published_reads(), 1);
-    assert_eq!(
-        unpublished.scopes(),
-        vec![strict_scope(100, 1000, 1, Some(10))]
-    );
+    assert_eq!(unpublished.published_reads(), 0);
+    assert!(unpublished.scopes().is_empty());
 }
 
 #[tokio::test]
@@ -245,19 +218,14 @@ async fn test_concurrent_multi_tenant_evaluations_use_positive_ids() {
                 "read",
             );
             let decision = engine.evaluate(&ctx, repo.as_ref()).await;
-            assert_allow(&decision);
+            assert_deny(&decision, "AUTHORIZATION_PENDING");
         }));
     }
     for handle in handles {
         handle.await.unwrap();
     }
-    assert_eq!(repo.published_reads(), 20);
-    let scopes = repo.scopes();
-    assert_eq!(scopes.len(), 20);
-    for index in 0..10i64 {
-        let expected = strict_scope(100 + index, 1000 + index, 2000 + index, Some(3000 + index));
-        assert_eq!(scopes.iter().filter(|scope| **scope == expected).count(), 2);
-    }
+    assert_eq!(repo.published_reads(), 0);
+    assert!(repo.scopes().is_empty());
 }
 
 #[tokio::test]
@@ -276,13 +244,13 @@ async fn test_inactive_card_rejected_multi_tenant() {
     for tenant_id in [100i64, 200, 300] {
         let ctx = strict_context(1, 1000, tenant_id, Some(10), "test", "read");
         let decision = engine.evaluate(&ctx, &repo).await;
-        assert_deny(&decision, "CARD_DISABLED");
+        assert_deny(&decision, "AUTHORIZATION_PENDING");
     }
     assert_eq!(repo.published_reads(), 0);
 }
 
 #[tokio::test]
-async fn test_benchmark_fixture_disables_scope_samples_without_bypassing_strict_reads() {
+async fn test_benchmark_fixture_does_not_trigger_retired_evidence_reads() {
     let ctx = strict_context(1, 1000, 100, Some(10), "test", "read");
     let grant = canonical_grant(7, 100, Some(10), 1000, 1, "test", "read");
     for repo in [
@@ -293,8 +261,11 @@ async fn test_benchmark_fixture_disables_scope_samples_without_bypassing_strict_
             vec![grant.clone()],
         )]),
     ] {
-        assert_allow(&PolicyEngine::new().evaluate(&ctx, &repo).await);
-        assert_eq!(repo.published_reads(), 2);
+        assert_deny(
+            &PolicyEngine::new().evaluate(&ctx, &repo).await,
+            "AUTHORIZATION_PENDING",
+        );
+        assert_eq!(repo.published_reads(), 0);
         assert!(repo.scopes().is_empty());
         repo.reset_counters();
         assert_eq!(repo.published_reads(), 0);
@@ -303,10 +274,10 @@ async fn test_benchmark_fixture_disables_scope_samples_without_bypassing_strict_
     let empty = PublishedRepo::ready_empty_without_scope_recording(100, 1000);
     assert_deny(
         &PolicyEngine::new().evaluate(&ctx, &empty).await,
-        "DEFAULT_DENY",
+        "AUTHORIZATION_PENDING",
     );
     assert!(empty.scopes().is_empty());
-    assert_eq!(empty.published_reads(), 1);
+    assert_eq!(empty.published_reads(), 0);
     let missing = PublishedRepo::unavailable_without_scope_recording();
     assert_deny(
         &PolicyEngine::new().evaluate(&ctx, &missing).await,
@@ -346,8 +317,8 @@ async fn test_assisted_password_reset_rejects_crud_and_write_grants() {
         let decision = PolicyEngine::new()
             .evaluate(&assisted_password_reset_context(), &repo)
             .await;
-        assert_deny(&decision, "DEFAULT_DENY");
-        assert_eq!(repo.published_reads(), 1);
+        assert_deny(&decision, "AUTHORIZATION_PENDING");
+        assert_eq!(repo.published_reads(), 0);
     }
 }
 
@@ -366,13 +337,13 @@ async fn test_assisted_password_reset_grant_does_not_authorize_crud() {
         let mut ctx = assisted_password_reset_context();
         ctx.action = action.to_owned();
         let decision = PolicyEngine::new().evaluate(&ctx, &repo).await;
-        assert_deny(&decision, "DEFAULT_DENY");
+        assert_deny(&decision, "AUTHORIZATION_PENDING");
     }
-    assert_eq!(repo.published_reads(), 4);
+    assert_eq!(repo.published_reads(), 0);
 }
 
 #[tokio::test]
-async fn test_assisted_password_reset_requires_matching_scope_and_final_read() {
+async fn test_assisted_password_reset_cannot_use_matching_scope() {
     for resource in ["identity_users:42", "identity_users:*"] {
         let repo = PublishedRepo::from_grants(vec![canonical_grant(
             22,
@@ -386,15 +357,9 @@ async fn test_assisted_password_reset_requires_matching_scope_and_final_read() {
         let decision = PolicyEngine::new()
             .evaluate(&assisted_password_reset_context(), &repo)
             .await;
-        assert_allow(&decision);
-        assert_eq!(repo.published_reads(), 2);
-        assert_eq!(
-            repo.scopes(),
-            vec![
-                strict_scope(100, 1000, 1, Some(10)),
-                strict_scope(100, 1000, 1, Some(10)),
-            ]
-        );
+        assert_deny(&decision, "AUTHORIZATION_PENDING");
+        assert_eq!(repo.published_reads(), 0);
+        assert!(repo.scopes().is_empty());
     }
 
     let repo = PublishedRepo::from_grants(vec![canonical_grant(
@@ -409,11 +374,11 @@ async fn test_assisted_password_reset_requires_matching_scope_and_final_read() {
     let decision = PolicyEngine::new()
         .evaluate(&assisted_password_reset_context(), &repo)
         .await;
-    assert_deny(&decision, "DEFAULT_DENY");
+    assert_deny(&decision, "AUTHORIZATION_PENDING");
 }
 
 #[tokio::test]
-async fn test_assisted_password_reset_keeps_existing_action_wildcard_semantics() {
+async fn test_assisted_password_reset_rejects_retired_action_wildcards() {
     for resource in ["identity_users:*", "*"] {
         let repo = PublishedRepo::from_grants(vec![canonical_grant(
             24,
@@ -427,8 +392,8 @@ async fn test_assisted_password_reset_keeps_existing_action_wildcard_semantics()
         let decision = PolicyEngine::new()
             .evaluate(&assisted_password_reset_context(), &repo)
             .await;
-        assert_allow(&decision);
-        assert_eq!(repo.published_reads(), 2);
+        assert_deny(&decision, "AUTHORIZATION_PENDING");
+        assert_eq!(repo.published_reads(), 0);
     }
 }
 
@@ -458,7 +423,7 @@ async fn test_assisted_password_reset_rejects_foreign_or_unresolved_target_scope
     let mut wrong_domain = assisted_password_reset_context();
     wrong_domain.resource_domain_id = Some(20);
     let decision = PolicyEngine::new().evaluate(&wrong_domain, &repo).await;
-    assert_deny(&decision, "DEFAULT_DENY");
+    assert_deny(&decision, "AUTHORIZATION_PENDING");
 }
 
 #[tokio::test]
@@ -471,7 +436,7 @@ async fn test_assisted_password_reset_missing_or_unpublished_evidence_stays_pend
             .evaluate(&assisted_password_reset_context(), &repo)
             .await;
         assert_deny(&decision, "AUTHORIZATION_PENDING");
-        assert_eq!(repo.published_reads(), 1);
+        assert_eq!(repo.published_reads(), 0);
     }
 
     let repo = PublishedRepo::inactive_with_evidence(vec![canonical_grant(
@@ -486,12 +451,12 @@ async fn test_assisted_password_reset_missing_or_unpublished_evidence_stays_pend
     let decision = PolicyEngine::new()
         .evaluate(&assisted_password_reset_context(), &repo)
         .await;
-    assert_deny(&decision, "CARD_DISABLED");
+    assert_deny(&decision, "AUTHORIZATION_PENDING");
     assert_eq!(repo.published_reads(), 0);
 }
 
 #[tokio::test]
-async fn test_identity_create_and_write_grants_keep_existing_create_access() {
+async fn test_identity_create_and_write_grants_cannot_create() {
     for action in ["create", "write"] {
         let repo = PublishedRepo::from_grants(vec![canonical_grant(
             27,
@@ -505,8 +470,8 @@ async fn test_identity_create_and_write_grants_keep_existing_create_access() {
         let mut ctx = assisted_password_reset_context();
         ctx.action = "create".to_owned();
         let decision = PolicyEngine::new().evaluate(&ctx, &repo).await;
-        assert_allow(&decision);
-        assert_eq!(repo.published_reads(), 2);
+        assert_deny(&decision, "AUTHORIZATION_PENDING");
+        assert_eq!(repo.published_reads(), 0);
     }
 }
 

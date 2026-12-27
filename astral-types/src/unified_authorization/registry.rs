@@ -34,7 +34,8 @@ pub enum RegistrationState {
 }
 
 /// A candidate resource declaration and its exact action names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegistryEntry {
     pub resource: String,
     pub actions: Vec<String>,
@@ -79,6 +80,17 @@ pub struct RegistrySnapshot {
 }
 
 impl RegistrySnapshot {
+    pub fn declarations(&self) -> Vec<RegistryEntry> {
+        self.entries
+            .iter()
+            .map(|(resource, item)| RegistryEntry {
+                resource: resource.clone(),
+                actions: item.actions.iter().cloned().collect(),
+                state: item.state,
+            })
+            .collect()
+    }
+
     pub fn new(
         generation: NonZeroU64,
         declarations: impl IntoIterator<Item = RegistryEntry>,

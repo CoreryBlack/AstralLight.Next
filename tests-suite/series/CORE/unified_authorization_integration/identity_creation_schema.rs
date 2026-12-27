@@ -54,12 +54,12 @@ async fn identity_creation_schema_preserves_atomic_receipt_constraints() {
     let credential = id();
     let operation = id();
     let mut tx = connection.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(user.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(identity.as_bytes().as_slice()).bind(user.as_bytes().as_slice())
         .execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_credential (credential_id,user_id,login_name,password_hash,credential_state,generation,mfa_required) VALUES (?,?,?,?,'ACTIVE',1,0)")
@@ -203,7 +203,7 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
         id(),
         owner.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(id(), key.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(), id(), key.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let fence_verifier = GovernanceFenceVerifier::new(owner.fingerprint(), membership).unwrap();
@@ -329,12 +329,12 @@ async fn identity_creation_candidate_binds_actor_tenant_and_recovery_request() {
         // Synthetic receipt insertion checks only the lock/recovery contract;
         // the eventual service must also bind its exact receipt and commit.
         let tx = scope.transaction();
-        sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+        sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
             .bind(user.as_bytes().as_slice())
             .execute(&mut **tx)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+        sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
             .bind(identity.as_bytes().as_slice()).bind(user.as_bytes().as_slice()).execute(&mut **tx).await.unwrap();
         sqlx::query("INSERT INTO unified_auth_credential (credential_id,user_id,login_name,password_hash,credential_state,generation,mfa_required) VALUES (?,?,?,?,'ACTIVE',1,0)")
             .bind(credential.as_bytes().as_slice()).bind(user.as_bytes().as_slice()).bind(login.as_bytes()).bind(b"isolated-verifier".as_slice()).execute(&mut **tx).await.unwrap();
@@ -570,7 +570,7 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user WHERE user_id=?")
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_user WHERE user_id=?")
         .bind(user.as_bytes().as_slice())
         .fetch_one(&pool)
         .await
@@ -590,12 +590,11 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
     .unwrap();
     assert_eq!(receipt["scopeTenantId"], f.identity.tenant_id.to_string());
     assert!(receipt.get("tenantId").is_none());
-    let cards: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_id=?")
-            .bind(user.as_bytes().as_slice())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let cards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_user_card WHERE user_id=?")
+        .bind(user.as_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(cards, 0);
     let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_identity_creation WHERE operation_id=? AND created_user_id=?")
         .bind(operation.as_bytes().as_slice()).bind(user.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
@@ -689,7 +688,7 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(response.headers().contains_key("x-authorization-audit-id"));
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user WHERE user_id=?")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_user WHERE user_id=?")
         .bind(denied_user.as_bytes().as_slice())
         .fetch_one(&pool)
         .await
@@ -715,7 +714,7 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user WHERE user_id=?")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_user WHERE user_id=?")
         .bind(rollback_user.as_bytes().as_slice())
         .fetch_one(&pool)
         .await
@@ -771,7 +770,7 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
         task.await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let remaining: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM unified_auth_user WHERE user_id=?), (SELECT COUNT(*) FROM unified_auth_identity_creation WHERE operation_id=?)")
+    let remaining: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM memory_user WHERE user_id=?), (SELECT COUNT(*) FROM unified_auth_identity_creation WHERE operation_id=?)")
         .bind(delayed_user.as_bytes().as_slice()).bind(delayed_operation.as_bytes().as_slice())
         .fetch_one(&pool).await.unwrap();
     assert_eq!(remaining, (0, 0));
@@ -934,7 +933,8 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
     let gateway = astral_gateway::unified_governance::UnifiedGovernanceGateway::new_identity(
         &profile,
         vec![42; 32],
-        &format!("http://{identity_address}"),
+        astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{identity_address}"))
+            .unwrap(),
     )
     .unwrap();
     let gateway_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -981,7 +981,7 @@ async fn identity_creation_http_requires_policy_and_recovers_exact_operation() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let source: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user WHERE user_id=?")
+    let source: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_user WHERE user_id=?")
         .bind(gateway_user.as_bytes().as_slice())
         .fetch_one(&pool)
         .await

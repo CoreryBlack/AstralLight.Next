@@ -5,10 +5,9 @@
 //! pass. The database URL is validated against the already-migrated schema; this
 //! test never reads application.yml or executes DDL.
 //!
-//! Run after the explicit migration job has completed:
+//! Requires a pre-existing historical fixture. The unified initializer does not provision it.
 //!
 //! ```text
-//! cargo run -p astral-db --bin astral-migrate
 //! RUST_INTEGRATION_REQUIRED=1 DATABASE_URL=... RABBITMQ_URL=... \
 //!   cargo test -p testsuite --test audit_replay_integration -- --ignored --nocapture
 //! ```

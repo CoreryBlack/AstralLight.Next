@@ -1,0 +1,37 @@
+[package]
+name = "astral-generation"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Durable generation decisions and admission for distributed AstralLight nodes"
+
+[dependencies]
+astral-types = { path = "../astral-types" }
+policy-engine = { path = "../policy-engine" }
+arc-swap.workspace = true
+astral-clock-source = { path = "../astral-clock-source" }
+base64 = "0.22.1"
+ed25519-dalek.workspace = true
+futures-util = "0.3"
+hex.workspace = true
+im = { workspace = true, features = ["serde"] }
+lapin.workspace = true
+miniz_oxide = "0.9.1"
+openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
+redb = "2.6.3"
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+astral-db = { path = "../astral-db" }
+sqlx.workspace = true
+tempfile = "3"
+tracing-subscriber.workspace = true
+
+[features]
+test-support = []

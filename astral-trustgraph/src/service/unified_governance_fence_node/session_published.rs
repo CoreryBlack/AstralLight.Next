@@ -6,10 +6,8 @@
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use astral_db::{
-    unified_governance_fence::{ExpectedSessionFenceAck, FenceNodeState, SessionFenceVerifier},
-    unified_session_barrier::{
-        lock_combined_recovery_fences, reconcile_session_fenced_ack, ActiveSessionBarrierPhase,
-    },
+    unified_governance_fence::{FenceNodeState, SessionFenceVerifier},
+    unified_session_barrier::{lock_combined_recovery_fences, ActiveSessionBarrierPhase},
 };
 use astral_mq::{
     unified_session_barrier::{SessionBarrierNoticePhase, UnifiedSessionBarrierNotice},
@@ -21,13 +19,15 @@ use astral_types::unified_authorization::{
 };
 use policy_engine::unified_request_fence::{LocalSessionDrainEvidence, LocalSessionFencePlan};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, Row};
+use sqlx::Row;
 
 use super::{validate_timeout, GovernanceFenceNode, GovernanceFenceNodeError};
 
 /// A same-owner, locally drained observation of the exact PUBLISHED bytes.
 /// The fenced scope remains installed and the broker message remains unacked.
 pub struct SessionPublishedNodeObservation {
+    pub(super) binding: [u8; 32],
+    pub(super) already_applied: bool,
     owner: Arc<()>,
     plan: SignedSessionFencePlan,
     fenced: SignedSessionFenceAck,
@@ -75,8 +75,9 @@ impl SessionPublishedNodeObservation {
 
 impl GovernanceFenceNode {
     /// Validate the received notice against both durable outbox messages,
-    /// pinned membership, node FENCED history and current local drain. The
-    /// second independent ACK read occurs after the first transaction closes.
+    /// pinned membership, node FENCED history and current local drain in the
+    /// same locked snapshot. APPLIED still requires independent reconciliation
+    /// after its writer commits, including on redelivery.
     pub async fn observe_session_published_message(
         &self,
         verifier: &SessionFenceVerifier,
@@ -103,8 +104,8 @@ impl GovernanceFenceNode {
                 || payload.membership_generation != self.membership.generation().get()
                 || payload.membership_digest != *self.membership.digest()
             { return Err(Error::Invalid); }
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
+            let observe = astral_generation::Phase::start("session_published", payload.operation_id);
+            let mut connection = astral_db::UnifiedConnection::acquire(&self.pool).await.map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
             let observed = async {
                 let mut combined = lock_combined_recovery_fences(&mut tx, &self.database, &self.membership,
@@ -122,6 +123,7 @@ impl GovernanceFenceNode {
                     || item.signed_plan().material.digest().map_err(|_| Error::Unknown)? != payload.plan_digest
                 { return Err(Error::Unknown); }
                 let plan = item.signed_plan().clone();
+                let admission = item.signed_admission().clone();
                 let request_digest = *item.request_digest();
                 let local = LocalSessionFencePlan::from_material(&plan.material).map_err(|_| Error::Unknown)?;
                 let drain = self.fence.drain_active_session_plan(&local).map_err(|_| Error::Unknown)?;
@@ -176,41 +178,41 @@ impl GovernanceFenceNode {
                     operation_id: payload.operation_id, plan_digest: payload.plan_digest,
                     phase: SessionFenceAckPhase::Fenced, evidence_digest: evidence,
                 }, signature };
-                verifier.verify_ack(&plan, &signed, &ExpectedSessionFenceAck {
-                    cluster_revision: signed_revision, node_id: self.node, incarnation_id: self.incarnation,
-                    node_generation: self.runtime_generation(), phase: SessionFenceAckPhase::Fenced,
-                }).map_err(|_| Error::Unknown)?;
-                self.fence.recheck_session_drain_evidence(&drain, &local).map_err(|_| Error::Unknown)?;
-                self.database.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
+                combined.verify_published_predecessor(&self.database, &signed)
+                    .await.map_err(|_| Error::Unknown)?;
+                self.fence.confirm_session_delivery_drain(&drain, &local).map_err(|_| Error::Unknown)?;
                 Ok::<_, Error>((
                     plan,
+                    admission,
                     local,
                     drain,
                     signed,
                     request_digest,
                     actual_digest,
                     revision,
+                    state == "APPLIED",
                 ))
             }.await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
-            drop(connection);
+            connection.release();
             let (
                 plan,
+                admission,
                 local,
                 drain,
                 fenced,
                 request_digest,
                 notice_digest,
                 cluster_revision,
+                already_applied,
             ) = observed?;
-            let ack = reconcile_session_fenced_ack(&self.pool, &self.database, &self.membership, verifier, &fenced, timeout)
-                .await.map_err(|_| Error::Unknown)?;
-            if ack.operation_id() != payload.operation_id || ack.node_id() != self.node
-                || ack.incarnation_id() != self.incarnation || ack.node_generation() != self.runtime_generation()
-                || ack.plan_digest() != &payload.plan_digest || ack.evidence_digest() != drain.digest()
-            { return Err(Error::Unknown); }
-            self.fence.recheck_session_drain_evidence(&drain, &local).map_err(|_| Error::Unknown)?;
+            let binding = astral_generation::Lifecycle::signed(&plan, &admission, &local)
+                .map_err(|_| Error::Unknown)?.evidence;
+            self.fence.confirm_session_delivery_drain(&drain, &local).map_err(|_| Error::Unknown)?;
+            observe.finish();
             Ok(SessionPublishedNodeObservation {
+                binding,
+                already_applied,
                 owner: Arc::clone(&self.owner),
                 plan,
                 fenced,
@@ -234,7 +236,7 @@ impl GovernanceFenceNode {
             && observed.fenced.material.evidence_digest == *observed.drain.digest()
             && self
                 .fence
-                .recheck_session_drain_evidence(&observed.drain, &observed.local)
+                .confirm_session_delivery_drain(&observed.drain, &observed.local)
                 .is_ok()
     }
 }

@@ -20,14 +20,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 struct MembershipManifest {
     cluster_id: String,
     membership_generation: u64,
-    members: Vec<MembershipMemberManifest>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MembershipMemberManifest {
-    node_id: String,
-    verification_key: String,
+    members: Vec<FenceMember>,
 }
 
 fn hex_32(value: &str, what: &'static str) -> anyhow::Result<[u8; 32]> {
@@ -114,18 +107,7 @@ pub fn from_env(
     let cluster_id = identity(&manifest.cluster_id, "session barrier cluster id")?;
     let generation = NonZeroU64::new(manifest.membership_generation)
         .ok_or_else(|| anyhow::anyhow!("session barrier membership generation is invalid"))?;
-    let mut members = Vec::with_capacity(manifest.members.len());
-    for member in &manifest.members {
-        let node_id = identity(&member.node_id, "session barrier node id")?;
-        let verification_key = hex_32(
-            &member.verification_key,
-            "session barrier node verification key",
-        )?;
-        members.push(
-            FenceMember::new(node_id, verification_key)
-                .map_err(|_| anyhow::anyhow!("session barrier member is invalid"))?,
-        );
-    }
+    let members = manifest.members;
     let membership =
         FenceMembership::prepare(cluster_id, database_fingerprint, generation, members)
             .map_err(|_| anyhow::anyhow!("session barrier membership is invalid"))?;

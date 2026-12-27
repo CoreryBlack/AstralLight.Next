@@ -1,50 +1,6 @@
-//! 内部测试控制面（S1-S15 分布式授权实验）—— 默认关闭、fail-closed 的只读状态端点。
-//!
-//! # 冻结契约（对齐 Java `TestControlController` 与
-//! `Docs/实验/分布式测试/run_distributed_cluster_test.sh` 的 `wait_ready` 探针）
-//!
-//! - 路径：`GET /main/api/v1/internal/test-control/worker-id`（本模块只注册该
-//!   只读端点；mutation/pump/probe/evaluate 等控制面能力明确不在本 slice）。
-//! - 请求头：`X-Test-Control-Token: <token>`。
-//! - 响应：顶层 JSON（刻意不包 `ApiResponse` 信封，探针直接读取顶层字段）：
-//!   `nodeId` / `workerId` / `configFingerprint` / `jvmStartTime` /
-//!   `processIdentityHash`。
-//!
-//! # 安全不变式（本模块存在的理由）
-//!
-//! 1. **默认关闭**：仅当 `ASTRAL_TEST_CONTROL_ENABLED=true` 且
-//!    `ASTRAL_TEST_CONTROL_TOKEN` 非空时才注册路由；配置缺失/无效一律
-//!    fail-closed——路由根本不存在（404），绝不暴露控制面。
-//! 2. **专用 token，常量时间比较**：复用
-//!    `astral_common::middleware::constant_time_eq` 字节
-//!    比较（通用原语，不共享任何密钥材料）；不复用 Gateway HMAC secret，不
-//!    硬编码 secret，绝不记录 token 值。
-//! 3. **不绕过中间件**：路由挂在 `/main/api/v1` 子路由内，照常经过 Gateway
-//!    签名与 `permission_check` 中间件（路径映射复用已注册资源 `monitor` 的
-//!    `read` 动作，与 `/consistency`、`/arbiter` 同级）。Java 侧
-//!    `SecurityConfig` 对该路径的 `permitAll` 是在案的 internal-test 例外；
-//!    Rust 侧本 slice 采取更保守策略：正常中间件链路全部保留，token 检查是
-//!    其上的额外纵深防御层，不是替代品。
-//! 4. **非敏感响应**：响应字段只含进程身份元数据（UUID、节点标签、非敏感
-//!    配置摘要哈希、进程启动时间、进程身份哈希——节点身份、pid 与进程 nonce
-//!    的摘要）；绝不包含凭据、DB URL、文件系统路径或 token 本身。
-//!
-//! # 与 harness 的对齐现状（review 修正）
-//!
-//! 本 Rust 端点保留完整中间件链路：请求必须同时通过（a）Gateway 身份头
-//! HMAC 验签、（b）`permission_check` 的 `monitor:read` 授权（映射见
-//! `api::permission_check::TRUSTGRAPH_PATH_RESOURCE_MAP`）以及（c）本模块的
-//! 常量时间 token 校验。harness（`run_distributed_cluster_test.sh`）的两种
-//! 栈模式探针能力不同：
-//! - Java 模式的 `wait_ready`（冻结契约）只发送 `X-Test-Control-Token`，不
-//!   带 Gateway 签名头，也没有 `monitor:read` 授权上下文，因此不能到达本
-//!   端点（会被签名/授权层拒绝）；
-//! - Rust 模式使用 `wait_ready_rust` + `probe_worker_id.py`：携带完整
-//!   Gateway v3 签名头、`monitor:read` 授权身份与 `X-Test-Control-Token`，
-//!   可以到达本端点。
-//!   Rust 场景协调器（scenario coordinator）仍未实现：就绪探针成功后，
-//!   attempt 以 BLOCKED（ATTEMPT_ABORTED 标记）结束，绝不报告 PASS。本模块
-//!   刻意不新增 `SKIP_PATHS` 或任何中间件旁路（安全不变式 3）。
+//! Retained worker identity probe for the former test harness.
+//! Neither unified runtime mounts this router. Its dedicated token cannot
+//! replace authorization. Production cannot construct the old AppState.
 
 use std::sync::{Arc, OnceLock};
 
@@ -275,8 +231,7 @@ impl WorkerIdStatus {
 /// `config` 为 `None`（未启用/配置无效）时不注册任何路由——请求在 Axum 层
 /// 自然 404，控制面完全不可见。`Some` 时注册冻结路径；调用顺带把进程身份
 /// 钉在启动期（`started_at`/`worker_id` 从启动即稳定，而不是首个请求时）。
-/// 路由仍挂在 `/main/api/v1` 子路由内，正常经过 Gateway 签名与
-/// `permission_check` 中间件；本函数不添加任何旁路。
+/// 仅构造旧探针的路由描述，统一运行链不挂载此入口。
 pub fn test_control_routes(config: Option<&Arc<TestControlConfig>>) -> Router<AppState> {
     if config.is_none() {
         return Router::new();

@@ -126,7 +126,7 @@ pub(super) async fn cards(
     card: Option<&[u8]>,
 ) -> Result<Vec<CandidateContentRow>, IdentityContentCaptureError> {
     use IdentityContentCaptureError as Error;
-    let rows = super::capture_util::target_query!(card,"SELECT user_card_id,user_id,tenant_id,CAST(card_state AS CHAR) AS card_state,binding_set_generation,valid_from,valid_until FROM unified_auth_user_card", " ORDER BY user_card_id", " WHERE user_card_id=?").bind(budget.sql_limit()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
+    let rows = super::capture_util::target_query!(card,"SELECT user_card_id,user_id,tenant_id,CAST(status AS CHAR) AS status,binding_set_generation,valid_from,valid_until FROM memory_user_card", " ORDER BY user_card_id", " WHERE user_card_id=?").bind(budget.sql_limit()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut output = Vec::with_capacity(rows.len());
     for row in rows {
         let key = id(row.try_get("user_card_id").map_err(|_| Error::Unknown)?)?;
@@ -136,7 +136,7 @@ pub(super) async fn cards(
             row.try_get("binding_set_generation")
                 .map_err(|_| Error::Unknown)?,
         )?;
-        let s: String = row.try_get("card_state").map_err(|_| Error::Unknown)?;
+        let s: String = row.try_get("status").map_err(|_| Error::Unknown)?;
         let mut value = prefix(ContentFamily::UserCards);
         value.extend_from_slice(&user);
         value.extend_from_slice(&tenant);
@@ -168,7 +168,7 @@ async fn capture(
         .map_err(|_| Error::Unknown)?;
     let mut budget = CaptureBudget::new(limits);
     let mut families = Vec::with_capacity(4);
-    let rows = sqlx::query("SELECT user_id,CAST(user_state AS CHAR) AS user_state FROM unified_auth_user ORDER BY user_id LIMIT ?")
+    let rows = sqlx::query("SELECT user_id,CAST(user_state AS CHAR) AS user_state FROM memory_user ORDER BY user_id LIMIT ?")
         .bind(budget.sql_limit()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut output = Vec::with_capacity(rows.len());
     for row in rows {
@@ -183,7 +183,7 @@ async fn capture(
         );
     }
     families.push((ContentFamily::Users, output));
-    let rows = sqlx::query("SELECT identity_card_id,user_id,generation,CAST(identity_state AS CHAR) AS identity_state,valid_from,valid_until FROM unified_auth_identity_card ORDER BY identity_card_id LIMIT ?")
+    let rows = sqlx::query("SELECT identity_card_id,user_id,generation,CAST(identity_state AS CHAR) AS identity_state,valid_from,valid_until FROM memory_identity_card ORDER BY identity_card_id LIMIT ?")
         .bind(budget.sql_limit()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut output = Vec::with_capacity(rows.len());
     for row in rows {
@@ -209,7 +209,7 @@ async fn capture(
         );
     }
     families.push((ContentFamily::IdentityCards, output));
-    let rows = sqlx::query("SELECT tenant_id,parent_tenant_id,CAST(tenant_state AS CHAR) AS tenant_state FROM unified_auth_tenant ORDER BY tenant_id LIMIT ?")
+    let rows = sqlx::query("SELECT tenant_id,parent_tenant_id,CAST(tenant_state AS CHAR) AS tenant_state FROM memory_tenant ORDER BY tenant_id LIMIT ?")
         .bind(budget.sql_limit()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     let mut output = Vec::with_capacity(rows.len());
     for row in rows {

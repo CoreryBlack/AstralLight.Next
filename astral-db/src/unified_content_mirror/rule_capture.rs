@@ -109,12 +109,13 @@ pub(super) async fn capture(
     let mut sets = Vec::new();
     let mut current_version = None;
     {
-        let mut rows = super::capture_util::target_query!(target,"SELECT LEFT(rule_set_id,17) AS rule_set_id,LEFT(owner_tenant_id,17) AS owner_tenant_id,LEFT(current_version,256) AS current_version,CAST(rule_set_state AS CHAR) AS rule_set_state,generation FROM unified_auth_rule_set", " ORDER BY rule_set_id", " WHERE rule_set_id=?").bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut rows = super::capture_util::target_query!(target,"SELECT LEFT(rule_set_id,17) AS rule_set_id,LEFT(owner_tenant_id,17) AS owner_tenant_id,LEFT(current_version_bytes,256) AS current_version_bytes,CAST(status AS CHAR) AS status,generation FROM memory_rule_set", " ORDER BY rule_set_id", " WHERE rule_set_id=?").bind(budget.sql_limit()).fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
             let key = id(row.try_get("rule_set_id").map_err(|_| Error::Unknown)?)?;
             let owner = id(row.try_get("owner_tenant_id").map_err(|_| Error::Unknown)?)?;
             let version = field(
-                row.try_get("current_version").map_err(|_| Error::Unknown)?,
+                row.try_get("current_version_bytes")
+                    .map_err(|_| Error::Unknown)?,
                 MAX_VERSION,
             )?;
             if scope
@@ -123,7 +124,7 @@ pub(super) async fn capture(
             {
                 current_version = Some(version.clone());
             }
-            let state: String = row.try_get("rule_set_state").map_err(|_| Error::Unknown)?;
+            let state: String = row.try_get("status").map_err(|_| Error::Unknown)?;
             let tag = match state.as_str() {
                 "ACTIVE" => 1,
                 "RETIRED" => 2,
@@ -156,7 +157,7 @@ pub(super) async fn capture(
             .push_bind(content_limit as u64)
             .push(") AS content_bytes,LEFT(timestamp_bytes,256) AS timestamp_bytes,LEFT(hash_input_bytes,")
             .push_bind(input_limit as u64)
-            .push(") AS hash_input_bytes,LEFT(hash_bytes,33) AS hash_bytes FROM unified_auth_rule_set_version");
+            .push(") AS hash_input_bytes,LEFT(hash_bytes,33) AS hash_bytes FROM memory_rule_set_version");
         if let Some(scope) = scope {
             let version = current_version.as_ref().ok_or(Error::Unknown)?;
             query

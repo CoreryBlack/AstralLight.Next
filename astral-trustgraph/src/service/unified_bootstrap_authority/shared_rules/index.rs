@@ -1,7 +1,8 @@
 //! Local semantic index. The signed wire SHA-256 remains the authority.
 //! A rule ID always addresses the same bucket even when wire order changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use im::OrdMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use astral_types::unified_authorization::{Rule, RuleSetContent};
@@ -11,12 +12,12 @@ type Hash = [u8; 32];
 const BASE: usize = 4096;
 const EMPTY: Hash = [0; 32];
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Index {
-    rules: BTreeMap<String, Arc<Rule>>,
-    actions: BTreeMap<(String, String), BTreeSet<String>>,
-    buckets: BTreeMap<usize, BTreeMap<String, Hash>>,
-    nodes: BTreeMap<usize, Hash>,
+    rules: OrdMap<String, Arc<Rule>>,
+    actions: OrdMap<(String, String), BTreeSet<String>>,
+    buckets: OrdMap<usize, OrdMap<String, Hash>>,
+    nodes: OrdMap<usize, Hash>,
 }
 
 fn bucket(id: &str) -> usize {
@@ -56,7 +57,7 @@ impl Index {
             let value = self
                 .rules
                 .get_mut(&rule.rule_id)
-                .expect("validated under exclusive lock");
+                .expect("validated in private successor");
             *value = Arc::clone(rule);
         }
         #[cfg(feature = "test-support")]
@@ -213,14 +214,10 @@ impl Index {
                 .entry((rule.resource.clone(), rule.action.clone()))
                 .or_default()
                 .insert(rule.rule_id.clone());
-            #[cfg(feature = "test-support")]
-            let started = std::time::Instant::now();
+            // A private builder may reuse its allocation. Persistent map
+            // path-copying ensures an older published snapshot stays intact.
             if let Some(old) = self.rules.get_mut(&rule.rule_id).and_then(Arc::get_mut) {
                 *old = rule;
-                #[cfg(feature = "test-support")]
-                if std::env::var_os("ASTRAL_TEST_RULE_LIFETIME").is_some() {
-                    eprintln!("RULE_IN_PLACE {}", started.elapsed().as_nanos());
-                }
             } else {
                 self.rules.insert(rule.rule_id.clone(), Arc::new(rule));
             }

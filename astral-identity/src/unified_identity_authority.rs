@@ -30,6 +30,7 @@ use astral_types::unified_authorization::{
 };
 use axum::http::HeaderMap;
 use ed25519_dalek::{Signer, SigningKey};
+use policy_engine::RequestOwner;
 use policy_engine::{
     unified_authority_attestation_message, PolicyEngine, UnifiedAuthorityProof,
     UnifiedCaptureNonce, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt, UnifiedPolicyEvidence,
@@ -38,13 +39,14 @@ use policy_engine::{
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use sqlx::{MySql, MySqlPool, Transaction};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[path = "unified_identity_authority/creation.rs"]
 mod creation;
 #[path = "unified_identity_authority/creation_http.rs"]
 mod creation_http;
+#[path = "unified_identity_authority/security.rs"]
+mod security;
 #[path = "unified_identity_authority/startup.rs"]
 pub(crate) mod startup;
 
@@ -81,6 +83,7 @@ pub struct UnifiedIdentityAuthority {
     max_gateway_skew_ms: u64,
     authority_digest: [u8; 32],
     rule_index: Arc<policy_engine::UnifiedRuleIndex>,
+    security_writer: Option<security::SecurityWriter>,
     local_request_fence: Option<Arc<policy_engine::unified_request_fence::LocalRequestFence>>,
 }
 
@@ -163,6 +166,7 @@ impl UnifiedIdentityAuthority {
             authority_digest: hash.finalize().into(),
             rule_index: Arc::default(),
             local_request_fence: None,
+            security_writer: None,
         })
     }
 
@@ -172,7 +176,12 @@ impl UnifiedIdentityAuthority {
         )
         .map_err(|_| UnifiedIdentityAuthorityError::Configuration)?;
         let engine = engine.with_unified_rule_index(Arc::clone(&self.rule_index));
-        let engine = match &self.local_request_fence {
+        let owner = astral_generation::request_control();
+        let fence = owner
+            .as_ref()
+            .map(|c| c.owner().fence())
+            .or(self.local_request_fence.as_ref());
+        let engine = match fence {
             Some(fence) => engine.with_unified_local_fence(Arc::clone(fence)),
             None => engine,
         };
@@ -274,7 +283,7 @@ impl UnifiedIdentityAuthority {
             .collect();
         Ok(UnifiedIdentityTransactionRepository {
             authority: self,
-            transaction: Mutex::new(scope.transaction()),
+            transaction: RequestOwner::new(scope.transaction()),
             bound,
             gateway_deadline,
             card_scope,
@@ -287,7 +296,7 @@ impl UnifiedIdentityAuthority {
 /// grant or a committed write. The observation signer is process-local.
 pub struct UnifiedIdentityTransactionRepository<'a, 'db> {
     authority: &'a UnifiedIdentityAuthority,
-    transaction: Mutex<&'a mut Transaction<'db, MySql>>,
+    transaction: RequestOwner<&'a mut Transaction<'db, MySql>>,
     bound: &'a BoundUnifiedRequest,
     gateway_deadline: Instant,
     card_scope: PublicationScope,
@@ -304,7 +313,7 @@ impl UnifiedPolicyRepository for UnifiedIdentityTransactionRepository<'_, '_> {
         if Instant::now() >= self.gateway_deadline {
             return Err(UnifiedPolicyRepositoryError);
         }
-        let mut tx = self.transaction.lock().await;
+        let tx = self.transaction.take()?;
         if Instant::now() >= self.gateway_deadline {
             return Err(UnifiedPolicyRepositoryError);
         }
@@ -318,7 +327,7 @@ impl UnifiedPolicyRepository for UnifiedIdentityTransactionRepository<'_, '_> {
             max_gateway_skew_ms: self.authority.max_gateway_skew_ms,
         };
         let evidence = capture_pinned_policy_evidence_in_transaction(
-            &mut tx,
+            tx,
             &pins,
             self.bound,
             request,
@@ -337,6 +346,7 @@ impl UnifiedPolicyRepository for UnifiedIdentityTransactionRepository<'_, '_> {
         if Instant::now() >= self.gateway_deadline {
             return Err(UnifiedPolicyRepositoryError);
         }
+        self.transaction.complete(tx);
         Ok(evidence)
     }
 

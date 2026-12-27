@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::AuthorizationId;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RollbackCheckpoint {
     pub generation: NonZeroU64,
     pub source_commitment: [u8; 32],

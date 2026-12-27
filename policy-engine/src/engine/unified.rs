@@ -32,11 +32,19 @@ use super::{
     PolicyEngine,
 };
 
+mod compound;
+pub use compound::{
+    UnifiedGroupEvidence, UnifiedGroupRecheck, UnifiedGroupRepository, UnifiedMutationPlan,
+};
+mod required_actions;
+pub(crate) use required_actions::{GroupFailure, RequiredActions};
 mod decision_proof;
+mod request_scope;
+pub use request_scope::with_unified_request_scope;
+pub(crate) use request_scope::{observe_root_time, with_root_context};
 mod fact_commitment;
 mod locked_read;
-mod memory_read;
-pub use memory_read::{UnifiedMemoryInstall, UnifiedMemoryReadSlot};
+
 mod rule_index;
 pub use rule_index::{UnifiedRuleIndex, UnifiedRuleReadPlan, VerifiedRuleConsumer};
 
@@ -45,8 +53,36 @@ pub use locked_read::{UnifiedLockedRead, UnifiedLockedReadProbe};
 
 use decision_proof::DecisionProof;
 
+// Capture timestamps and expiry checks must share the same monotonic clock.
+// Only unit tests can advance it alongside Tokio's request timeout.
+#[inline]
+fn observation_now() -> Instant {
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+    #[cfg(test)]
+    {
+        tokio::time::Instant::now().into_std()
+    }
+}
+
+#[inline]
+fn observation_elapsed(start: Instant) -> Duration {
+    #[cfg(not(test))]
+    {
+        start.elapsed()
+    }
+    #[cfg(test)]
+    {
+        observation_now().saturating_duration_since(start)
+    }
+}
+
 const MAX_BINDINGS: usize = 64;
-const MAX_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-node ceiling from handler dispatch through the last response frame.
+pub const UNIFIED_REQUEST_LIMIT: Duration = Duration::from_secs(30);
+use UNIFIED_REQUEST_LIMIT as MAX_TIMEOUT;
 /// Upper bound for a separately refreshed target-owner observation.
 pub const MAX_UNIFIED_FRESH_TARGET_OBSERVATION_MS: u64 = 5_000;
 
@@ -55,7 +91,8 @@ pub const MAX_UNIFIED_FRESH_TARGET_OBSERVATION_MS: u64 = 5_000;
 #[derive(Clone)]
 pub struct UnifiedPolicyRequest {
     rule_read: UnifiedRuleReadPlan,
-    additional_read_set: Option<AuthorizationId>,
+    additional_read_scope: Option<LocalFenceScope>,
+    exclusions: Vec<(String, String)>,
     identity: CandidateIdentity,
     resource: String,
     action: String,
@@ -136,7 +173,8 @@ impl UnifiedPolicyRequest {
         }
         Ok(Self {
             rule_read: RuleVersionRead::Full.into(),
-            additional_read_set: None,
+            additional_read_scope: None,
+            exclusions: Vec::new(),
             identity,
             resource,
             action,
@@ -151,6 +189,40 @@ impl UnifiedPolicyRequest {
         })
     }
 
+    /// Attach deny-only separation constraints from a locked policy owner.
+    /// The caller retains those locks through the business commit.
+    pub fn with_exclusions(
+        mut self,
+        pairs: Vec<(String, String)>,
+    ) -> Result<Self, UnifiedPolicyRequestError> {
+        if !self.exclusions.is_empty()
+            || pairs.len() > 64
+            || pairs.iter().any(|(r, a)| {
+                !valid_resource_action_identifiers(r, a)
+                    || (r == &self.resource && a == &self.action)
+            })
+        {
+            return Err(UnifiedPolicyRequestError);
+        }
+        self.exclusions = pairs;
+        self.exclusions.sort_unstable();
+        self.exclusions.dedup();
+        Ok(self)
+    }
+
+    fn bind_exclusions(&self, hash: &mut Sha256) {
+        if !self.exclusions.is_empty() {
+            hash.update(b"astrallight/unified-authorization/separation/1\0");
+            hash.update((self.exclusions.len() as u64).to_be_bytes());
+            for (resource, action) in &self.exclusions {
+                for field in [resource, action] {
+                    hash.update((field.len() as u64).to_be_bytes());
+                    hash.update(field.as_bytes());
+                }
+            }
+        }
+    }
+
     /// Add the independently verified target to the response fence even when
     /// the actor has no binding to that set. This can only constrain a read.
     pub fn with_rule_set_read_fence(
@@ -160,13 +232,51 @@ impl UnifiedPolicyRequest {
         if self.kind != UnifiedRequestKind::Read
             || self.resource != "rule_set"
             || self.action != "read"
-            || self.additional_read_set.is_some()
+            || self.additional_read_scope.is_some()
             || set.as_bytes() == &[0; 16]
             || !matches!(self.target, CandidateTarget::TenantObject {tenant:Some(tenant),..} if tenant==self.identity.tenant_id)
         {
             return Err(UnifiedPolicyRequestError);
         }
-        self.additional_read_set = Some(set);
+        self.additional_read_scope = Some(LocalFenceScope::RuleSet {
+            tenant: self.identity.tenant_id,
+            rule_set: set,
+        });
+        Ok(self)
+    }
+
+    /// Bind the exact application chosen by the verified SDK admission.
+    pub fn with_sdk_fence(mut self, app: &str) -> Result<Self, UnifiedPolicyRequestError> {
+        if app.is_empty()
+            || self.additional_read_scope.is_some()
+            || !self.requires_fresh_target_observation()
+        {
+            return Err(UnifiedPolicyRequestError);
+        }
+        self.additional_read_scope = Some(LocalFenceScope::SdkApplication {
+            app: Sha256::digest(app.as_bytes()).into(),
+        });
+        Ok(self)
+    }
+
+    /// Protect the target card even if it differs from the actor's card.
+    pub fn with_card_read_fence(
+        mut self,
+        card: AuthorizationId,
+    ) -> Result<Self, UnifiedPolicyRequestError> {
+        if self.kind != UnifiedRequestKind::Read
+            || self.resource != "user_card"
+            || self.action != "read"
+            || self.additional_read_scope.is_some()
+            || card.as_bytes() == &[0; 16]
+            || !matches!(self.target,CandidateTarget::Object{tenant:Some(tenant),..} if tenant==self.identity.tenant_id)
+        {
+            return Err(UnifiedPolicyRequestError);
+        }
+        self.additional_read_scope = Some(LocalFenceScope::Card {
+            tenant: self.identity.tenant_id,
+            card,
+        });
         Ok(self)
     }
 
@@ -225,25 +335,64 @@ pub enum UnifiedRequestKind {
 
 /// Proof over one exact observation and engine-generated challenge.
 /// Repositories can only supply signatures for the deployment's pinned key.
-/// The private resident form can only originate from a verified local image.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnifiedAuthorityProof(ProofOrigin);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ProofOrigin {
-    Signature([u8; 64]),
-    Resident(memory_read::ResidentProof),
-}
+pub struct UnifiedAuthorityProof([u8; 64]);
 
 impl UnifiedAuthorityProof {
     pub fn from_signature(signature: [u8; 64]) -> Self {
-        Self(ProofOrigin::Signature(signature))
+        Self(signature)
     }
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("invalid unified authority verification key")]
 pub struct UnifiedAuthorityKeyError;
+
+/// Process-local issuing capability paired with exactly one engine. The
+/// composition root must retain it with the trusted immutable replica owner.
+pub struct LocalReplicaIssuer {
+    identity: Arc<()>,
+}
+
+impl LocalReplicaIssuer {
+    pub(super) fn new(identity: Arc<()>) -> Self {
+        Self { identity }
+    }
+
+    /// Seal facts obtained from the installed replica for this engine's
+    /// challenge. The issuer must never be given to a general repository.
+    pub fn bind(
+        &self,
+        request: &UnifiedPolicyRequest,
+        nonce: UnifiedCaptureNonce,
+        evidence: UnifiedPolicyEvidence,
+    ) -> Result<LocalReplicaEvidence, UnifiedPolicyRepositoryError> {
+        if request.kind != UnifiedRequestKind::Read
+            || evidence.capture_started_at < nonce.started_at
+            || !evidence
+                .replica_registration
+                .as_ref()
+                .is_some_and(|registration| registration.request_digest == request.request_digest)
+        {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        Ok(LocalReplicaEvidence {
+            issuer: Arc::clone(&self.identity),
+            nonce,
+            request_digest: request.request_digest,
+            evidence,
+        })
+    }
+}
+
+/// A challenge-bound local observation. Only the paired issuer can create
+/// this value. It cannot be serialized or substituted between engines.
+pub struct LocalReplicaEvidence {
+    issuer: Arc<()>,
+    nonce: UnifiedCaptureNonce,
+    request_digest: [u8; 32],
+    evidence: UnifiedPolicyEvidence,
+}
 
 /// A fresh engine-generated challenge for one specific repository read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +410,7 @@ impl UnifiedCaptureNonce {
         }
         Ok(Self {
             bytes,
-            started_at: Instant::now(),
+            started_at: observation_now(),
         })
     }
 
@@ -271,13 +420,13 @@ impl UnifiedCaptureNonce {
 
     /// Monotonic elapsed time since the engine initiated this capture.
     pub fn elapsed(&self) -> Duration {
-        self.started_at.elapsed()
+        observation_elapsed(self.started_at)
     }
 
     /// Offset of an actual local observation start from this capture's engine
     /// challenge. The authority must bind the resulting value to its proof.
     pub fn offset_at(&self, instant: Instant) -> Option<Duration> {
-        (instant <= Instant::now())
+        (instant <= observation_now())
             .then(|| instant.checked_duration_since(self.started_at))
             .flatten()
     }
@@ -329,6 +478,19 @@ pub struct UnifiedPolicyEvidence {
     source_clock_offset_ms: Option<u64>,
     /// Monotonic time recorded before the owner starts this actual read.
     capture_started_at: Instant,
+    // Process-local registration for a verified replica image. Never included
+    // in the signed wire evidence or accepted as a substitute for its proof.
+    replica_registration: Option<ReplicaReadRegistration>,
+}
+
+#[derive(Clone)]
+struct ReplicaReadRegistration {
+    fence: Arc<DecisionLocalFence>,
+    // Session and publication heads are immutable private evidence fields.
+    // Pin both request inputs to read_scopes independently of the digest.
+    identity: CandidateIdentity,
+    additional_read_scope: Option<LocalFenceScope>,
+    request_digest: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -372,13 +534,70 @@ impl UnifiedPolicyEvidence {
             target_observation: None,
             source_clock_offset_ms: None,
             capture_started_at: input.capture_started_at,
+            replica_registration: None,
         }
+    }
+
+    /// Register the exact read scopes against the installation checkpoints.
+    /// The registration is established before checking both checkpoints and
+    /// remains live through response delivery. The engine still verifies the
+    /// signed observation and its request challenge.
+    pub fn with_replica_registration(
+        mut self,
+        request: &UnifiedPolicyRequest,
+        fence: &Arc<LocalRequestFence>,
+        root: &crate::unified_request_fence::MemoryCheckpoint,
+        session: &crate::unified_request_fence::MemoryStamp,
+    ) -> Result<Self, UnifiedPolicyRepositoryError> {
+        if self.replica_registration.is_some() {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        let scopes = read_scopes(request, &self);
+        let observation = fence
+            .observe_pending(&scopes)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        let (identity, policy) = scopes.split_at(SESSION_SCOPE_COUNT);
+        let identity = fence
+            .observe_memory(session, identity)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        let policy = fence
+            .observe_since_pending(root, policy)
+            .ok_or(UnifiedPolicyRepositoryError)?;
+        // A change between the initial registration and either checkpoint
+        // check must invalidate the registration before it can be used.
+        fence
+            .recheck(&identity)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        fence
+            .recheck(&policy)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        fence
+            .recheck(&observation)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        self.replica_registration = Some(ReplicaReadRegistration {
+            fence: Arc::new(DecisionLocalFence {
+                owner: Arc::clone(fence),
+                observation,
+                owned_lease: None,
+            }),
+            identity: request.identity,
+            additional_read_scope: request.additional_read_scope,
+            request_digest: request.request_digest,
+        });
+        Ok(self)
     }
 
     pub fn coverage(&self) -> &UnifiedEvidenceCoverage {
         &self.coverage
     }
 
+    pub fn tenant_path_hash(&self) -> Option<[u8; 32]> {
+        self.dependencies.input().tenant_path_hash
+    }
+    pub fn same_actor_view(&self, other: &Self) -> bool {
+        self.dependencies.same_actor_view(&other.dependencies)
+            && self.publication_heads == other.publication_heads
+    }
     /// Database time associated with the captured source snapshot.
     pub fn observed_at(&self) -> i64 {
         self.observed_at
@@ -434,14 +653,16 @@ impl UnifiedPolicyEvidence {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnifiedDenyReason {
     MatchingDeny,
     NoMatchingAllow,
+    ScopeDenied,
 }
 
 /// Retain this exact intent for reconciliation whenever audit outcome is unknown.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnifiedDenyAuditIntent {
     pub audit_id: AuthorizationId,
     pub actor: CandidateIdentity,
@@ -473,10 +694,45 @@ pub enum UnifiedPendingReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnifiedDecisionValidity {
+    phase: Option<request_scope::PhaseGuard>,
     valid_until: i64,
     deadline: Instant,
-    memory: Option<memory_read::ReadGuard>,
+    page: Option<Arc<DecisionLocalFence>>,
     local_fence: Option<Arc<DecisionLocalFence>>,
+}
+
+/// Owns the registered read while an already-admitted response is emitted.
+/// A conflicting writer must drain the registration before completing.
+pub struct UnifiedDeliveryPermit {
+    validity: UnifiedDecisionValidity,
+    _registrations: Vec<crate::unified_request_fence::LocalDeliveryRegistration>,
+}
+
+impl UnifiedDeliveryPermit {
+    pub fn terminal_gate(&self) -> Option<Arc<crate::unified_request_fence::TerminalGate>> {
+        self.validity
+            .local_fence
+            .as_ref()
+            .map(|f| f.owner.terminal_gate())
+    }
+    /// Time left under the original request and service lease.
+    pub fn remaining(&self) -> Option<Duration> {
+        let deadline = self
+            .validity
+            .local_fence
+            .as_ref()
+            .map_or(self.validity.deadline, |f| {
+                f.cap_deadline(self.validity.deadline)
+            });
+        deadline
+            .checked_duration_since(observation_now())
+            .filter(|d| !d.is_zero())
+    }
+
+    /// Check every observed scope during application and transport emission.
+    pub fn can_finish_response(&self) -> bool {
+        self.validity.can_finish_admitted_response() && self.remaining().is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -518,6 +774,10 @@ impl DecisionLocalFence {
         }
     }
 
+    fn can_finish_response(&self) -> bool {
+        self.owner.can_finish_response(&self.observation)
+    }
+
     fn cap_deadline(&self, deadline: Instant) -> Instant {
         self.observation
             .service_deadline()
@@ -526,10 +786,103 @@ impl DecisionLocalFence {
 }
 
 impl UnifiedDecisionValidity {
+    /// Transfer the existing registration into a delivery permit. The
+    /// registration precedes this check, so a racing writer either blocks the
+    /// check or must drain the permit before completing.
+    pub fn acquire_delivery_permit(self) -> Option<UnifiedDeliveryPermit> {
+        let fence = self.local_fence.as_ref()?;
+        let mut registrations = vec![fence.owner.admit_delivery(&fence.observation).ok()?];
+        if let Some(page) = &self.page {
+            if !Arc::ptr_eq(&fence.owner, &page.owner) {
+                return None;
+            }
+            registrations.push(page.owner.admit_delivery(&page.observation).ok()?);
+        }
+        self.remaining()?;
+        Some(UnifiedDeliveryPermit {
+            validity: self,
+            _registrations: registrations,
+        })
+    }
+
+    /// Add a protected view of a disputed predecessor. This cannot make an
+    /// actor eligible or replace any part of its original policy decision.
+    pub fn protect_rule_set_review(
+        &mut self,
+        generation: &crate::unified_request_fence::GenerationOwner,
+        rule_set: AuthorizationId,
+        expected: &[(AuthorizationId, [u8; 32])],
+    ) -> Option<()> {
+        let actor = self.local_fence.as_ref()?;
+        if self.page.is_some() || !Arc::ptr_eq(&actor.owner, generation.fence()) {
+            return None;
+        }
+        let observation = generation.review_target(rule_set, expected).ok()?;
+        let guard = Arc::new(DecisionLocalFence {
+            owner: actor.owner.clone(),
+            observation,
+            owned_lease: None,
+        });
+        self.deadline = guard.cap_deadline(self.deadline);
+        self.page = Some(guard);
+        self.remaining().map(|_| ())
+    }
+
+    /// Extend the original actor registration through page serialization.
+    pub fn protect_page(
+        &mut self,
+        root: &crate::unified_request_fence::MemoryCheckpoint,
+        tenant: AuthorizationId,
+        ids: &[AuthorizationId],
+    ) -> Option<()> {
+        if self.page.is_some() || ids.len() > 8 {
+            return None;
+        }
+        let owner = self.local_fence.as_ref()?.owner.clone();
+        let mut scopes = vec![
+            LocalFenceScope::Tenant { tenant },
+            LocalFenceScope::RuleSetDirectory { tenant },
+        ];
+        scopes.extend(ids.iter().map(|rule_set| LocalFenceScope::RuleSet {
+            tenant,
+            rule_set: *rule_set,
+        }));
+        let observation = owner.observe_since_pending(root, &scopes)?;
+        let page = Arc::new(DecisionLocalFence {
+            owner,
+            observation,
+            owned_lease: None,
+        });
+        self.deadline = page.cap_deadline(self.deadline);
+        self.page = Some(page);
+        self.remaining().map(|_| ())
+    }
+
+    pub fn limit_to_trusted_time(&mut self, deadline: Instant) {
+        self.deadline = self.deadline.min(deadline);
+    }
+
     /// Revalidate the additional memory qualification at response emission.
     /// Durable reads retain their existing registration and deadline contract.
     pub fn memory_read_current(&self) -> bool {
-        self.memory.as_ref().is_none_or(|guard| guard.current())
+        self.phase.as_ref().is_none_or(|phase| phase.current())
+    }
+
+    /// Fenced decisions require a revocable delivery registration.
+    pub fn can_finish_response(&self) -> bool {
+        self.local_fence.is_none() && self.can_finish_admitted_response()
+    }
+
+    fn can_finish_admitted_response(&self) -> bool {
+        self.memory_read_current()
+            && self
+                .page
+                .as_ref()
+                .is_none_or(|page| page.can_finish_response())
+            && self
+                .local_fence
+                .as_ref()
+                .is_none_or(|f| f.can_finish_response())
     }
 
     /// Whether this decision owns a request-lifetime local fence registration.
@@ -545,7 +898,7 @@ impl UnifiedDecisionValidity {
     /// Conservative remaining time in this process. It does not prove a future
     /// revocation or serve as a business commit permit.
     pub fn remaining(&self) -> Option<Duration> {
-        if !self.memory_read_current() {
+        if !self.memory_read_current() || self.page.as_ref().is_some_and(|p| !p.unchanged()) {
             return None;
         }
         if self
@@ -558,7 +911,7 @@ impl UnifiedDecisionValidity {
         self.local_fence
             .as_ref()
             .map_or(self.deadline, |fence| fence.cap_deadline(self.deadline))
-            .checked_duration_since(Instant::now())
+            .checked_duration_since(observation_now())
             .filter(|remaining| !remaining.is_zero())
     }
 }
@@ -575,10 +928,20 @@ pub enum UnifiedPolicyDecision {
         audit_id: AuthorizationId,
         validity: UnifiedDecisionValidity,
     },
+    /// Authenticated evidence already established a denial. Never release
+    /// a signed denial or a 403 until both its audit and delivery are proved.
+    WithheldDeny {
+        cause: UnifiedPendingReason,
+        intent: Box<UnifiedDenyAuditIntent>,
+    },
     Pending {
         reason: UnifiedPendingReason,
-        audit: Option<Box<UnifiedDenyAuditIntent>>,
     },
+}
+impl UnifiedPolicyDecision {
+    pub fn is_denial(&self) -> bool {
+        matches!(self, Self::Deny { .. } | Self::WithheldDeny { .. })
+    }
 }
 
 /// A mutation precheck is only an input to a later same-transaction commit
@@ -601,6 +964,10 @@ impl<'a> UnifiedMutationProbe<'a> {
 /// locks and current time in the transaction that performs the mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnifiedMutationCandidate {
+    group: Option<([u8; 32], usize, usize)>,
+    exclusions: Vec<(String, String)>,
+    phase: Option<request_scope::PhaseGuard>,
+    dependencies: CandidateDependencySnapshot,
     request_digest: [u8; 32],
     evidence_digest: [u8; 32],
     proof: DecisionProof,
@@ -622,6 +989,20 @@ pub struct UnifiedMutationCandidate {
 }
 
 impl UnifiedMutationCandidate {
+    /// Consume the preflight reader after the generation owner has captured
+    /// its complete dependency vector in hold_observed. Only the original
+    /// clock and cancellation bounds survive. This cannot authorize a write.
+    pub fn into_preflight_window(self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let deadline = self
+            .local_fence
+            .as_ref()
+            .map_or(self.deadline, |f| f.cap_deadline(self.deadline));
+        let phase = self.phase;
+        move || observation_now() < deadline && phase.as_ref().is_none_or(|p| p.current())
+    }
+    pub fn terminal_gate(&self) -> Option<Arc<crate::unified_request_fence::TerminalGate>> {
+        self.local_fence.as_ref().map(|f| f.owner.terminal_gate())
+    }
     /// Whether the candidate retains a local request-lifetime registration.
     pub fn has_local_request_fence(&self) -> bool {
         self.local_fence.is_some()
@@ -633,8 +1014,21 @@ impl UnifiedMutationCandidate {
         self.local_fence.as_ref().map(|fence| &fence.observation)
     }
 
+    /// Only for emitting an already committed response under the original
+    /// deadline and retained reader. This cannot admit or recheck a write.
+    pub fn can_finish_response(&self) -> bool {
+        self.phase.as_ref().is_none_or(|phase| phase.current())
+            && self
+                .local_fence
+                .as_ref()
+                .is_none_or(|f| f.can_finish_response())
+    }
+
     /// Remaining local candidate lifetime, not a transaction or commit proof.
     pub fn remaining(&self) -> Option<Duration> {
+        if self.phase.as_ref().is_some_and(|phase| !phase.current()) {
+            return None;
+        }
         if self
             .local_fence
             .as_ref()
@@ -645,7 +1039,7 @@ impl UnifiedMutationCandidate {
         self.local_fence
             .as_ref()
             .map_or(self.deadline, |fence| fence.cap_deadline(self.deadline))
-            .checked_duration_since(Instant::now())
+            .checked_duration_since(observation_now())
             .filter(|value| !value.is_zero())
     }
     pub fn request_digest(&self) -> &[u8; 32] {
@@ -673,6 +1067,7 @@ impl UnifiedMutationCandidate {
         request.kind == UnifiedRequestKind::Mutation
             && request.request_digest == self.request_digest
             && request.identity == self.identity
+            && request.exclusions == self.exclusions
             && request.resource == self.resource
             && request.action == self.action
             && request.target == self.target
@@ -680,8 +1075,11 @@ impl UnifiedMutationCandidate {
             && request.target_valid_until == self.target_valid_until
             && request.require_fresh_target_observation == self.require_fresh_target_observation
             && request.audit_id == self.audit_id
-            && observed_at >= self.observed_at
-            && observed_at < self.valid_until
+            && astral_authorization_root::memory_v1_rules::window_active(
+                Some(self.observed_at),
+                Some(self.valid_until),
+                observed_at,
+            )
             && self.remaining().is_some()
     }
 }
@@ -704,7 +1102,9 @@ impl<'a> UnifiedMutationRecheck<'a> {
         request: &'a UnifiedPolicyRequest,
         candidate: &'a UnifiedMutationCandidate,
     ) -> Result<Self, UnifiedPolicyRequestError> {
-        if !candidate.matches_request_at(request, candidate.observed_at) {
+        if candidate.group.is_some()
+            || !candidate.matches_request_at(request, candidate.observed_at)
+        {
             return Err(UnifiedPolicyRequestError);
         }
         Ok(Self { request, candidate })
@@ -727,6 +1127,16 @@ pub struct UnifiedPolicyRepositoryError;
 /// An uncertain commit must be reconciled under the same audit ID, never replayed.
 #[async_trait::async_trait]
 pub trait UnifiedPolicyRepository: Send + Sync {
+    /// Optional process-local path. The engine accepts only evidence sealed by
+    /// its own composition-owned issuer and only for ordinary reads.
+    async fn capture_local(
+        &self,
+        _request: &UnifiedPolicyRequest,
+        _nonce: UnifiedCaptureNonce,
+    ) -> Result<Option<LocalReplicaEvidence>, UnifiedPolicyRepositoryError> {
+        Ok(None)
+    }
+
     async fn capture(
         &self,
         request: &UnifiedPolicyRequest,
@@ -756,6 +1166,7 @@ struct Checked {
     proof: DecisionProof,
     evaluated_at: Instant,
     engine_capture_started_at: Instant,
+    local_replica: bool,
 }
 
 /// The authority observes integer seconds at some point after capture starts.
@@ -807,16 +1218,100 @@ fn decision_validity(
         .map_or(source_valid_until, |observation| {
             source_valid_until.min(observation.valid_until)
         });
+    if let Some(time) = crate::trusted_time::request_time() {
+        // The gateway's original interval is an extra upper bound for
+        // every action and transaction phase, including the grouped path.
+        deadline = deadline.min(time?.before(valid_until)?);
+    }
     let validity = UnifiedDecisionValidity {
+        phase: request_scope::guard(&mut deadline),
         valid_until,
         deadline,
-        memory: None,
+        page: None,
         local_fence: None,
     };
     validity.remaining()?;
     Some(validity)
 }
 
+enum CaptureOrigin<'a> {
+    Signed,
+    Replica,
+    // Only constructed after verifying the ordered group against the engine key.
+    Group {
+        binding: [u8; 32],
+        inputs: DecisionInputs,
+        heads: &'a BTreeMap<ScopeKey, PublicationBoundary>,
+        head_digest: [u8; 32],
+        analysis: Option<crate::unified_rules::CandidateAnalysis>,
+    },
+}
+
+fn validate_publication(
+    engine: &PolicyEngine,
+    evidence: &UnifiedPolicyEvidence,
+    rechecking: bool,
+) -> Result<BTreeMap<ScopeKey, PublicationBoundary>, UnifiedPendingReason> {
+    let input = evidence.dependencies.input();
+    let mut binding_sets = BTreeSet::new();
+    for row in &evidence.bindings {
+        let UnifiedLoadedRow::Loaded(loaded) = row else {
+            return Err(UnifiedPendingReason::Incomplete);
+        };
+        if let Some(header) = &loaded.metadata {
+            if (!rechecking && engine.unified_rule_index.is_none())
+                || header.version.is_empty()
+                || header.timestamp.is_empty()
+                || loaded.version.is_some()
+                || loaded.version_rule_set_id != Some(header.rule_set_id)
+                || header.rule_set_id != loaded.binding.rule_set_id
+                || evidence
+                    .dependencies
+                    .rule_sets()
+                    .get(&header.rule_set_id)
+                    .is_none_or(|dep| {
+                        dep.version != header.version || dep.content_hash != header.hash
+                    })
+            {
+                return Err(UnifiedPendingReason::Incomplete);
+            }
+        }
+        if loaded.binding.removal.is_none() {
+            binding_sets.insert(loaded.binding.rule_set_id);
+        }
+    }
+    if !binding_sets
+        .iter()
+        .eq(evidence.dependencies.rule_sets().keys())
+    {
+        return Err(UnifiedPendingReason::Incomplete);
+    }
+    let mut heads = BTreeMap::new();
+    for head in &evidence.publication_heads {
+        if head.scope.tenant_id != input.identity.tenant_id
+            || head.publication_revision.get() == u64::MAX
+            || head.source_generation.get() == u64::MAX
+            || heads.insert(scope_key(head), head.clone()).is_some()
+        {
+            return Err(UnifiedPendingReason::Incomplete);
+        }
+    }
+    let card = (1, input.identity.tenant_id, input.identity.user_card_id);
+    if heads.len() != evidence.dependencies.rule_sets().len() + 1
+        || heads
+            .get(&card)
+            .is_none_or(|head| head.source_generation != input.binding_set_generation)
+        || evidence.dependencies.rule_sets().iter().any(|(id, dep)| {
+            heads
+                .get(&(2, input.identity.tenant_id, *id))
+                .is_none_or(|head| head.source_generation != dep.generation)
+        })
+    {
+        return Err(UnifiedPendingReason::Incomplete);
+    }
+
+    Ok(heads)
+}
 fn check_capture(
     engine: &PolicyEngine,
     request: &UnifiedPolicyRequest,
@@ -824,16 +1319,19 @@ fn check_capture(
     nonce: UnifiedCaptureNonce,
     engine_capture_started_at: Instant,
     prior: Option<&DecisionProof>,
+    origin: CaptureOrigin<'_>,
 ) -> Result<Checked, UnifiedPendingReason> {
+    let local_replica = matches!(origin, CaptureOrigin::Replica);
     let input = evidence.dependencies.input();
-    if matches!(evidence.coverage, UnifiedEvidenceCoverage::Unknown)
+    if (matches!(origin, CaptureOrigin::Signed)
+        && matches!(evidence.coverage, UnifiedEvidenceCoverage::Unknown))
         || evidence.authority_digest == [0; 32]
         || evidence.observed_at <= 0
         || evidence.capture_started_at < engine_capture_started_at
-        || evidence.capture_started_at > Instant::now()
+        || evidence.capture_started_at > observation_now()
         || evidence.source_clock_offset_ms.is_some_and(|offset| {
             offset > MAX_TIMEOUT.as_millis() as u64
-                || u128::from(offset) > engine_capture_started_at.elapsed().as_millis()
+                || u128::from(offset) > observation_elapsed(engine_capture_started_at).as_millis()
         })
         || evidence.bindings.len() > MAX_BINDINGS
         || input.identity != request.identity
@@ -866,113 +1364,177 @@ fn check_capture(
                     || observation.valid_for_ms > MAX_UNIFIED_FRESH_TARGET_OBSERVATION_MS
                     || observation.started_offset_ms > MAX_TIMEOUT.as_millis() as u64
                     || u128::from(observation.started_offset_ms)
-                        > engine_capture_started_at.elapsed().as_millis()
+                        > observation_elapsed(engine_capture_started_at).as_millis()
                     || observation
                         .started_offset_ms
                         .checked_add(observation.valid_for_ms)
                         .and_then(|offset| {
                             engine_capture_started_at.checked_add(Duration::from_millis(offset))
                         })
-                        .is_none_or(|deadline| deadline <= Instant::now())
+                        .is_none_or(|deadline| deadline <= observation_now())
             }
             _ => true,
         }
     {
         return Err(UnifiedPendingReason::Incomplete);
     }
-    let mut binding_sets = BTreeSet::new();
-    for row in &evidence.bindings {
-        let UnifiedLoadedRow::Loaded(loaded) = row else {
-            return Err(UnifiedPendingReason::Incomplete);
-        };
-        if let Some(header) = &loaded.metadata {
-            if (prior.is_none() && engine.unified_rule_index.is_none())
-                || header.version.is_empty()
-                || header.timestamp.is_empty()
-                || loaded.version.is_some()
-                || loaded.version_rule_set_id != Some(header.rule_set_id)
-                || header.rule_set_id != loaded.binding.rule_set_id
-                || evidence
-                    .dependencies
-                    .rule_sets()
-                    .get(&header.rule_set_id)
-                    .is_none_or(|dep| {
-                        dep.version != header.version || dep.content_hash != header.hash
-                    })
-            {
-                return Err(UnifiedPendingReason::Incomplete);
-            }
-        }
-        if loaded.binding.removal.is_none() {
-            binding_sets.insert(loaded.binding.rule_set_id);
-        }
-    }
-    if !binding_sets
-        .iter()
-        .eq(evidence.dependencies.rule_sets().keys())
-    {
-        return Err(UnifiedPendingReason::Incomplete);
-    }
-    let mut heads = BTreeMap::new();
-    for head in &evidence.publication_heads {
-        if head.scope.tenant_id != request.identity.tenant_id
-            || head.publication_revision.get() == u64::MAX
-            || head.source_generation.get() == u64::MAX
-            || heads.insert(scope_key(head), head.clone()).is_some()
-        {
-            return Err(UnifiedPendingReason::Incomplete);
-        }
-    }
-    let card = (1, request.identity.tenant_id, request.identity.user_card_id);
-    if heads.len() != evidence.dependencies.rule_sets().len() + 1
-        || heads
-            .get(&card)
-            .is_none_or(|head| head.source_generation != input.binding_set_generation)
-        || evidence.dependencies.rule_sets().iter().any(|(id, dep)| {
-            heads
-                .get(&(2, request.identity.tenant_id, *id))
-                .is_none_or(|head| head.source_generation != dep.generation)
-        })
-    {
-        return Err(UnifiedPendingReason::Incomplete);
-    }
-    let UnifiedEvidenceCoverage::Attested(proof) = &evidence.coverage else {
-        return Err(UnifiedPendingReason::Incomplete);
+    let single_heads;
+    let heads = if let CaptureOrigin::Group { heads, .. } = &origin {
+        *heads
+    } else {
+        single_heads = validate_publication(engine, &evidence, prior.is_some())?;
+        &single_heads
     };
     let Some(key) = &engine.unified_authority_key else {
         return Err(UnifiedPendingReason::Incomplete);
     };
-    let inputs = DecisionInputs::new(&evidence);
-    let signed_binding = authority_binding(request, &evidence, &heads, &inputs);
-    let message = attestation_message(signed_binding, nonce);
-    match &proof.0 {
-        ProofOrigin::Signature(bytes) => {
-            let signature = ed25519_dalek::Signature::from_bytes(bytes);
-            key.verify_strict(&message, &signature)
-                .map_err(|_| UnifiedPendingReason::Incomplete)?;
+    #[cfg(feature = "test-support")]
+    if !local_replica {
+        tracing::event!(name: "proof", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+    }
+    let inputs = match &origin {
+        CaptureOrigin::Group { inputs, .. } => Some(*inputs),
+        CaptureOrigin::Signed => Some(DecisionInputs::new(&evidence)),
+        CaptureOrigin::Replica => None,
+    };
+    let mut signed_binding = [0; 32];
+    if local_replica {
+        if request.kind != UnifiedRequestKind::Read || evidence.replica_registration.is_none() {
+            return Err(UnifiedPendingReason::Incomplete);
         }
-        ProofOrigin::Resident(local) => {
-            if !local.verifies(engine, request, input.session.token, &message) {
-                return Err(UnifiedPendingReason::Incomplete);
+    } else if let CaptureOrigin::Group { binding, .. } = &origin {
+        signed_binding = *binding;
+    } else {
+        let UnifiedEvidenceCoverage::Attested(proof) = &evidence.coverage else {
+            return Err(UnifiedPendingReason::Incomplete);
+        };
+        signed_binding = authority_binding(
+            request,
+            &evidence,
+            heads,
+            inputs.as_ref().ok_or(UnifiedPendingReason::Incomplete)?,
+        );
+        let message = attestation_message(signed_binding, nonce);
+        let signature = ed25519_dalek::Signature::from_bytes(&proof.0);
+        key.verify_strict(&message, &signature)
+            .map_err(|_| UnifiedPendingReason::Incomplete)?;
+    }
+    if let Some(index) = engine
+        .unified_rule_index
+        .as_ref()
+        .filter(|_| !matches!(origin, CaptureOrigin::Group { .. }))
+    {
+        index.check_local_heads(heads)?;
+    }
+    // Only the configured platform tenant may exercise platform grants.
+    // Bind the pin to cached proofs, locked rechecks and mutation candidates.
+    let mut state_digest = if local_replica {
+        [0; 32]
+    } else {
+        decision_state(
+            request,
+            &evidence,
+            match &origin {
+                CaptureOrigin::Group { head_digest, .. } => *head_digest,
+                _ => publication_digest(heads),
+            },
+            inputs.as_ref().ok_or(UnifiedPendingReason::Incomplete)?,
+        )
+    };
+    let platform_mismatch =
+        if request.resource.starts_with("platform_") || request.resource == "sdk_application" {
+            let tenant = engine
+                .unified_platform_tenant
+                .ok_or(UnifiedPendingReason::Incomplete)?;
+            if !local_replica {
+                let mut digest = Sha256::new();
+                digest.update(b"astrallight/unified-authorization/platform-state/1\0");
+                digest.update(tenant.as_bytes());
+                digest.update(state_digest);
+                state_digest = digest.finalize().into();
             }
-        }
-    }
-
-    if let Some(index) = &engine.unified_rule_index {
-        index.check_local_heads(&heads)?;
-    }
-    let state_digest = decision_state(request, &evidence, &heads, &inputs);
+            tenant != request.identity.tenant_id
+        } else {
+            false
+        };
     let index = engine
         .unified_rule_index
         .as_deref()
-        .filter(|_| prior.is_none());
+        .filter(|_| prior.is_none() && !matches!(origin, CaptureOrigin::Group { .. }));
     let cold = match index {
-        Some(index) => index.resolve(&mut evidence, &heads)?,
+        Some(index) => index.resolve(&mut evidence, heads)?,
         None => false,
     };
-    let proof = DecisionProof::verify_or_analyze(request, &evidence, state_digest, prior)?;
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "analyze", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+    let mut proof = if local_replica {
+        request_scope::observe_replica(
+            key.to_bytes(),
+            engine
+                .unified_local_issuer
+                .as_ref()
+                .ok_or(UnifiedPendingReason::Incomplete)?,
+            &evidence,
+        )?;
+        // This evidence was sealed by the paired immutable replica owner.
+        // It cannot enter the signed proof cache or authorize a mutation.
+        DecisionProof::verify_or_analyze(request, &evidence, key.to_bytes(), state_digest, None)?
+    } else if let CaptureOrigin::Group { analysis, .. } = &origin {
+        if prior.is_some() {
+            DecisionProof::verify_or_analyze(
+                request,
+                &evidence,
+                key.to_bytes(),
+                state_digest,
+                prior,
+            )?
+        } else {
+            DecisionProof {
+                authority_key: key.to_bytes(),
+                state_digest,
+                observed_at: evidence.observed_at,
+                analysis: analysis.ok_or(UnifiedPendingReason::Incomplete)?,
+            }
+        }
+    } else {
+        request_scope::analyze(
+            request,
+            &evidence,
+            key.to_bytes(),
+            state_digest,
+            prior,
+            || {
+                let Some(inputs) = inputs.as_ref() else {
+                    return [0; 32];
+                };
+                let mut key = authority_prefix(request, &evidence, inputs);
+                key.update(state_digest);
+                key.update(request.audit_id.as_bytes());
+                key.finalize().into()
+            },
+        )?
+    };
+    // Preserve explicit denial and incomplete evidence. A scope rejection
+    // uses the same durable denial audit as other owner-scope mismatches.
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "analysis_result", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+    let personal_metric_scope = request.resource == "platform_monitor"
+        && proof.analysis.owner_scope != Some(OwnerScope::AllUsers);
+    if (platform_mismatch || personal_metric_scope)
+        && proof.analysis.outcome == CandidateOutcome::PossibleAllow
+    {
+        proof.analysis.outcome = CandidateOutcome::ScopeDenied;
+        proof.analysis.owner_scope = None;
+        proof.analysis.tenant_scope = None;
+    }
     if let Some(index) = index.filter(|_| cold) {
-        index.remember(&mut evidence, &heads)?;
+        index.remember(&mut evidence, heads)?;
+    }
+    // Denials have an independently persisted audit contract. Retain its
+    // evidence commitment even for the local path.
+    if local_replica && proof.analysis.outcome != CandidateOutcome::PossibleAllow {
+        signed_binding =
+            authority_binding(request, &evidence, heads, &DecisionInputs::new(&evidence));
     }
     // All later checks use signed digests, dependencies and deadlines. Release
     // parsed rules and confirmation rows before any subsequent await.
@@ -981,8 +1543,9 @@ fn check_capture(
         signed_binding,
         evidence,
         proof,
-        evaluated_at: Instant::now(),
+        evaluated_at: observation_now(),
         engine_capture_started_at,
+        local_replica,
     })
 }
 
@@ -1008,13 +1571,15 @@ fn unchanged(initial: &Checked, current: &Checked) -> bool {
     unchanged
 }
 
+const SESSION_SCOPE_COUNT: usize = 3;
+
 fn read_scopes(
     request: &UnifiedPolicyRequest,
     evidence: &UnifiedPolicyEvidence,
 ) -> Vec<LocalFenceScope> {
     let session = evidence.dependencies.input().session.token.binding;
     let mut scopes = Vec::with_capacity(evidence.publication_heads.len() + 4);
-    scopes.extend([
+    let identity: [LocalFenceScope; SESSION_SCOPE_COUNT] = [
         LocalFenceScope::Session {
             session: session.session_id,
         },
@@ -1024,7 +1589,8 @@ fn read_scopes(
         LocalFenceScope::PrincipalSessions {
             user: request.identity.user_id,
         },
-    ]);
+    ];
+    scopes.extend(identity);
     scopes.push(LocalFenceScope::Card {
         tenant: request.identity.tenant_id,
         card: request.identity.user_card_id,
@@ -1041,10 +1607,9 @@ fn read_scopes(
             },
         });
     }
-    if let Some(rule_set) = request.additional_read_set {
-        let tenant = request.identity.tenant_id;
-        if !scopes.contains(&LocalFenceScope::RuleSet { tenant, rule_set }) {
-            scopes.push(LocalFenceScope::RuleSet { tenant, rule_set });
+    if let Some(scope) = request.additional_read_scope {
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
         }
     }
     scopes
@@ -1060,6 +1625,9 @@ fn local_fence_observation(
     checked: &Checked,
 ) -> Result<Option<Arc<DecisionLocalFence>>, UnifiedPendingReason> {
     let Some(fence) = engine.unified_local_fence.as_ref() else {
+        if checked.evidence.replica_registration.is_some() {
+            return Err(UnifiedPendingReason::Changed);
+        }
         return Ok(None);
     };
     if engine
@@ -1069,15 +1637,25 @@ fn local_fence_observation(
     {
         return Err(UnifiedPendingReason::Changed);
     }
+    if let Some(registration) = &checked.evidence.replica_registration {
+        if engine.unified_owned_fence.is_some()
+            || registration.request_digest != request.request_digest
+            || registration.identity != request.identity
+            || registration.additional_read_scope != request.additional_read_scope
+            || !Arc::ptr_eq(fence, &registration.fence.owner)
+            || !registration.fence.unchanged()
+        {
+            return Err(UnifiedPendingReason::Changed);
+        }
+        return Ok(Some(registration.fence.clone()));
+    }
     let scopes = read_scopes(request, &checked.evidence);
     let observed = match engine.unified_owned_fence.as_ref() {
         Some(lease) => fence.observe_for_owned_operation(&scopes, lease),
-        None => match &checked.evidence.coverage {
-            UnifiedEvidenceCoverage::Attested(UnifiedAuthorityProof(ProofOrigin::Resident(
-                local,
-            ))) => local.observe(fence, &scopes),
-            _ => fence.observe(&scopes),
-        },
+        None if request.kind == UnifiedRequestKind::Read => {
+            return request_scope::register_read(fence, scopes).map(Some)
+        }
+        None => fence.observe(&scopes),
     };
     observed
         .map(|observation| {
@@ -1111,6 +1689,7 @@ fn local_fence_unchanged(
 
 // Hash the variable-sized inputs once per observation. The signature binds
 // observation time and target freshness too, while the proof compares stable facts.
+#[derive(Clone, Copy)]
 struct DecisionInputs {
     facts: [u8; 32],
     dependencies: [u8; 32],
@@ -1163,6 +1742,7 @@ fn authority_prefix(
         UnifiedRequestKind::Read => 1,
         UnifiedRequestKind::Mutation => 2,
     }]);
+    request.bind_exclusions(&mut hash);
     hash.update(request.request_digest);
     match request.target {
         CandidateTarget::TypeOnly => hash.update([0]),
@@ -1288,6 +1868,7 @@ fn evidence_digest(checked: &Checked) -> [u8; 32] {
         CandidateOutcome::PossibleAllow => 3,
         CandidateOutcome::Incomplete => 4,
         CandidateOutcome::Unregistered => 5,
+        CandidateOutcome::ScopeDenied => 6,
     }]);
     hash.finalize().into()
 }
@@ -1310,29 +1891,58 @@ fn hash_heads<'a>(
     }
 }
 
-fn decision_state(
-    request: &UnifiedPolicyRequest,
-    evidence: &UnifiedPolicyEvidence,
-    heads: &BTreeMap<ScopeKey, PublicationBoundary>,
-    inputs: &DecisionInputs,
-) -> [u8; 32] {
+fn publication_digest(heads: &BTreeMap<ScopeKey, PublicationBoundary>) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"astrallight/unified-authorization/mutation-state/1\0");
-    hash.update(request.request_digest);
-    hash.update(inputs.facts);
-    hash.update(inputs.dependencies);
-    hash.update(evidence.authority_digest);
+    hash.update(b"astrallight/unified-authorization/ordered-heads/1\0");
     hash_heads(&mut hash, heads.values());
     hash.finalize().into()
 }
 
-fn pending(
-    reason: UnifiedPendingReason,
-    audit: Option<UnifiedDenyAuditIntent>,
+fn decision_state(
+    request: &UnifiedPolicyRequest,
+    evidence: &UnifiedPolicyEvidence,
+    head_digest: [u8; 32],
+    inputs: &DecisionInputs,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"astrallight/unified-authorization/mutation-state/2\0");
+    request.bind_exclusions(&mut hash);
+    hash.update(request.request_digest);
+    hash.update(inputs.facts);
+    hash.update(inputs.dependencies);
+    hash.update(evidence.authority_digest);
+    hash.update(head_digest);
+    hash.finalize().into()
+}
+
+fn pending(reason: UnifiedPendingReason) -> UnifiedPolicyDecision {
+    request_scope::invalidate_on_change(&reason);
+    UnifiedPolicyDecision::Pending { reason }
+}
+
+fn withheld_deny(
+    cause: UnifiedPendingReason,
+    intent: UnifiedDenyAuditIntent,
 ) -> UnifiedPolicyDecision {
-    UnifiedPolicyDecision::Pending {
-        reason,
-        audit: audit.map(Box::new),
+    request_scope::invalidate_on_change(&cause);
+    // A recovery hint shared by every handler, never itself a durable proof.
+    tracing::error!(target:"astral::authorization", internal_decision="DENY",
+        ?cause,audit_id=%intent.audit_id,actor_user_id=%intent.actor.user_id,
+        identity_card_id=%intent.actor.identity_card_id,user_card_id=%intent.actor.user_card_id,
+        tenant_id=%intent.actor.tenant_id,session_id=%intent.session_id,
+        resource=%intent.resource,action=%intent.action,deny_reason=?intent.reason,
+        request_digest=?intent.request_digest,evidence_digest=?intent.evidence_digest,
+        decided_at=intent.decided_at,"denial withheld pending proof");
+    metrics::counter!("astral_unified_withheld_denial_total",
+    "cause"=>match cause {
+        UnifiedPendingReason::AuditUnknown=>"audit_unknown",
+        UnifiedPendingReason::Changed=>"changed",
+        _=>"missing_proof",
+    })
+    .increment(1);
+    UnifiedPolicyDecision::WithheldDeny {
+        cause,
+        intent: Box::new(intent),
     }
 }
 
@@ -1343,7 +1953,10 @@ async fn capture<R: UnifiedPolicyRepository>(
     deadline: tokio::time::Instant,
     prior: Option<&DecisionProof>,
 ) -> Result<Checked, UnifiedPendingReason> {
-    let engine_capture_started_at = Instant::now();
+    if tokio::time::Instant::now() >= deadline {
+        return Err(UnifiedPendingReason::Unavailable);
+    }
+    let engine_capture_started_at = observation_now();
     let nonce = UnifiedCaptureNonce {
         bytes: *uuid::Uuid::new_v4().as_bytes(),
         started_at: engine_capture_started_at,
@@ -1357,10 +1970,45 @@ async fn capture<R: UnifiedPolicyRepository>(
             .as_ref()
             .map_or_else(|| RuleVersionRead::Full.into(), UnifiedRuleIndex::read_plan)
     };
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "capture", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+    if prior.is_none()
+        && request.kind == UnifiedRequestKind::Read
+        && engine.unified_local_issuer.is_some()
+    {
+        let local =
+            tokio::time::timeout_at(deadline, repository.capture_local(&observation, nonce))
+                .await
+                .map_err(|_| UnifiedPendingReason::Unavailable)?
+                .map_err(|_| UnifiedPendingReason::Unavailable)?;
+        if let Some(local) = local {
+            if !engine.unified_local_issuer.as_ref().is_some_and(|issuer| {
+                Arc::ptr_eq(issuer, &local.issuer)
+                    && local.nonce == nonce
+                    && local.request_digest == request.request_digest
+            }) {
+                return Err(UnifiedPendingReason::Incomplete);
+            }
+            #[cfg(feature = "test-support")]
+            tracing::event!(name: "evidence", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+            return check_capture(
+                engine,
+                request,
+                local.evidence,
+                nonce,
+                engine_capture_started_at,
+                prior,
+                CaptureOrigin::Replica,
+            )
+            .inspect_err(request_scope::invalidate_on_change);
+        }
+    }
     let evidence = tokio::time::timeout_at(deadline, repository.capture(&observation, nonce))
         .await
         .map_err(|_| UnifiedPendingReason::Unavailable)?
         .map_err(|_| UnifiedPendingReason::Unavailable)?;
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "evidence", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     check_capture(
         engine,
         request,
@@ -1368,7 +2016,9 @@ async fn capture<R: UnifiedPolicyRepository>(
         nonce,
         engine_capture_started_at,
         prior,
+        CaptureOrigin::Signed,
     )
+    .inspect_err(request_scope::invalidate_on_change)
 }
 
 // Both transaction owners require a newly authenticated observation. Only
@@ -1381,13 +2031,14 @@ async fn recheck_allow<R: UnifiedPolicyRepository>(
     evaluated_at: Instant,
     fence: Option<&Arc<DecisionLocalFence>>,
 ) -> Result<Checked, UnifiedPendingReason> {
-    let deadline = tokio::time::Instant::now() + request.timeout;
+    let deadline = request_scope::deadline(request.timeout);
     let current = capture(engine, request, repository, deadline, Some(proof)).await?;
     if current.engine_capture_started_at <= evaluated_at
         || !local_fence_unchanged(engine, fence)
         || current.proof.analysis.outcome != CandidateOutcome::PossibleAllow
         || decision_validity(request, &current).is_none()
     {
+        request_scope::invalidate_on_change(&UnifiedPendingReason::Changed);
         return Err(UnifiedPendingReason::Changed);
     }
     Ok(current)
@@ -1403,12 +2054,12 @@ async fn evaluate<R: UnifiedPolicyRepository>(
         EvaluationResult::Decision(decision) => Err(decision),
         EvaluationResult::Read(read) => Ok(read),
         EvaluationResult::Candidate(_) => {
-            Err(pending(UnifiedPendingReason::CommitGuardUnavailable, None))
+            Err(pending(UnifiedPendingReason::CommitGuardUnavailable))
         }
     };
     let outcome = match &result {
         Ok(_) => "allow",
-        Err(UnifiedPolicyDecision::Deny { .. }) => "deny",
+        Err(decision) if decision.is_denial() => "deny",
         Err(_) => "pending",
     };
     metrics::histogram!("astral_unified_policy_evaluate_seconds")
@@ -1429,40 +2080,76 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
     repository: &R,
     permit_probe: bool,
 ) -> EvaluationResult {
-    let deadline = tokio::time::Instant::now() + request.timeout;
+    let deadline = request_scope::deadline(request.timeout);
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "first", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let first = match capture(engine, request, repository, deadline, None).await {
         Ok(value) => value,
-        Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
+        Err(reason) => return EvaluationResult::Decision(pending(reason)),
     };
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "fence", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let local_fence = match local_fence_observation(engine, request, &first) {
         Ok(observation) => observation,
-        Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
+        Err(reason) => return EvaluationResult::Decision(pending(reason)),
     };
-    let second = match capture(engine, request, repository, deadline, Some(&first.proof)).await {
-        Ok(value) => value,
-        Err(reason) => return EvaluationResult::Decision(pending(reason, None)),
+    // Only a registered immutable replica can use the single-capture path.
+    // Other repositories and all mutations retain their fresh authority read.
+    let second = if request.kind == UnifiedRequestKind::Read && first.local_replica {
+        first
+    } else {
+        #[cfg(feature = "test-support")]
+        tracing::event!(name: "second", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+        let second = match capture(engine, request, repository, deadline, Some(&first.proof)).await
+        {
+            Ok(value) => value,
+            Err(reason) => return EvaluationResult::Decision(pending(reason)),
+        };
+        #[cfg(feature = "test-support")]
+        tracing::event!(name: "compare", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+        if !unchanged(&first, &second) {
+            return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed));
+        }
+        second
     };
-    let evidence_unchanged = unchanged(&first, &second);
-    let fence_unchanged = local_fence_unchanged(engine, local_fence.as_ref());
-    if !fence_unchanged {
-        tracing::debug!("unified policy request fence changed during double capture");
-    }
-    if !evidence_unchanged || !fence_unchanged {
-        return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
+    finish_observation(
+        engine,
+        request,
+        repository,
+        permit_probe,
+        deadline,
+        second,
+        local_fence,
+    )
+    .await
+}
+
+async fn finish_observation<R: UnifiedPolicyRepository>(
+    engine: &PolicyEngine,
+    request: &UnifiedPolicyRequest,
+    repository: &R,
+    permit_probe: bool,
+    deadline: tokio::time::Instant,
+    second: Checked,
+    local_fence: Option<Arc<DecisionLocalFence>>,
+) -> EvaluationResult {
+    if !local_fence_unchanged(engine, local_fence.as_ref()) {
+        return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed));
     }
     if second.proof.analysis.outcome == CandidateOutcome::PossibleAllow {
+        #[cfg(feature = "test-support")]
+        tracing::event!(name: "decision", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
         let Some(mut validity) = decision_validity(request, &second) else {
-            return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
+            return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed));
         };
         validity.local_fence = local_fence.clone();
         if validity.remaining().is_none() {
-            return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, None));
+            return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed));
         }
         if request.kind == UnifiedRequestKind::Mutation {
             if !permit_probe {
                 return EvaluationResult::Decision(pending(
                     UnifiedPendingReason::CommitGuardUnavailable,
-                    None,
                 ));
             }
             if let (Some(owner_scope), Some(tenant_scope)) = (
@@ -1470,6 +2157,10 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
                 second.proof.analysis.tenant_scope,
             ) {
                 return EvaluationResult::Candidate(Box::new(UnifiedMutationCandidate {
+                    group: None,
+                    exclusions: request.exclusions.clone(),
+                    phase: validity.phase,
+                    dependencies: second.evidence.dependencies.clone(),
                     request_digest: request.request_digest,
                     evidence_digest: evidence_digest(&second),
                     proof: second.proof,
@@ -1490,7 +2181,7 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
                     local_fence,
                 }));
             }
-            return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None));
+            return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete));
         }
         return match (
             second.proof.analysis.owner_scope,
@@ -1503,13 +2194,14 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
                 proof: second.proof,
                 evaluated_at: second.evaluated_at,
             }),
-            _ => EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None)),
+            _ => EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete)),
         };
     }
     let reason = match second.proof.analysis.outcome {
         CandidateOutcome::MatchingDeny => UnifiedDenyReason::MatchingDeny,
         CandidateOutcome::NoMatch => UnifiedDenyReason::NoMatchingAllow,
-        _ => return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete, None)),
+        CandidateOutcome::ScopeDenied => UnifiedDenyReason::ScopeDenied,
+        _ => return EvaluationResult::Decision(pending(UnifiedPendingReason::Incomplete)),
     };
     let intent = UnifiedDenyAuditIntent {
         audit_id: request.audit_id,
@@ -1532,9 +2224,9 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
     let receipt = match tokio::time::timeout_at(deadline, repository.persist_deny(&intent)).await {
         Ok(Ok(receipt)) => receipt,
         _ => {
-            return EvaluationResult::Decision(pending(
+            return EvaluationResult::Decision(withheld_deny(
                 UnifiedPendingReason::AuditUnknown,
-                Some(intent),
+                intent,
             ));
         }
     };
@@ -1542,32 +2234,46 @@ async fn evaluate_internal<R: UnifiedPolicyRepository>(
         || receipt.request_digest != intent.request_digest
         || receipt.evidence_digest != intent.evidence_digest
     {
-        return EvaluationResult::Decision(pending(
+        return EvaluationResult::Decision(withheld_deny(
             UnifiedPendingReason::AuditUnknown,
-            Some(intent),
+            intent,
         ));
     }
-    let final_read = match capture(engine, request, repository, deadline, Some(&second.proof)).await
-    {
-        Ok(value) => value,
-        Err(reason) => return EvaluationResult::Decision(pending(reason, Some(intent))),
+    // Registered replicas retain the exact scope through audit persistence.
+    // The original trusted time and its next transition bound the final
+    // validity below. Other repositories must obtain a fresh observation.
+    let final_read = if request.kind == UnifiedRequestKind::Read && second.local_replica {
+        second
+    } else {
+        let current =
+            match capture(engine, request, repository, deadline, Some(&second.proof)).await {
+                Ok(value) => value,
+                Err(reason) => return EvaluationResult::Decision(withheld_deny(reason, intent)),
+            };
+        if !unchanged(&second, &current) {
+            return EvaluationResult::Decision(withheld_deny(
+                UnifiedPendingReason::Changed,
+                intent,
+            ));
+        }
+        current
     };
-    if !unchanged(&second, &final_read) || !local_fence_unchanged(engine, local_fence.as_ref()) {
+    if !local_fence_unchanged(engine, local_fence.as_ref()) {
         tracing::warn!("unified deny facts changed after audit");
-        return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, Some(intent)));
+        return EvaluationResult::Decision(withheld_deny(UnifiedPendingReason::Changed, intent));
     }
     let Some(mut validity) = decision_validity(request, &final_read) else {
         tracing::warn!(
             observed_at = final_read.evidence.observed_at,
             target_valid_until = ?request.target_valid_until,
-            capture_elapsed_ms = final_read.engine_capture_started_at.elapsed().as_millis(),
+            capture_elapsed_ms = observation_elapsed(final_read.engine_capture_started_at).as_millis(),
             "unified deny validity expired after audit"
         );
-        return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, Some(intent)));
+        return EvaluationResult::Decision(withheld_deny(UnifiedPendingReason::Changed, intent));
     };
     validity.local_fence = local_fence;
     if validity.remaining().is_none() {
-        return EvaluationResult::Decision(pending(UnifiedPendingReason::Changed, Some(intent)));
+        return EvaluationResult::Decision(withheld_deny(UnifiedPendingReason::Changed, intent));
     }
     EvaluationResult::Decision(UnifiedPolicyDecision::Deny {
         reason,
@@ -1594,31 +2300,40 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationRecheck
 
     async fn evaluate_by_engine(&self, engine: &PolicyEngine, repository: &R) -> Self::Output {
         let started = Instant::now();
-        let decision = match recheck_allow(
-            engine,
-            self.request,
-            repository,
-            &self.candidate.proof,
-            self.candidate.evaluated_at,
-            self.candidate.local_fence.as_ref(),
-        )
-        .await
-        {
-            Err(reason) => UnifiedMutationRecheckDecision::Pending(reason),
-            Ok(current)
-                if self
-                    .candidate
-                    .matches_request_at(self.request, current.evidence.observed_at)
-                    && current.proof.analysis.owner_scope == Some(self.candidate.owner_scope)
-                    && current.proof.analysis.tenant_scope == Some(self.candidate.tenant_scope) =>
+        let decision = if !request_scope::owns(self.candidate.phase.as_ref()) {
+            UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed)
+        } else {
+            match recheck_allow(
+                engine,
+                self.request,
+                repository,
+                &self.candidate.proof,
+                self.candidate.evaluated_at,
+                self.candidate.local_fence.as_ref(),
+            )
+            .await
             {
-                UnifiedMutationRecheckDecision::Unchanged
+                Err(reason) => UnifiedMutationRecheckDecision::Pending(reason),
+                Ok(current)
+                    if self
+                        .candidate
+                        .matches_request_at(self.request, current.evidence.observed_at)
+                        && current.proof.analysis.owner_scope
+                            == Some(self.candidate.owner_scope)
+                        && current.proof.analysis.tenant_scope
+                            == Some(self.candidate.tenant_scope) =>
+                {
+                    UnifiedMutationRecheckDecision::Unchanged
+                }
+                Ok(_) => UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed),
             }
-            Ok(_) => UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed),
         };
         let outcome = match decision {
             UnifiedMutationRecheckDecision::Unchanged => "unchanged",
-            UnifiedMutationRecheckDecision::Pending(_) => "pending",
+            UnifiedMutationRecheckDecision::Pending(reason) => {
+                request_scope::invalidate_on_change(&reason);
+                "pending"
+            }
         };
         metrics::histogram!("astral_unified_mutation_recheck_seconds")
             .record(started.elapsed().as_secs_f64());
@@ -1640,7 +2355,6 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationProbe<'
             }
             EvaluationResult::Read(_) => UnifiedMutationProbeDecision::Rejected(pending(
                 UnifiedPendingReason::CommitGuardUnavailable,
-                None,
             )),
             EvaluationResult::Decision(decision) => {
                 UnifiedMutationProbeDecision::Rejected(decision)
@@ -1648,7 +2362,7 @@ impl<R: UnifiedPolicyRepository> sealed::Evaluator<R> for UnifiedMutationProbe<'
         };
         let outcome = match &decision {
             UnifiedMutationProbeDecision::Candidate(_) => "candidate",
-            UnifiedMutationProbeDecision::Rejected(UnifiedPolicyDecision::Deny { .. }) => "deny",
+            UnifiedMutationProbeDecision::Rejected(d) if d.is_denial() => "deny",
             UnifiedMutationProbeDecision::Rejected(_) => "pending",
         };
         metrics::histogram!("astral_unified_mutation_probe_seconds")

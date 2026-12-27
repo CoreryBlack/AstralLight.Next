@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use sqlx::{Connection, MySql, Row, Transaction};
+use sqlx::{MySql, Row, Transaction};
 
 use super::{fixed, IndependentRollbackWitness, WitnessError, WitnessHeadObservation};
 use crate::unified_governance_keys::{GovernanceKeyRecord, GovernanceKeySet, GovernanceKeyStatus};
@@ -44,20 +44,10 @@ impl IndependentRollbackWitness {
             return Err(WitnessError::Conflict);
         }
         tokio::time::timeout(self.timeout, async {
-            let mut conn = self
-                .pool
-                .acquire()
+            let mut conn = crate::UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| WitnessError::Unknown)?;
-            conn.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *conn)
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            let mut tx = conn
-                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
+            let mut tx = conn.snapshot().await.map_err(|_| WitnessError::Unknown)?;
             self.witness
                 .verify_in_tx(&mut tx)
                 .await
@@ -68,6 +58,7 @@ impl IndependentRollbackWitness {
                 .await
                 .map_err(|_| WitnessError::Unknown)?;
             tx.rollback().await.map_err(|_| WitnessError::Unknown)?;
+            conn.release();
             Ok(keys)
         })
         .await
@@ -79,15 +70,49 @@ impl IndependentRollbackWitness {
         tx: &mut Transaction<'_, MySql>,
         expected: &[u8; 32],
     ) -> Result<GovernanceKeySet, WitnessError> {
-        let count: u16 = sqlx::query_scalar("SELECT key_count FROM unified_witness_keyset WHERE source_authority=? AND commitment=?")
-            .bind(self.source.as_slice()).bind(expected.as_slice()).fetch_optional(&mut **tx).await
-            .map_err(|_| WitnessError::Unknown)?.ok_or(WitnessError::Unknown)?;
-        if count == 0 || count > 64 {
+        let rows = sqlx::query("SELECT s.key_count,k.key_id,k.public_key,CAST(k.key_status AS CHAR) AS key_status,k.first_epoch,k.last_epoch
+            FROM unified_witness_keyset s JOIN unified_witness_key k
+            ON k.source_authority=s.source_authority AND k.keyset_commitment=s.commitment
+            WHERE s.source_authority=? AND s.commitment=? ORDER BY k.key_id LIMIT 65")
+            .bind(self.source.as_slice()).bind(expected.as_slice()).fetch_all(&mut **tx).await.map_err(|_| WitnessError::Unknown)?;
+        self.decode_inventory(rows, expected)
+    }
+
+    pub(super) async fn current_inventory(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<(WitnessHeadObservation, GovernanceKeySet), WitnessError> {
+        let rows = sqlx::query(concat!(crate::unified_authority::endpoint_select!(), ",
+            h.generation,h.source_commitment,h.keyset_commitment,h.root_schedule_commitment,h.committed_operation,h.pending_operation,
+            s.key_count,k.key_id,k.public_key,CAST(k.key_status AS CHAR) AS key_status,k.first_epoch,k.last_epoch
+            FROM unified_witness_head h JOIN unified_witness_keyset s
+            ON s.source_authority=h.source_authority AND s.commitment=h.keyset_commitment
+            JOIN unified_witness_key k ON k.source_authority=s.source_authority AND k.keyset_commitment=s.commitment
+            WHERE h.source_authority=? ORDER BY k.key_id LIMIT 65"))
+            .bind(self.source.as_slice()).fetch_all(&mut **tx).await.map_err(|_| WitnessError::Unknown)?;
+        let first = rows.first().ok_or(WitnessError::Unknown)?;
+        self.witness
+            .check_endpoint_row(first)
+            .map_err(|_| WitnessError::Unknown)?;
+        let head = self.decode_head(first)?;
+        let keys = self.decode_inventory(rows, &head.checkpoint.keyset_commitment)?;
+        if !keys.active_at(head.checkpoint.generation) {
             return Err(WitnessError::Unknown);
         }
-        let rows = sqlx::query("SELECT key_id,public_key,CAST(key_status AS CHAR) AS key_status,first_epoch,last_epoch FROM unified_witness_key WHERE source_authority=? AND keyset_commitment=? ORDER BY key_id LIMIT 65")
-            .bind(self.source.as_slice()).bind(expected.as_slice()).fetch_all(&mut **tx).await.map_err(|_| WitnessError::Unknown)?;
-        if rows.len() != usize::from(count) {
+        Ok((head, keys))
+    }
+
+    fn decode_inventory(
+        &self,
+        rows: Vec<sqlx::mysql::MySqlRow>,
+        expected: &[u8; 32],
+    ) -> Result<GovernanceKeySet, WitnessError> {
+        let count: u16 = rows
+            .first()
+            .ok_or(WitnessError::Unknown)?
+            .try_get("key_count")
+            .map_err(|_| WitnessError::Unknown)?;
+        if count == 0 || count > 64 || rows.len() != usize::from(count) {
             return Err(WitnessError::Unknown);
         }
         let mut records = Vec::with_capacity(rows.len());
@@ -174,32 +199,12 @@ impl IndependentRollbackWitness {
     /// must still guard the lifetime of any subsequent use.
     pub async fn observe_current_keyset(&self) -> Result<WitnessKeySetObservation, WitnessError> {
         tokio::time::timeout(self.timeout, async {
-            let mut conn = self
-                .pool
-                .acquire()
+            let mut conn = crate::UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| WitnessError::Unknown)?;
-            conn.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *conn)
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            let mut tx = conn
-                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            self.witness
-                .verify_in_tx(&mut tx)
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            let head = self.head_in_tx(&mut tx, false).await?;
+            let mut tx = conn.snapshot().await.map_err(|_| WitnessError::Unknown)?;
+            let (head, keys) = self.current_inventory(&mut tx).await?;
             if head.pending_operation.is_some() {
-                return Err(WitnessError::Unknown);
-            }
-            let keys = self
-                .read_keyset_in_tx(&mut tx, &head.checkpoint.keyset_commitment)
-                .await?;
-            if !keys.active_at(head.checkpoint.generation) {
                 return Err(WitnessError::Unknown);
             }
             self.witness
@@ -207,6 +212,7 @@ impl IndependentRollbackWitness {
                 .await
                 .map_err(|_| WitnessError::Unknown)?;
             tx.rollback().await.map_err(|_| WitnessError::Unknown)?;
+            conn.release();
             Ok(WitnessKeySetObservation {
                 head,
                 keys,

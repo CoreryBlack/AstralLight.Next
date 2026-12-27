@@ -10,7 +10,7 @@
 //! Run with:
 //! `RUST_INTEGRATION_REQUIRED=1 DATABASE_URL=... INTEGRATION_IDENTITY_MAPPING_TEST_DATABASE=sdk_identity_mapping_test_<run> cargo test -p testsuite --test integration_identity_mapping -- --ignored`
 
-use astral_db::{
+use astral_db::integration_identity_mapping::{
     create_integration_identity_mapping, read_integration_identity_mapping,
     set_integration_identity_mapping_status, validate_integration_mapping_schema,
     CreateIntegrationIdentityMapping, IntegrationIdentityKey, IntegrationIdentityMappingStatus,

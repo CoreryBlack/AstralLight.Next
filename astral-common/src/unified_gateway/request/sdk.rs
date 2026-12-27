@@ -12,9 +12,8 @@ use std::{
 use astral_sdk_contracts::{
     ApplicationManifest, ResourceOperation, SignedUnifiedAuthorizationRequest,
     SignedUnifiedSdkBusinessReadRequest, SignedUnifiedWriteBundle, UnifiedSdkWriteExecution,
-    VerifiedUnifiedTargetObservation, AUTHORIZATION_PATH, MAX_REQUEST_BODY_BYTES,
-    MAX_REQUEST_CLOCK_SKEW_MS, MAX_UNIFIED_TARGET_OBSERVATION_TTL_MS,
-    MAX_UNIFIED_WRITE_BUNDLE_BYTES, MAX_UNIFIED_WRITE_TRANSPORT_BYTES,
+    VerifiedUnifiedTargetObservation, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_CLOCK_SKEW_MS,
+    MAX_UNIFIED_TARGET_OBSERVATION_TTL_MS, MAX_UNIFIED_WRITE_TRANSPORT_BYTES,
     UNIFIED_SDK_READ_EXECUTION_PATH, UNIFIED_SDK_WRITE_EXECUTION_PATH,
 };
 use ed25519_dalek::VerifyingKey;
@@ -47,18 +46,6 @@ pub struct UnifiedSdkMappedTarget {
     pub mapping_digest: [u8; 32],
     /// Exclusive trusted mapping validity boundary, in Unix seconds.
     pub valid_until: i64,
-}
-
-/// Pins must be selected from deployment-owned registration, never from the
-/// request. `observation` must have been verified using the registered owner.
-pub struct UnifiedSdkRequestInput<'a> {
-    pub gateway: &'a VerifiedUnifiedGatewayContext,
-    pub body: &'a [u8],
-    pub manifest: &'a ApplicationManifest,
-    pub app_key_id: &'a str,
-    pub app_key: &'a VerifyingKey,
-    pub observation: &'a VerifiedUnifiedTargetObservation,
-    pub mapping: UnifiedSdkMappedTarget,
 }
 
 /// Pins must be selected from trusted registration, not the request.
@@ -150,13 +137,6 @@ fn check_time(
     Ok(now)
 }
 
-/// Check all request/application bindings before any owner network call.
-pub fn verify_unified_sdk_envelope(
-    input: UnifiedSdkEnvelopeInput<'_>,
-) -> Result<VerifiedUnifiedSdkEnvelope, UnifiedAuthorizationRequestError> {
-    verify_sdk_envelope_at_path(input, AUTHORIZATION_PATH)
-}
-
 /// Only GET/HEAD may be carried on the fixed protected business-read path.
 pub fn verify_unified_sdk_read_execution(
     input: UnifiedSdkEnvelopeInput<'_>,
@@ -187,75 +167,6 @@ pub fn verify_unified_sdk_read_execution(
     Ok(VerifiedUnifiedSdkEnvelope {
         gateway: input.gateway.clone(),
         signed: signed.authorization,
-    })
-}
-
-fn verify_sdk_envelope_at_path(
-    input: UnifiedSdkEnvelopeInput<'_>,
-    expected_path: &str,
-) -> Result<VerifiedUnifiedSdkEnvelope, UnifiedAuthorizationRequestError> {
-    let context = input.gateway.context();
-    if context.audience != "trustgraph"
-        || context.method != "POST"
-        || context.path_and_query != expected_path
-        || context.operation_id.is_some()
-        || input.body.is_empty()
-        || input.body.len() > MAX_REQUEST_BODY_BYTES
-        || context.body_digest != unified_gateway_body_digest(input.body)
-        || input.app_key.is_weak()
-    {
-        return Err(UnifiedAuthorizationRequestError::Invalid);
-    }
-    let signed: SignedUnifiedAuthorizationRequest = serde_json::from_slice(input.body)
-        .map_err(|_| UnifiedAuthorizationRequestError::Invalid)?;
-    check_time(input.gateway, &signed)?;
-    if signed.request.key_id != input.app_key_id
-        || signed.request.session_token_id != context.token_id.to_string()
-        || signed.verify(input.app_key).is_err()
-        || !input.manifest.permits_unified_request(&signed.request)
-    {
-        return Err(UnifiedAuthorizationRequestError::Invalid);
-    }
-    Ok(VerifiedUnifiedSdkEnvelope {
-        gateway: input.gateway.clone(),
-        signed,
-    })
-}
-
-/// Authenticate a write bundle with deployment-owned registration pins. The
-/// business owner must separately check actual request bytes and local facts.
-/// Like the ordinary envelope this is not an authorization or replay receipt.
-pub fn verify_unified_sdk_write_envelope(
-    input: UnifiedSdkEnvelopeInput<'_>,
-) -> Result<VerifiedUnifiedSdkWriteEnvelope, UnifiedAuthorizationRequestError> {
-    let context = input.gateway.context();
-    if context.audience != "trustgraph"
-        || context.method != "POST"
-        || context.path_and_query != AUTHORIZATION_PATH
-        || context.operation_id.is_some()
-        || input.body.is_empty()
-        || input.body.len() > MAX_UNIFIED_WRITE_BUNDLE_BYTES
-        || context.body_digest != unified_gateway_body_digest(input.body)
-        || input.app_key.is_weak()
-    {
-        return Err(UnifiedAuthorizationRequestError::Invalid);
-    }
-    let bundle: SignedUnifiedWriteBundle = serde_json::from_slice(input.body)
-        .map_err(|_| UnifiedAuthorizationRequestError::Invalid)?;
-    let now = check_time(input.gateway, &bundle.authorization)?;
-    if bundle.authorization.request.session_token_id != context.token_id.to_string()
-        || bundle
-            .verify_envelope(input.app_key, input.app_key_id, input.manifest, now)
-            .is_err()
-    {
-        return Err(UnifiedAuthorizationRequestError::Invalid);
-    }
-    Ok(VerifiedUnifiedSdkWriteEnvelope {
-        envelope: VerifiedUnifiedSdkEnvelope {
-            gateway: input.gateway.clone(),
-            signed: bundle.authorization.clone(),
-        },
-        bundle,
     })
 }
 
@@ -301,21 +212,6 @@ pub fn verify_unified_sdk_write_execution(
         body,
         metadata,
     })
-}
-
-/// Bind the signed business method and target into an ordinary request. It
-/// cannot mint an authority proof or establish the candidate mapping.
-pub fn prepare_unified_sdk_authorization_request(
-    input: UnifiedSdkRequestInput<'_>,
-) -> Result<BoundUnifiedRequest, UnifiedAuthorizationRequestError> {
-    let envelope = verify_unified_sdk_envelope(UnifiedSdkEnvelopeInput {
-        gateway: input.gateway,
-        body: input.body,
-        manifest: input.manifest,
-        app_key_id: input.app_key_id,
-        app_key: input.app_key,
-    })?;
-    bind_verified_unified_sdk_request(&envelope, input.observation, input.mapping)
 }
 
 /// Recheck expiration after the owner lookup, then bind the exact owner

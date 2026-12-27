@@ -6,6 +6,8 @@
 //! authority and source versions inside the eventual committing transaction.
 
 use std::num::NonZeroU64;
+mod edit;
+pub use edit::{EditResolution, WholeRuleSetEdit};
 
 use astral_types::unified_authorization::{
     canonical_rule_set_version_bytes, AuthorizationId, BindingConfirmationRecord, BindingLayer,
@@ -47,9 +49,57 @@ pub enum UnifiedGovernanceRequestError {
 pub struct BoundUnifiedGovernanceRequest {
     gateway: VerifiedUnifiedGatewayContext,
     batch: GovernanceBatch,
+    edit: Option<WholeRuleSetEdit>,
 }
 
 impl BoundUnifiedGovernanceRequest {
+    /// Resolve an existing whole-set operation as a protected read. This
+    /// returns a scoped read request only. The original action timestamp
+    /// cannot be inserted into the mutation path by retrying the POST.
+    pub fn receipt_read(
+        &self,
+        target: UnifiedTargetCandidate,
+    ) -> Result<BoundUnifiedRequest, UnifiedGovernanceRequestError> {
+        let context = self.gateway.context();
+        let edit = self
+            .edit
+            .as_ref()
+            .ok_or(UnifiedGovernanceRequestError::RequestMismatch)?;
+        if !matches!(&target,UnifiedTargetCandidate::TenantObject{tenant,object_key,..}
+            if *tenant==context.identity.tenant_id && object_key.as_slice()==edit.rule_set.as_bytes())
+            || context.method != "POST"
+            || !matches!(
+                context.path_and_query.as_str(),
+                super::UNIFIED_GOVERNANCE_BATCH_PATH | super::UNIFIED_GOVERNANCE_RECONCILE_PATH
+            )
+            || context.operation_id != Some(self.batch.batch_id())
+            || context.identity.tenant_id != self.batch.target_tenant_id()
+        {
+            return Err(UnifiedGovernanceRequestError::RequestMismatch);
+        }
+        prepare_unified_authorization_request(&self.gateway, "rule_set", "read", target)
+            .map(BoundUnifiedRequest::into_edit_receipt_read)
+            .map_err(|_| UnifiedGovernanceRequestError::InvalidAction)
+    }
+
+    /// Reconstruct the signed, time-bearing batch only for comparison. Its
+    /// digest includes the actor, both cards and the target tenant.
+    pub fn original_edit_receipt(
+        &self,
+        body: &[u8],
+        action_at: i64,
+        digest: &[u8; 32],
+    ) -> Option<Self> {
+        self.edit.as_ref()?;
+        let old = bind_at(&self.gateway, body, action_at).ok()?;
+        (old.batch.digest() == digest && old.batch.batch_id() == self.batch.batch_id())
+            .then_some(old)
+    }
+
+    pub fn edit(&self) -> Option<&WholeRuleSetEdit> {
+        self.edit.as_ref()
+    }
+
     pub fn batch(&self) -> &GovernanceBatch {
         &self.batch
     }
@@ -113,7 +163,17 @@ impl BoundUnifiedGovernanceRequest {
 fn target_matches(expected: GovernanceTarget, actual: &UnifiedTargetCandidate) -> bool {
     match (expected, actual) {
         (
-            GovernanceTarget::Binding {
+            GovernanceTarget::Confirmation {
+                tenant_id,
+                confirmation_id: binding_id,
+                beneficiary_user_id,
+            }
+            | GovernanceTarget::UserCard {
+                tenant_id,
+                user_card_id: binding_id,
+                beneficiary_user_id,
+            }
+            | GovernanceTarget::Binding {
                 tenant_id,
                 binding_id,
                 beneficiary_user_id,
@@ -145,6 +205,7 @@ fn target_matches(expected: GovernanceTarget, actual: &UnifiedTargetCandidate) -
 
 /// One action in an exact signed batch, bound to its resolved request/target.
 /// Its digest is an association only, never a decision or commit receipt.
+#[derive(Clone)]
 pub struct BoundUnifiedGovernanceAction {
     request: BoundUnifiedRequest,
     batch_id: AuthorizationId,
@@ -174,6 +235,7 @@ impl BoundUnifiedGovernanceAction {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WireBatch {
     schema_version: u16,
+    edit_confirmation: Option<edit::Confirmation>,
     batch_id: AuthorizationId,
     target_tenant_id: AuthorizationId,
     changes: Vec<WireChange>,
@@ -184,7 +246,7 @@ struct WireBatch {
 struct WireChange {
     operation_id: AuthorizationId,
     message_id: AuthorizationId,
-    expected_rule_set: WireExpectedRuleSet,
+    expected_rule_set: Option<WireExpectedRuleSet>,
     expected_binding_set: Option<WireExpectedBindingSet>,
     action: WireAction,
 }
@@ -238,7 +300,6 @@ struct WireBindingConfirmation {
     confirmation_id: AuthorizationId,
     observed_version: String,
     scope: String,
-    confirmed_at: String,
 }
 
 #[derive(Deserialize)]
@@ -246,7 +307,6 @@ struct WireBindingConfirmation {
 struct WireChangeConfirmation {
     confirmation_id: AuthorizationId,
     affected_scope: String,
-    confirmed_at: String,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +317,25 @@ struct WireChangeConfirmation {
     deny_unknown_fields
 )]
 enum WireAction {
+    ConfirmBinding {
+        beneficiary_user_id: AuthorizationId,
+        binding: WireBinding,
+        confirmation_set_digest: String,
+        confirmation: WireBindingConfirmation,
+    },
+    RevokeConfirmation {
+        beneficiary_user_id: AuthorizationId,
+        binding_before: WireBinding,
+        confirmation_set_digest: String,
+        confirmation_id: AuthorizationId,
+    },
+    RetireRuleSet {},
+    SetUserCardState {
+        beneficiary_user_id: AuthorizationId,
+        user_card_id: AuthorizationId,
+        enable: bool,
+        rule_sets: Vec<WireExpectedRuleSet>,
+    },
     BindRuleSet {
         beneficiary_user_id: AuthorizationId,
         binding: WireBinding,
@@ -267,14 +346,11 @@ enum WireAction {
         binding_before: WireBinding,
         confirmation_set_digest: String,
         affected_scope: String,
-        removed_at: i64,
     },
     ReplaceRuleSetVersion {
         rule_set_id: AuthorizationId,
         version: String,
         content: String,
-        timestamp: String,
-        hash: String,
         confirmation: WireChangeConfirmation,
     },
 }
@@ -296,22 +372,98 @@ fn digest(text: &str) -> Result<[u8; 32], UnifiedGovernanceRequestError> {
 impl WireChange {
     fn prepare(
         self,
+        prior: &[PreparedGovernanceChange],
+        trusted_at: i64,
         actor: CandidateIdentity,
         target_tenant_id: AuthorizationId,
     ) -> Result<PreparedGovernanceChange, UnifiedGovernanceRequestError> {
-        let expected_rule_set = ExpectedRuleSet {
-            rule_set_id: self.expected_rule_set.rule_set_id,
-            generation: self.expected_rule_set.generation,
-            current_version: self.expected_rule_set.current_version.into_bytes(),
-            current_hash: digest(&self.expected_rule_set.current_hash)?,
-        };
+        let head =
+            |set: WireExpectedRuleSet| -> Result<ExpectedRuleSet, UnifiedGovernanceRequestError> {
+                // The new version includes the signed gateway time, unknown to
+                // the caller. Only resolve an exact earlier publication in this batch.
+                let current_hash = if set.current_hash == "PREVIOUS_PUBLICATION" {
+                    let change = prior.iter().rev().find(|item| matches!(
+                        &item.draft().action,
+                        GovernanceAction::ReplaceRuleSetVersion {rule_set_id,..} if *rule_set_id == set.rule_set_id
+                    )).ok_or(UnifiedGovernanceRequestError::InvalidBatch)?;
+                    match &change.draft().action {
+                        GovernanceAction::ReplaceRuleSetVersion { version, .. }
+                            if change.event().next_generation == set.generation
+                                && version.version() == set.current_version.as_bytes() =>
+                        {
+                            *version.hash()
+                        }
+                        _ => return Err(UnifiedGovernanceRequestError::InvalidBatch),
+                    }
+                } else {
+                    digest(&set.current_hash)?
+                };
+                Ok(ExpectedRuleSet {
+                    rule_set_id: set.rule_set_id,
+                    generation: set.generation,
+                    current_version: set.current_version.into_bytes(),
+                    current_hash,
+                })
+            };
+        let expected_rule_set = self.expected_rule_set.map(head).transpose()?;
         let expected_binding_set = self
             .expected_binding_set
             .map(|expected| ExpectedBindingSet {
                 user_card_id: expected.user_card_id,
                 generation: expected.generation,
             });
+        let make_confirmation = |binding: &BindingRecord, confirmation: WireBindingConfirmation| {
+            BindingConfirmationRecord {
+                confirmation_id: confirmation.confirmation_id,
+                binding_id: binding.binding_id,
+                rule_set_id: binding.rule_set_id,
+                observed_version: confirmation.observed_version.into_bytes(),
+                confirmer_user_id: actor.user_id,
+                scope: confirmation.scope.into_bytes(),
+                operation_id: self.operation_id.as_bytes().to_vec(),
+                confirmed_at: trusted_at.to_string().into_bytes(),
+                revocation: None,
+            }
+        };
         let action = match self.action {
+            WireAction::RetireRuleSet {} => GovernanceAction::RetireRuleSet,
+            WireAction::SetUserCardState {
+                beneficiary_user_id,
+                user_card_id,
+                enable,
+                rule_sets,
+            } => GovernanceAction::SetUserCardState {
+                beneficiary_user_id,
+                user_card_id,
+                enable,
+                rule_sets: rule_sets.into_iter().map(head).collect::<Result<_, _>>()?,
+            },
+            WireAction::RevokeConfirmation {
+                beneficiary_user_id,
+                binding_before,
+                confirmation_set_digest,
+                confirmation_id,
+            } => GovernanceAction::RevokeConfirmation {
+                beneficiary_user_id,
+                binding_before: binding_before.into(),
+                confirmation_set_digest: digest(&confirmation_set_digest)?,
+                confirmation_id,
+                revoked_at: trusted_at,
+            },
+            WireAction::ConfirmBinding {
+                beneficiary_user_id,
+                binding,
+                confirmation,
+                confirmation_set_digest,
+            } => {
+                let binding = BindingRecord::from(binding);
+                GovernanceAction::ConfirmBinding {
+                    confirmation_set_digest: digest(&confirmation_set_digest)?,
+                    beneficiary_user_id,
+                    confirmation: make_confirmation(&binding, confirmation),
+                    binding,
+                }
+            }
             WireAction::BindRuleSet {
                 beneficiary_user_id,
                 binding,
@@ -320,17 +472,7 @@ impl WireChange {
                 let binding = BindingRecord::from(binding);
                 GovernanceAction::BindRuleSet {
                     beneficiary_user_id,
-                    confirmation: BindingConfirmationRecord {
-                        confirmation_id: confirmation.confirmation_id,
-                        binding_id: binding.binding_id,
-                        rule_set_id: binding.rule_set_id,
-                        observed_version: confirmation.observed_version.into_bytes(),
-                        confirmer_user_id: actor.user_id,
-                        scope: confirmation.scope.into_bytes(),
-                        operation_id: self.operation_id.as_bytes().to_vec(),
-                        confirmed_at: confirmation.confirmed_at.into_bytes(),
-                        revocation: None,
-                    },
+                    confirmation: make_confirmation(&binding, confirmation),
                     binding,
                 }
             }
@@ -339,26 +481,25 @@ impl WireChange {
                 binding_before,
                 confirmation_set_digest,
                 affected_scope,
-                removed_at,
             } => GovernanceAction::UnbindRuleSet {
                 beneficiary_user_id,
                 binding_before: binding_before.into(),
                 confirmation_set_digest: digest(&confirmation_set_digest)?,
                 affected_scope: affected_scope.into_bytes(),
-                removed_at,
+                removed_at: trusted_at,
             },
             WireAction::ReplaceRuleSetVersion {
                 rule_set_id,
                 version,
                 content,
-                timestamp,
-                hash,
                 confirmation,
             } => {
                 let version = version.into_bytes();
                 let content = content.into_bytes();
-                let timestamp = timestamp.into_bytes();
-                let expected_hash = digest(&hash)?;
+                let timestamp = trusted_at.to_string().into_bytes();
+                let expected_hash = astral_types::unified_authorization::rule_set_version_digest(
+                    &version, &content, &timestamp,
+                );
                 let hash_input = canonical_rule_set_version_bytes(&version, &content, &timestamp);
                 let checked = IntegrityCheckedRuleSetVersion::verify(
                     &version,
@@ -378,7 +519,7 @@ impl WireChange {
                         confirmer_user_id: actor.user_id,
                         affected_scope: confirmation.affected_scope.into_bytes(),
                         operation_id: self.operation_id.as_bytes().to_vec(),
-                        confirmed_at: confirmation.confirmed_at.into_bytes(),
+                        confirmed_at: trusted_at.to_string().into_bytes(),
                         revocation: None,
                     },
                 }
@@ -404,6 +545,28 @@ pub fn bind_unified_governance_request(
     gateway: &VerifiedUnifiedGatewayContext,
     body: &[u8],
 ) -> Result<BoundUnifiedGovernanceRequest, UnifiedGovernanceRequestError> {
+    bind_at(gateway, body, gateway.context().issued_at_ms / 1000)
+}
+/// Only the receipt path can reconstruct a batch at its original signed time.
+/// This cannot construct a write request.
+pub fn bind_governance_receipt(
+    gateway: &VerifiedUnifiedGatewayContext,
+    body: &[u8],
+    original_time: i64,
+) -> Result<BoundUnifiedGovernanceRequest, UnifiedGovernanceRequestError> {
+    if gateway.context().path_and_query != super::UNIFIED_GOVERNANCE_RECONCILE_PATH {
+        return Err(UnifiedGovernanceRequestError::RequestMismatch);
+    }
+    bind_at(gateway, body, original_time)
+}
+fn bind_at(
+    gateway: &VerifiedUnifiedGatewayContext,
+    body: &[u8],
+    trusted_at: i64,
+) -> Result<BoundUnifiedGovernanceRequest, UnifiedGovernanceRequestError> {
+    if trusted_at <= 0 {
+        return Err(UnifiedGovernanceRequestError::RequestMismatch);
+    }
     if body.is_empty() || body.len() > MAX_UNIFIED_GOVERNANCE_BODY_BYTES {
         return Err(UnifiedGovernanceRequestError::InvalidSize);
     }
@@ -418,18 +581,25 @@ pub fn bind_unified_governance_request(
     if wire.schema_version != 1 || context.operation_id != Some(wire.batch_id) {
         return Err(UnifiedGovernanceRequestError::RequestMismatch);
     }
-    if wire.changes.is_empty() || wire.changes.len() > 64 {
+    if wire.changes.is_empty()
+        || wire.changes.len() > astral_types::unified_authorization::MAX_GOVERNANCE_BATCH
+    {
         return Err(UnifiedGovernanceRequestError::InvalidBatch);
     }
-    let changes = wire
-        .changes
-        .into_iter()
-        .map(|change| change.prepare(context.identity, wire.target_tenant_id))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut changes = Vec::with_capacity(wire.changes.len());
+    for change in wire.changes {
+        changes.push(change.prepare(
+            &changes,
+            trusted_at,
+            context.identity,
+            wire.target_tenant_id,
+        )?);
+    }
     let batch = GovernanceBatch::prepare(wire.batch_id, changes)
         .map_err(|_| UnifiedGovernanceRequestError::InvalidBatch)?;
     Ok(BoundUnifiedGovernanceRequest {
         gateway: gateway.clone(),
+        edit: edit::bind(&batch, wire.edit_confirmation)?,
         batch,
     })
 }

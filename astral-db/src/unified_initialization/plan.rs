@@ -200,15 +200,15 @@ impl UnifiedInitialPlan {
             ("user_profile", "read"),
             ("user_card", "create"),
             ("user_card", "read"),
-            ("binding", "create"),
-            ("binding", "confirm"),
-            ("binding", "remove"),
-            ("binding", "create-overlay-only"),
-            ("rule_set", "version-publish"),
-            ("rule_set", "confirm-change"),
             ("rule_set", "create"),
             ("rule_set", "read"),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            policy_engine::unified_governance::GovernancePermission::ALL
+                .into_iter()
+                .map(|p| (p.resource(), p.action())),
+        ) {
             if registry.lookup(resource, action) != RegistryLookup::Active {
                 return Err(Error::Invalid);
             }

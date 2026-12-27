@@ -68,6 +68,18 @@ impl<'a> Reader<'a> {
         Ok(AuthorizationId::from_bytes(bytes))
     }
 
+    fn head(&mut self) -> Result<ExpectedRuleSet> {
+        Ok(ExpectedRuleSet {
+            rule_set_id: self.id()?,
+            generation: self.generation()?,
+            current_version: self.nonempty(MAX_FIELD)?,
+            current_hash: self
+                .field(32)?
+                .try_into()
+                .map_err(|_| GovernanceChangeMaterialError)?,
+        })
+    }
+
     fn number(&mut self) -> Result<u64> {
         let bytes = self
             .field(8)?
@@ -204,14 +216,11 @@ pub fn verify_governance_change_confirmation(
         tenant_id: reader.id()?,
     };
     let target_tenant_id = reader.id()?;
-    let expected_rule_set = ExpectedRuleSet {
-        rule_set_id: reader.id()?,
-        generation: reader.generation()?,
-        current_version: reader.nonempty(MAX_FIELD)?,
-        current_hash: reader
-            .field(32)?
-            .try_into()
-            .map_err(|_| GovernanceChangeMaterialError)?,
+    let expected_rule_set = if reader.remaining.starts_with(&[0; 8]) {
+        reader.field(0)?;
+        None
+    } else {
+        Some(reader.head()?)
     };
     let expected_binding_set = if reader.flag()? {
         Some(ExpectedBindingSet {
@@ -230,6 +239,7 @@ pub fn verify_governance_change_confirmation(
     }
     let action = reader.field(32)?;
     if action == b"replace-rule-set-version" {
+        let expected_rule_set = expected_rule_set.ok_or(GovernanceChangeMaterialError)?;
         let rule_set_id = reader.id()?;
         let version = reader.nonempty(MAX_FIELD)?;
         let _version_hash: [u8; 32] = reader
@@ -268,7 +278,55 @@ pub fn verify_governance_change_confirmation(
         }
         return Ok(Some(confirmation.confirmation_id));
     }
-    let action = if action == b"bind-rule-set" {
+    let action = if action == b"set-user-card-state" {
+        let beneficiary_user_id = reader.id()?;
+        let user_card_id = reader.id()?;
+        let enable = reader.flag()?;
+        let count = reader.number()?;
+        if count > 64 {
+            return Err(GovernanceChangeMaterialError);
+        }
+        let rule_sets = (0..count)
+            .map(|_| reader.head())
+            .collect::<Result<Vec<_>>>()?;
+        GovernanceAction::SetUserCardState {
+            beneficiary_user_id,
+            user_card_id,
+            enable,
+            rule_sets,
+        }
+    } else if action == b"retire-rule-set" {
+        GovernanceAction::RetireRuleSet
+    } else if action == b"revoke-confirmation" {
+        let beneficiary_user_id = reader.id()?;
+        let binding_before = reader.binding()?;
+        let confirmation_id = reader.id()?;
+        let confirmation_set_digest = reader
+            .field(32)?
+            .try_into()
+            .map_err(|_| GovernanceChangeMaterialError)?;
+        let revoked_at = reader.signed()?;
+        if revoked_at > recorded_at {
+            return Err(GovernanceChangeMaterialError);
+        }
+        GovernanceAction::RevokeConfirmation {
+            beneficiary_user_id,
+            binding_before,
+            confirmation_id,
+            confirmation_set_digest,
+            revoked_at,
+        }
+    } else if action == b"bind-rule-set" || action == b"confirm-binding" {
+        let previous = if action == b"confirm-binding" {
+            Some(
+                reader
+                    .field(32)?
+                    .try_into()
+                    .map_err(|_| GovernanceChangeMaterialError)?,
+            )
+        } else {
+            None
+        };
         let beneficiary_user_id = reader.id()?;
         let binding = reader.binding()?;
         let confirmation = BindingConfirmationRecord {
@@ -285,10 +343,19 @@ pub fn verify_governance_change_confirmation(
         if !confirmation_timeline_valid_at(&confirmation.confirmed_at, None, recorded_at) {
             return Err(GovernanceChangeMaterialError);
         }
-        GovernanceAction::BindRuleSet {
-            beneficiary_user_id,
-            binding,
-            confirmation,
+        if let Some(confirmation_set_digest) = previous {
+            GovernanceAction::ConfirmBinding {
+                beneficiary_user_id,
+                binding,
+                confirmation_set_digest,
+                confirmation,
+            }
+        } else {
+            GovernanceAction::BindRuleSet {
+                beneficiary_user_id,
+                binding,
+                confirmation,
+            }
         }
     } else if action == b"unbind-rule-set" {
         let beneficiary_user_id = reader.id()?;
@@ -313,13 +380,7 @@ pub fn verify_governance_change_confirmation(
         return Err(GovernanceChangeMaterialError);
     };
     reader.done()?;
-    let confirmation_id = match &action {
-        GovernanceAction::BindRuleSet { confirmation, .. } => Some(confirmation.confirmation_id),
-        GovernanceAction::UnbindRuleSet { .. } => None,
-        GovernanceAction::ReplaceRuleSetVersion { .. } => {
-            return Err(GovernanceChangeMaterialError);
-        }
-    };
+    let confirmation_id = action.inserted_confirmation_id();
     let prepared = PreparedGovernanceChange::prepare(GovernanceDraft {
         operation_id,
         message_id,

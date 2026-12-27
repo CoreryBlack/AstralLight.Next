@@ -4,7 +4,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use astral_common::unified_gateway::{
@@ -133,12 +133,21 @@ async fn user_card_route_binds_gateway_identity_and_exact_path() {
         UnifiedSelfReadGateway::new(
             &profile,
             state.secret.clone(),
-            &format!("http://{address}"),
+            crate::GatewayTarget::loopback_fixture(&format!("http://{address}")).unwrap(),
             astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH.into(),
         )
         .unwrap(),
     )
     .router();
+    for path in ["/api/v1/monitor/system-info", "/api/v1/monitor/metrics"] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = gateway.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "protected monitor path must require unified authentication: {path}"
+        );
+    }
     for path in [
         context_path.to_string(),
         format!("{UNIFIED_RULE_SET_CREATION_PATH}?after={}", id(11)),

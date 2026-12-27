@@ -169,7 +169,7 @@ fn sql_and_migration_preserve_the_mapping_contract() {
     assert!(schema.contains("validate_audit_engine(pool).await?"));
     assert!(schema.contains("on update current_timestamp(6)"));
     let migration =
-        include_str!("../../migrations/20261005000001_integration_identity_mapping.sql")
+        include_str!("../../historical-business/20261005000001_integration_identity_mapping.sql")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");

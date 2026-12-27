@@ -7,15 +7,14 @@
 use std::time::{Duration, Instant};
 
 use policy_engine::{
-    UnifiedCaptureNonce, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt, UnifiedDenyReason,
-    UnifiedPolicyEvidence, UnifiedPolicyRepository, UnifiedPolicyRepositoryError,
-    UnifiedPolicyRequest,
+    UnifiedCaptureNonce, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt, UnifiedPolicyEvidence,
+    UnifiedPolicyRepository, UnifiedPolicyRepositoryError, UnifiedPolicyRequest,
 };
 use sqlx::MySqlPool;
 
 use super::{
     persist_inner, reconcile_inner, unknown, DenyAuditError, DenyAuditInput, DenyAuditIntent,
-    DenyAuditReceipt, DenyReason, MAX_TIMEOUT,
+    DenyAuditReceipt, MAX_TIMEOUT,
 };
 use crate::UnifiedDatabaseAuthority;
 
@@ -177,10 +176,7 @@ fn prepare_policy_intent(
         session_id: input.session_id,
         resource: input.resource.clone(),
         action: input.action.clone(),
-        reason: match input.reason {
-            UnifiedDenyReason::MatchingDeny => DenyReason::MatchingDeny,
-            UnifiedDenyReason::NoMatchingAllow => DenyReason::NoMatchingAllow,
-        },
+        reason: input.reason,
         // The bound request digest includes the target; the engine evidence
         // digest commits to the evaluated facts, dependencies and outcome.
         target_digest: input.request_digest,
@@ -203,6 +199,7 @@ fn verify_receipt(
 mod tests {
     use super::*;
     use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
+    use policy_engine::UnifiedDenyReason;
 
     fn id(value: u8) -> AuthorizationId {
         AuthorizationId::from_bytes([value; 16])

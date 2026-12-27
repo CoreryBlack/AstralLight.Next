@@ -203,7 +203,98 @@ pub fn plan_binding_confirmation_sequence(
                 used.insert(binding_before.binding_id);
                 (binding_before.binding_id, digest, digest)
             }
-            GovernanceAction::ReplaceRuleSetVersion { .. } => continue,
+            GovernanceAction::SetUserCardState { .. }
+            | GovernanceAction::RetireRuleSet
+            | GovernanceAction::ReplaceRuleSetVersion { .. } => continue,
+            GovernanceAction::ConfirmBinding {
+                binding,
+                confirmation,
+                confirmation_set_digest,
+                beneficiary_user_id,
+            } => {
+                use astral_types::unified_authorization::{
+                    classify_binding_confirmations, parse_confirmation_time,
+                    BindingConfirmationState,
+                };
+                let state = states
+                    .get_mut(&binding.binding_id)
+                    .ok_or(ConfirmationSequenceError::Incomplete)?;
+                let before = binding_confirmation_set_digest(
+                    binding.binding_id,
+                    binding.rule_set_id,
+                    &state.confirmations,
+                )
+                .map_err(|_| ConfirmationSequenceError::Invalid)?;
+                if before != *confirmation_set_digest
+                    || state.removed
+                    || state.rule_set_id != binding.rule_set_id
+                    || state.confirmations.iter().any(|c| {
+                        c.revocation.is_none_or(|r| {
+                            parse_confirmation_time(&confirmation.confirmed_at)
+                                .is_none_or(|t| t < r.removed_at)
+                        })
+                    })
+                    || !identities.insert(confirmation.confirmation_id)
+                {
+                    return Err(ConfirmationSequenceError::Conflict);
+                }
+                account_confirmation(&mut used_bytes, confirmation)?;
+                total += 1;
+                if total > MAX_CONFIRMATIONS || state.confirmations.len() >= 64 {
+                    return Err(ConfirmationSequenceError::BudgetExceeded);
+                }
+                state.confirmations.push(confirmation.clone());
+                if classify_binding_confirmations(
+                    &state.confirmations,
+                    binding.binding_id,
+                    binding.rule_set_id,
+                    *beneficiary_user_id,
+                ) != BindingConfirmationState::Active
+                {
+                    return Err(ConfirmationSequenceError::Conflict);
+                }
+                let after = binding_confirmation_set_digest(
+                    binding.binding_id,
+                    binding.rule_set_id,
+                    &state.confirmations,
+                )
+                .map_err(|_| ConfirmationSequenceError::Invalid)?;
+                used.insert(binding.binding_id);
+                (binding.binding_id, before, after)
+            }
+            GovernanceAction::RevokeConfirmation {
+                binding_before: b,
+                confirmation_id,
+                confirmation_set_digest,
+                beneficiary_user_id,
+                revoked_at,
+            } => {
+                use astral_types::unified_authorization::{
+                    prepare_binding_confirmation_revocation, BindingConfirmationRevocationInput,
+                };
+                let state = states
+                    .get_mut(&b.binding_id)
+                    .ok_or(ConfirmationSequenceError::Incomplete)?;
+                if state.removed || state.rule_set_id != b.rule_set_id {
+                    return Err(ConfirmationSequenceError::Conflict);
+                }
+                let rev =
+                    prepare_binding_confirmation_revocation(BindingConfirmationRevocationInput {
+                        binding_id: b.binding_id,
+                        rule_set_id: b.rule_set_id,
+                        beneficiary_user_id: *beneficiary_user_id,
+                        confirmation_id: *confirmation_id,
+                        expected_set_digest: *confirmation_set_digest,
+                        confirmations: &state.confirmations,
+                        revoked_by: batch.actor().user_id,
+                        revoked_at: *revoked_at,
+                        observed_at: *revoked_at,
+                    })
+                    .map_err(|_| ConfirmationSequenceError::Conflict)?;
+                state.confirmations = rev.confirmations().to_vec();
+                used.insert(b.binding_id);
+                (b.binding_id, *rev.before_digest(), *rev.after_digest())
+            }
         };
         steps.push(BindingConfirmationStepCandidate {
             batch_id: batch.batch_id(),

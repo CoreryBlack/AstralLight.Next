@@ -209,20 +209,48 @@ impl CandidateDependencySnapshot {
         })
     }
 
+    /// Common dependencies of different actions within one request.
+    /// Each action must still validate its own target, path and request digest.
+    /// Bind a new target to the same immutable actor and validated rule-set map.
+    pub(crate) fn for_action(
+        &self,
+        digest: [u8; 32],
+        target: TargetDependency,
+        path: Option<[u8; 32]>,
+    ) -> Result<Self, CandidateDependencyError> {
+        match (&target, path) {
+            (TargetDependency::TypeOnly, None) => {}
+            (TargetDependency::Object { revision, .. }, Some(hash))
+                if hash != [0; 32] && revision.get() != u64::MAX => {}
+            _ => return Err(CandidateDependencyError::InvalidTenantPath),
+        }
+        let mut result = self.clone();
+        result.input.request_digest = digest;
+        result.input.target = target;
+        result.input.tenant_path_hash = path;
+        Ok(result)
+    }
+
+    pub(crate) fn same_actor_view(&self, other: &Self) -> bool {
+        let a = &self.input;
+        let b = &other.input;
+        a.identity == b.identity
+            && a.identity_generation == b.identity_generation
+            && a.session == b.session
+            && a.binding_set_generation == b.binding_set_generation
+            && a.source_facts_hash == b.source_facts_hash
+            && a.registry_generation == b.registry_generation
+            && a.registry_hash == b.registry_hash
+            && a.tenant_tree_generation == b.tenant_tree_generation
+            && self.rule_sets == other.rule_sets
+    }
+
     pub fn identity(&self) -> CandidateIdentity {
         self.input.identity
     }
 
     pub fn request_digest(&self) -> &[u8; 32] {
         &self.input.request_digest
-    }
-
-    /// Only the request digest varies on an owned copy of a sealed image.
-    /// This preserves every validated session, target and generation. The
-    /// caller still has to attest the resulting commitment for this request.
-    pub(crate) fn for_request(mut self, digest: [u8; 32]) -> Self {
-        self.input.request_digest = digest;
-        self
     }
 
     pub(crate) fn input(&self) -> &CandidateDependencyInput {
@@ -237,17 +265,17 @@ impl CandidateDependencySnapshot {
     /// protects the association with an audit/decision; it does not establish
     /// provenance, completeness, freshness, or an authorization decision.
     pub fn commitment_hash(&self) -> [u8; 32] {
-        self.commitment_for_request(self.request_digest())
+        self.action_commitment(self.actor_commitment())
     }
 
-    /// Encode the same validated snapshot for a new request without modifying it.
-    pub(crate) fn commitment_for_request(&self, request_digest: &[u8; 32]) -> [u8; 32] {
+    /// The verified actor, session and rule versions are common to every target.
+    pub(crate) fn actor_commitment(&self) -> Sha256 {
         fn field(hash: &mut Sha256, value: &[u8]) {
             hash.update((value.len() as u64).to_be_bytes());
             hash.update(value);
         }
         let mut hash = Sha256::new();
-        hash.update(b"astrallight/unified-authorization/dependencies/2\0");
+        hash.update(b"astrallight/unified-authorization/dependencies/3\0");
         let input = &self.input;
         for id in [
             input.identity.user_id,
@@ -260,7 +288,6 @@ impl CandidateDependencySnapshot {
         ] {
             field(&mut hash, id.as_bytes());
         }
-        field(&mut hash, request_digest);
         for generation in [
             input.identity_generation,
             input.session.token.binding.generation,
@@ -280,6 +307,22 @@ impl CandidateDependencySnapshot {
         field(&mut hash, &input.session.valid_until.to_be_bytes());
         field(&mut hash, &input.source_facts_hash);
         field(&mut hash, &input.registry_hash);
+        field(&mut hash, &(self.rule_sets.len() as u64).to_be_bytes());
+        for (id, dependency) in self.rule_sets.iter() {
+            field(&mut hash, id.as_bytes());
+            field(&mut hash, &dependency.version);
+            field(&mut hash, &dependency.content_hash);
+            field(&mut hash, &dependency.generation.get().to_be_bytes());
+        }
+        hash
+    }
+    pub(crate) fn action_commitment(&self, mut hash: Sha256) -> [u8; 32] {
+        fn field(hash: &mut Sha256, value: &[u8]) {
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value);
+        }
+        let input = &self.input;
+        field(&mut hash, self.request_digest());
         match input.tenant_path_hash {
             None => field(&mut hash, &[0]),
             Some(path_hash) => {
@@ -297,13 +340,6 @@ impl CandidateDependencySnapshot {
                 field(&mut hash, identity_digest);
                 field(&mut hash, &revision.get().to_be_bytes());
             }
-        }
-        field(&mut hash, &(self.rule_sets.len() as u64).to_be_bytes());
-        for (id, dependency) in self.rule_sets.iter() {
-            field(&mut hash, id.as_bytes());
-            field(&mut hash, &dependency.version);
-            field(&mut hash, &dependency.content_hash);
-            field(&mut hash, &dependency.generation.get().to_be_bytes());
         }
         hash.finalize().into()
     }

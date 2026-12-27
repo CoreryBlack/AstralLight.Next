@@ -133,7 +133,7 @@ pub(super) async fn capture(
     let include_rules = scope.is_none_or(|s| s.kind == PublicationScopeKind::SharedRuleSet);
     let mut bindings = Vec::new();
     if include_cards {
-        let mut rows = super::capture_util::target_query!(target,"SELECT LEFT(binding_id,17) AS binding_id,LEFT(user_card_id,17) AS user_card_id,LEFT(rule_set_id,17) AS rule_set_id,CAST(binding_layer AS CHAR) AS binding_layer,valid_from,valid_until,CAST(owner_scope AS CHAR) AS owner_scope,CAST(tenant_scope AS CHAR) AS tenant_scope,removed_at,LEFT(removed_by,17) AS removed_by FROM unified_auth_card_rule_set_binding", " ORDER BY binding_id", " FORCE INDEX (ix_unified_binding_card) WHERE user_card_id=?").bind(budget.sql_limit()).fetch(&mut **tx);
+        let mut rows = super::capture_util::target_query!(target,"SELECT LEFT(binding_id,17) AS binding_id,LEFT(user_card_id,17) AS user_card_id,LEFT(rule_set_id,17) AS rule_set_id,CAST(binding_layer AS CHAR) AS binding_layer,valid_from,valid_until,CAST(owner_scope AS CHAR) AS owner_scope,CAST(tenant_scope AS CHAR) AS tenant_scope,removed_at,LEFT(removed_by,17) AS removed_by FROM memory_card_rule_set_binding", " ORDER BY binding_id", " FORCE INDEX (ix_unified_binding_card) WHERE user_card_id=?").bind(budget.sql_limit()).fetch(&mut **tx);
         while let Some(row) = rows.try_next().await.map_err(|_| Error::Unknown)? {
             let key = id(row.try_get("binding_id").map_err(|_| Error::Unknown)?)?;
             let card = id(row.try_get("user_card_id").map_err(|_| Error::Unknown)?)?;
@@ -157,13 +157,13 @@ pub(super) async fn capture(
             optional_time(&mut value, from);
             optional_time(&mut value, until);
             value.push(match owner.as_str() {
-                "self" => 1,
-                "all" => 2,
+                "SELF" => 1,
+                "ALL" => 2,
                 _ => return Err(Error::Unknown),
             });
             value.push(match tenant.as_str() {
-                "self" => 1,
-                "self+descendants" => 2,
+                "SELF" => 1,
+                "SELF_AND_DESCENDANTS" => 2,
                 _ => return Err(Error::Unknown),
             });
             removal(
@@ -232,16 +232,16 @@ async fn confirmations(
     let query = match family {
         ContentFamily::BindingConfirmations => super::capture_util::target_query!(
             target,
-            "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(c.binding_id,17) AS binding_id,LEFT(c.rule_set_id,17) AS rule_set_id,LEFT(observed_version,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by",
-            " FROM unified_auth_binding_confirmation c ORDER BY confirmation_id",
-            " FROM unified_auth_card_rule_set_binding b FORCE INDEX (ix_unified_binding_card) STRAIGHT_JOIN unified_auth_binding_confirmation c FORCE INDEX (ix_unified_binding_confirmation_binding) ON c.binding_id=b.binding_id AND c.rule_set_id=b.rule_set_id WHERE b.user_card_id=?",
+            "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(c.binding_id,17) AS binding_id,LEFT(c.rule_set_id,17) AS rule_set_id,LEFT(version_bytes,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by",
+            " FROM memory_binding_confirmation c ORDER BY confirmation_id",
+            " FROM memory_card_rule_set_binding b FORCE INDEX (ix_unified_binding_card) STRAIGHT_JOIN memory_binding_confirmation c FORCE INDEX (ix_memory_binding_confirmation_binding) ON c.binding_id=b.binding_id AND c.rule_set_id=b.rule_set_id WHERE b.user_card_id=?",
             scope_limit as u64
         ),
         ContentFamily::RuleSetConfirmations => super::capture_util::target_query!(
             target,
-            "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(rule_set_id,17) AS rule_set_id,LEFT(version_bytes,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(affected_scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by FROM unified_auth_rule_set_change_confirmation",
+            "SELECT LEFT(confirmation_id,17) AS confirmation_id,LEFT(rule_set_id,17) AS rule_set_id,LEFT(version_bytes,256) AS version_bytes,LEFT(confirmer_user_id,17) AS confirmer_user_id,LEFT(affected_scope_bytes,?) AS scope_bytes,LEFT(operation_id,256) AS operation_id,LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes,revoked_at,LEFT(revoked_by,17) AS revoked_by FROM memory_rule_set_change_confirmation",
             " ORDER BY confirmation_id",
-            " FORCE INDEX (ix_unified_change_confirmation_version) WHERE rule_set_id=?",
+            " FORCE INDEX (ix_memory_change_confirmation_version) WHERE rule_set_id=?",
             scope_limit as u64
         ),
         _ => return Err(Error::Invalid),

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use sqlx::{mysql::MySqlRow, Connection, Row};
+use sqlx::{mysql::MySqlRow, Row};
 
 use astral_types::unified_authorization::{
     AuthorizationId, RollbackTransition, SignedRollbackTransition,
@@ -123,62 +123,67 @@ impl IndependentRollbackWitness {
     ) -> Result<ReservedWitnessIntent, WitnessError> {
         let started = Instant::now();
         let deadline = started
-            .checked_add(self.timeout)
+            .checked_add(self.reservation_budget)
             .ok_or(WitnessError::Conflict)?;
-        let recovered = self.recover_operation(operation).await?;
-        if recovered.observation != WitnessOperationObservation::Pending {
-            return Err(WitnessError::Unknown);
+        let io_deadline = started
+            .checked_add(self.timeout)
+            .ok_or(WitnessError::Conflict)?
+            .min(deadline);
+        if operation.as_bytes() == &[0; 16] {
+            return Err(WitnessError::Conflict);
         }
-        tokio::time::timeout_at(deadline.into(), async {
-            let mut conn = self
-                .pool
-                .acquire()
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            conn.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *conn)
+        tokio::time::timeout_at(io_deadline.into(), async {
+            let mut conn = crate::UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| WitnessError::Unknown)?;
             let mut tx = conn
-                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+                .consistent_transaction()
                 .await
                 .map_err(|_| WitnessError::Unknown)?;
-            self.witness
-                .verify_in_tx(&mut tx)
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            let head = self.head_in_tx(&mut tx, false).await?;
-            let transition = &recovered.signed.transition;
-            if head != recovered.head
+            let (head, current) = self.current_inventory(&mut tx).await?;
+            let first = self.read_operation(&mut tx, operation).await?;
+            let transition = &first.signed.transition;
+            if first.state != "PENDING"
+                || first.completion.is_some()
                 || head.pending_operation != Some(operation)
                 || head.checkpoint != *transition.previous()
             {
                 return Err(WitnessError::Unknown);
             }
-            let current = self
-                .read_keyset_in_tx(&mut tx, &head.checkpoint.keyset_commitment)
-                .await?;
-            let keys = self
-                .read_keyset_in_tx(&mut tx, &transition.next().keyset_commitment)
-                .await?;
+            // Identical commitments in one snapshot share the inventory.
+            // Validate both generations even without key rotation.
+            let next = if head.checkpoint.keyset_commitment == transition.next().keyset_commitment {
+                None
+            } else {
+                Some(
+                    self.read_keyset_in_tx(&mut tx, &transition.next().keyset_commitment)
+                        .await?,
+                )
+            };
             current
                 .validate_successor(
-                    &keys,
+                    next.as_ref().unwrap_or(&current),
                     head.checkpoint.generation,
                     transition.next().generation,
                 )
                 .map_err(|_| WitnessError::Unknown)?;
+            // InnoDB locking reads see the current row, not the earlier
+            // consistent snapshot. Observe again after checking the signed
+            // operation and inventory, retaining the head until rollback.
+            if self.lock_head(&mut tx).await? != head {
+                return Err(WitnessError::Unknown);
+            }
             self.witness
                 .verify_in_tx(&mut tx)
                 .await
                 .map_err(|_| WitnessError::Unknown)?;
             tx.rollback().await.map_err(|_| WitnessError::Unknown)?;
-            let signed = recovered.signed;
+            conn.release();
+            let signed = first.signed;
             let next_root_schedule_commitment = self.roots.transition_pins(&signed.transition)?.1;
             Ok(ReservedWitnessIntent {
                 signed,
-                keys,
+                keys: next.unwrap_or(current),
                 root_key: self.root.to_bytes(),
                 witness_fingerprint: self.witness.fingerprint(),
                 deadline,
@@ -187,6 +192,22 @@ impl IndependentRollbackWitness {
         })
         .await
         .unwrap_or(Err(WitnessError::Unknown))
+    }
+
+    async fn read_operation(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        operation: AuthorizationId,
+    ) -> Result<RowValue, WitnessError> {
+        let query = format!("SELECT {COLUMNS} FROM unified_witness_transition WHERE source_authority=? AND operation_id=?");
+        let row = sqlx::query(&query)
+            .bind(self.source.as_slice())
+            .bind(operation.as_bytes().as_slice())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| WitnessError::Unknown)?
+            .ok_or(WitnessError::Unknown)?;
+        self.decode_transition(row)
     }
 
     fn decode_transition(&self, row: MySqlRow) -> Result<RowValue, WitnessError> {
@@ -274,20 +295,10 @@ impl IndependentRollbackWitness {
             return Err(WitnessError::Conflict);
         }
         tokio::time::timeout(self.timeout, async {
-            let mut conn = self.pool.acquire().await.map_err(|_| WitnessError::Unknown)?;
-            conn.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *conn).await.map_err(|_| WitnessError::Unknown)?;
-            let mut tx = conn.begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-                .await.map_err(|_| WitnessError::Unknown)?;
-            self.witness.verify_in_tx(&mut tx).await.map_err(|_| WitnessError::Unknown)?;
-            let head = self.head_in_tx(&mut tx, false).await?;
-            let keys = self.read_keyset_in_tx(&mut tx, &head.checkpoint.keyset_commitment).await?;
-            if !keys.active_at(head.checkpoint.generation) { return Err(WitnessError::Unknown); }
-            let query = format!("SELECT {COLUMNS} FROM unified_witness_transition WHERE source_authority=? AND operation_id=?");
-            let row = sqlx::query(&query).bind(self.source.as_slice()).bind(operation.as_bytes().as_slice())
-                .fetch_optional(&mut *tx).await.map_err(|_| WitnessError::Unknown)?.ok_or(WitnessError::Unknown)?;
-            let first = self.decode_transition(row)?;
+            let mut conn = crate::UnifiedConnection::acquire(&self.pool).await.map_err(|_| WitnessError::Unknown)?;
+            let mut tx = conn.snapshot().await.map_err(|_| WitnessError::Unknown)?;
+            let (head,_) = self.current_inventory(&mut tx).await?;
+            let first = self.read_operation(&mut tx, operation).await?;
             let transition = &first.signed.transition;
             let observation = if first.state == "PENDING" {
                 if first.completion.is_some() || head.checkpoint != *transition.previous()
@@ -318,6 +329,7 @@ impl IndependentRollbackWitness {
             };
             self.witness.verify_in_tx(&mut tx).await.map_err(|_| WitnessError::Unknown)?;
             tx.rollback().await.map_err(|_| WitnessError::Unknown)?;
+            conn.release();
             Ok(RecoveredWitnessOperation { signed: first.signed, observation, head, witness_fingerprint: self.witness.fingerprint(), root_key: self.root.to_bytes() })
         }).await.unwrap_or(Err(WitnessError::Unknown))
     }

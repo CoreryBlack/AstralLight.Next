@@ -3,7 +3,7 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Outcome counters for the CURRENT V6 evidence evaluator.
+/// Counters for requests sent to the retired integer input.
 #[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HitStats {
@@ -56,8 +56,6 @@ impl AtomicHitStats {
             final_evidence_reload_ns: self.final_evidence_reload_ns.load(Ordering::Relaxed),
             evidence_match_ns: self.evidence_match_ns.load(Ordering::Relaxed),
             total_ns: self.total_ns.load(Ordering::Relaxed),
-            #[cfg(feature = "performance-attribution")]
-            attribution: AttributionBreakdown::default(),
         };
         HitStats {
             evaluation_count: self.evaluation_count.load(Ordering::Relaxed),
@@ -83,46 +81,6 @@ impl AtomicHitStats {
     }
 }
 
-#[cfg(feature = "performance-attribution")]
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BreakerAttribution {
-    pub map_wait_ns: u64,
-    pub state_wait_ns: u64,
-}
-
-#[cfg(feature = "performance-attribution")]
-#[derive(Debug, Default)]
-pub(crate) struct AtomicBreakerAttribution {
-    map_wait_ns: AtomicU64,
-    state_wait_ns: AtomicU64,
-}
-
-#[cfg(feature = "performance-attribution")]
-impl AtomicBreakerAttribution {
-    pub(crate) fn record_map_wait(&self, elapsed: std::time::Duration) {
-        self.map_wait_ns
-            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_state_wait(&self, elapsed: std::time::Duration) {
-        self.state_wait_ns
-            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn snapshot(&self) -> BreakerAttribution {
-        BreakerAttribution {
-            map_wait_ns: self.map_wait_ns.load(Ordering::Relaxed),
-            state_wait_ns: self.state_wait_ns.load(Ordering::Relaxed),
-        }
-    }
-
-    pub(crate) fn reset(&self) {
-        self.map_wait_ns.store(0, Ordering::Relaxed);
-        self.state_wait_ns.store(0, Ordering::Relaxed);
-    }
-}
-
 #[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimingBreakdown {
@@ -131,102 +89,6 @@ pub struct TimingBreakdown {
     pub final_evidence_reload_ns: u64,
     pub evidence_match_ns: u64,
     pub total_ns: u64,
-    #[cfg(feature = "performance-attribution")]
-    #[serde(skip)]
-    pub(crate) attribution: AttributionBreakdown,
-}
-
-#[cfg(feature = "performance-attribution")]
-#[derive(Debug, Default, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttributionBreakdown {
-    pub card_context_check_ns: u64,
-    pub initial_evidence_load_ns: u64,
-    pub initial_validation_ns: u64,
-    pub evidence_match_ns: u64,
-    pub final_evidence_reload_ns: u64,
-    pub final_recheck_validation_ns: u64,
-    pub final_recheck_scan_ns: u64,
-    pub stats_and_breaker_ns: u64,
-    pub total_ns: u64,
-}
-
-#[cfg(feature = "performance-attribution")]
-impl AttributionBreakdown {
-    pub fn add_assign(&mut self, other: &Self) {
-        self.card_context_check_ns = self
-            .card_context_check_ns
-            .saturating_add(other.card_context_check_ns);
-        self.initial_evidence_load_ns = self
-            .initial_evidence_load_ns
-            .saturating_add(other.initial_evidence_load_ns);
-        self.initial_validation_ns = self
-            .initial_validation_ns
-            .saturating_add(other.initial_validation_ns);
-        self.evidence_match_ns = self
-            .evidence_match_ns
-            .saturating_add(other.evidence_match_ns);
-        self.final_evidence_reload_ns = self
-            .final_evidence_reload_ns
-            .saturating_add(other.final_evidence_reload_ns);
-        self.final_recheck_validation_ns = self
-            .final_recheck_validation_ns
-            .saturating_add(other.final_recheck_validation_ns);
-        self.final_recheck_scan_ns = self
-            .final_recheck_scan_ns
-            .saturating_add(other.final_recheck_scan_ns);
-        self.stats_and_breaker_ns = self
-            .stats_and_breaker_ns
-            .saturating_add(other.stats_and_breaker_ns);
-        self.total_ns = self.total_ns.saturating_add(other.total_ns);
-    }
-}
-
-#[cfg(feature = "performance-attribution")]
-thread_local! {
-    static EVALUATION_ATTRIBUTION: std::cell::RefCell<Option<AttributionBreakdown>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(feature = "performance-attribution")]
-pub fn begin_evaluation_attribution() {
-    EVALUATION_ATTRIBUTION.with(|slot| {
-        *slot.borrow_mut() = Some(AttributionBreakdown::default());
-    });
-}
-
-#[cfg(feature = "performance-attribution")]
-pub fn take_evaluation_attribution() -> AttributionBreakdown {
-    EVALUATION_ATTRIBUTION
-        .with(|slot| slot.borrow_mut().take())
-        .unwrap_or_default()
-}
-
-#[cfg(feature = "performance-attribution")]
-pub(crate) fn add_evaluation_stats_and_breaker(ns: u64) {
-    EVALUATION_ATTRIBUTION.with(|slot| {
-        if let Some(attribution) = slot.borrow_mut().as_mut() {
-            attribution.stats_and_breaker_ns = attribution.stats_and_breaker_ns.saturating_add(ns);
-        }
-    });
-}
-
-#[cfg(feature = "performance-attribution")]
-pub(crate) fn publish_evaluation_attribution(timing: &mut TimingBreakdown) {
-    EVALUATION_ATTRIBUTION.with(|slot| {
-        if let Some(attribution) = slot.borrow_mut().as_mut() {
-            let detailed = timing.attribution.clone();
-            attribution.card_context_check_ns = timing.card_context_check_ns;
-            attribution.initial_evidence_load_ns = timing.initial_evidence_load_ns;
-            attribution.initial_validation_ns = detailed.initial_validation_ns;
-            attribution.evidence_match_ns = timing.evidence_match_ns;
-            attribution.final_evidence_reload_ns = timing.final_evidence_reload_ns;
-            attribution.final_recheck_validation_ns = detailed.final_recheck_validation_ns;
-            attribution.final_recheck_scan_ns = detailed.final_recheck_scan_ns;
-            attribution.total_ns = timing.total_ns;
-            timing.attribution = attribution.clone();
-        }
-    });
 }
 
 #[cfg(test)]
@@ -243,8 +105,6 @@ mod tests {
             final_evidence_reload_ns: 5,
             evidence_match_ns: 7,
             total_ns: 11,
-            #[cfg(feature = "performance-attribution")]
-            attribution: Default::default(),
         };
         let workers = 8;
         let records_per_worker = 1_000;

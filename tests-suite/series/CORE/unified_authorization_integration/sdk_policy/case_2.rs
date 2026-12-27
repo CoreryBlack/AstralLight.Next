@@ -122,19 +122,7 @@ async fn case_2_purchasing() {
     };
     let id: AuthorizationId = audit_id.parse().unwrap();
     let (payload,audit_digest,decided_at):(Vec<u8>,Vec<u8>,i64)=sqlx::query_as("SELECT payload,payload_digest,decided_at FROM unified_auth_deny_audit WHERE audit_id=? AND action_code='approve' AND resource_type=?").bind(id.as_bytes().as_slice()).bind(&post.facts.resource_type).fetch_one(&pool).await.unwrap();
-    // Decode the length-prefixed policy v1 payload independently of the SDK response.
-    assert_eq!(Sha256::digest(&payload).as_slice(), audit_digest);
-    let mut bytes = payload
-        .strip_prefix(b"astrallight/unified-policy-deny-audit/1\0")
-        .unwrap();
-    let mut fields = Vec::new();
-    while !bytes.is_empty() {
-        let len = u64::from_be_bytes(bytes[..8].try_into().unwrap()) as usize;
-        let (value, rest) = bytes[8..].split_at(len);
-        fields.push(value);
-        bytes = rest;
-    }
-    assert_eq!(fields.len(), 12);
+    let fields = policy_audit_fields(&payload, &audit_digest);
     assert_eq!(fields[0], id.as_bytes());
     assert_eq!(fields[3], h.context.identity.user_card_id.as_bytes());
     assert_eq!(fields[6], post.facts.resource_type.as_bytes());

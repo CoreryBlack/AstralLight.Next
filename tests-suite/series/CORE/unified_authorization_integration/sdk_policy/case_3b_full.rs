@@ -598,6 +598,7 @@ async fn apply_published_and_release(
 struct PayOutcome {
     outcome: &'static str,
     dispatched: bool,
+    deny_audit: Option<AuthorizationId>,
 }
 
 async fn run_payment(
@@ -605,17 +606,28 @@ async fn run_payment(
     h: &Harness,
     pool: &MySqlPool,
 ) -> PayOutcome {
-    let db = authority();
-    let ledger = UnifiedSdkBusinessOperationStore::open(pool, &db, Duration::from_secs(25))
-        .await
-        .unwrap();
     let write = h.admit_body(PAY).await;
     let req = &write.bundle().authorization.request;
     let owner = LocalSqlOwner {
         registration: h.admission.registration_digest(),
         resource: req.facts.resource_type.clone(),
     };
-    let writer = Payment(owner.registration);
+    execute_payment(service, h, pool, &write, &owner).await
+}
+
+async fn execute_payment(
+    service: &UnifiedBootstrapSelfAuthority,
+    h: &Harness,
+    pool: &MySqlPool,
+    write: &UnifiedSdkAdmittedWrite,
+    owner: &dyn UnifiedSdkLocalTargetOwner,
+) -> PayOutcome {
+    let db = authority();
+    let ledger = UnifiedSdkBusinessOperationStore::open(pool, &db, Duration::from_secs(25))
+        .await
+        .unwrap();
+    let req = &write.bundle().authorization.request;
+    let writer = Payment(h.admission.registration_digest());
     let reader = LocalSqlPostcondition {
         app: req.app_id.clone(),
     };
@@ -632,11 +644,11 @@ async fn run_payment(
     let mut attempt = UnifiedSdkWriteAttempt::new(UnifiedSdkWriteAttemptInput {
         authority: service,
         admission: &h.admission,
-        write: &write,
+        write,
         context,
         body: PAY,
         metadata: b"if-match:7",
-        target_owner: &owner,
+        target_owner: owner,
         business_writer: &writer,
         postcondition_reader: &reader,
         ledger: &ledger,
@@ -645,21 +657,23 @@ async fn run_payment(
     .unwrap();
     attempt.prepare_recovery_ticket().await.unwrap();
     let result = attempt.execute().await;
-    let outcome = match result {
-        Ok(_) => "Applied",
+    let (outcome, deny_audit) = match result {
+        Ok(_) => ("Applied", None),
         Err(UnifiedSdkWriteAttemptError::Denied(decision)) => match *decision {
             UnifiedPolicyDecision::Deny {
                 reason: policy_engine::UnifiedDenyReason::MatchingDeny,
+                audit_id,
                 ..
-            } => "MatchingDeny",
-            UnifiedPolicyDecision::Deny { .. } => "Deny",
+            } => ("MatchingDeny", Some(audit_id)),
+            UnifiedPolicyDecision::Deny { audit_id, .. } => ("Deny", Some(audit_id)),
             other => panic!("unexpected denial {other:?}"),
         },
-        Err(UnifiedSdkWriteAttemptError::Unknown) => "Unknown",
+        Err(UnifiedSdkWriteAttemptError::Unknown) => ("Unknown", None),
         other => panic!("unexpected payment result {other:?}"),
     };
     PayOutcome {
         outcome,
+        deny_audit,
         dispatched: attempt.commit_dispatched(),
     }
 }
@@ -759,24 +773,8 @@ async fn db_second(pool: &MySqlPool) -> i64 {
         .unwrap()
 }
 
-async fn pause_in_trigger(pool: &MySqlPool) {
-    timeout(Duration::from_secs(3), async {
-        loop {
-            let n: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB=DATABASE() AND STATE='User sleep'",
-            )
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if n > 0 {
-                return;
-            }
-            sleep(Duration::from_millis(3)).await;
-        }
-    })
-    .await
-    .expect("trigger pause not observed");
-}
+#[path = "case_3b_fence_control.rs"]
+mod fence_control;
 
 #[tokio::test]
 #[ignore = "fresh isolated MySQL and witness schema"]
@@ -1657,89 +1655,7 @@ async fn state_str(pool: &MySqlPool, cluster: AuthorizationId, node: Authorizati
 #[tokio::test]
 #[ignore = "fresh isolated MySQL and witness schema"]
 async fn case_3b_ablation_no_shared_fence() {
-    let pool = isolated_pool().await;
-    let mut h = base_harness(&pool).await;
-    let fence = Arc::new(LocalRequestFence::new(128, 128).unwrap());
-    fence
-        .record_externally_reconciled(&fence.recovery_checkpoint().unwrap())
-        .unwrap();
-    let (membership, node_id, incarnation) = one_member(&pool).await;
-    let config = h.fault_config.take().unwrap();
-    let seed = config.signing_seed;
-    let ctx = build_service(&pool, config, fence.clone(), Some(&membership), None);
-    let node = make_node(TestNodeConfig {
-        pool: &pool,
-        db: &ctx.db,
-        membership: &membership,
-        node_id,
-        incarnation,
-        generation: NonZeroU64::MIN,
-        seed: [51; 32],
-        governance_key: governance_key(seed),
-        fence: fence.clone(),
-    });
-    let batch = build_pay_deny_batch(&pool, &h).await;
-    let (_headers, trusted) = bind_governance(&ctx.service, &h.context, &h.secret, &batch).await;
-    let plan = FencePlan::prepare(trusted.request().batch(), membership.clone()).unwrap();
-    let context = SessionFenceContext::new("case3b-full".into(), batch.batch.to_string()).unwrap();
-    ctx.service
-        .prepare_distributed_governance(&trusted, &plan, &context)
-        .await
-        .unwrap();
-    let wire: Vec<u8> = sqlx::query_scalar(
-        "SELECT wire_bytes FROM unified_auth_gf_outbox WHERE batch_id=? AND transition_generation=1",
-    )
-    .bind(plan.batch_id().as_bytes().as_slice())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let notice = UnifiedGovernanceFenceNotice::decode(&wire).unwrap();
-    let prepared = node
-        .prepare_message(
-            &wire,
-            Some(&notice.message_id().to_string()),
-            CAPTURE_DEADLINE,
-        )
-        .await
-        .unwrap();
-    node.persist_ack(&prepared, CAPTURE_DEADLINE).await.unwrap();
-    sqlx::raw_sql("CREATE TRIGGER pause_gov_ab BEFORE INSERT ON unified_auth_governance_batch FOR EACH ROW DO SLEEP(0.30)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let service = ctx.service.clone();
-    let trusted_commit = bind_governance(&service, &h.context, &h.secret, &batch)
-        .await
-        .1;
-    let plan_commit = plan.clone();
-    let fence_commit = fence.clone();
-    let governor = tokio::spawn(async move {
-        commit_atomic(&service, &trusted_commit, &plan_commit, &fence_commit).await
-    });
-    pause_in_trigger(&pool).await;
-    // Unprotected payment path: a separate authority without the shared fence.
-    let pay = run_payment(&h.authority, &h, &pool).await;
-    let _ = governor.await.unwrap();
-    let state = payment_state(&pool).await;
-    let metrics = batch_metrics(&pool, batch.batch, batch.rule).await;
-    assert_eq!(pay.outcome, "Applied");
-    assert_eq!(state, (8, Some(175000), 1, 1, 0));
-    emit(
-        "ABL",
-        "no_shared_fence_payment_path",
-        json!({
-            "ablation_exposed": true,
-            "removed_mechanism": "shared local request fence on payment path",
-            "payment": pay.outcome,
-            "payments": state.2,
-            "paid_cents": state.1,
-            "ledger": state.2,
-            "business_audits": state.3,
-            "deny_audits": state.4,
-            "batch_committed": metrics.0,
-            "rule_version": metrics.2,
-        }),
-    );
+    fence_control::verify().await;
 }
 
 #[tokio::test]

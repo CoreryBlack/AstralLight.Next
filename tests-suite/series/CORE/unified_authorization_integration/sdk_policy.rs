@@ -72,6 +72,23 @@ mod case_2;
 
 const PURCHASE: &[u8] = br#"{"vendor":"north","currency":"EUR","amount_cents":175000}"#;
 
+/// Decode the persisted policy v1 receipt independently of the SDK response.
+fn policy_audit_fields<'a>(payload: &'a [u8], digest: &[u8]) -> Vec<&'a [u8]> {
+    assert_eq!(Sha256::digest(payload).as_slice(), digest);
+    let mut bytes = payload
+        .strip_prefix(b"astrallight/unified-policy-deny-audit/1\0")
+        .unwrap();
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let len = u64::from_be_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let (value, rest) = bytes[8..].split_at(len);
+        fields.push(value);
+        bytes = rest;
+    }
+    assert_eq!(fields.len(), 12);
+    fields
+}
+
 #[path = "sdk_policy/case_3b.rs"]
 mod case_3b;
 

@@ -3966,7 +3966,9 @@ mod tests {
         assert_eq!(AUDIT_MESSAGE_TYPE, "AUDIT_LOG");
         assert_eq!(LOGIN_EVENT_MESSAGE_TYPE, "LOGIN_EVENT");
         assert_ne!(AUDIT_MESSAGE_TYPE, LOGIN_EVENT_MESSAGE_TYPE);
-        let schema = include_str!("../../astral-db/migrations/20240630000001_baseline.sql");
+        let schema = include_str!(
+            "../../astral-db/historical-business/20260818000001_rust_runtime_schema.sql"
+        );
         assert!(schema.contains("UNIQUE KEY uk_mq_msg (message_type, message_id)"));
     }
 

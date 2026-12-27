@@ -14,6 +14,7 @@ use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use policy_engine::unified_rules::CandidateSessionBinding;
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "test-support")]
 #[path = "unified/credential_fence.rs"]
 mod credential_fence;
 #[path = "unified/credential_revocation_digest.rs"]
@@ -24,14 +25,13 @@ mod fence_consumer;
 mod fence_relay;
 #[path = "unified/login.rs"]
 mod login;
+pub(crate) use login::{verify_self_factor, FactorChange};
 #[path = "unified/rotation.rs"]
 mod rotation;
 #[path = "unified/rotation_store.rs"]
 mod rotation_store;
 #[cfg(feature = "test-support")]
 pub use credential_fence::CredentialFenceWorker;
-#[cfg(not(feature = "test-support"))]
-pub(crate) use credential_fence::CredentialFenceWorker;
 pub use fence_consumer::{RevokedSessionSet, SessionFenceConsumerWorker};
 pub use fence_relay::{
     apply_session_fence_delivery, consume_session_fence_broker_delivery,
@@ -45,7 +45,6 @@ pub use fence_relay::{
     ExpiredSessionFence, PendingSessionFence, SessionFenceAttempt, SessionFenceDelivery,
     SessionFenceRelayError, SessionFenceRelayRunner, SessionFenceRelayTick,
 };
-pub(crate) use fence_relay::{relay_enabled_from_env, SessionFenceRelayWorker};
 #[path = "unified/session_barrier_authority.rs"]
 pub(crate) mod session_barrier_authority;
 pub use login::{

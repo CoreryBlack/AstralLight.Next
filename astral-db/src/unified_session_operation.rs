@@ -16,6 +16,7 @@ pub enum SessionOperationKind {
     Switch,
     Logout,
     CredentialRevoke,
+    FactorChange,
 }
 
 impl SessionOperationKind {
@@ -26,6 +27,7 @@ impl SessionOperationKind {
             Self::Switch => b"SWITCH",
             Self::Logout => b"LOGOUT",
             Self::CredentialRevoke => b"CREDREV",
+            Self::FactorChange => b"FACTOR",
         }
     }
 }
@@ -49,6 +51,7 @@ pub enum SessionOperationWriter {
     RotationOnly,
     Logout,
     CredentialRevoke,
+    FactorChange,
 }
 
 impl SessionOperationWriter {
@@ -59,19 +62,21 @@ impl SessionOperationWriter {
             Self::Switch | Self::RotationOnly => SessionOperationKind::Switch,
             Self::Logout => SessionOperationKind::Logout,
             Self::CredentialRevoke => SessionOperationKind::CredentialRevoke,
+            Self::FactorChange => SessionOperationKind::FactorChange,
         }
     }
 
-    fn sources(self) -> (i64, i64, i64, i64, i64) {
+    fn sources(self) -> (i64, i64, i64, i64, i64, i64) {
         match self {
-            Self::Login => (1, 0, 0, 0, 0),
+            Self::Login => (1, 0, 0, 0, 0, 0),
             // Refresh and logout publish a session fence, so they also commit
             // one rotation record alongside their own source row.
-            Self::Refresh => (0, 1, 1, 0, 0),
-            Self::Switch => (0, 1, 1, 0, 0),
-            Self::RotationOnly => (0, 0, 1, 0, 0),
-            Self::Logout => (0, 0, 1, 1, 0),
-            Self::CredentialRevoke => (0, 0, 0, 0, 1),
+            Self::Refresh => (0, 1, 1, 0, 0, 0),
+            Self::Switch => (0, 1, 1, 0, 0, 0),
+            Self::RotationOnly => (0, 0, 1, 0, 0, 0),
+            Self::Logout => (0, 0, 1, 1, 0, 0),
+            Self::CredentialRevoke => (0, 0, 0, 0, 1, 0),
+            Self::FactorChange => (0, 0, 0, 0, 0, 1),
         }
     }
 }
@@ -115,7 +120,7 @@ fn check_row(
         || stored_user.as_slice() == [0; 16]
         || !matches!(
             stored_kind.as_slice(),
-            b"LOGIN" | b"REFRESH" | b"SWITCH" | b"LOGOUT" | b"CREDREV"
+            b"LOGIN" | b"REFRESH" | b"SWITCH" | b"LOGOUT" | b"CREDREV" | b"FACTOR"
         )
         || created <= 0
         || now < created
@@ -142,11 +147,10 @@ pub async fn claim_session_operation_in_tx(
     if !valid(operation, user) {
         return Err(SessionOperationError::Invalid);
     }
-    authority
-        .verify_in_tx(tx)
+    let now = authority
+        .verified_time(tx)
         .await
         .map_err(|_| SessionOperationError::Unknown)?;
-    let now = current_time(tx).await?;
     let inserted = sqlx::query("INSERT INTO unified_auth_session_operation_key (operation_id,operation_kind,user_id,created_at) VALUES (?,?,?,?)")
             .bind(operation.as_bytes().as_slice())
             .bind(kind.as_bytes())
@@ -191,11 +195,10 @@ pub async fn verify_session_operation_in_tx(
     if !valid(operation, user) {
         return Err(SessionOperationError::Invalid);
     }
-    authority
-        .verify_in_tx(tx)
+    let now = authority
+        .verified_time(tx)
         .await
         .map_err(|_| SessionOperationError::Unknown)?;
-    let now = current_time(tx).await?;
     let row = sqlx::query("SELECT operation_kind,user_id,created_at FROM unified_auth_session_operation_key WHERE operation_id=?")
         .bind(operation.as_bytes().as_slice())
         .fetch_optional(&mut **tx)
@@ -212,8 +215,9 @@ pub async fn verify_session_operation_in_tx(
 async fn source_shape(
     tx: &mut Transaction<'_, MySql>,
     operation: AuthorizationId,
-) -> Result<(i64, i64, i64, i64, i64), SessionOperationError> {
-    sqlx::query_as("SELECT CAST(EXISTS(SELECT 1 FROM unified_auth_session_issue WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_session_refresh WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_session_rotation WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_session_logout WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_credential_revocation WHERE operation_id=?) AS SIGNED)")
+) -> Result<(i64, i64, i64, i64, i64, i64), SessionOperationError> {
+    sqlx::query_as("SELECT CAST(EXISTS(SELECT 1 FROM unified_auth_session_issue WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_session_refresh WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_session_rotation WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_session_logout WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_credential_revocation WHERE operation_id=?) AS SIGNED), CAST(EXISTS(SELECT 1 FROM unified_auth_identity_security_audit WHERE operation_id=? AND event_kind IN ('MFA_ENABLE','MFA_DISABLE','MFA_REGENERATE')) AS SIGNED)")
+        .bind(operation.as_bytes().as_slice())
         .bind(operation.as_bytes().as_slice())
         .bind(operation.as_bytes().as_slice())
         .bind(operation.as_bytes().as_slice())
@@ -239,7 +243,7 @@ pub async fn claim_session_writer_in_tx(
     let claim =
         claim_session_operation_in_tx(tx, authority, operation, user, writer.kind()).await?;
     let expected = match claim {
-        SessionOperationClaim::New => (0, 0, 0, 0, 0),
+        SessionOperationClaim::New => (0, 0, 0, 0, 0, 0),
         SessionOperationClaim::Existing => writer.sources(),
     };
     if source_shape(tx, operation).await? != expected {

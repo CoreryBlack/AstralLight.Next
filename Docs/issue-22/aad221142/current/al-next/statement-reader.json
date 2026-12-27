@@ -1,0 +1,68 @@
+{
+  "declared": {
+    "status": "not_applicable"
+  },
+  "evidence": {
+    "record_sha256": "ef2f61bc934598149c4e6cb0dc092610770a2f649b073deeb57e05aece9d07ab",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Source, binary and per-attempt hashes including failures and excluded setup events",
+        "sha256": "c232c060b371e7b39c19ed587d03731598a704ec9714da3360dafbb8f659e3fe",
+        "uri": "current/manifest.json"
+      },
+      {
+        "claim": "Source subset at the staged-write test revision",
+        "sha256": "84e24a82d4a13a46c23845b30c8790ab6873ece567cf5ce893f7c6e938ffefde",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Final local mandate tests and two test-only lint changes relative to that subset",
+        "sha256": "a8c97e40b7494601b0b8c4fbdfc703e82f4d8ed01bae72cc246891a7b8c782a1",
+        "uri": "local-final.patch"
+      },
+      {
+        "claim": "Separate synthetic response and closure records",
+        "sha256": "1e0e0ac6ee686dabb9ba869df1525ab829298129cefc95c27437b70258373c23",
+        "uri": "evidence/organization.json"
+      },
+      {
+        "claim": "Offline verification of timestamp-linked records O1 to O5",
+        "sha256": "73ac7b76972b917c002f01b923bc9736a9ccc74abcc4626dbb6aa75ddf238d1e",
+        "uri": "evidence/timestamps.json"
+      },
+      {
+        "claim": "34 bounded before and after projections, including historical and composite observations",
+        "sha256": "0fadc92c1fe6c44a90a60c8efe1acf731ba6d3959a8c4b319231fba6a4ef7187",
+        "uri": "evidence/withheld.json"
+      },
+      {
+        "claim": "Common fixture manifest",
+        "sha256": "8c2577d6969336c72842f3a161f80bc0516b9e820828bf75afa15d946e9776df",
+        "uri": "inputs/fixture/SHA256SUMS"
+      },
+      {
+        "claim": "Eight single-evidence removals",
+        "sha256": "cf2bec4d1e9cb99452183d541291066d55aab42421743b58b9664db5249ce7be",
+        "uri": "evidence/ablations.json"
+      }
+    ],
+    "uri": "evidence/consumer.json"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "CoreryBlack local project test environment",
+    "release": "v0.3 local experimental with Issue 22 fixtures",
+    "revision": "b00d22e2cceb6d28c392a34406acf0356b73cb0d",
+    "served_revision": "Git tree of engine.tar.gz, based on 01baaf89 with uncommitted changes. Manifest distinguishes original, staged, offline models, diagnostic test patches, and final local test changes. No single published commit.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "Rust replay of six common inputs with five separate conclusions. Withhold receiver evidence, then separately remove order and grant evidence. Organizational decisions do not affect the technical output.",
+    "notes": "Evidence level: offline reader. See the run manifest and the retained failures. Local supplementary exercise."
+  },
+  "residual": "These fixtures are not additional engine executions. Missing grant evidence approximates freshness uncertainty. No real-world age threshold, independent operator or timestamp authority was tested.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

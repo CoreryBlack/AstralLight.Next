@@ -24,12 +24,12 @@ pub(super) fn batch() -> GovernanceBatch {
             tenant_id: id(4),
         },
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(31),
             generation: NonZeroU64::MIN,
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(30),
             generation: NonZeroU64::MIN,
@@ -72,8 +72,8 @@ fn node_ack_signature_cannot_be_reused_for_another_node_or_phase() {
         [50; 32],
         NonZeroU64::MIN,
         [
-            FenceMember::new(id(1), first.verifying_key().to_bytes()).unwrap(),
-            FenceMember::new(id(2), second.verifying_key().to_bytes()).unwrap(),
+            FenceMember::new(id(1), id(1), first.verifying_key().to_bytes()).unwrap(),
+            FenceMember::new(id(2), id(2), second.verifying_key().to_bytes()).unwrap(),
         ],
     )
     .unwrap();
@@ -131,7 +131,7 @@ fn recovered_node_signature_is_distinct_from_original_ack_and_rejects_tampering(
         id(40),
         [50; 32],
         NonZeroU64::MIN,
-        [FenceMember::new(id(1), key.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(1), id(1), key.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let plan = FencePlan::prepare(&batch(), membership.clone()).unwrap();
@@ -190,7 +190,7 @@ fn plan_signature_binds_the_locked_admission_and_pinned_membership() {
         id(40),
         authority.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(id(1), node.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(1), id(1), node.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let batch = batch();
@@ -252,7 +252,7 @@ fn plan_signature_binds_the_locked_admission_and_pinned_membership() {
         id(40),
         authority.fingerprint(),
         NonZeroU64::new(2).unwrap(),
-        [FenceMember::new(id(1), node.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(1), id(1), node.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let other_plan = FencePlan::prepare(&batch, other).unwrap();
@@ -272,7 +272,7 @@ fn applied_ack_requires_the_same_signed_node_incarnation_and_predecessor() {
         id(40),
         [50; 32],
         NonZeroU64::MIN,
-        [FenceMember::new(id(1), signer.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(1), id(1), signer.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let plan = FencePlan::prepare(&batch(), membership.clone()).unwrap();
@@ -346,7 +346,7 @@ fn member_transition_signature_binds_incarnation_revision_and_deny_only_phase() 
         id(40),
         [50; 32],
         NonZeroU64::MIN,
-        [FenceMember::new(id(1), signer.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(1), id(1), signer.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let verifier = GovernanceFenceVerifier::new([50; 32], membership.clone()).unwrap();

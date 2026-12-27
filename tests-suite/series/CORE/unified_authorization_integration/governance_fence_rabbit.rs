@@ -54,7 +54,7 @@ async fn prepare_delivery_drains_and_persists_fenced_before_broker_ack() {
         id(),
         authority.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(node_id, node_signer.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(node_id, node_id, node_signer.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let actor = actor();
@@ -105,7 +105,7 @@ async fn prepare_delivery_drains_and_persists_fenced_before_broker_ack() {
         .bind(membership.cluster_id().as_bytes().as_slice()).bind(node_id.as_bytes().as_slice()).bind(node_signer.verifying_key().to_bytes().as_slice())
         .bind(incarnation.as_bytes().as_slice()).bind([24u8;32].as_slice()).execute(&mut *tx).await.unwrap();
     let m = &admission.material;
-    sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at,action_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)")
         .bind(batch.batch_id().as_bytes().as_slice()).bind(membership.cluster_id().as_bytes().as_slice()).bind(batch.digest().as_slice()).bind(plan.digest().as_slice())
         .bind(1u64).bind(membership.digest().as_slice()).bind(1u16).bind(1u16).bind(actor.user_id.as_bytes().as_slice())
         .bind(actor.identity_card_id.as_bytes().as_slice()).bind(actor.user_card_id.as_bytes().as_slice()).bind(actor.tenant_id.as_bytes().as_slice())

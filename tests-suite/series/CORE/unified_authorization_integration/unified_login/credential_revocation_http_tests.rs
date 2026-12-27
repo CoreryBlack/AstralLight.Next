@@ -22,8 +22,13 @@ async fn candidate_http(service: Arc<UnifiedLoginService>) -> Http {
     let identity = tokio::spawn(async move {
         axum::serve(listener, identity_router).await.unwrap();
     });
-    let owner =
-        Arc::new(UnifiedLoginGateway::new(vec![42; 32], &format!("http://{address}")).unwrap());
+    let owner = Arc::new(
+        UnifiedLoginGateway::new(
+            vec![42; 32],
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{address}")).unwrap(),
+        )
+        .unwrap(),
+    );
     let gateway_router = owner
         .clone()
         .router()
@@ -68,8 +73,7 @@ async fn candidate_credential_revocation_http_is_exact_and_reconcilable() {
         default_router.oneshot(ordinary).await.unwrap().status(),
         axum::http::StatusCode::NOT_FOUND
     );
-    let upstream = format!("http://{}:1234/", std::net::Ipv4Addr::LOCALHOST);
-    let gateway = Arc::new(UnifiedLoginGateway::new(vec![42; 32], &upstream).unwrap());
+    let gateway = Arc::new(UnifiedLoginGateway::new(vec![42; 32], axum::Router::new()).unwrap());
     let ordinary = Request::builder()
         .method("POST")
         .uri(UNIFIED_CREDENTIAL_REVOCATION_PATH)

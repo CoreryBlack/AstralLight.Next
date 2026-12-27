@@ -16,8 +16,7 @@ use astral_types::unified_authorization::{
 };
 use ed25519_dalek::Signer;
 use policy_engine::unified_request_fence::{
-    LocalFenceBegin, LocalFenceError, LocalFenceLease, LocalFenceOperation,
-    LocalGovernanceFencePlan,
+    LocalFenceBegin, LocalFenceError, LocalFenceLease, LocalGovernanceFencePlan,
 };
 
 pub(super) struct OpenedLocalGovernanceFence {
@@ -308,36 +307,5 @@ impl UnifiedBootstrapSelfAuthority {
             return Err(UnifiedGovernanceCommitError::Unknown);
         }
         Ok(())
-    }
-
-    /// The legacy local-only path may release its overlay after publication.
-    /// Distributed fences require node application and recovery evidence;
-    /// the historical publication receipt alone must leave them installed.
-    pub(super) fn close_local_fence_after_publication(
-        &self,
-        batch: &GovernanceBatch,
-    ) -> Result<(), UnifiedGovernanceReconcileError> {
-        if self.distributed_governance_required || self.governance_fence_verifier.is_some() {
-            return Ok(());
-        }
-        let Some(fence) = self.local_request_fence.as_ref() else {
-            return Ok(());
-        };
-        let plan = LocalGovernanceFencePlan::from_batch(batch)
-            .map_err(|_| UnifiedGovernanceReconcileError::Conflict)?;
-        match fence.operation_status(plan.operation(), *plan.digest()) {
-            Ok(
-                LocalFenceOperation::Missing
-                | LocalFenceOperation::RolledBack
-                | LocalFenceOperation::Completed,
-            ) => Ok(()),
-            Ok(LocalFenceOperation::Active) => fence
-                .finish_after_external_reconciliation(plan.operation(), *plan.digest())
-                .map_err(|_| UnifiedGovernanceReconcileError::Unknown),
-            Err(_) => {
-                let _ = fence.isolate();
-                Err(UnifiedGovernanceReconcileError::Unknown)
-            }
-        }
     }
 }

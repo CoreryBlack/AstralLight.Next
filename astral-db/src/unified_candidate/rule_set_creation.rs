@@ -23,6 +23,7 @@ use crate::{unified_session_candidate::identity_lock, UnifiedDatabaseAuthority};
 
 pub struct LockedRuleSetCreationScope<'a, 'db> {
     transaction: &'a mut Transaction<'db, MySql>,
+    reads: crate::unified_policy_snapshot::LockedActorRows,
     scope_id: AuthorizationId,
     context: UnifiedGatewayContext,
     token: CandidateTokenSession,
@@ -77,7 +78,7 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
             .ok_or(Error::Conflict)?;
             let tree_generation = generation(tree).map_err(|_| Error::Conflict)?;
             let row = sqlx::query(
-                "SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id FROM unified_auth_rule_set WHERE rule_set_id=? FOR UPDATE",
+                "SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id FROM memory_rule_set WHERE rule_set_id=? FOR UPDATE",
             )
             .bind(rule_set_id.as_bytes().as_slice())
             .fetch_optional(&mut **tx)
@@ -115,6 +116,7 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
         .map_err(|_| Error::Unknown)??;
         Ok(LockedRuleSetCreationScope {
             transaction: tx,
+            reads: Default::default(),
             scope_id: AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
             context,
             token,
@@ -153,7 +155,18 @@ impl<'db> LockedRuleSetCreationScope<'_, 'db> {
         self.existing
     }
     pub fn transaction(&mut self) -> &mut Transaction<'db, MySql> {
+        self.reads = Default::default();
         self.transaction
+    }
+
+    /// Retain locked actor rows only for this evaluation phase. Returning
+    /// the transaction to a writer discards every previously read row.
+    pub fn policy_reader(&mut self) -> crate::unified_policy_snapshot::LockedPolicyReader<'_, 'db> {
+        crate::unified_policy_snapshot::LockedPolicyReader {
+            transaction: self.transaction,
+            rows: &mut self.reads,
+            context: &self.context,
+        }
     }
 
     /// The tenant and its tree generation are locked authority facts; neither

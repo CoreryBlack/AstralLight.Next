@@ -8,7 +8,6 @@ use astral_common::unified_gateway::{
     BoundUnifiedRequest, ObservedGatewayRequest, UnifiedSdkMappedTarget, VerifiedUnifiedSdkEnvelope,
 };
 use astral_db::{
-    unified_candidate::LockedAuthenticatedActorPolicyScope,
     unified_sdk_mapping::{LockedSdkMappingSources, SdkMappingCaptureInput, SdkMappingStore},
     unified_sdk_replay::{
         LockedUnifiedSdkReplay, UnifiedSdkReplayError, UnifiedSdkReplayIntent,
@@ -176,11 +175,6 @@ impl UnifiedSdkAdmittedRequest {
             .is_some_and(|deadline| Instant::now() < deadline)
             && bound_is_current(&self.bound)
     }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) fn mapping_digest(&self) -> [u8; 32] {
-        self.mapping.mapping_digest
-    }
 }
 
 /// Detect the same secret used as both an HMAC key and an Ed25519 seed.
@@ -223,61 +217,53 @@ impl UnifiedSdkAdmission {
         })
     }
 
-    /// Reserve a unique nonce before contacting the owner. The caller must
-    /// supply a mapping candidate derived from the authoritative source and
-    /// revalidate it during every subsequent policy evidence capture.
-    pub async fn begin(
+    /// Verify the fixed read-execution path and reserve its original nonce
+    /// before mapping or owner observation. This does not grant a read.
+    pub(super) async fn reserve_read(
         &self,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-        mapping: UnifiedSdkMappedTarget,
-    ) -> Result<UnifiedSdkAdmittedRequest, UnifiedSdkAdmissionError> {
+    ) -> Result<(VerifiedUnifiedSdkEnvelope, UnifiedSdkReplayReceipt), UnifiedSdkAdmissionError>
+    {
         let envelope = self
             .owner
-            .verify_gateway_http_request(
+            .verify_gateway_http_read_execution_request(
                 &self.gateway_secret,
                 headers,
                 actual,
                 self.max_gateway_skew_ms,
             )
             .map_err(owner_error)?;
-        self.owner
-            .validate_mapping(&envelope, &mapping)
-            .map_err(owner_error)?;
         let intent = UnifiedSdkReplayIntent::new(&envelope).map_err(replay_error)?;
         let receipt = self.replay.claim(intent).await.map_err(replay_error)?;
-        self.finish(envelope, mapping, receipt).await
+        Ok((envelope, receipt))
     }
 
-    /// Reconcile only the original UNKNOWN claim and exact authenticated
-    /// Gateway request. The intent is returned intact if binding cannot be
-    /// established; this does not blindly issue another INSERT.
-    pub async fn reconcile_unknown(
+    /// Resolve only the original uncertain nonce claim; no new reservation.
+    pub(super) async fn reconcile_read(
         &self,
         intent: Box<UnifiedSdkReplayIntent>,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
-        mapping: UnifiedSdkMappedTarget,
-    ) -> Result<UnifiedSdkAdmittedRequest, UnifiedSdkAdmissionError> {
-        let envelope = match self.owner.verify_gateway_http_request(
+    ) -> Result<(VerifiedUnifiedSdkEnvelope, UnifiedSdkReplayReceipt), UnifiedSdkAdmissionError>
+    {
+        let envelope = match self.owner.verify_gateway_http_read_execution_request(
             &self.gateway_secret,
             headers,
             actual,
             self.max_gateway_skew_ms,
         ) {
-            Ok(envelope) => envelope,
+            Ok(value) => value,
             Err(_) => return Err(UnifiedSdkAdmissionError::Unknown(intent)),
         };
-        if !intent.matches_envelope(&envelope)
-            || self.owner.validate_mapping(&envelope, &mapping).is_err()
-        {
+        if !intent.matches_envelope(&envelope) {
             return Err(UnifiedSdkAdmissionError::Unknown(intent));
         }
         let receipt = self.replay.reconcile(*intent).await.map_err(replay_error)?;
-        self.finish(envelope, mapping, receipt).await
+        Ok((envelope, receipt))
     }
 
-    async fn finish(
+    pub(super) async fn finish(
         &self,
         envelope: VerifiedUnifiedSdkEnvelope,
         mapping: UnifiedSdkMappedTarget,
@@ -484,33 +470,6 @@ impl UnifiedSdkMappedAdmission {
         Ok(())
     }
 
-    /// Authenticate and reserve the nonce before reading mappings or asking
-    /// the owner. A failed mapping lookup does not release the claimed nonce.
-    pub async fn begin(
-        &self,
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<UnifiedSdkAdmittedRequest, UnifiedSdkAdmissionError> {
-        let envelope = self
-            .inner
-            .owner
-            .verify_gateway_http_request(
-                &self.inner.gateway_secret,
-                headers,
-                actual,
-                self.inner.max_gateway_skew_ms,
-            )
-            .map_err(owner_error)?;
-        let intent = UnifiedSdkReplayIntent::new(&envelope).map_err(replay_error)?;
-        let receipt = self
-            .inner
-            .replay
-            .claim(intent)
-            .await
-            .map_err(replay_error)?;
-        self.finish(envelope, receipt).await
-    }
-
     /// Verify the fixed read-execution path and reserve its original nonce
     /// before mapping or owner observation. This does not grant a read.
     pub async fn begin_read_execution(
@@ -518,23 +477,7 @@ impl UnifiedSdkMappedAdmission {
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
     ) -> Result<UnifiedSdkAdmittedRequest, UnifiedSdkAdmissionError> {
-        let envelope = self
-            .inner
-            .owner
-            .verify_gateway_http_read_execution_request(
-                &self.inner.gateway_secret,
-                headers,
-                actual,
-                self.inner.max_gateway_skew_ms,
-            )
-            .map_err(owner_error)?;
-        let intent = UnifiedSdkReplayIntent::new(&envelope).map_err(replay_error)?;
-        let receipt = self
-            .inner
-            .replay
-            .claim(intent)
-            .await
-            .map_err(replay_error)?;
+        let (envelope, receipt) = self.inner.reserve_read(headers, actual).await?;
         self.finish(envelope, receipt).await
     }
 
@@ -545,54 +488,8 @@ impl UnifiedSdkMappedAdmission {
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
     ) -> Result<UnifiedSdkAdmittedRequest, UnifiedSdkAdmissionError> {
-        let envelope = match self.inner.owner.verify_gateway_http_read_execution_request(
-            &self.inner.gateway_secret,
-            headers,
-            actual,
-            self.inner.max_gateway_skew_ms,
-        ) {
-            Ok(value) => value,
-            Err(_) => return Err(UnifiedSdkAdmissionError::Unknown(intent)),
-        };
-        if !intent.matches_envelope(&envelope) {
-            return Err(UnifiedSdkAdmissionError::Unknown(intent));
-        }
-        let receipt = self
-            .inner
-            .replay
-            .reconcile(*intent)
-            .await
-            .map_err(replay_error)?;
+        let (envelope, receipt) = self.inner.reconcile_read(intent, headers, actual).await?;
         self.finish(envelope, receipt).await
-    }
-
-    /// Authenticate the exact write envelope and reserve its nonce before
-    /// reading mappings or contacting the owner. This does not authorize it.
-    pub async fn begin_write(
-        &self,
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<UnifiedSdkAdmittedWrite, UnifiedSdkAdmissionError> {
-        let verified = self
-            .inner
-            .owner
-            .verify_gateway_http_write_request(
-                &self.inner.gateway_secret,
-                headers,
-                actual,
-                self.inner.max_gateway_skew_ms,
-            )
-            .map_err(owner_error)?;
-        let (envelope, bundle) = verified.into_parts();
-        let intent = UnifiedSdkReplayIntent::new(&envelope).map_err(replay_error)?;
-        let receipt = self
-            .inner
-            .replay
-            .claim(intent)
-            .await
-            .map_err(replay_error)?;
-        let request = self.finish(envelope, receipt).await?;
-        Ok(UnifiedSdkAdmittedWrite { request, bundle })
     }
 
     /// Authenticate the signed execution and claim its original nonce before
@@ -676,10 +573,10 @@ impl UnifiedSdkMappedAdmission {
     /// Extend the authenticated actor's transaction with mapping source,
     /// observed identity and tenant-tree head locks. This does not lock the
     /// business target, prove tenant-writer coverage or authorize the write.
-    pub async fn lock_write_mapping_sources<'a, 'db, 'r>(
+    pub async fn lock_write_mapping_sources<'a, 'db: 'a, 'r>(
         &'r self,
         write: &'r UnifiedSdkAdmittedWrite,
-        actor: &'a mut LockedAuthenticatedActorPolicyScope<'_, 'db>,
+        actor: &'a mut impl astral_db::unified_sdk_mapping::SdkActor<'db>,
     ) -> Result<UnifiedSdkWriteMappingLock<'a, 'db, 'r>, UnifiedSdkAdmissionError> {
         let request = &write.request;
         if request.instance_id != self.inner.instance_id
@@ -780,35 +677,6 @@ impl UnifiedSdkMappedAdmission {
             )
             .await
             .map_err(|_| UnifiedSdkAdmissionError::Unavailable)
-    }
-
-    /// An unknown claim is reconciled only with its original intent and exact
-    /// authenticated Gateway context; it is never blindly inserted again.
-    pub async fn reconcile_unknown(
-        &self,
-        intent: Box<UnifiedSdkReplayIntent>,
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-    ) -> Result<UnifiedSdkAdmittedRequest, UnifiedSdkAdmissionError> {
-        let envelope = match self.inner.owner.verify_gateway_http_request(
-            &self.inner.gateway_secret,
-            headers,
-            actual,
-            self.inner.max_gateway_skew_ms,
-        ) {
-            Ok(envelope) => envelope,
-            Err(_) => return Err(UnifiedSdkAdmissionError::Unknown(intent)),
-        };
-        if !intent.matches_envelope(&envelope) {
-            return Err(UnifiedSdkAdmissionError::Unknown(intent));
-        }
-        let receipt = self
-            .inner
-            .replay
-            .reconcile(*intent)
-            .await
-            .map_err(replay_error)?;
-        self.finish(envelope, receipt).await
     }
 
     async fn finish(

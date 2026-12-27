@@ -1,11 +1,11 @@
 //! 告警规则管理 — Java AlertRuleService 的 HTTP adapter。
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::AppState;
+use crate::MonitorRequest;
 use astral_common::contract::{ApiResponse, EmptyResponse};
 use astral_common::error::AppError;
 
@@ -86,7 +86,7 @@ pub struct ActivityLogFilter {
     pub limit: Option<i64>,
 }
 
-pub fn alert_routes() -> Router<AppState> {
+pub fn alert_routes() -> Router {
     Router::new()
         .route("/alerts", get(list_rules))
         .route("/alerts", post(create_rule))
@@ -94,22 +94,13 @@ pub fn alert_routes() -> Router<AppState> {
         .route("/alerts/{id}", put(update_rule))
         .route("/alerts/{id}", delete(delete_rule))
         .route("/alerts/{id}/toggle", post(toggle_rule))
-        .route("/alert-rules", get(list_rules))
-        .route("/alert-rules", post(create_rule))
-        .route("/alert-rules/{id}", get(get_rule))
-        .route("/alert-rules/{id}", put(update_rule))
-        .route("/alert-rules/{id}", delete(delete_rule))
-        .route("/alert-rules/{id}/toggle", put(toggle_rule))
         .route("/alert-history", get(list_alert_history))
         .route("/alert-history/{id}/ack", put(acknowledge_alert))
-        .route("/rules", get(list_rules))
-        .route("/alerts/rules", get(list_rules))
-        .route("/audit-logs", get(list_activity_logs))
         .route("/activity-logs", get(list_activity_logs))
 }
 
 async fn list_rules(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Query(filter): Query<AlertRuleFilter>,
 ) -> Result<Json<ApiResponse<Vec<AlertRule>>>, AppError> {
     Ok(Json(ApiResponse::success(
@@ -118,7 +109,7 @@ async fn list_rules(
 }
 
 async fn create_rule(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Json(request): Json<CreateAlertReq>,
 ) -> Result<Json<ApiResponse<AlertRule>>, AppError> {
     Ok(Json(ApiResponse::success(
@@ -127,7 +118,7 @@ async fn create_rule(
 }
 
 async fn get_rule(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<AlertRule>>, AppError> {
     Ok(Json(ApiResponse::success(
@@ -136,7 +127,7 @@ async fn get_rule(
 }
 
 async fn update_rule(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Path(id): Path<i64>,
     Json(request): Json<CreateAlertReq>,
 ) -> Result<Json<ApiResponse<EmptyResponse>>, AppError> {
@@ -145,7 +136,7 @@ async fn update_rule(
 }
 
 async fn delete_rule(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<EmptyResponse>>, AppError> {
     state.monitor_service.delete_rule(id).await?;
@@ -153,7 +144,7 @@ async fn delete_rule(
 }
 
 async fn toggle_rule(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<AlertRule>>, AppError> {
     Ok(Json(ApiResponse::success(
@@ -162,7 +153,7 @@ async fn toggle_rule(
 }
 
 async fn list_alert_history(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Query(filter): Query<AlertHistoryFilter>,
 ) -> Result<Json<ApiResponse<Vec<AlertHistory>>>, AppError> {
     Ok(Json(ApiResponse::success(
@@ -171,7 +162,7 @@ async fn list_alert_history(
 }
 
 async fn acknowledge_alert(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<EmptyResponse>>, AppError> {
     state.monitor_service.acknowledge_alert(id).await?;
@@ -179,7 +170,7 @@ async fn acknowledge_alert(
 }
 
 async fn list_activity_logs(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Query(filter): Query<ActivityLogFilter>,
 ) -> Result<Json<ApiResponse<Vec<ActivityLog>>>, AppError> {
     Ok(Json(ApiResponse::success(

@@ -14,18 +14,14 @@ impl GovernanceFenceNode {
         timeout: Duration,
     ) -> Result<(), GovernanceFenceNodeError> {
         use GovernanceFenceNodeError as Error;
-        let mut guard = UnsettledDeliveryGuard {
-            fence: &self.fence,
-            acknowledged: false,
-        };
-        validate_timeout(timeout)?;
+        let guard = UnsettledDeliveryGuard::begin(&self.fence, timeout)?;
         let payload = notice.payload();
         if !self.matches_content_owner(authority)
             || delivery.message_id() != Some(notice.message_id().to_string().as_str())
         {
             return Err(Error::Invalid);
         }
-        tokio::time::timeout(timeout, async {
+        tokio::time::timeout_at(guard.deadline.into(), async {
             authority
                 .check_rollback_witness()
                 .await
@@ -128,11 +124,11 @@ impl GovernanceFenceNode {
             {
                 return Err(Error::Unknown);
             }
-            delivery.ack().await.map_err(|_| Error::Unknown)
+            Ok(())
         })
         .await
         .map_err(|_| Error::Unknown)??;
-        guard.acknowledged = true;
+        guard.acknowledge(delivery.ack(), || Ok(())).await?;
         metrics::counter!("astral_unified_governance_completed_redelivery_total").increment(1);
         Ok(())
     }

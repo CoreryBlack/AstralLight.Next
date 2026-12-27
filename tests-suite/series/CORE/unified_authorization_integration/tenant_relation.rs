@@ -13,12 +13,14 @@ use policy_engine::unified_rules::TenantRelation;
 use super::*;
 
 async fn insert_tenant(pool: &MySqlPool, tenant: AuthorizationId, parent: Option<AuthorizationId>) {
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,?,'ACTIVE')")
-        .bind(tenant.as_bytes().as_slice())
-        .bind(parent.map(|id| id.as_bytes().to_vec()))
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO memory_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,?,'ACTIVE')",
+    )
+    .bind(tenant.as_bytes().as_slice())
+    .bind(parent.map(|id| id.as_bytes().to_vec()))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -33,7 +35,7 @@ async fn disabled_ancestor_makes_tenant_path_incomplete() {
     insert_tenant(&pool, root, None).await;
     insert_tenant(&pool, middle, Some(root)).await;
     insert_tenant(&pool, leaf, Some(middle)).await;
-    sqlx::query("UPDATE unified_auth_tenant SET tenant_state='DISABLED' WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET tenant_state='DISABLED' WHERE tenant_id=?")
         .bind(middle.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -43,7 +45,7 @@ async fn disabled_ancestor_makes_tenant_path_incomplete() {
         capture_unified_tenant_relation(&pool, &authority, root, leaf, CAPTURE_DEADLINE).await,
         Err(UnifiedTenantRelationError::Incomplete)
     ));
-    sqlx::query("UPDATE unified_auth_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?")
         .bind(middle.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -228,7 +230,7 @@ async fn exact_target_relation_is_bound_to_the_source_snapshot() {
     // Simulate a broken writer that changes the path without advancing the
     // head. The request and descendant relation stay the same, but the path
     // commitment must still invalidate a later observation.
-    sqlx::query("UPDATE unified_auth_tenant SET parent_tenant_id=? WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET parent_tenant_id=? WHERE tenant_id=?")
         .bind(alternate.as_bytes().as_slice())
         .bind(grandchild.as_bytes().as_slice())
         .execute(&pool)
@@ -265,7 +267,7 @@ async fn exact_target_relation_is_bound_to_the_source_snapshot() {
         CandidateFreshness::Changed
     );
 
-    sqlx::query("UPDATE unified_auth_tenant SET parent_tenant_id=? WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET parent_tenant_id=? WHERE tenant_id=?")
         .bind(other_root.as_bytes().as_slice())
         .bind(grandchild.as_bytes().as_slice())
         .execute(&pool)
@@ -300,7 +302,7 @@ async fn exact_target_relation_is_bound_to_the_source_snapshot() {
             .unwrap()
             .analysis()
             .outcome,
-        CandidateOutcome::NoMatch
+        CandidateOutcome::ScopeDenied
     );
 }
 
@@ -382,7 +384,7 @@ async fn missing_cycles_and_depth_limits_never_produce_a_relation() {
     insert_tenant(&pool, a, None).await;
     insert_tenant(&pool, b, Some(a)).await;
     insert_tenant(&pool, other, None).await;
-    sqlx::query("UPDATE unified_auth_tenant SET parent_tenant_id=? WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET parent_tenant_id=? WHERE tenant_id=?")
         .bind(b.as_bytes().as_slice())
         .bind(a.as_bytes().as_slice())
         .execute(&pool)
@@ -478,7 +480,7 @@ async fn tree_and_authorization_are_read_in_one_snapshot_during_move() {
         .is_ok();
     if waited {
         let mut changed = pool.begin().await.unwrap();
-        sqlx::query("UPDATE unified_auth_tenant SET parent_tenant_id=? WHERE tenant_id=?")
+        sqlx::query("UPDATE memory_tenant SET parent_tenant_id=? WHERE tenant_id=?")
             .bind(other.as_bytes().as_slice())
             .bind(target.as_bytes().as_slice())
             .execute(&mut *changed)

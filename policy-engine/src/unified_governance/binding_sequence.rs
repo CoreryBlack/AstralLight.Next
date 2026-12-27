@@ -219,17 +219,34 @@ pub fn plan_binding_sequence(
     for change in batch.changes() {
         let draft = change.draft();
         let (card, beneficiary) = match &draft.action {
-            GovernanceAction::BindRuleSet {
+            GovernanceAction::SetUserCardState {
+                beneficiary_user_id,
+                user_card_id,
+                ..
+            } => (*user_card_id, *beneficiary_user_id),
+            GovernanceAction::ConfirmBinding {
+                beneficiary_user_id,
+                binding,
+                ..
+            }
+            | GovernanceAction::BindRuleSet {
                 beneficiary_user_id,
                 binding,
                 ..
             } => (binding.user_card_id, *beneficiary_user_id),
-            GovernanceAction::UnbindRuleSet {
+            GovernanceAction::RevokeConfirmation {
+                beneficiary_user_id,
+                binding_before,
+                ..
+            }
+            | GovernanceAction::UnbindRuleSet {
                 beneficiary_user_id,
                 binding_before,
                 ..
             } => (binding_before.user_card_id, *beneficiary_user_id),
-            GovernanceAction::ReplaceRuleSetVersion { .. } => continue,
+            GovernanceAction::RetireRuleSet | GovernanceAction::ReplaceRuleSetVersion { .. } => {
+                continue
+            }
         };
         let state = states
             .get_mut(&card)
@@ -248,6 +265,28 @@ pub fn plan_binding_sequence(
         }
         let before_digest = state_digest(state);
         let overlay = match &draft.action {
+            GovernanceAction::ConfirmBinding { binding, .. }
+            | GovernanceAction::RevokeConfirmation {
+                binding_before: binding,
+                ..
+            } => {
+                if !state.bindings.contains(binding) {
+                    return Err(BindingSequenceError::Conflict);
+                }
+                OverlayClassificationCandidate::NotOverlay
+            }
+            GovernanceAction::SetUserCardState { rule_sets, .. } => {
+                let ids: BTreeSet<_> = state
+                    .bindings
+                    .iter()
+                    .filter(|b| b.removal.is_none())
+                    .map(|b| b.rule_set_id)
+                    .collect();
+                if ids.into_iter().ne(rule_sets.iter().map(|s| s.rule_set_id)) {
+                    return Err(BindingSequenceError::Incomplete);
+                }
+                OverlayClassificationCandidate::NotOverlay
+            }
             GovernanceAction::BindRuleSet { binding, .. } => {
                 let overlay = if binding.layer != BindingLayer::Overlay {
                     OverlayClassificationCandidate::NotOverlay
@@ -288,7 +327,9 @@ pub fn plan_binding_sequence(
                 });
                 OverlayClassificationCandidate::NotOverlay
             }
-            GovernanceAction::ReplaceRuleSetVersion { .. } => unreachable!(),
+            GovernanceAction::RetireRuleSet | GovernanceAction::ReplaceRuleSetVersion { .. } => {
+                unreachable!()
+            }
         };
         if validate_card_binding_rows(card, &state.bindings).is_err() {
             return Err(BindingSequenceError::Conflict);

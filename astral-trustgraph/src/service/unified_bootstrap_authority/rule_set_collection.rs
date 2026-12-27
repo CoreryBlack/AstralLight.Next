@@ -1,4 +1,4 @@
-//! Authorized, tenant-owned rule-set summaries from one locked page.
+//! Authorized tenant summaries from the pinned replica page.
 
 use std::{
     num::NonZeroU64,
@@ -7,19 +7,16 @@ use std::{
 
 use astral_common::unified_gateway::{
     parse_unified_rule_set_collection_path, prepare_unified_authorization_request,
-    verify_unified_gateway_headers_local, BoundUnifiedRequest, ObservedGatewayRequest,
-    UnifiedTargetCandidate, VerifiedUnifiedGatewayContext,
+    verify_unified_gateway_headers_local, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
 };
+use astral_db::unified_candidate::{rule_set_collection_target, RuleSetDetailCandidate};
+#[cfg(any(test, feature = "test-support"))]
 use astral_db::{
-    unified_candidate::{
-        rule_set_collection_target, LockedRuleSetCollectionScope, LockedRuleSetPage,
-        RuleSetDetailCandidate,
-    },
-    unified_session_candidate::lock_access_session_candidate,
+    unified_candidate::LockedRuleSetPage, unified_session_candidate::lock_access_session_candidate,
 };
-use astral_types::unified_authorization::{
-    AuthorizationId, PublicationScope, PublicationScopeKind, RuleSetState,
-};
+use astral_types::unified_authorization::{AuthorizationId, RuleSetState};
+#[cfg(any(test, feature = "test-support"))]
+use astral_types::unified_authorization::{PublicationScope, PublicationScopeKind};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
@@ -27,14 +24,17 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+#[cfg(any(test, feature = "test-support"))]
+use policy_engine::UnifiedLockedReadProbe;
 use policy_engine::{UnifiedDecisionValidity, UnifiedPolicyDecision};
 use serde::Serialize;
+#[cfg(any(test, feature = "test-support"))]
 use sqlx::Connection;
 use uuid::Uuid;
 
 use super::{
-    partition_reads::Reads,
-    rule_set_read::{read_error_response, response, ReadError, RuleSetReader},
+    replica_reads::Reads,
+    rule_set_read::{read_error_response, response, ReadError, ReadSource, RuleSetReader},
     UnifiedBootstrapSelfAuthority, UnifiedBootstrapSelfRequest,
 };
 
@@ -123,14 +123,15 @@ impl UnifiedBootstrapSelfAuthority {
         })
     }
 
-    /// Authorization completes before the business connection is acquired.
+    /// Select the authorized page from the same immutable root.
     /// The cursor selects data, never a different authorization object.
-    pub(super) async fn authorize_memory_collection(
+    async fn memory_collection(
         &self,
         reads: &Reads,
         gateway: &VerifiedUnifiedGatewayContext,
-    ) -> Result<(UnifiedTargetCandidate, UnifiedDecisionValidity), ReadError> {
-        let (slot, tree) = reads.collection(gateway).await.ok_or(ReadError::Cold)?;
+    ) -> Result<(RuleSetCollection, UnifiedDecisionValidity), ReadError> {
+        let slot = reads.acquire(gateway).ok_or(ReadError::Unknown)?;
+        let tree = slot.tree();
         let actor = self.collection_actor(gateway, tree)?;
         let request = actor
             .policy_request(
@@ -138,72 +139,33 @@ impl UnifiedBootstrapSelfAuthority {
                 self.limits.timeout,
             )
             .map_err(|_| ReadError::Unknown)?;
-        let decision = slot
-            .evaluate_read(
-                reads.engine(),
-                &request,
-                gateway.candidate_token_session(),
-                &actor,
-            )
-            .await;
-        let validity = Self::collection_decision(decision)?;
-        Ok((
-            rule_set_collection_target(gateway.context().identity.tenant_id, tree),
-            validity,
-        ))
-    }
-
-    async fn evaluate_rule_set_collection(
-        &self,
-        scope: &mut LockedRuleSetCollectionScope<'_, '_>,
-        gateway: &VerifiedUnifiedGatewayContext,
-        bound: &BoundUnifiedRequest,
-    ) -> Result<UnifiedDecisionValidity, ReadError> {
-        let request = bound
-            .policy_request(
-                AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
-                self.limits.timeout,
-            )
+        let decision = slot.evaluate(reads, &request, &actor).await;
+        let mut validity = match decision {
+            UnifiedPolicyDecision::Allow { validity, .. } => validity,
+            other => return Err(Self::collection_error(other)),
+        };
+        let after = parse_unified_rule_set_collection_path(&gateway.context().path_and_query)
+            .ok_or(ReadError::BadRequest)?;
+        let rows = slot.page(after, &mut validity).ok_or(ReadError::Unknown)?;
+        let items = rows
+            .iter()
+            .map(RuleSetSummary::try_from)
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|_| ReadError::Unknown)?;
-        let engine = self.policy_engine().map_err(|_| ReadError::Unknown)?;
-        let repository = self
-            .rule_set_collection_policy_repository(scope, gateway, bound)
-            .map_err(|_| ReadError::Unknown)?;
-        let decision = engine.evaluate(&request, &repository).await;
-        Self::collection_decision(decision)
+        let next_after = if items.len() == 8 {
+            items.last().map(|row| row.rule_set_id)
+        } else {
+            None
+        };
+        validity.remaining().ok_or(ReadError::Unknown)?;
+        Ok((RuleSetCollection { items, next_after }, validity))
     }
 
-    fn collection_decision(
-        decision: UnifiedPolicyDecision,
-    ) -> Result<UnifiedDecisionValidity, ReadError> {
-        if let UnifiedPolicyDecision::Pending {
-            reason,
-            audit: Some(intent),
-        } = &decision
-        {
-            tracing::error!(
-                pending_reason = ?reason,
-                audit_id = %intent.audit_id,
-                actor_user_id = %intent.actor.user_id,
-                identity_card_id = %intent.actor.identity_card_id,
-                user_card_id = %intent.actor.user_card_id,
-                tenant_id = %intent.actor.tenant_id,
-                session_id = %intent.session_id,
-                resource = %intent.resource,
-                action = %intent.action,
-                deny_reason = ?intent.reason,
-                request_digest = %hex::encode(intent.request_digest),
-                evidence_digest = %hex::encode(intent.evidence_digest),
-                decided_at = intent.decided_at,
-                "unified rule-set collection deny audit needs reconciliation"
-            );
-        }
-        match decision {
-            UnifiedPolicyDecision::Allow { validity, .. } => Ok(validity),
-            other => Err(ReadError::Decision(Box::new(other))),
-        }
+    fn collection_error(decision: UnifiedPolicyDecision) -> ReadError {
+        ReadError::Decision(Box::new(decision))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn read_collection_page(
         &self,
         scope: &mut LockedRuleSetPage<'_, '_>,
@@ -246,12 +208,20 @@ impl UnifiedBootstrapSelfAuthority {
     async fn read_rule_set_collection_inner(
         &self,
         gateway: &VerifiedUnifiedGatewayContext,
-        directory: Option<&Reads>,
+        directory: &ReadSource,
     ) -> Result<(RuleSetCollection, UnifiedDecisionValidity), ReadError> {
-        let memory = match directory {
-            Some(reads) => Some(self.authorize_memory_collection(reads, gateway).await?),
-            None => None,
-        };
+        match directory {
+            ReadSource::Replica(reads) => self.memory_collection(reads, gateway).await,
+            #[cfg(any(test, feature = "test-support"))]
+            ReadSource::SnapshotFixture => self.snapshot_fixture(gateway).await,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn snapshot_fixture(
+        &self,
+        gateway: &VerifiedUnifiedGatewayContext,
+    ) -> Result<(RuleSetCollection, UnifiedDecisionValidity), ReadError> {
         let observation = self
             .read_source_observation()
             .await
@@ -264,20 +234,6 @@ impl UnifiedBootstrapSelfAuthority {
             .map_err(|_| ReadError::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| ReadError::Unknown)?;
         let result = async {
-            if let Some((target, validity)) = memory {
-                let mut page =
-                    LockedRuleSetPage::lock(&mut tx, &self.database, gateway, self.limits.timeout)
-                        .await
-                        .map_err(|_| ReadError::Unknown)?;
-                if page.target() != target || validity.remaining().is_none() {
-                    return Err(ReadError::Unknown);
-                }
-                let collection = self.read_collection_page(&mut page).await?;
-                // Recheck the exact captured generation and local dependencies
-                // while the page is still locked. Never substitute a later grant.
-                validity.remaining().ok_or(ReadError::Unknown)?;
-                return Ok((collection, validity));
-            }
             let context = gateway.context();
             let mut session = lock_access_session_candidate(
                 &mut tx,
@@ -299,12 +255,32 @@ impl UnifiedBootstrapSelfAuthority {
             let bound =
                 prepare_unified_authorization_request(gateway, "rule_set", "read", scope.target())
                     .map_err(|_| ReadError::Unknown)?;
-            self.evaluate_rule_set_collection(&mut scope, gateway, &bound)
-                .await?;
+            let request = bound
+                .policy_request(
+                    AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
+                    self.limits.timeout,
+                )
+                .map_err(|_| ReadError::Unknown)?;
+            let engine = self.policy_engine().map_err(|_| ReadError::Unknown)?;
+            let probe = UnifiedLockedReadProbe::new(&request).map_err(|_| ReadError::Unknown)?;
+            let read = {
+                let repository = self
+                    .rule_set_collection_policy_repository(&mut scope, gateway, &bound)
+                    .map_err(|_| ReadError::Unknown)?;
+                match engine.evaluate(&probe, &repository).await {
+                    Ok(read) => read,
+                    Err(decision) => return Err(Self::collection_error(*decision)),
+                }
+            };
             let collection = self.read_collection_page(scope.page()).await?;
-            let validity = self
-                .evaluate_rule_set_collection(&mut scope, gateway, &bound)
-                .await?;
+            let repository = self
+                .rule_set_collection_policy_repository(&mut scope, gateway, &bound)
+                .map_err(|_| ReadError::Unknown)?;
+            engine
+                .evaluate(&read, &repository)
+                .await
+                .map_err(|_| ReadError::Unknown)?;
+            let validity = read.into_validity();
             Ok((collection, validity))
         }
         .await;
@@ -323,7 +299,7 @@ impl UnifiedBootstrapSelfAuthority {
 
     async fn read_rule_set_collection_http(
         &self,
-        directory: Option<&Reads>,
+        directory: &ReadSource,
         headers: &HeaderMap,
         actual: &ObservedGatewayRequest<'_>,
     ) -> Result<(RuleSetCollection, UnifiedDecisionValidity, Instant), ReadError> {
@@ -348,13 +324,13 @@ impl UnifiedBootstrapSelfAuthority {
             Err(ReadError::BadRequest) => "invalid",
             Err(ReadError::Unauthenticated) => "unauthenticated",
             Err(ReadError::Decision(decision) | ReadError::GuardedDecision(decision, _))
-                if matches!(**decision, UnifiedPolicyDecision::Deny { .. }) =>
+                if decision.is_denial() =>
             {
                 "deny"
             }
             Err(ReadError::Decision(_) | ReadError::GuardedDecision(_, _))
             | Err(ReadError::AuditUnknown(_))
-            | Err(ReadError::Cold | ReadError::Unknown) => "pending",
+            | Err(ReadError::Unknown) => "pending",
         };
         metrics::histogram!("astral_unified_rule_set_collection_seconds")
             .record(started.elapsed().as_secs_f64());
@@ -386,7 +362,7 @@ pub(super) async fn read_rule_set_collection(
     };
     match reader
         .authority
-        .read_rule_set_collection_http(reader.directory.as_ref(), &parts.headers, &actual)
+        .read_rule_set_collection_http(&reader.directory, &parts.headers, &actual)
         .await
     {
         Ok((collection, validity, deadline)) => {

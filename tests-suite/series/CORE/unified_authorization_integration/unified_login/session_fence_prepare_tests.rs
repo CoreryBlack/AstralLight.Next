@@ -90,7 +90,7 @@ async fn exercise_fenced_refresh(with_witness: bool, stale_reservation: bool) {
     let node_key = SigningKey::from_bytes(&[61; 32]);
     let governance_key = SigningKey::from_bytes(&[62; 32]);
     let signer = UnifiedSessionFenceSigner::new([63; 32]).unwrap();
-    let member = FenceMember::new(id(), node_key.verifying_key().to_bytes()).unwrap();
+    let member = FenceMember::new(id(), id(), node_key.verifying_key().to_bytes()).unwrap();
     let membership =
         FenceMembership::prepare(id(), authority.fingerprint(), NonZeroU64::MIN, [member]).unwrap();
     let node_verifier =
@@ -132,7 +132,7 @@ async fn exercise_fenced_refresh(with_witness: bool, stale_reservation: bool) {
     // reaches membership. Refresh must wait on that card without holding the
     // membership row, otherwise these two transactions form a cycle.
     let mut governance_tx = f.pool.begin().await.unwrap();
-    sqlx::query("SELECT user_card_id FROM unified_auth_user_card WHERE user_card_id=? FOR UPDATE")
+    sqlx::query("SELECT user_card_id FROM memory_user_card WHERE user_card_id=? FOR UPDATE")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .fetch_one(&mut *governance_tx)
         .await
@@ -154,7 +154,7 @@ async fn exercise_fenced_refresh(with_witness: bool, stale_reservation: bool) {
                 let waiting: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM performance_schema.data_lock_waits w \
                     JOIN performance_schema.data_locks r ON r.engine=w.engine AND r.engine_lock_id=w.requesting_engine_lock_id \
                     JOIN performance_schema.threads t ON t.thread_id=w.blocking_thread_id \
-                    WHERE r.object_schema=DATABASE() AND r.object_name='unified_auth_user_card' AND r.lock_status='WAITING' AND t.processlist_id=?").bind(blocker)
+                    WHERE r.object_schema=DATABASE() AND r.object_name='memory_user_card' AND r.lock_status='WAITING' AND t.processlist_id=?").bind(blocker)
                     .fetch_one(&f.pool).await.unwrap();
                 if waiting > 0 { break; }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -330,11 +330,21 @@ async fn exercise_fenced_refresh(with_witness: bool, stale_reservation: bool) {
         }
     );
     let prepared = prepared.unwrap();
+    let digest = *prepared.plan_digest();
+    assert_eq!(fence.prepared(operation, digest), None);
     let ack = node
         .persist_session_ack(&prepared, &session_verifier, CAPTURE_DEADLINE)
         .await
         .unwrap();
     assert_eq!(ack.operation_id(), operation);
+    let prepared_binding = fence.prepared(operation, digest).unwrap();
+    assert_ne!(prepared_binding, [0; 32]);
+    let reconciled = node
+        .reconcile_session_ack(&prepared, &session_verifier, CAPTURE_DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(reconciled.evidence_digest(), ack.evidence_digest());
+    assert_eq!(fence.prepared(operation, digest), Some(prepared_binding));
     let duplicate = node
         .prepare_session_message(
             &session_verifier,
@@ -349,6 +359,7 @@ async fn exercise_fenced_refresh(with_witness: bool, stale_reservation: bool) {
         .await
         .unwrap();
     assert_eq!(duplicate_ack.evidence_digest(), ack.evidence_digest());
+    assert_eq!(fence.prepared(operation, digest), Some(prepared_binding));
     let mut missing_ack_tx = f.pool.begin().await.unwrap();
     assert!(matches!(
         f.service

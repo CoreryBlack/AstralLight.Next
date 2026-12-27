@@ -4,18 +4,10 @@
 //! **纯单语句原子 SQL**。CAS 轮换顺序、session grant mirror、jti fan-out 和 family
 //! 级联撤销编排保留在 `srv::session`，不允许把编排函数下沉到本文件。
 //!
-//! source writer 栅栏边界：无外部调用方栅栏兜底的 family 创建叶子
-//! （[`create_token_family_with_expiry`]）在本文件内经 `fenced_source_write`
-//! 自围（autocommit await 窗口武装取消栅栏，Ok → proven；Err/取消 → sticky
-//! uncertain）。其余 mutation（revoke 系列）由调用方集群栅栏统一持有，本文件
-//! 保持裸 SQL，绝不双重围栏。
-
 use sqlx::MySqlPool;
 use time::PrimitiveDateTime;
 
 use astral_types::AstralError;
-
-use crate::srv::source_writer_guard;
 
 /// Canonical auth_device_session row. All DATETIME columns use sqlx's
 /// existing `time` feature mapping to `PrimitiveDateTime`.
@@ -119,64 +111,22 @@ pub(crate) async fn load_family_row(
     .map_err(|e| AstralError::Database(format!("Query family failed: {e}")))
 }
 
-/// 创建带过期时间的 token family，返回 BIGINT family_id。
-///
-/// 签发叶子自围 source writer 栅栏（本函数的调用方——session.rs 公共委托
-/// wrapper——不再围栏，避免双重围栏）：hub 已装则 fail-closed 取得，INSERT
-/// await 窗口前武装取消栅栏，结果判定后 settle（Ok → proven；Err/取消 →
-/// sticky uncertain）。
-pub(crate) async fn create_token_family_with_expiry(
-    db: &MySqlPool,
-    family_key: &str,
-    user_id: i64,
-    expires_at: PrimitiveDateTime,
-) -> Result<i64, AstralError> {
-    let source_guard = source_writer_guard::begin_source_write()?;
-    let result = source_writer_guard::fenced_source_write(
-        source_guard,
-        sqlx::query(
-            "INSERT INTO auth_token_family (user_id, family_key, status, issued_at, expires_at) \
-             VALUES (?, ?, 'ACTIVE', UTC_TIMESTAMP(), ?)",
-        )
-        .bind(user_id)
-        .bind(family_key)
-        .bind(expires_at)
-        .execute(db),
-    )
-    .await
-    .map_err(|e| AstralError::Database(format!("Create family failed: {e}")))?;
-    if result.rows_affected() != 1 || result.last_insert_id() == 0 {
-        return Err(AstralError::Database(
-            "Create family failed: no durable family id".into(),
-        ));
-    }
-    Ok(result.last_insert_id() as i64)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
-    fn issuance_leaves_are_self_fenced() {
+    fn retired_session_writes_stay_removed() {
         let source = include_str!("session_repository.rs");
         let impl_source = &source[..source
             .find("#[cfg(test)]")
             .expect("tests module must stay at the end of session_repository.rs")];
 
-        let leaf = "async fn create_token_family_with_expiry(";
-        let body = impl_source
-            .split(leaf)
-            .nth(1)
-            .unwrap_or_else(|| panic!("{leaf} must stay in session_repository.rs"));
-        assert!(
-            body.contains("source_writer_guard::begin_source_write()")
-                && body.contains("source_writer_guard::fenced_source_write("),
-            "{leaf} must be self-fenced via the shared source writer helper"
-        );
         assert!(
             impl_source.contains("load_active_session_context(")
                 && impl_source.contains("session_id = ? AND user_id = ? AND family_id = ?")
         );
         for removed in [
+            "create_token_family_with_expiry(",
+            "INSERT INTO auth_token_family",
             "revoke_session(",
             "list_session_ids_by_family(",
             "list_active_session_ids_by_user(",

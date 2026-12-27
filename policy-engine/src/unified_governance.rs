@@ -43,6 +43,10 @@ pub use rule_set_sequence::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GovernancePermission {
+    BindingRevokeConfirmation,
+    RuleSetRetire,
+    UserCardEnable,
+    UserCardDisable,
     BindingCreate,
     BindingConfirm,
     BindingRemove,
@@ -52,18 +56,38 @@ pub enum GovernancePermission {
 }
 
 impl GovernancePermission {
+    pub const ALL: [Self; 10] = [
+        Self::BindingCreate,
+        Self::BindingConfirm,
+        Self::BindingRemove,
+        Self::BindingCreateOverlayOnly,
+        Self::BindingRevokeConfirmation,
+        Self::RuleSetRetire,
+        Self::UserCardEnable,
+        Self::UserCardDisable,
+        Self::RuleSetVersionPublish,
+        Self::RuleSetConfirmChange,
+    ];
     pub fn resource(self) -> &'static str {
         match self {
-            Self::BindingCreate
+            Self::BindingRevokeConfirmation
+            | Self::BindingCreate
             | Self::BindingConfirm
             | Self::BindingRemove
             | Self::BindingCreateOverlayOnly => "binding",
-            Self::RuleSetVersionPublish | Self::RuleSetConfirmChange => "rule_set",
+            Self::UserCardEnable | Self::UserCardDisable => "user_card",
+            Self::RuleSetRetire | Self::RuleSetVersionPublish | Self::RuleSetConfirmChange => {
+                "rule_set"
+            }
         }
     }
 
     pub fn action(self) -> &'static str {
         match self {
+            Self::BindingRevokeConfirmation => "revoke-confirmation",
+            Self::RuleSetRetire => "retire",
+            Self::UserCardEnable => "enable",
+            Self::UserCardDisable => "disable",
             Self::BindingCreate => "create",
             Self::BindingConfirm => "confirm",
             Self::BindingRemove => "remove",
@@ -84,6 +108,16 @@ pub enum GovernanceRequirementCondition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GovernanceTarget {
+    Confirmation {
+        tenant_id: AuthorizationId,
+        confirmation_id: AuthorizationId,
+        beneficiary_user_id: AuthorizationId,
+    },
+    UserCard {
+        tenant_id: AuthorizationId,
+        user_card_id: AuthorizationId,
+        beneficiary_user_id: AuthorizationId,
+    },
     Binding {
         tenant_id: AuthorizationId,
         binding_id: AuthorizationId,
@@ -227,7 +261,53 @@ pub fn plan_governance_requirements(batch: &GovernanceBatch) -> GovernanceRequir
             })
         };
         let (target, impact) = match &draft.action {
-            GovernanceAction::BindRuleSet {
+            GovernanceAction::SetUserCardState {
+                beneficiary_user_id,
+                user_card_id,
+                enable,
+                ..
+            } => {
+                let target = GovernanceTarget::UserCard {
+                    tenant_id: draft.target_tenant_id,
+                    user_card_id: *user_card_id,
+                    beneficiary_user_id: *beneficiary_user_id,
+                };
+                push(
+                    if *enable {
+                        GovernancePermission::UserCardEnable
+                    } else {
+                        GovernancePermission::UserCardDisable
+                    },
+                    GovernanceRequirementCondition::Always,
+                    target,
+                );
+                (
+                    target,
+                    if *enable {
+                        GovernanceImpactKind::BindingGrant
+                    } else {
+                        GovernanceImpactKind::BindingRemoval
+                    },
+                )
+            }
+            GovernanceAction::RetireRuleSet => {
+                let target = GovernanceTarget::RuleSet {
+                    tenant_id: draft.target_tenant_id,
+                    rule_set_id: event.aggregate_id,
+                };
+                push(
+                    GovernancePermission::RuleSetRetire,
+                    GovernanceRequirementCondition::Always,
+                    target,
+                );
+                (target, GovernanceImpactKind::SharedVersionChange)
+            }
+            GovernanceAction::ConfirmBinding {
+                beneficiary_user_id,
+                binding,
+                ..
+            }
+            | GovernanceAction::BindRuleSet {
                 beneficiary_user_id,
                 binding,
                 ..
@@ -239,17 +319,21 @@ pub fn plan_governance_requirements(batch: &GovernanceBatch) -> GovernanceRequir
                     rule_set_id: binding.rule_set_id,
                     beneficiary_user_id: *beneficiary_user_id,
                 };
-                push(
-                    GovernancePermission::BindingCreate,
-                    GovernanceRequirementCondition::Always,
-                    target,
-                );
+                if matches!(draft.action, GovernanceAction::BindRuleSet { .. }) {
+                    push(
+                        GovernancePermission::BindingCreate,
+                        GovernanceRequirementCondition::Always,
+                        target,
+                    );
+                }
                 push(
                     GovernancePermission::BindingConfirm,
                     GovernanceRequirementCondition::Always,
                     target,
                 );
-                if binding.layer == BindingLayer::Overlay {
+                if matches!(draft.action, GovernanceAction::BindRuleSet { .. })
+                    && binding.layer == BindingLayer::Overlay
+                {
                     push(
                         GovernancePermission::BindingCreateOverlayOnly,
                         GovernanceRequirementCondition::OverlayOnly,
@@ -257,6 +341,23 @@ pub fn plan_governance_requirements(batch: &GovernanceBatch) -> GovernanceRequir
                     );
                 }
                 (target, GovernanceImpactKind::BindingGrant)
+            }
+            GovernanceAction::RevokeConfirmation {
+                beneficiary_user_id,
+                confirmation_id,
+                ..
+            } => {
+                let target = GovernanceTarget::Confirmation {
+                    tenant_id: draft.target_tenant_id,
+                    confirmation_id: *confirmation_id,
+                    beneficiary_user_id: *beneficiary_user_id,
+                };
+                push(
+                    GovernancePermission::BindingRevokeConfirmation,
+                    GovernanceRequirementCondition::Always,
+                    target,
+                );
+                (target, GovernanceImpactKind::BindingRemoval)
             }
             GovernanceAction::UnbindRuleSet {
                 beneficiary_user_id,

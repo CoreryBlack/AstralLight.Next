@@ -6,7 +6,8 @@ use std::{
 };
 
 use astral_types::unified_authorization::{
-    AuthorizationId, BindingRecord, GovernanceAction, GovernanceBatch, ValidityWindow,
+    AuthorizationId, BindingRecord, GovernanceAction, GovernanceBatch, UserCardState,
+    ValidityWindow,
 };
 use policy_engine::unified_governance::{
     plan_binding_sequence, BindingSequenceError, BindingSetCandidate, BindingStepCandidate,
@@ -106,12 +107,29 @@ fn target_cards(
                 }
                 (binding.user_card_id, *beneficiary_user_id)
             }
-            GovernanceAction::UnbindRuleSet {
+            GovernanceAction::SetUserCardState {
+                user_card_id,
+                beneficiary_user_id,
+                ..
+            } => (*user_card_id, *beneficiary_user_id),
+            GovernanceAction::ConfirmBinding {
+                binding: binding_before,
+                beneficiary_user_id,
+                ..
+            }
+            | GovernanceAction::RevokeConfirmation {
+                binding_before,
+                beneficiary_user_id,
+                ..
+            }
+            | GovernanceAction::UnbindRuleSet {
                 beneficiary_user_id,
                 binding_before,
                 ..
             } => (binding_before.user_card_id, *beneficiary_user_id),
-            GovernanceAction::ReplaceRuleSetVersion { .. } => continue,
+            GovernanceAction::RetireRuleSet | GovernanceAction::ReplaceRuleSetVersion { .. } => {
+                continue
+            }
         };
         if cards
             .insert(card, beneficiary)
@@ -177,9 +195,19 @@ async fn lock_inner(
     observed_at: i64,
 ) -> Result<Vec<BindingStepCandidate>, GovernanceBindingLockError> {
     authority.verify_in_tx(transaction).await.map_err(unknown)?;
+    let rows = lock_rows(transaction, batch, observed_at).await?;
+    authority.verify_in_tx(transaction).await.map_err(unknown)?;
+    Ok(rows)
+}
+
+pub(super) async fn lock_rows(
+    transaction: &mut Transaction<'_, MySql>,
+    batch: &GovernanceBatch,
+    observed_at: i64,
+) -> Result<Vec<BindingStepCandidate>, GovernanceBindingLockError> {
     let (cards, new_bindings) = target_cards(batch)?;
     {
-        let tenant = sqlx::query("SELECT LEFT(tenant_id,17) AS tenant_id FROM unified_auth_tenant WHERE tenant_id=? AND tenant_state='ACTIVE' FOR UPDATE")
+        let tenant = sqlx::query("SELECT LEFT(tenant_id,17) AS tenant_id FROM memory_tenant WHERE tenant_id=? AND tenant_state='ACTIVE' FOR UPDATE")
             .bind(batch.target_tenant_id().as_bytes().as_slice()).fetch_optional(&mut **transaction).await.map_err(unknown)?
             .ok_or(GovernanceBindingLockError::Conflict)?;
         let tenant_id = id(tenant.try_get("tenant_id").map_err(unknown)?).map_err(invalid)?;
@@ -190,14 +218,35 @@ async fn lock_inner(
     let mut candidates = Vec::with_capacity(cards.len());
     let mut total = 0usize;
     for (card, beneficiary) in cards {
-        let row = sqlx::query("SELECT LEFT(user_id,17) AS user_id, LEFT(tenant_id,17) AS tenant_id, binding_set_generation \
-             FROM unified_auth_user_card WHERE user_card_id=? FOR UPDATE")
+        let row = sqlx::query("SELECT LEFT(user_id,17) AS user_id, LEFT(tenant_id,17) AS tenant_id,status, binding_set_generation \
+             FROM memory_user_card WHERE user_card_id=? FOR UPDATE")
             .bind(card.as_bytes().as_slice()).fetch_optional(&mut **transaction).await.map_err(unknown)?
             .ok_or(GovernanceBindingLockError::Conflict)?;
         let owner = id(row.try_get("user_id").map_err(unknown)?).map_err(invalid)?;
         let tenant = id(row.try_get("tenant_id").map_err(unknown)?).map_err(invalid)?;
         let revision =
             generation(row.try_get("binding_set_generation").map_err(unknown)?).map_err(invalid)?;
+        let state = super::card_state(&row.try_get::<Vec<u8>, _>("status").map_err(unknown)?)
+            .map_err(invalid)?;
+        for change in batch.changes() {
+            if let GovernanceAction::SetUserCardState {
+                user_card_id,
+                enable,
+                ..
+            } = &change.draft().action
+            {
+                if *user_card_id == card
+                    && state
+                        != if *enable {
+                            UserCardState::Disabled
+                        } else {
+                            UserCardState::Active
+                        }
+                {
+                    return Err(GovernanceBindingLockError::Conflict);
+                }
+            }
+        }
         if owner != beneficiary || tenant != batch.target_tenant_id() {
             return Err(GovernanceBindingLockError::Conflict);
         }
@@ -207,7 +256,7 @@ async fn lock_inner(
         let rows = sqlx::query("SELECT LEFT(binding_id,17) AS binding_id, LEFT(user_card_id,17) AS user_card_id, \
             LEFT(rule_set_id,17) AS rule_set_id, LEFT(binding_layer,8) AS binding_layer, valid_from, valid_until, \
             LEFT(owner_scope,25) AS owner_scope, LEFT(tenant_scope,25) AS tenant_scope, removed_at, \
-            LEFT(removed_by,17) AS removed_by FROM unified_auth_card_rule_set_binding WHERE user_card_id=? \
+            LEFT(removed_by,17) AS removed_by FROM memory_card_rule_set_binding WHERE user_card_id=? \
             AND (removed_at IS NULL OR removed_at <= 0 OR removed_at > ? OR removed_by IS NULL OR removed_by=X'00000000000000000000000000000000') \
             ORDER BY binding_id LIMIT ? FOR UPDATE")
             .bind(card.as_bytes().as_slice()).bind(observed_at).bind((remaining + 1) as i64)
@@ -259,8 +308,13 @@ async fn lock_inner(
         });
     }
     for binding_id in new_bindings {
-        let existing = sqlx::query("SELECT binding_id FROM unified_auth_card_rule_set_binding WHERE binding_id=? FOR UPDATE")
-            .bind(binding_id.as_bytes().as_slice()).fetch_optional(&mut **transaction).await.map_err(unknown)?;
+        let existing = sqlx::query(
+            "SELECT binding_id FROM memory_card_rule_set_binding WHERE binding_id=? FOR UPDATE",
+        )
+        .bind(binding_id.as_bytes().as_slice())
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(unknown)?;
         if existing.is_some() {
             return Err(GovernanceBindingLockError::Conflict);
         }
@@ -271,6 +325,5 @@ async fn lock_inner(
         | BindingSequenceError::Incomplete
         | BindingSequenceError::Conflict => GovernanceBindingLockError::Conflict,
     })?;
-    authority.verify_in_tx(transaction).await.map_err(unknown)?;
     Ok(steps)
 }

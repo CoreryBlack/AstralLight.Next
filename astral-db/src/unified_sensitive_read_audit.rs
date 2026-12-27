@@ -9,9 +9,7 @@ use std::{
     time::Duration,
 };
 
-use astral_types::unified_authorization::{
-    valid_resource_action_identifiers, AuthorizationId, CandidateIdentity,
-};
+pub use astral_types::unified_authorization::{SensitiveReadAuditInput, SensitiveReadAuditIntent};
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 
 use crate::{
@@ -29,50 +27,6 @@ pub enum SensitiveReadAuditError {
     Conflict,
     #[error("sensitive read audit result is unknown")]
     Unknown,
-}
-
-/// Bounded facts fixed by the caller's authenticated and authorized request.
-/// Neither this input nor an eventual row is itself a policy decision.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SensitiveReadAuditInput {
-    pub audit_id: AuthorizationId,
-    pub actor: CandidateIdentity,
-    pub session_id: AuthorizationId,
-    pub target_id: AuthorizationId,
-    pub resource: String,
-    pub action: String,
-    pub request_digest: [u8; 32],
-    pub output_digest: [u8; 32],
-}
-
-impl SensitiveReadAuditInput {
-    fn validate(&self) -> Result<(), SensitiveReadAuditError> {
-        if [
-            self.audit_id,
-            self.actor.user_id,
-            self.actor.identity_card_id,
-            self.actor.user_card_id,
-            self.actor.tenant_id,
-            self.session_id,
-            self.target_id,
-        ]
-        .into_iter()
-        .any(|id| id.as_bytes() == &[0; 16])
-            || self.resource.len() > 64
-            || self.action.len() > 64
-            || !valid_resource_action_identifiers(&self.resource, &self.action)
-        {
-            return Err(SensitiveReadAuditError::Invalid);
-        }
-        Ok(())
-    }
-}
-
-/// Retain the exact intent when the enclosing commit outcome is unknown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SensitiveReadAuditIntent {
-    pub input: SensitiveReadAuditInput,
-    pub created_at: i64,
 }
 
 fn valid_timeout(timeout: Duration) -> Result<(), SensitiveReadAuditError> {
@@ -287,31 +241,29 @@ pub async fn stage_sensitive_read_audit(
 ) -> Result<SensitiveReadAuditIntent, SensitiveReadAuditError> {
     use SensitiveReadAuditError as Error;
     valid_timeout(timeout)?;
-    input.validate()?;
+    if !input.valid() {
+        return Err(Error::Invalid);
+    }
     tokio::time::timeout(timeout, async {
-        authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
+        authority
+            .verify_in_tx(tx)
+            .await
+            .map_err(|_| Error::Unknown)?;
         let created_at = database_time(tx).await.map_err(|_| Error::Unknown)?;
-        sqlx::query("INSERT INTO unified_auth_sensitive_read_audit (audit_id,tenant_id,actor_user_id,actor_identity_card_id,actor_user_card_id,session_id,target_id,resource_type,action_code,request_sha256,output_sha256,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(input.audit_id.as_bytes().as_slice())
-            .bind(input.actor.tenant_id.as_bytes().as_slice())
-            .bind(input.actor.user_id.as_bytes().as_slice())
-            .bind(input.actor.identity_card_id.as_bytes().as_slice())
-            .bind(input.actor.user_card_id.as_bytes().as_slice())
-            .bind(input.session_id.as_bytes().as_slice())
-            .bind(input.target_id.as_bytes().as_slice())
-            .bind(input.resource.as_bytes())
-            .bind(input.action.as_bytes())
-            .bind(input.request_digest.as_slice())
-            .bind(input.output_digest.as_slice())
-            .bind(created_at)
-            .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
         let intent = SensitiveReadAuditIntent { input, created_at };
-        exact_row(tx, &intent).await?;
+        insert_exact(tx, &intent, false).await?;
         let after = database_time(tx).await.map_err(|_| Error::Unknown)?;
-        if after < created_at { return Err(Error::Conflict); }
-        authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
+        if after < created_at {
+            return Err(Error::Conflict);
+        }
+        authority
+            .verify_in_tx(tx)
+            .await
+            .map_err(|_| Error::Unknown)?;
         Ok(intent)
-    }).await.map_err(|_| Error::Unknown)?
+    })
+    .await
+    .map_err(|_| Error::Unknown)?
 }
 
 /// Independently reread the exact committed audit on the checked writer.
@@ -324,7 +276,9 @@ pub async fn reconcile_sensitive_read_audit(
 ) -> Result<(), SensitiveReadAuditError> {
     use SensitiveReadAuditError as Error;
     valid_timeout(timeout)?;
-    intent.input.validate()?;
+    if !intent.input.valid() {
+        return Err(Error::Invalid);
+    }
     if intent.created_at <= 0 {
         return Err(Error::Invalid);
     }
@@ -349,6 +303,42 @@ pub async fn reconcile_sensitive_read_audit(
     })
     .await
     .map_err(|_| Error::Unknown)?
+}
+
+// The signed time of the attempt is immutable. Duplicate deliveries must
+// match every column, including both request and response commitments.
+pub(super) async fn insert_exact(
+    tx: &mut Transaction<'_, MySql>,
+    intent: &SensitiveReadAuditIntent,
+    replay: bool,
+) -> Result<(), SensitiveReadAuditError> {
+    use SensitiveReadAuditError as Error;
+    let input = &intent.input;
+    let created_at = intent.created_at;
+    if !input.valid() || created_at <= 0 {
+        return Err(Error::Invalid);
+    }
+    let inserted=sqlx::query("INSERT INTO unified_auth_sensitive_read_audit (audit_id,tenant_id,actor_user_id,actor_identity_card_id,actor_user_card_id,session_id,target_id,resource_type,action_code,request_sha256,output_sha256,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(input.audit_id.as_bytes().as_slice())
+            .bind(input.actor.tenant_id.as_bytes().as_slice())
+            .bind(input.actor.user_id.as_bytes().as_slice())
+            .bind(input.actor.identity_card_id.as_bytes().as_slice())
+            .bind(input.actor.user_card_id.as_bytes().as_slice())
+            .bind(input.session_id.as_bytes().as_slice())
+            .bind(input.target_id.as_bytes().as_slice())
+            .bind(input.resource.as_bytes())
+            .bind(input.action.as_bytes())
+            .bind(input.request_digest.as_slice())
+            .bind(input.output_digest.as_slice())
+            .bind(created_at)
+            .execute(&mut **tx).await;
+    match inserted {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Err(sqlx::Error::Database(e)) if replay && e.is_unique_violation() => {}
+        _ => return Err(Error::Unknown),
+    }
+
+    exact_row(tx, intent).await
 }
 
 #[cfg(test)]

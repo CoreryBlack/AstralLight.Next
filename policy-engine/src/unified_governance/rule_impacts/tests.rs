@@ -37,12 +37,12 @@ fn replace_batch(
             tenant_id: id(4),
         },
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(5),
             generation: NonZeroU64::new(1).unwrap(),
             current_version: old.version().to_vec(),
             current_hash: *old.hash(),
-        },
+        }),
         expected_binding_set: None,
         action: GovernanceAction::ReplaceRuleSetVersion {
             rule_set_id: id(5),
@@ -196,12 +196,12 @@ fn later_unbind_uses_the_version_published_earlier_in_the_batch() {
         message_id: id(15),
         actor: first.changes()[0].draft().actor,
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(5),
             generation: NonZeroU64::new(2).unwrap(),
             current_version: new.version().to_vec(),
             current_hash: *new.hash(),
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: row.user_card_id,
             generation: NonZeroU64::new(1).unwrap(),
@@ -253,4 +253,78 @@ fn excessive_rule_cross_product_is_rejected() {
         plan_governance_rule_impacts(&batch, &steps, &versions),
         Err(RuleImpactError::BudgetExceeded)
     ));
+}
+
+#[test]
+fn disabling_card_checks_each_bound_version_once_and_only_for_that_card() {
+    let deny = version(
+        b"v1",
+        br#"{"rules":[{"ruleId":"d","resource":"invoice","action":"read","effect":"DENY"}]}"#,
+    );
+    let allow = version(
+        b"v2",
+        br#"{"rules":[{"ruleId":"a","resource":"invoice","action":"write","effect":"ALLOW"}]}"#,
+    );
+    let mut draft = replace_batch(&deny, allow.clone()).changes()[0]
+        .draft()
+        .clone();
+    let first = affected(20);
+    let second = AffectedBindingCandidate {
+        binding_id: id(21),
+        rule_set_id: id(6),
+        ..first
+    };
+    let head = draft.expected_rule_set.take().unwrap();
+    let other = ExpectedRuleSet {
+        rule_set_id: id(6),
+        current_version: allow.version().to_vec(),
+        current_hash: *allow.hash(),
+        generation: NonZeroU64::MIN,
+    };
+    draft.expected_binding_set = Some(ExpectedBindingSet {
+        user_card_id: first.user_card_id,
+        generation: NonZeroU64::MIN,
+    });
+    draft.action = GovernanceAction::SetUserCardState {
+        beneficiary_user_id: first.beneficiary_user_id,
+        user_card_id: first.user_card_id,
+        enable: false,
+        rule_sets: vec![head, other],
+    };
+    let batch = GovernanceBatch::prepare(
+        id(13),
+        vec![PreparedGovernanceChange::prepare(draft).unwrap()],
+    )
+    .unwrap();
+    let consumers = [
+        RuleSetConsumersCandidate {
+            rule_set_id: id(5),
+            coverage: ImpactCoverageCandidate::FullRuleSet,
+            bindings: vec![first, affected(22)],
+        },
+        RuleSetConsumersCandidate {
+            rule_set_id: id(6),
+            coverage: ImpactCoverageCandidate::FullRuleSet,
+            bindings: vec![second],
+        },
+    ];
+    assert!(plan_governance_impact_sequence(&batch, &consumers[..1]).is_err());
+    let steps = plan_governance_impact_sequence(&batch, &consumers).unwrap();
+    let versions = [
+        RuleSetVersionCandidate {
+            rule_set_id: id(5),
+            version: Arc::new(deny),
+        },
+        RuleSetVersionCandidate {
+            rule_set_id: id(6),
+            version: Arc::new(allow),
+        },
+    ];
+    assert!(plan_governance_rule_impacts(&batch, &steps, &versions[..1]).is_err());
+    let plan = plan_governance_rule_impacts(&batch, &steps, &versions).unwrap();
+    assert_eq!(plan.impacts().len(), 2);
+    assert_eq!(plan.impacts()[0].binding(), first);
+    assert_eq!(plan.impacts()[1].binding(), second);
+    assert!(plan.impacts()[0].may_expand_access());
+    assert!(!plan.impacts()[1].may_expand_access());
 }

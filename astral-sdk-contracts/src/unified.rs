@@ -15,8 +15,7 @@ use crate::{
     validation::{
         bounded_identifier, opaque_identifier, validate_digest, validate_path, validate_revision,
     },
-    ContractError, DecisionOutcome, ExternalSubject, ResourceOperation, AUTHORIZATION_HTTP_METHOD,
-    AUTHORIZATION_PATH, MAX_CLOCK_SKEW_MS, MAX_DECISION_REASON_BYTES, MAX_DECISION_TTL_MS,
+    ContractError, ExternalSubject, ResourceOperation, MAX_CLOCK_SKEW_MS, MAX_DECISION_TTL_MS,
     MAX_REQUEST_BODY_BYTES,
 };
 
@@ -29,7 +28,6 @@ pub const UNIFIED_SDK_READ_EXECUTION_PATH: &str = "/main/api/v1/sdk-business-rea
 pub const MAX_UNIFIED_SDK_READ_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_UNIFIED_SDK_READ_RESPONSE_BYTES: usize = 1_500_000;
 const REQUEST_DOMAIN: &str = "astral-sdk-unified-authorization-request-v2";
-const DECISION_DOMAIN: &str = "astral-sdk-unified-authorization-decision-v2";
 
 /// A separate app signature authorizes use of the business-read transport.
 /// An ordinary signed decision request alone cannot be substituted here.
@@ -548,8 +546,11 @@ fn request_signing_bytes(request: &UnifiedAuthorizationRequest) -> Result<Vec<u8
     request.validate()?;
     encode(&RequestSignaturePayload {
         domain: REQUEST_DOMAIN,
-        http_method: AUTHORIZATION_HTTP_METHOD,
-        http_path: AUTHORIZATION_PATH,
+        http_method: "POST",
+        http_path: match request.method.as_str() {
+            "GET" | "HEAD" => UNIFIED_SDK_READ_EXECUTION_PATH,
+            _ => UNIFIED_SDK_WRITE_EXECUTION_PATH,
+        },
         body_sha256: &digest_hex(&encode(request)?),
     })
 }
@@ -562,230 +563,6 @@ struct RequestSignaturePayload<'a> {
     body_sha256: &'a str,
 }
 
-/// The result scope repeats the owner facts so the consumer can recheck the
-/// exact target and generation against its own authoritative business state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnifiedDecisionScope {
-    pub app_id: String,
-    pub subject: ExternalSubject,
-    pub action: String,
-    pub operation_id: String,
-    pub facts: UnifiedResourceFacts,
-}
-
-impl UnifiedDecisionScope {
-    fn from_request(request: &UnifiedAuthorizationRequest) -> Self {
-        Self {
-            app_id: request.app_id.clone(),
-            subject: request.subject.clone(),
-            action: request.action.clone(),
-            operation_id: request.operation_id.clone(),
-            facts: request.facts.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnifiedAuthorizationDecision {
-    pub schema_version: u8,
-    pub request_digest: String,
-    pub facts_digest: String,
-    pub request_id: String,
-    pub scope: UnifiedDecisionScope,
-    pub mapping_revision: String,
-    pub outcome: DecisionOutcome,
-    pub reason: Option<String>,
-    pub issued_at_ms: u64,
-    pub expires_at_ms: u64,
-}
-
-impl UnifiedAuthorizationDecision {
-    /// The authority supplies the earliest applicable deadline; the short TTL
-    /// is an upper bound and does not itself prove revocation or commit safety.
-    pub fn bound_to(
-        request: &UnifiedAuthorizationRequest,
-        mapping_revision: impl Into<String>,
-        outcome: DecisionOutcome,
-        reason: Option<String>,
-        issued_at_ms: u64,
-        expires_at_ms: u64,
-    ) -> Result<Self, ContractError> {
-        request.validate_at(issued_at_ms)?;
-        let decision = Self {
-            schema_version: UNIFIED_AUTHORIZATION_SCHEMA_VERSION,
-            request_digest: request.digest()?,
-            facts_digest: request.facts_digest()?,
-            request_id: request.request_id.clone(),
-            scope: UnifiedDecisionScope::from_request(request),
-            mapping_revision: mapping_revision.into(),
-            outcome,
-            reason,
-            issued_at_ms,
-            expires_at_ms,
-        };
-        decision.validate_for(request, issued_at_ms)?;
-        Ok(decision)
-    }
-
-    fn validate_shape(&self) -> Result<(), ContractError> {
-        if self.schema_version != UNIFIED_AUTHORIZATION_SCHEMA_VERSION {
-            return Err(invalid("schema_version", "unsupported unified edition"));
-        }
-        validate_digest(&self.request_digest, "decision.request_digest")?;
-        validate_digest(&self.facts_digest, "decision.facts_digest")?;
-        bounded_identifier(&self.request_id, "decision.request_id", 64)?;
-        bounded_identifier(&self.scope.app_id, "scope.app_id", 64)?;
-        self.scope.subject.validate()?;
-        bounded_identifier(&self.scope.action, "scope.action", 64)?;
-        bounded_identifier(&self.scope.operation_id, "scope.operation_id", 64)?;
-        self.scope.facts.validate()?;
-        validate_revision(&self.mapping_revision, "mapping_revision")?;
-        if self.reason.as_ref().is_some_and(|reason| {
-            reason.len() > MAX_DECISION_REASON_BYTES || reason.chars().any(char::is_control)
-        }) {
-            return Err(invalid("reason", "too long or contains control characters"));
-        }
-        if self.issued_at_ms == 0
-            || self.expires_at_ms <= self.issued_at_ms
-            || self.expires_at_ms - self.issued_at_ms > MAX_DECISION_TTL_MS
-        {
-            return Err(ContractError::DecisionExpired);
-        }
-        Ok(())
-    }
-
-    fn validate_for(
-        &self,
-        request: &UnifiedAuthorizationRequest,
-        now_ms: u64,
-    ) -> Result<(), ContractError> {
-        request.validate_at(self.issued_at_ms)?;
-        self.validate_shape()?;
-        if self.request_digest != request.digest()?
-            || self.facts_digest != request.facts_digest()?
-            || self.request_id != request.request_id
-            || self.scope != UnifiedDecisionScope::from_request(request)
-        {
-            return Err(ContractError::BindingMismatch);
-        }
-        if self.issued_at_ms > now_ms || now_ms >= self.expires_at_ms {
-            return Err(ContractError::DecisionExpired);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SignedUnifiedAuthorizationDecision {
-    pub key_id: String,
-    pub decision: UnifiedAuthorizationDecision,
-    pub signature: String,
-}
-
-impl SignedUnifiedAuthorizationDecision {
-    pub fn sign(
-        key_id: impl Into<String>,
-        key: &SigningKey,
-        decision: UnifiedAuthorizationDecision,
-    ) -> Result<Self, ContractError> {
-        let key_id = key_id.into();
-        let signature = key.sign(&decision_signing_bytes(&key_id, &decision)?);
-        Ok(Self {
-            key_id,
-            decision,
-            signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
-        })
-    }
-
-    /// Verify against a caller-supplied time for contract inspection.
-    ///
-    /// A result from this method cannot be consumed by the local read guard:
-    /// the caller's time may have been sampled before an arbitrary delay.
-    pub fn verify(
-        &self,
-        key: &VerifyingKey,
-        expected_key_id: &str,
-        request: &UnifiedAuthorizationRequest,
-        now_ms: u64,
-    ) -> Result<VerifiedUnifiedAuthorizationDecision, ContractError> {
-        self.verify_observed(
-            key,
-            expected_key_id,
-            request,
-            VerificationClock {
-                now_ms,
-                started: Instant::now(),
-                locally_sampled: false,
-            },
-        )
-    }
-
-    /// Verify using a local wall-clock sample bounded by a monotonic start.
-    pub fn verify_current(
-        &self,
-        key: &VerifyingKey,
-        expected_key_id: &str,
-        request: &UnifiedAuthorizationRequest,
-    ) -> Result<VerifiedUnifiedAuthorizationDecision, ContractError> {
-        let started = Instant::now();
-        let now_ms = current_unix_millis()?;
-        self.verify_observed(
-            key,
-            expected_key_id,
-            request,
-            VerificationClock {
-                now_ms,
-                started,
-                locally_sampled: true,
-            },
-        )
-    }
-
-    fn verify_observed(
-        &self,
-        key: &VerifyingKey,
-        expected_key_id: &str,
-        request: &UnifiedAuthorizationRequest,
-        clock: VerificationClock,
-    ) -> Result<VerifiedUnifiedAuthorizationDecision, ContractError> {
-        if self.key_id != expected_key_id {
-            return Err(ContractError::KeyIdMismatch);
-        }
-        self.decision.validate_for(request, clock.now_ms)?;
-        verify_signature(
-            key,
-            &decision_signing_bytes(&self.key_id, &self.decision)?,
-            &self.signature,
-        )?;
-        let remaining = self
-            .decision
-            .expires_at_ms
-            .checked_sub(clock.now_ms)
-            // The wall-clock sample was truncated to milliseconds.
-            .and_then(|remaining| remaining.checked_sub(1))
-            .ok_or(ContractError::DecisionExpired)?;
-        let deadline = clock
-            .started
-            .checked_add(Duration::from_millis(remaining))
-            .filter(|deadline| *deadline > Instant::now())
-            .ok_or(ContractError::DecisionExpired)?;
-        Ok(VerifiedUnifiedAuthorizationDecision {
-            decision: self.decision.clone(),
-            deadline,
-            locally_sampled: clock.locally_sampled,
-        })
-    }
-}
-
-struct VerificationClock {
-    now_ms: u64,
-    started: Instant,
-    locally_sampled: bool,
-}
-
 fn current_unix_millis() -> Result<u64, ContractError> {
     u64::try_from(
         SystemTime::now()
@@ -794,77 +571,6 @@ fn current_unix_millis() -> Result<u64, ContractError> {
             .as_millis(),
     )
     .map_err(|_| invalid("clock", "system clock is outside supported range"))
-}
-
-fn decision_signing_bytes(
-    key_id: &str,
-    decision: &UnifiedAuthorizationDecision,
-) -> Result<Vec<u8>, ContractError> {
-    bounded_identifier(key_id, "key_id", 64)?;
-    decision.validate_shape()?;
-    encode(&DecisionSignaturePayload {
-        domain: DECISION_DOMAIN,
-        key_id,
-        decision,
-    })
-}
-
-#[derive(Serialize)]
-struct DecisionSignaturePayload<'a> {
-    domain: &'static str,
-    key_id: &'a str,
-    decision: &'a UnifiedAuthorizationDecision,
-}
-
-/// A verified transport result, not a business commit acknowledgment.
-#[derive(Debug)]
-pub struct VerifiedUnifiedAuthorizationDecision {
-    decision: UnifiedAuthorizationDecision,
-    deadline: Instant,
-    locally_sampled: bool,
-}
-
-impl VerifiedUnifiedAuthorizationDecision {
-    pub fn scope(&self) -> &UnifiedDecisionScope {
-        &self.decision.scope
-    }
-
-    pub fn outcome(&self) -> &DecisionOutcome {
-        &self.decision.outcome
-    }
-
-    pub fn expires_at_ms(&self) -> u64 {
-        self.decision.expires_at_ms
-    }
-
-    /// Local time and exact request checks do not replace owner or commit guards.
-    pub fn require_allow_current(
-        &self,
-        request: &UnifiedAuthorizationRequest,
-    ) -> Result<(), ContractError> {
-        if !self.locally_sampled {
-            return Err(invalid(
-                "clock",
-                "decision lacks a local verification sample",
-            ));
-        }
-        self.require_allow_at(request, current_unix_millis()?)
-    }
-
-    fn require_allow_at(
-        &self,
-        request: &UnifiedAuthorizationRequest,
-        now_ms: u64,
-    ) -> Result<(), ContractError> {
-        if Instant::now() >= self.deadline {
-            return Err(ContractError::DecisionExpired);
-        }
-        self.decision.validate_for(request, now_ms)?;
-        if self.decision.outcome != DecisionOutcome::Allow {
-            return Err(ContractError::DecisionNotAllowed);
-        }
-        Ok(())
-    }
 }
 
 fn verify_signature(key: &VerifyingKey, message: &[u8], value: &str) -> Result<(), ContractError> {

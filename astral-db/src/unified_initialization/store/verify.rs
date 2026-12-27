@@ -37,12 +37,12 @@ pub(super) async fn reconcile(
     }
     let spec = &plan.spec;
     let identity_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM unified_auth_user a \
-         JOIN unified_auth_identity_card i ON i.user_id=a.user_id \
+        "SELECT COUNT(*) FROM memory_user a \
+         JOIN memory_identity_card i ON i.user_id=a.user_id \
          JOIN unified_auth_credential k ON k.user_id=a.user_id \
-         JOIN unified_auth_user c ON c.user_id=? \
-         JOIN unified_auth_identity_card j ON j.user_id=c.user_id \
-         JOIN unified_auth_tenant t ON t.tenant_id=? \
+         JOIN memory_user c ON c.user_id=? \
+         JOIN memory_identity_card j ON j.user_id=c.user_id \
+         JOIN memory_tenant t ON t.tenant_id=? \
          WHERE a.user_id=? AND a.user_state='ACTIVE' AND i.identity_card_id=? \
            AND i.identity_state='ACTIVE' AND i.generation=1 AND i.valid_from IS NULL AND i.valid_until IS NULL \
            AND k.credential_id=? AND k.login_name=? AND k.password_hash=? \

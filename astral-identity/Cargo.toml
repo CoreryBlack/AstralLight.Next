@@ -8,11 +8,11 @@ license.workspace = true
 [features]
 test-support = []
 
-[[bin]]
-name = "astral-identity"
-path = "src/main.rs"
-
 [dependencies]
+arc-swap = { workspace = true }
+im = { workspace = true }
+astral-generation = { path = "../astral-generation" }
+astral-authorization-root = { path = "../astral-authorization-root" }
 astral-common = { path = "../astral-common" }
 astral-types = { path = "../astral-types" }
 
@@ -52,6 +52,7 @@ base32 = "0.5"
 base64 = "0.22"
 
 [dev-dependencies]
+astral-authorization-root = { path = "../astral-authorization-root", features = ["test-support"] }
 policy-engine = { path = "../policy-engine", features = ["test-support"] }
 sqlx = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full","test-util"] }

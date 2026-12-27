@@ -5,6 +5,7 @@ use std::time::Instant;
 use astral_common::unified_gateway::{
     UNIFIED_GOVERNANCE_BATCH_PATH, UNIFIED_GOVERNANCE_RECONCILE_PATH,
 };
+use astral_db::UnifiedConnection;
 use astral_db::{
     unified_atomic_commit::{
         observe_atomic_governance_in_transaction,
@@ -17,10 +18,9 @@ use astral_db::{
     unified_rollback_witness::{
         RecoveredWitnessOperation, ReservedWitnessIntent, WitnessKeySetObservation,
     },
-    unified_session_candidate::lock_access_session_candidate,
+    unified_session_candidate::lock_current_access_actor,
 };
 use astral_types::unified_authorization::FencePlan;
-use sqlx::Connection;
 
 use super::{TrustedUnifiedGovernanceRequest, UnifiedBootstrapSelfAuthority};
 
@@ -41,7 +41,6 @@ pub struct AtomicFencedCommitReceipt {
 
 #[derive(Clone, Copy)]
 enum AtomicReconcile<'a> {
-    Historical,
     Current,
     Pending(&'a RollbackSourceWriter, &'a ReservedWitnessIntent),
     Witnessed(&'a RecoveredWitnessOperation, &'a WitnessKeySetObservation),
@@ -67,18 +66,13 @@ impl UnifiedBootstrapSelfAuthority {
         trusted: &TrustedUnifiedGovernanceRequest,
         plan: &FencePlan,
     ) -> Result<AtomicFencedCommitReceipt, FencedCommitReconcileError> {
-        let (fence, atomic) = self
-            .reconcile_fenced_inner(
-                trusted,
-                plan,
-                UNIFIED_GOVERNANCE_RECONCILE_PATH,
-                AtomicReconcile::Current,
-            )
-            .await?;
-        Ok(AtomicFencedCommitReceipt {
-            fence,
-            atomic: atomic.ok_or(FencedCommitReconcileError::Unknown)?,
-        })
+        self.reconcile_fenced_inner(
+            trusted,
+            plan,
+            UNIFIED_GOVERNANCE_RECONCILE_PATH,
+            AtomicReconcile::Current,
+        )
+        .await
     }
 
     /// Reconcile an exact committed batch using its witnessed historical key.
@@ -96,31 +90,13 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(FencedCommitReconcileError::Conflict);
         }
-        let (fence, atomic) = self
-            .reconcile_fenced_inner(
-                trusted,
-                plan,
-                UNIFIED_GOVERNANCE_RECONCILE_PATH,
-                AtomicReconcile::Witnessed(recovered, keyset),
-            )
-            .await?;
-        Ok(AtomicFencedCommitReceipt {
-            fence,
-            atomic: atomic.ok_or(FencedCommitReconcileError::Unknown)?,
-        })
-    }
-
-    /// Recheck the current actor session, the original signed plan and exact
-    /// historical ACKs, both notices and the anchored history through the
-    /// current source in one transaction. Completion is historical only.
-    /// This does not release a fence or grant service admission.
-    pub async fn reconcile_fenced_governance(
-        &self,
-        trusted: &TrustedUnifiedGovernanceRequest,
-        plan: &FencePlan,
-    ) -> Result<CommittedFenceReceipt, FencedCommitReconcileError> {
-        self.reconcile_fenced_governance_for_path(trusted, plan, UNIFIED_GOVERNANCE_RECONCILE_PATH)
-            .await
+        self.reconcile_fenced_inner(
+            trusted,
+            plan,
+            UNIFIED_GOVERNANCE_RECONCILE_PATH,
+            AtomicReconcile::Witnessed(recovered, keyset),
+        )
+        .await
     }
 
     /// Observe the original signed fenced submission and its atomic version
@@ -130,29 +106,13 @@ impl UnifiedBootstrapSelfAuthority {
         trusted: &TrustedUnifiedGovernanceRequest,
         plan: &FencePlan,
     ) -> Result<AtomicFencedCommitReceipt, FencedCommitReconcileError> {
-        let (fence, atomic) = self
-            .reconcile_fenced_inner(
-                trusted,
-                plan,
-                UNIFIED_GOVERNANCE_BATCH_PATH,
-                AtomicReconcile::Current,
-            )
-            .await?;
-        Ok(AtomicFencedCommitReceipt {
-            fence,
-            atomic: atomic.ok_or(FencedCommitReconcileError::Unknown)?,
-        })
-    }
-
-    async fn reconcile_fenced_governance_for_path(
-        &self,
-        trusted: &TrustedUnifiedGovernanceRequest,
-        plan: &FencePlan,
-        expected_path: &str,
-    ) -> Result<CommittedFenceReceipt, FencedCommitReconcileError> {
-        self.reconcile_fenced_inner(trusted, plan, expected_path, AtomicReconcile::Historical)
-            .await
-            .map(|(fence, _)| fence)
+        self.reconcile_fenced_inner(
+            trusted,
+            plan,
+            UNIFIED_GOVERNANCE_BATCH_PATH,
+            AtomicReconcile::Current,
+        )
+        .await
     }
 
     /// Same signed fenced ledger and source transaction, including the exact
@@ -171,18 +131,13 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(FencedCommitReconcileError::Conflict);
         }
-        let (fence, atomic) = self
-            .reconcile_fenced_inner(
-                trusted,
-                plan,
-                UNIFIED_GOVERNANCE_BATCH_PATH,
-                AtomicReconcile::Pending(source, reservation),
-            )
-            .await?;
-        Ok(AtomicFencedCommitReceipt {
-            fence,
-            atomic: atomic.ok_or(FencedCommitReconcileError::Unknown)?,
-        })
+        self.reconcile_fenced_inner(
+            trusted,
+            plan,
+            UNIFIED_GOVERNANCE_BATCH_PATH,
+            AtomicReconcile::Pending(source, reservation),
+        )
+        .await
     }
 
     async fn reconcile_fenced_inner(
@@ -191,10 +146,7 @@ impl UnifiedBootstrapSelfAuthority {
         plan: &FencePlan,
         expected_path: &str,
         mode: AtomicReconcile<'_>,
-    ) -> Result<
-        (CommittedFenceReceipt, Option<AtomicGovernanceObservation>),
-        FencedCommitReconcileError,
-    > {
+    ) -> Result<AtomicFencedCommitReceipt, FencedCommitReconcileError> {
         use FencedCommitReconcileError as Error;
         if trusted.instance_id != self.instance_id
             || trusted.authority_digest != self.authority_digest
@@ -212,16 +164,13 @@ impl UnifiedBootstrapSelfAuthority {
         }
         let started = Instant::now();
         let result = tokio::time::timeout(self.limits.timeout, async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *connection)
+            let mut connection = UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
             let result =
                 async {
-                    let mut session = lock_access_session_candidate(
+                    let mut actor = lock_current_access_actor(
                         &mut tx,
                         &self.database,
                         trusted.request().gateway(),
@@ -230,10 +179,6 @@ impl UnifiedBootstrapSelfAuthority {
                     )
                     .await
                     .map_err(|_| Error::Unknown)?;
-                    let mut actor = session
-                        .lock_current_actor_identity(&self.database, self.limits.timeout)
-                        .await
-                        .map_err(|_| Error::Unknown)?;
                     let mut witnessed_atomic = None;
                     let governance =
                         if let AtomicReconcile::Witnessed(recovered, keyset) = mode {
@@ -287,39 +232,6 @@ impl UnifiedBootstrapSelfAuthority {
                     {
                         return Err(Error::Unknown);
                     }
-                    if matches!(mode, AtomicReconcile::Historical) {
-                        let (created_at, published_at) =
-                            receipt.publication_times().ok_or(Error::Unknown)?;
-                        super::governance_recovery::verify_notice_history(
-                            actor.transaction(),
-                            plan,
-                            created_at,
-                            published_at,
-                            governance.pinned_key(),
-                        )
-                        .await
-                        .map_err(|_| Error::Unknown)?;
-                        let scopes = receipt
-                            .signed_scopes_in_transaction(
-                                actor.transaction(),
-                                &self.database,
-                                &governance,
-                                self.limits.timeout,
-                            )
-                            .await
-                            .map_err(|_| Error::Unknown)?;
-                        super::governance_recovery::verify_anchored_current(
-                            self,
-                            actor.transaction(),
-                            &governance,
-                            scopes,
-                            false,
-                            // A gateway validity window can exceed the DB read budget.
-                            trusted.gateway_deadline.min(started + self.limits.timeout),
-                        )
-                        .await
-                        .map_err(|_| Error::Unknown)?;
-                    }
                     let atomic = if let AtomicReconcile::Pending(source, reservation) = mode {
                         Some(
                             observe_pending_witnessed_atomic_governance_in_transaction(
@@ -353,10 +265,14 @@ impl UnifiedBootstrapSelfAuthority {
                     if Instant::now() >= trusted.gateway_deadline {
                         return Err(Error::Unknown);
                     }
-                    Ok((receipt, atomic))
+                    Ok(AtomicFencedCommitReceipt {
+                        fence: receipt,
+                        atomic: atomic.ok_or(Error::Unknown)?,
+                    })
                 }
                 .await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             result
         })
         .await

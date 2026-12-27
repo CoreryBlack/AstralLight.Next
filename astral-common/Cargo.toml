@@ -10,10 +10,12 @@ e3-observability = []
 e4-observability = []
 
 [dependencies]
+arc-swap = { workspace = true }
 astral-types = { path = "../astral-types" }
 astral-sdk-contracts = { path = "../astral-sdk-contracts" }
 
 axum = { workspace = true }
+http-body = "1"
 tokio = { workspace = true }
 tower = { workspace = true }
 serde = { workspace = true }

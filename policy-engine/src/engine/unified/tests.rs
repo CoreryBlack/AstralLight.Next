@@ -1,4 +1,5 @@
-mod memory_read;
+mod action_plan;
+mod replica_registration;
 
 use super::decision_proof::MATCH_CALLS;
 use super::*;
@@ -35,6 +36,7 @@ fn check(
         nonce,
         engine_capture_started_at,
         None,
+        CaptureOrigin::Signed,
     )
 }
 
@@ -61,11 +63,16 @@ fn identity() -> CandidateIdentity {
     }
 }
 
-fn binding(set: u8, effect: &str) -> UnifiedLoadedRow {
+fn binding(set: u8, effect: &str, resource: &str) -> UnifiedLoadedRow {
     let version = b"v1";
     let timestamp = b"time";
+    let owner = if resource == "platform_monitor" {
+        "all"
+    } else {
+        "self"
+    };
     let content = format!(
-        r#"{{"rules":[{{"ruleId":"r{set}","resource":"invoice","action":"read","effect":"{effect}"}}]}}"#
+        r#"{{"rules":[{{"ruleId":"r{set}","resource":"{resource}","action":"read","effect":"{effect}","ownerScope":"{owner}"}}]}}"#
     );
     let canonical = canonical_rule_set_version_bytes(version, content.as_bytes(), timestamp);
     let hash = rule_set_version_digest(version, content.as_bytes(), timestamp);
@@ -76,7 +83,11 @@ fn binding(set: u8, effect: &str) -> UnifiedLoadedRow {
             rule_set_id: id(set),
             layer: BindingLayer::Base,
             validity: None,
-            owner_scope: OwnerScope::SelfUser,
+            owner_scope: if owner == "all" {
+                OwnerScope::AllUsers
+            } else {
+                OwnerScope::SelfUser
+            },
             tenant_scope: TenantScope::SelfTenant,
             removal: None,
         },
@@ -123,10 +134,14 @@ fn binding(set: u8, effect: &str) -> UnifiedLoadedRow {
 }
 
 fn evidence(effects: &[&str]) -> UnifiedPolicyEvidence {
+    resource_evidence("invoice", effects)
+}
+
+fn resource_evidence(resource: &str, effects: &[&str]) -> UnifiedPolicyEvidence {
     let registry = RegistrySnapshot::new(
         generation(1),
         [RegistryEntry {
-            resource: "invoice".into(),
+            resource: resource.into(),
             actions: vec!["read".into(), "write".into()],
             state: RegistrationState::Active,
         }],
@@ -135,7 +150,7 @@ fn evidence(effects: &[&str]) -> UnifiedPolicyEvidence {
     let bindings: Vec<_> = effects
         .iter()
         .enumerate()
-        .map(|(index, effect)| binding(10 + index as u8, effect))
+        .map(|(index, effect)| binding(10 + index as u8, effect, resource))
         .collect();
     let dependencies = CandidateDependencySnapshot::new(
         CandidateDependencyInput {
@@ -240,12 +255,13 @@ fn evidence(effects: &[&str]) -> UnifiedPolicyEvidence {
         observed_at: 100,
         target_observation: None,
         source_clock_offset_ms: None,
-        capture_started_at: Instant::now(),
+        capture_started_at: observation_now(),
+        replica_registration: None,
     }
 }
 
-fn request() -> UnifiedPolicyRequest {
-    UnifiedPolicyRequest::new(UnifiedPolicyRequestInput {
+fn request_input() -> UnifiedPolicyRequestInput {
+    UnifiedPolicyRequestInput {
         identity: identity(),
         resource: "invoice".into(),
         action: "read".into(),
@@ -257,8 +273,18 @@ fn request() -> UnifiedPolicyRequest {
         request_digest: [5; 32],
         audit_id: id(90),
         timeout: Duration::from_secs(1),
-    })
-    .unwrap()
+    }
+}
+
+fn request() -> UnifiedPolicyRequest {
+    UnifiedPolicyRequest::new(request_input()).unwrap()
+}
+
+#[test]
+fn empty_action_is_rejected_before_any_authority_read() {
+    let mut input = request_input();
+    input.action.clear();
+    assert!(UnifiedPolicyRequest::new(input).is_err());
 }
 
 fn owner_bound_fixture(effect: &str) -> (UnifiedPolicyRequest, UnifiedPolicyEvidence) {
@@ -442,12 +468,12 @@ fn ready_local_fence() -> std::sync::Arc<crate::unified_request_fence::LocalRequ
 }
 
 #[tokio::test]
-async fn decision_and_mutation_lifetimes_do_not_exceed_observed_service_lease() {
+async fn decision_and_mutation_lifetimes_do_not_exceed_observed_deadline() {
     use crate::unified_request_fence::LocalRequestFence;
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(64, 64).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(64, 64).unwrap());
     let checkpoint = fence.recovery_checkpoint().unwrap();
     fence
-        .install_recovery_service_lease(&checkpoint, Instant::now(), Duration::from_secs(2))
+        .install_recovery_window(&checkpoint, Instant::now(), Duration::from_secs(2))
         .unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
     let mut request = request();
@@ -698,7 +724,7 @@ async fn mutation_recheck_can_cross_only_its_own_active_fence() {
         id(70),
         [71; 32],
         std::num::NonZeroU64::MIN,
-        [FenceMember::new(id(72), [73; 32]).unwrap()],
+        [FenceMember::new(id(72), id(72), [73; 32]).unwrap()],
     )
     .unwrap();
     let scopes = FenceScopes::recover([FenceScope::Card {
@@ -742,9 +768,8 @@ async fn deny_audit_does_not_hide_a_fence_change() {
     };
     assert!(matches!(
         engine.evaluate(&request(), &repo).await,
-        UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::Changed,
-            audit: Some(_),
+        UnifiedPolicyDecision::WithheldDeny {
+            cause: UnifiedPendingReason::Changed,
             ..
         }
     ));
@@ -771,7 +796,7 @@ impl UnifiedPolicyRepository for Repository {
         let (selected, modes) = select_versions(evidence, request.rule_read_plan());
         self.per_set.lock().unwrap().push(modes);
         evidence = selected;
-        evidence.capture_started_at = Instant::now();
+        evidence.capture_started_at = observation_now();
         if let Some(observation) = &mut evidence.target_observation {
             observation.started_offset_ms = u64::try_from(nonce.elapsed().as_millis()).unwrap();
         }
@@ -803,6 +828,16 @@ impl UnifiedPolicyRepository for Repository {
     }
 }
 
+// Pause only during simulated I/O. The clock must keep moving between
+// captures because the next observation must strictly follow the prior one.
+async fn simulated_io(delay: Duration) {
+    let start = observation_now();
+    tokio::time::pause();
+    tokio::time::sleep(delay).await;
+    tokio::time::resume();
+    assert!(observation_now().duration_since(start) >= delay);
+}
+
 struct DelayedObservationRepository {
     inner: Repository,
     capture_count: AtomicUsize,
@@ -823,9 +858,9 @@ impl UnifiedPolicyRepository for RetimedObservationRepository {
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let mut evidence = self.inner.capture(request, nonce).await?;
         if self.count.fetch_add(1, Ordering::SeqCst) == 1 {
-            tokio::time::sleep(Duration::from_millis(1_150)).await;
+            simulated_io(Duration::from_millis(1_150)).await;
             // Simulate an adapter reporting a later unsigned monotonic start.
-            evidence.capture_started_at = Instant::now();
+            evidence.capture_started_at = observation_now();
         }
         Ok(evidence)
     }
@@ -849,6 +884,7 @@ async fn adapter_cannot_extend_authority_validity_by_retiming_its_observation() 
         count: AtomicUsize::new(0),
     };
     let decision = engine().evaluate(&request, &repo).await;
+    assert_eq!(repo.count.load(Ordering::SeqCst), 2);
     assert!(
         matches!(decision, UnifiedPolicyDecision::Pending { .. }),
         "adapter retiming extended an expired observation: {decision:?}"
@@ -867,10 +903,10 @@ impl UnifiedPolicyRepository for DelayedSourceClockRepository {
         nonce: UnifiedCaptureNonce,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let mut sample = evidence(&["ALLOW"]);
-        sample.capture_started_at = Instant::now();
+        sample.capture_started_at = observation_now();
         // The trusted clock is sampled after slow source work. Its integer
         // second advances from 100 to 101 during the delay.
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        simulated_io(Duration::from_millis(1_200)).await;
         sample.observed_at = 101;
         if self.anchored {
             sample = sample
@@ -925,11 +961,11 @@ impl UnifiedPolicyRepository for RetimedSourceClockRepository {
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let mut sample = evidence(&["ALLOW"])
             .with_source_clock_offset_ms(u64::try_from(nonce.elapsed().as_millis()).unwrap())?;
-        sample.capture_started_at = Instant::now();
+        sample.capture_started_at = observation_now();
         fixture_proof(request, &mut sample, nonce, &signing_key());
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        simulated_io(Duration::from_millis(1_200)).await;
         // An unsigned adapter field cannot move the signed clock sample.
-        sample.capture_started_at = Instant::now();
+        sample.capture_started_at = observation_now();
         Ok(sample)
     }
 
@@ -959,7 +995,7 @@ async fn source_clock_offset_does_not_renew_an_expired_observation() {
 fn source_clock_offset_is_signed_and_cannot_be_future_or_unbounded() {
     let nonce = UnifiedCaptureNonce::from_bytes([21; 16]).unwrap();
     let mut sample = evidence(&["ALLOW"]).with_source_clock_offset_ms(0).unwrap();
-    sample.capture_started_at = Instant::now();
+    sample.capture_started_at = observation_now();
     fixture_proof(&request(), &mut sample, nonce, &signing_key());
     assert!(check(
         &engine(),
@@ -980,7 +1016,7 @@ fn source_clock_offset_is_signed_and_cannot_be_future_or_unbounded() {
     let mut future = evidence(&["ALLOW"])
         .with_source_clock_offset_ms(future_offset)
         .unwrap();
-    future.capture_started_at = Instant::now();
+    future.capture_started_at = observation_now();
     fixture_proof(&request(), &mut future, nonce, &signing_key());
     assert!(matches!(
         check(&engine(), &request(), future, nonce, nonce.started_at),
@@ -1004,7 +1040,7 @@ impl UnifiedPolicyRepository for DelayBeforeSecondCapture {
         nonce: UnifiedCaptureNonce,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         if self.count.fetch_add(1, Ordering::SeqCst) == 1 {
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            simulated_io(Duration::from_millis(700)).await;
         }
         self.inner.capture(request, nonce).await
     }
@@ -1143,7 +1179,7 @@ async fn owner_observations_are_required_signed_and_refreshed_per_capture() {
     };
     assert!(matches!(
         engine().evaluate(&deny_request, &repo).await,
-        UnifiedPolicyDecision::Pending { audit: Some(_), .. }
+        UnifiedPolicyDecision::WithheldDeny { .. }
     ));
     assert_eq!(repo.inner.audit_calls.load(Ordering::SeqCst), 1);
 }
@@ -1157,7 +1193,7 @@ impl UnifiedPolicyRepository for DelayedObservationRepository {
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let evidence = self.inner.capture(request, nonce).await?;
         if self.capture_count.fetch_add(1, Ordering::SeqCst) == self.delayed_capture {
-            tokio::time::sleep(Duration::from_millis(1_150)).await;
+            simulated_io(Duration::from_millis(1_150)).await;
         }
         Ok(evidence)
     }
@@ -1173,20 +1209,50 @@ impl UnifiedPolicyRepository for DelayedObservationRepository {
 #[tokio::test]
 async fn delayed_final_observation_cannot_return_an_expired_allow_or_deny() {
     let mut request = request();
-    request.target_valid_until = Some(101);
     request.timeout = Duration::from_secs(4);
     for (effect, delayed_capture, expected_audit) in [("ALLOW", 1, false), ("DENY", 2, true)] {
         let sample = evidence(&[effect]);
-        let repository = DelayedObservationRepository {
-            inner: Repository::new(vec![sample.clone(), sample.clone(), sample]),
-            capture_count: AtomicUsize::new(0),
-            delayed_capture,
-        };
-        let decision = engine().evaluate(&request, &repository).await;
-        assert!(
-            matches!(decision, UnifiedPolicyDecision::Pending { ref audit, .. } if audit.is_some() == expected_audit),
-            "{effect} returned after its observed validity boundary: {decision:?}"
-        );
+        // At observed_at=100 the one-second safety margin already exhausts
+        // 101. Also prove a live 102 window closes only after the delay.
+        request.target_valid_until = Some(102);
+        let fresh = Repository::new(vec![sample.clone(); 3]);
+        let decision = engine().evaluate(&request, &fresh).await;
+        assert!(matches!(
+            (effect, decision),
+            ("ALLOW", UnifiedPolicyDecision::Allow { .. })
+                | ("DENY", UnifiedPolicyDecision::Deny { .. })
+        ));
+        for until in [101, 102] {
+            request.target_valid_until = Some(until);
+            let repository = DelayedObservationRepository {
+                inner: Repository::new(vec![sample.clone(); 3]),
+                capture_count: AtomicUsize::new(0),
+                delayed_capture,
+            };
+            let decision = engine().evaluate(&request, &repository).await;
+            assert_eq!(
+                repository.capture_count.load(Ordering::SeqCst),
+                delayed_capture + 1
+            );
+            assert_eq!(
+                repository.inner.audit_calls.load(Ordering::SeqCst),
+                usize::from(expected_audit)
+            );
+            assert!(
+                matches!(
+                    (&decision, expected_audit),
+                    (UnifiedPolicyDecision::WithheldDeny { .. }, true)
+                        | (
+                            UnifiedPolicyDecision::Pending {
+                                reason: UnifiedPendingReason::Changed,
+                                ..
+                            },
+                            false
+                        )
+                ),
+                "{effect} returned after its observed validity boundary: {decision:?}"
+            );
+        }
     }
 }
 
@@ -1301,8 +1367,7 @@ async fn only_complete_unchanged_coverage_can_allow() {
     assert!(matches!(
         engine().evaluate(&request(), &unknown).await,
         UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::Incomplete,
-            audit: None
+            reason: UnifiedPendingReason::Incomplete
         }
     ));
     let mut changed = first.clone();
@@ -1356,8 +1421,7 @@ async fn mutation_never_allows_without_a_same_transaction_guard() {
     assert!(matches!(
         engine().evaluate(&request, &repo).await,
         UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::CommitGuardUnavailable,
-            audit: None
+            reason: UnifiedPendingReason::CommitGuardUnavailable
         }
     ));
 }
@@ -1625,7 +1689,7 @@ async fn deny_from_any_branch_requires_durable_audit_and_post_audit_recheck() {
 }
 
 #[tokio::test]
-async fn missing_allow_is_audited_but_unknown_audit_never_returns_deny() {
+async fn missing_allow_is_audited_and_unknown_audit_withholds_the_denial() {
     let facts = evidence(&["ALLOW"]);
     let mut request = request();
     request.action = "write".into();
@@ -1640,9 +1704,9 @@ async fn missing_allow_is_audited_but_unknown_audit_never_returns_deny() {
     let mut repo = Repository::new(vec![facts.clone(), facts]);
     repo.fail_audit = true;
     match engine().evaluate(&request, &repo).await {
-        UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::AuditUnknown,
-            audit: Some(intent),
+        UnifiedPolicyDecision::WithheldDeny {
+            cause: UnifiedPendingReason::AuditUnknown,
+            intent,
         } => {
             assert_eq!(intent.audit_id, id(90));
             assert_eq!(intent.reason, UnifiedDenyReason::NoMatchingAllow);
@@ -1660,9 +1724,9 @@ async fn changes_after_audit_and_timed_out_audit_return_pending_with_intent() {
     let repo = Repository::new(vec![facts.clone(), facts.clone(), changed]);
     assert!(matches!(
         engine().evaluate(&request(), &repo).await,
-        UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::Changed,
-            audit: Some(_)
+        UnifiedPolicyDecision::WithheldDeny {
+            cause: UnifiedPendingReason::Changed,
+            intent: _
         }
     ));
     let mut repo = Repository::new(vec![facts.clone(), facts]);
@@ -1671,9 +1735,9 @@ async fn changes_after_audit_and_timed_out_audit_return_pending_with_intent() {
     request.timeout = Duration::from_millis(10);
     assert!(matches!(
         engine().evaluate(&request, &repo).await,
-        UnifiedPolicyDecision::Pending {
-            reason: UnifiedPendingReason::AuditUnknown,
-            audit: Some(_)
+        UnifiedPolicyDecision::WithheldDeny {
+            cause: UnifiedPendingReason::AuditUnknown,
+            intent: _
         }
     ));
 }
@@ -1692,7 +1756,7 @@ fn proof_cannot_be_reused_for_another_observation() {
         Err(UnifiedPendingReason::Incomplete)
     ));
     let mut different_rules = facts.clone();
-    different_rules.bindings[0] = binding(10, "DENY");
+    different_rules.bindings[0] = binding(10, "DENY", "invoice");
     assert!(matches!(
         check(
             &engine(),
@@ -1865,3 +1929,355 @@ async fn locked_read_retains_original_fence_and_cannot_authorize_mutations_or_de
 }
 
 mod indexed;
+
+#[tokio::test]
+async fn request_scope_shares_matching_but_requires_every_authority_read() {
+    let repo = Repository::new(vec![evidence(&["ALLOW"]); 6]);
+    let engine = engine();
+    let request = request();
+    let before = MATCH_CALLS.get();
+    with_unified_request_scope(async {
+        assert!(matches!(
+            engine.evaluate(&request, &repo).await,
+            UnifiedPolicyDecision::Allow { .. }
+        ));
+        let nested = with_unified_request_scope(engine.evaluate(&request, &repo)).await;
+        assert!(matches!(nested, UnifiedPolicyDecision::Allow { .. }));
+        assert_eq!(MATCH_CALLS.get() - before, 1);
+        let mut unsigned = Repository::new(vec![evidence(&["ALLOW"])]);
+        unsigned.mint_fixture_proof = false;
+        assert!(matches!(
+            engine.evaluate(&request, &unsigned).await,
+            UnifiedPolicyDecision::Pending { .. }
+        ));
+    })
+    .await;
+    let next = with_unified_request_scope(engine.evaluate(&request, &repo)).await;
+    assert!(matches!(next, UnifiedPolicyDecision::Allow { .. }));
+    assert_eq!(MATCH_CALLS.get() - before, 2);
+    assert_eq!(repo.reads_requested.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn request_scope_stops_on_drift_and_does_not_mix_actions() {
+    with_unified_request_scope(async {
+        let first = evidence(&["ALLOW"]);
+        let repo = Repository::new(vec![first.clone(); 4]);
+        let engine = engine();
+        let mut request = request();
+        let UnifiedPolicyDecision::Allow { validity, .. } = engine.evaluate(&request, &repo).await
+        else {
+            panic!("initial read");
+        };
+        assert!(validity.remaining().is_some());
+        request.action = "write".into();
+        let before = MATCH_CALLS.get();
+        assert!(!matches!(
+            engine.evaluate(&request, &repo).await,
+            UnifiedPolicyDecision::Allow { .. }
+        ));
+        assert_eq!(MATCH_CALLS.get() - before, 1);
+        request.action = "read".into();
+        let changed = Repository::new(vec![evidence(&["DENY"])]);
+        assert!(matches!(
+            engine.evaluate(&request, &changed).await,
+            UnifiedPolicyDecision::Pending {
+                reason: UnifiedPendingReason::Changed,
+                ..
+            }
+        ));
+        assert!(validity.remaining().is_none());
+        let restored = Repository::new(vec![first; 2]);
+        assert!(matches!(
+            engine.evaluate(&request, &restored).await,
+            UnifiedPolicyDecision::Pending {
+                reason: UnifiedPendingReason::Changed,
+                ..
+            }
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn compound_final_check_requires_one_actor_and_all_live_actions() {
+    let mut request = request();
+    request.kind = UnifiedRequestKind::Mutation;
+    let repo = Repository::new(vec![evidence(&["ALLOW"]); 2]);
+    let probe = UnifiedMutationProbe::new(&request).unwrap();
+    let UnifiedMutationProbeDecision::Candidate(first) = engine().evaluate(&probe, &repo).await
+    else {
+        panic!("expected a mutation draft")
+    };
+    let mut second_request = request.clone();
+    second_request.audit_id = id(91);
+    let next = UnifiedMutationProbe::new(&second_request).unwrap();
+    let repo = Repository::new(vec![evidence(&["ALLOW"]); 2]);
+    let UnifiedMutationProbeDecision::Candidate(mut second) = engine().evaluate(&next, &repo).await
+    else {
+        panic!("expected a second mutation draft")
+    };
+    let check = |other: &UnifiedMutationCandidate, now| {
+        UnifiedMutationCandidate::all_current_at(
+            [(&request, first.as_ref()), (&second_request, other)],
+            now,
+        )
+    };
+    assert!(!UnifiedMutationCandidate::all_current_at([], 100));
+    assert!(check(&second, 100));
+    assert!(!check(&first, 100));
+    assert!(!check(&second, first.valid_until()));
+    second.proof.authority_key[0] ^= 1;
+    assert!(!check(&second, 100));
+    second.proof.authority_key[0] ^= 1;
+    second.dependencies = evidence(&["ALLOW", "DENY"]).dependencies;
+    assert!(!check(&second, 100));
+}
+
+#[tokio::test]
+async fn overlapping_readers_share_one_registration_until_the_last_response_drops() {
+    let fence = ready_local_fence();
+    let engine = engine().with_unified_local_fence(Arc::clone(&fence));
+    let repository = Repository::new(vec![evidence(&["ALLOW"]); 4]);
+    let last = with_unified_request_scope(async {
+        let UnifiedPolicyDecision::Allow {
+            validity: first, ..
+        } = engine.evaluate(&request(), &repository).await
+        else {
+            panic!("first read")
+        };
+        let UnifiedPolicyDecision::Allow {
+            validity: second, ..
+        } = engine.evaluate(&request(), &repository).await
+        else {
+            panic!("second read")
+        };
+        assert!(Arc::ptr_eq(
+            first.local_fence.as_ref().unwrap(),
+            second.local_fence.as_ref().unwrap()
+        ));
+        second
+    })
+    .await;
+    fence
+        .begin(
+            id(92),
+            [43; 32],
+            &[LocalFenceScope::Session { session: id(5) }],
+        )
+        .unwrap();
+    assert_eq!(fence.operation_drained(id(92), [43; 32]), Ok(false));
+    drop(last);
+    assert_eq!(fence.operation_drained(id(92), [43; 32]), Ok(true));
+}
+
+#[tokio::test]
+async fn scope_denial_is_audited_and_never_replaces_unknown_audit_with_forbidden() {
+    let (mut req, sample) = owner_bound_fixture("ALLOW");
+    req.target = CandidateTarget::Object {
+        owner: Some(id(42)),
+        tenant: Some(id(4)),
+        relation: crate::unified_rules::TenantRelation::Unknown,
+    };
+    let facts = sample.with_fresh_target_observation(104, 0, 4000).unwrap();
+    let mut repo = Repository::new(vec![facts.clone(); 3]);
+    assert!(matches!(
+        engine().evaluate(&req, &repo).await,
+        UnifiedPolicyDecision::Deny {
+            reason: UnifiedDenyReason::ScopeDenied,
+            ..
+        }
+    ));
+    assert_eq!(repo.audit_calls.load(Ordering::SeqCst), 1);
+    repo = Repository::new(vec![facts; 2]);
+    repo.fail_audit = true;
+    assert!(
+        matches!(engine().evaluate(&req,&repo).await, UnifiedPolicyDecision::WithheldDeny {cause:UnifiedPendingReason::AuditUnknown, intent} if intent.reason == UnifiedDenyReason::ScopeDenied)
+    );
+}
+
+#[tokio::test]
+async fn cancelled_phase_invalidates_retained_results_and_isolates_other_tasks() {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(with_unified_request_scope(async move {
+        let repo = Repository::new(vec![evidence(&["ALLOW"]); 2]);
+        let UnifiedPolicyDecision::Allow { validity, .. } =
+            engine().evaluate(&request(), &repo).await
+        else {
+            panic!("expected initial decision");
+        };
+        send.send(validity).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    let held = receive.await.unwrap();
+    assert!(held.remaining().is_some());
+    let repo = Repository::new(vec![evidence(&["ALLOW"]); 2]);
+    let UnifiedPolicyDecision::Allow {
+        validity: independent,
+        ..
+    } = with_unified_request_scope(engine().evaluate(&request(), &repo)).await
+    else {
+        panic!("independent decision");
+    };
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(held.remaining().is_none());
+    assert!(independent.remaining().is_some());
+}
+
+#[tokio::test]
+async fn a_recheck_cannot_switch_to_another_valid_authority() {
+    let sample = evidence(&["ALLOW"]);
+    let request = request();
+    let repo = Repository::new(vec![sample.clone(); 2]);
+    let probe = UnifiedLockedReadProbe::new(&request).unwrap();
+    let held = engine().evaluate(&probe, &repo).await.unwrap();
+    let mut other = Repository::new(vec![sample]);
+    other.signing_seed = [43; 32];
+    let other_key = SigningKey::from_bytes(&other.signing_seed).verifying_key();
+    let other_engine = PolicyEngine::new_with_unified_authority(other_key.to_bytes()).unwrap();
+    assert_eq!(
+        other_engine.evaluate(&held, &other).await,
+        Err(UnifiedPendingReason::Changed)
+    );
+}
+
+#[tokio::test]
+async fn authority_rechecks_are_bound_to_the_original_handler_phase() {
+    let engine = engine();
+    let read = request();
+    let mut write = read.clone();
+    write.kind = UnifiedRequestKind::Mutation;
+    let repo = Repository::new(vec![evidence(&["ALLOW"]); 6]);
+    let (locked, candidate) = with_unified_request_scope(async {
+        let locked = engine
+            .evaluate(&UnifiedLockedReadProbe::new(&read).unwrap(), &repo)
+            .await
+            .unwrap();
+        let UnifiedMutationProbeDecision::Candidate(candidate) = engine
+            .evaluate(&UnifiedMutationProbe::new(&write).unwrap(), &repo)
+            .await
+        else {
+            panic!("expected draft")
+        };
+        engine.evaluate(&locked, &repo).await.unwrap();
+        let recheck = UnifiedMutationRecheck::new(&write, &candidate).unwrap();
+        assert_eq!(
+            engine.evaluate(&recheck, &repo).await,
+            UnifiedMutationRecheckDecision::Unchanged
+        );
+        (locked, candidate)
+    })
+    .await;
+    let recheck = UnifiedMutationRecheck::new(&write, &candidate).unwrap();
+    let empty = Repository::new(vec![]);
+    assert_eq!(
+        with_unified_request_scope(engine.evaluate(&locked, &empty)).await,
+        Err(UnifiedPendingReason::Changed)
+    );
+    assert_eq!(
+        with_unified_request_scope(engine.evaluate(&recheck, &empty)).await,
+        UnifiedMutationRecheckDecision::Pending(UnifiedPendingReason::Changed)
+    );
+    assert_eq!(
+        engine.evaluate(&locked, &empty).await,
+        Err(UnifiedPendingReason::Changed)
+    );
+    assert!(locked.validity().remaining().is_some());
+}
+
+#[tokio::test]
+async fn platform_monitor_requires_pinned_card_confirmed_rule_and_non_personal_scope() {
+    let mut req = request();
+    req.resource = "platform_monitor".into();
+    let sample = resource_evidence(&req.resource, &["ALLOW"]);
+    let pinned = engine().with_unified_platform_tenant(id(4));
+    let repo = || Repository::new(vec![sample.clone(); 3]);
+    for unavailable in [engine(), engine().with_unified_platform_tenant(id(0))] {
+        assert!(matches!(
+            unavailable.evaluate(&req, &repo()).await,
+            UnifiedPolicyDecision::Pending { .. }
+        ));
+    }
+    with_unified_request_scope(async {
+        assert!(matches!(
+            pinned.evaluate(&req, &repo()).await,
+            UnifiedPolicyDecision::Allow { .. }
+        ));
+        let wrong = repo();
+        assert!(matches!(
+            engine()
+                .with_unified_platform_tenant(id(5))
+                .evaluate(&req, &wrong)
+                .await,
+            UnifiedPolicyDecision::Deny {
+                reason: UnifiedDenyReason::ScopeDenied,
+                ..
+            }
+        ));
+        assert_eq!(wrong.audit_calls.load(Ordering::SeqCst), 1);
+    })
+    .await;
+    for case in 0..4 {
+        let mut changed = sample.clone();
+        let UnifiedLoadedRow::Loaded(row) = &mut changed.bindings[0] else {
+            unreachable!()
+        };
+        match case {
+            0 => row.binding_confirmations = None,
+            1 => row.change_confirmations = None,
+            2 => row.rule_set.as_mut().unwrap().owner_tenant_id = id(5),
+            _ => row.binding.owner_scope = OwnerScope::SelfUser,
+        }
+        let result = pinned
+            .evaluate(&req, &Repository::new(vec![changed; 3]))
+            .await;
+        if case == 3 {
+            assert!(matches!(
+                result,
+                UnifiedPolicyDecision::Deny {
+                    reason: UnifiedDenyReason::ScopeDenied,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(result, UnifiedPolicyDecision::Pending { .. }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2_final_reload_omission_accepts_removed_candidate_while_full_contract_reloads() {
+    let first = evidence(&["ALLOW"]);
+    let removed = evidence(&[]);
+    let stale = Repository::new(vec![first.clone(), first.clone()]);
+    assert!(matches!(
+        engine().evaluate(&request(), &stale).await,
+        UnifiedPolicyDecision::Allow { .. }
+    ));
+    let current = Repository::new(vec![first, removed]);
+    assert!(matches!(
+        engine().evaluate(&request(), &current).await,
+        UnifiedPolicyDecision::Pending { .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_strict_successor_revision_cannot_replace_original_candidate() {
+    let first = evidence(&["ALLOW"]);
+    let mut successor = first.clone();
+    successor.publication_heads[0].publication_revision = generation(2);
+    let current = Repository::new(vec![successor.clone(), successor.clone()]);
+    assert!(matches!(
+        engine().evaluate(&request(), &current).await,
+        UnifiedPolicyDecision::Allow { .. }
+    ));
+    let changed = Repository::new(vec![first, successor]);
+    assert!(matches!(
+        engine().evaluate(&request(), &changed).await,
+        UnifiedPolicyDecision::Pending {
+            reason: UnifiedPendingReason::Changed,
+            ..
+        }
+    ));
+}

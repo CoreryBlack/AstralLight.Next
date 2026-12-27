@@ -1,0 +1,54 @@
+{
+  "case": "5b",
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "d7ce522b4149c3fbcdc9473385b4cbaf7b363246fd4ade74d6a028eb60c487e9",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Source, binary and per-attempt hashes including failures and excluded setup events",
+        "sha256": "c232c060b371e7b39c19ed587d03731598a704ec9714da3360dafbb8f659e3fe",
+        "uri": "current/manifest.json"
+      },
+      {
+        "claim": "Source subset at the staged-write test revision",
+        "sha256": "84e24a82d4a13a46c23845b30c8790ab6873ece567cf5ce893f7c6e938ffefde",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Final local mandate tests and two test-only lint changes relative to that subset",
+        "sha256": "a8c97e40b7494601b0b8c4fbdfc703e82f4d8ed01bae72cc246891a7b8c782a1",
+        "uri": "local-final.patch"
+      },
+      {
+        "claim": "Separate synthetic response and closure records",
+        "sha256": "1e0e0ac6ee686dabb9ba869df1525ab829298129cefc95c27437b70258373c23",
+        "uri": "evidence/organization.json"
+      }
+    ],
+    "uri": "evidence/models.json"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "CoreryBlack local project test environment",
+    "release": "v0.3 local experimental with Issue 22 fixtures",
+    "revision": "b00d22e2cceb6d28c392a34406acf0356b73cb0d",
+    "served_revision": "Git tree of engine.tar.gz, based on 01baaf89 with uncommitted changes. Manifest distinguishes original, staged, offline models, diagnostic test patches, and final local test changes. No single published commit.",
+    "synthetic": true
+  },
+  "kind": "case",
+  "limit": {
+    "aggregate_scope": "Single in-process exercise only",
+    "evidence": "Synthetic reference only. See evidence/models.json key 5b",
+    "kind": "pooled_draw"
+  },
+  "observation": {
+    "mechanism": "Twelve workers compete for four reservations from one in-process owner. Commit requires a matching receipt and is single-use.",
+    "notes": "Evidence level: model. See the run manifest and the retained failures. Local supplementary exercise."
+  },
+  "residual": "The model uses a mutex. It tests no distributed budget, owner failover, partition or persistent settlement guarantee.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

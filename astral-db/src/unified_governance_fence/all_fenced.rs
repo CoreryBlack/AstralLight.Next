@@ -9,16 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use astral_types::unified_authorization::{
-    AuthorizationId, FenceAckMaterial, FenceAckPhase, FencePlan, SignedFenceAck,
-};
-use sqlx::{MySql, Row, Transaction};
+use astral_types::unified_authorization::{FenceAckPhase, FencePlan, SignedFenceAck};
+use sqlx::{MySql, Transaction};
 
 use super::{
-    ack_reconcile::read_exact_locked, lock_fence_membership_in_transaction,
-    verify_preparing_participant_history_in_transaction, verify_preparing_plan_under_membership,
-    GovernanceFenceVerifier, GovernanceFenceVerifiers, LockedFenceMembership,
-    PreparingParticipantState,
+    lock_fence_membership_in_transaction, verify_preparing_histories,
+    verify_preparing_plan_under_membership, FenceNodeState, GovernanceFenceVerifier,
+    GovernanceFenceVerifiers, LockedFenceMembership,
 };
 use crate::{
     unified_governance_admission::UnifiedGovernanceAdmissionVerifier, UnifiedDatabaseAuthority,
@@ -133,46 +130,45 @@ async fn lock_all_fenced_inner<'a, 'db>(
     let started = Instant::now();
     let deadline = started.checked_add(timeout).ok_or(Error::Invalid)?;
     let captured = tokio::time::timeout(timeout, async move {
-        let mut membership = lock_fence_membership_in_transaction(tx, authority, plan.membership(), timeout)
-            .await.map_err(|_| Error::Unknown)?;
-        if membership.active_barriers()==0 { return Err(Error::Unknown); }
-        verify_preparing_plan_under_membership(&mut membership, plan, request_digest, verifier, governance)
-            .await.map_err(|_| Error::Unknown)?;
-        let rows = sqlx::query("SELECT node_id,incarnation_id,node_generation,fenced_evidence,fenced_signature FROM unified_auth_gf_participant WHERE batch_id=? ORDER BY node_id LIMIT ? FOR UPDATE")
-            .bind(plan.batch_id().as_bytes().as_slice()).bind((plan.membership().members().len()+1) as u64)
-            .fetch_all(&mut **membership.transaction()).await.map_err(|_| Error::Unknown)?;
-        if rows.len()!=plan.membership().members().len() { return Err(Error::Unknown); }
-        let mut recovered = Vec::with_capacity(rows.len());
-        for (row, member) in rows.iter().zip(plan.membership().members()) {
-            let node: Vec<u8> = row.try_get("node_id").map_err(|_| Error::Unknown)?;
-            if node.as_slice()!=member.node_id().as_bytes() { return Err(Error::Unknown); }
-            if supplied.is_none() {
-                let incarnation: [u8; 16] = row.try_get::<Vec<u8>, _>("incarnation_id").map_err(|_| Error::Unknown)?.try_into().map_err(|_| Error::Unknown)?;
-                let generation = NonZeroU64::new(row.try_get::<u64, _>("node_generation").map_err(|_| Error::Unknown)?).ok_or(Error::Unknown)?;
-                let evidence_digest = row.try_get::<Vec<u8>, _>("fenced_evidence").map_err(|_| Error::Unknown)?.try_into().map_err(|_| Error::Unknown)?;
-                let signature = row.try_get::<Vec<u8>, _>("fenced_signature").map_err(|_| Error::Unknown)?.try_into().map_err(|_| Error::Unknown)?;
-                recovered.push(SignedFenceAck { material: FenceAckMaterial {
-                    cluster_id: plan.membership().cluster_id(), database_fingerprint: *plan.membership().database_fingerprint(),
-                    membership_generation: plan.membership().generation(), membership_digest: *plan.membership().digest(),
-                    node_id: member.node_id(), incarnation_id: AuthorizationId::from_bytes(incarnation), node_generation: generation,
-                    batch_id: plan.batch_id(), batch_digest: *plan.batch_digest(), plan_digest: *plan.digest(),
-                    phase: FenceAckPhase::Fenced, evidence_digest,
-                }, signature });
+        let mut membership =
+            lock_fence_membership_in_transaction(tx, authority, plan.membership(), timeout)
+                .await
+                .map_err(|_| Error::Unknown)?;
+        if membership.active_barriers() == 0 {
+            return Err(Error::Unknown);
+        }
+        verify_preparing_plan_under_membership(
+            &mut membership,
+            plan,
+            request_digest,
+            verifier,
+            governance,
+        )
+        .await
+        .map_err(|_| Error::Unknown)?;
+        let histories =
+            verify_preparing_histories(membership.transaction(), plan, verifier, deadline)
+                .await
+                .map_err(|_| Error::Unknown)?;
+        if histories.len() != membership.nodes().len() {
+            return Err(Error::Unknown);
+        }
+        for (index, (history, node)) in histories.iter().zip(membership.nodes()).enumerate() {
+            let ack = history.verified.as_ref().ok_or(Error::Unknown)?;
+            if node.node_id() != ack.material.node_id
+                || node.state() != FenceNodeState::Ready
+                || node.incarnation_id() != Some(ack.material.incarnation_id)
+                || node.generation() != ack.material.node_generation.get()
+                || supplied.is_some_and(|acks| &acks[index] != ack)
+                || Instant::now() >= deadline
+            {
+                return Err(Error::Unknown);
             }
         }
-        for ack in supplied.unwrap_or(&recovered) {
-            let history = verify_preparing_participant_history_in_transaction(
-                membership.transaction(), plan, ack.material.node_id, verifier, deadline,
-            ).await.map_err(|_| Error::Unknown)?;
-            if history.state() != (PreparingParticipantState::Fenced {
-                incarnation: ack.material.incarnation_id,
-                generation: ack.material.node_generation,
-            }) { return Err(Error::Unknown); }
-            read_exact_locked(&mut membership, plan, ack, verifier, governance, true)
-                .await.map_err(|_| Error::Unknown)?;
-        }
         Ok(membership)
-    }).await.unwrap_or(Err(Error::Unknown));
+    })
+    .await
+    .unwrap_or(Err(Error::Unknown));
     metrics::histogram!("astral_unified_governance_fence_all_nodes_seconds")
         .record(started.elapsed().as_secs_f64());
     metrics::counter!("astral_unified_governance_fence_all_nodes_total", "outcome" => if captured.is_ok() { "observed" } else { "unknown" }).increment(1);

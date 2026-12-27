@@ -1,0 +1,68 @@
+{
+  "declared": {
+    "status": "not_applicable"
+  },
+  "evidence": {
+    "record_sha256": "1e0e0ac6ee686dabb9ba869df1525ab829298129cefc95c27437b70258373c23",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Source, binary and per-attempt hashes including failures and excluded setup events",
+        "sha256": "c232c060b371e7b39c19ed587d03731598a704ec9714da3360dafbb8f659e3fe",
+        "uri": "current/manifest.json"
+      },
+      {
+        "claim": "Source subset at the staged-write test revision",
+        "sha256": "84e24a82d4a13a46c23845b30c8790ab6873ece567cf5ce893f7c6e938ffefde",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Final local mandate tests and two test-only lint changes relative to that subset",
+        "sha256": "a8c97e40b7494601b0b8c4fbdfc703e82f4d8ed01bae72cc246891a7b8c782a1",
+        "uri": "local-final.patch"
+      },
+      {
+        "claim": "Peer evidence comparison, four regimes, no peer runtime execution",
+        "sha256": "a321c5d642d5a94b18613a51bc828bdebae3c4b1d94ce8e6190096087248b605",
+        "uri": "evidence/combined.json"
+      },
+      {
+        "claim": "34 bounded before and after projections, including historical and composite observations",
+        "sha256": "0fadc92c1fe6c44a90a60c8efe1acf731ba6d3959a8c4b319231fba6a4ef7187",
+        "uri": "evidence/withheld.json"
+      },
+      {
+        "claim": "Separate-intervention and responsibility assignment checks",
+        "sha256": "69a5ca39367266b725bf507c24e2723b4235c68234770ee88fb78c8a9fe1fcf5",
+        "uri": "evidence/handoffs.json"
+      },
+      {
+        "claim": "PolicyEngine authorization assumptions",
+        "sha256": "48efed1fee53334739baafda7b0243ac71d19ea8e0dd9e015896805ffe5f3ade",
+        "uri": "logs/mandates4.log"
+      },
+      {
+        "claim": "Receipt and receiver observations",
+        "sha256": "76674987fce0fbb07031f5f8d9600d131f92387f45855d34ebb8b342ad5af40e",
+        "uri": "raw/interrupt.out"
+      }
+    ],
+    "uri": "evidence/organization.json"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "CoreryBlack local project test environment",
+    "release": "v0.3 local experimental with Issue 22 fixtures",
+    "revision": "b00d22e2cceb6d28c392a34406acf0356b73cb0d",
+    "served_revision": "Git tree of engine.tar.gz, based on 01baaf89 with uncommitted changes. Manifest distinguishes original, staged, offline models, diagnostic test patches, and final local test changes. No single published commit.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "Twelve case-specific responsibility mappings with separate decision, action, verification, risk and closure duties. Six additional handoff permissions. 1114 engine evaluations and 180 invalid record variants.",
+    "notes": "Evidence level: engine and exercise. See the run manifest and the retained failures. Local supplementary exercise."
+  },
+  "residual": "Seven synthetic cards under preconfigured, confirmed bindings. Duties are proposed functions only. Records are linked locally without an external append-only custodian. A review closure never enables retry.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

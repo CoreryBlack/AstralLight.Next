@@ -1,14 +1,7 @@
-//! HTTP client for the AstralLight integration authorization endpoint.
-
-use astral_sdk_contracts::{
-    ApiResponseEnvelope, AuthorizationRequest, ContractError, SignedAuthorizationDecision,
-    SignedAuthorizationRequest, SignedUnifiedAuthorizationDecision,
-    SignedUnifiedAuthorizationRequest, UnifiedAuthorizationRequest, VerifiedAuthorizationDecision,
-    VerifiedUnifiedAuthorizationDecision, AUTHORIZATION_PATH, MAX_REQUEST_BODY_BYTES,
-    MAX_REQUEST_CLOCK_SKEW_MS, MAX_RESPONSE_BODY_BYTES,
-};
+//! Execute protected operations and observe the exact original outcome.
+use astral_sdk_contracts::{ContractError, MAX_REQUEST_CLOCK_SKEW_MS, MAX_RESPONSE_BODY_BYTES};
 use ed25519_dalek::VerifyingKey;
-use reqwest::header::{HeaderValue, CONTENT_TYPE};
+
 use reqwest::{Client, StatusCode};
 use std::fmt;
 use std::net::IpAddr;
@@ -16,16 +9,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use url::Url;
 
+mod prepared_write;
+pub use prepared_write::{
+    PreparedUnifiedWrite, PreparedUnifiedWriteError, UnifiedWriteRecoveryClaim,
+    UnifiedWriteRecoveryClaimError, UnifiedWriteRecoveryStore,
+};
+mod transport;
 mod unified_business_read;
 mod unified_denial;
 mod unified_read_guard;
 mod unified_recovery;
 mod unified_write_execution;
 pub use unified_business_read::{SdkBusinessReadError, SdkBusinessReadResult};
-pub use unified_read_guard::{
-    consume_unified_locked_read, UnifiedLockedRead, UnifiedOnlineReadError, UnifiedReadContext,
-    UnifiedReadGuardError, UnifiedReadOwnerError,
-};
+pub use unified_read_guard::{UnifiedReadContext, UnifiedReadGuardError};
 pub use unified_recovery::SdkRecoveryError;
 pub use unified_write_execution::SdkWriteExecutionError;
 
@@ -81,8 +77,6 @@ pub enum SdkError {
     PlatformFailure,
     #[error("platform response is malformed")]
     ResponseFormat,
-    #[error("decision is not an allow")]
-    NotAllowed,
 }
 
 impl fmt::Debug for SdkClient {
@@ -202,121 +196,7 @@ impl SdkClient {
             max_response_bytes: config.max_response_bytes,
         })
     }
-
-    pub async fn authorize(
-        &self,
-        signed: &SignedAuthorizationRequest,
-        access_token: &AccessToken,
-    ) -> Result<VerifiedAuthorizationDecision, SdkError> {
-        let request_now = unix_millis()?;
-        signed.request.validate_at(request_now)?;
-        let body = serde_json::to_vec(signed).map_err(|_| SdkError::ResponseFormat)?;
-        let bytes = self.post_authorization(body, access_token).await?;
-        let envelope: ApiResponseEnvelope<SignedAuthorizationDecision> =
-            serde_json::from_slice(&bytes).map_err(|_| SdkError::ResponseFormat)?;
-        if !envelope.success || envelope.code != 200 {
-            return Err(SdkError::PlatformFailure);
-        }
-        if envelope.trace_id.as_deref() != Some(signed.request.request_id.as_str()) {
-            return Err(SdkError::PlatformFailure);
-        }
-        let signed_decision = envelope.data.ok_or(SdkError::PlatformFailure)?;
-        // Re-read the system clock after all network and decode work. A stale
-        // pre-request timestamp can never extend an ALLOW past its signed expiry.
-        signed_decision
-            .verify(
-                &self.decision_key,
-                &self.decision_key_id,
-                &signed.request,
-                unix_millis()?,
-            )
-            .map_err(SdkError::Contract)
-    }
-
-    /// Request a unified decision. A verified result remains subject to the
-    /// business owner's target and commit consistency requirements.
-    pub async fn authorize_unified(
-        &self,
-        signed: &SignedUnifiedAuthorizationRequest,
-        access_token: &AccessToken,
-    ) -> Result<VerifiedUnifiedAuthorizationDecision, SdkError> {
-        signed.request.validate_at(unix_millis()?)?;
-        let body = serde_json::to_vec(signed).map_err(|_| SdkError::ResponseFormat)?;
-        let bytes = self.post_authorization(body, access_token).await?;
-        let envelope: ApiResponseEnvelope<SignedUnifiedAuthorizationDecision> =
-            serde_json::from_slice(&bytes).map_err(|_| SdkError::ResponseFormat)?;
-        if !envelope.success
-            || envelope.code != 200
-            || envelope.trace_id.as_deref() != Some(signed.request.request_id.as_str())
-        {
-            return Err(SdkError::PlatformFailure);
-        }
-        let decision = envelope.data.ok_or(SdkError::PlatformFailure)?;
-        decision
-            .verify_current(&self.decision_key, &self.decision_key_id, &signed.request)
-            .map_err(SdkError::Contract)
-    }
-
-    async fn post_authorization(
-        &self,
-        body: Vec<u8>,
-        access_token: &AccessToken,
-    ) -> Result<Vec<u8>, SdkError> {
-        if body.len() > MAX_REQUEST_BODY_BYTES {
-            return Err(SdkError::Contract(ContractError::PayloadTooLarge));
-        }
-        let url = self
-            .endpoint
-            .join(AUTHORIZATION_PATH)
-            .map_err(|_| SdkError::Configuration("invalid endpoint path"))?;
-        let response = self
-            .http
-            .post(url)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .bearer_auth(access_token.expose())
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| SdkError::Transport)?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            return Err(SdkError::HttpStatus(status));
-        }
-        read_bounded_response(response, self.max_response_bytes).await
-    }
-
-    /// Consume this non-Clone proof object at the local current time. This is
-    /// not a cross-process replay ledger or a business commit acknowledgment.
-    pub fn consume_allow(
-        &self,
-        verified: VerifiedAuthorizationDecision,
-        request: &AuthorizationRequest,
-    ) -> Result<(), SdkError> {
-        verified
-            .require_allow_current(request)
-            .map_err(|error| match error {
-                ContractError::DecisionNotAllowed => SdkError::NotAllowed,
-                other => SdkError::Contract(other),
-            })?;
-        Ok(())
-    }
-
-    /// Consume a verified unified result; this does not commit a business write.
-    pub fn consume_unified_allow(
-        &self,
-        verified: VerifiedUnifiedAuthorizationDecision,
-        request: &UnifiedAuthorizationRequest,
-    ) -> Result<(), SdkError> {
-        verified
-            .require_allow_current(request)
-            .map_err(|error| match error {
-                ContractError::DecisionNotAllowed => SdkError::NotAllowed,
-                other => SdkError::Contract(other),
-            })?;
-        Ok(())
-    }
 }
-
 fn is_literal_loopback(endpoint: &Url) -> bool {
     endpoint
         .host()

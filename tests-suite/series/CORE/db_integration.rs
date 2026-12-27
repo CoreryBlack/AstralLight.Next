@@ -12,13 +12,11 @@
 //! manifests, leases, or ledger rows. A retained MANUAL `permission_rule` row
 //! remains baseline source data and is never an authorization fallback.
 
-use astral_db::{connect_and_validate_schema, SqlxRuleRepository};
+use astral_db::connect_and_validate_schema;
 use astral_trustgraph::service::rule_set_write_service::AddEntryRequest;
 use astral_types::{
-    DomainScopeRequirement, GrantEffect, PolicyError, PublishedCardEvidenceScope,
-    PublishedEvidenceGateStatus,
+    DomainScopeRequirement, GrantEffect, PublishedCardEvidenceScope, PublishedEvidenceGateStatus,
 };
-use policy_engine::RuleRepository;
 use sha2::{Digest, Sha256};
 use sqlx::MySqlPool;
 use testsuite::{publish_card_manifest, PROJECTION_TABLES};
@@ -528,17 +526,15 @@ async fn test_sqlx_repository_e2e() {
     seed_namespace(&pool, &namespace).await.unwrap();
     let published = publish_fixture(&pool, &namespace).await;
 
-    let repo = SqlxRuleRepository::new(pool.clone());
-    let context = astral_types::PolicyContext::builder()
-        .user_id(Some(namespace.user_id))
-        .identity_card_id(Some(namespace.identity_card_id))
-        .card_id(Some(namespace.card_id))
-        .tenant_id(Some(namespace.tenant_id))
-        .domain_id(Some(namespace.domain_id))
-        .action("read".to_owned())
-        .build();
+    let context = astral_db::CardActiveContext {
+        user_id: namespace.user_id,
+        identity_card_id: namespace.identity_card_id,
+        user_card_id: namespace.card_id,
+        user_card_tenant_id: namespace.tenant_id,
+        user_card_domain_id: namespace.domain_id,
+    };
     assert!(
-        repo.check_card_active(&context)
+        astral_db::check_card_active_cached(&pool, &context)
             .await
             .expect("the seeded identity/user card pair must be readable"),
         "identity_card and user_card must resolve to the same actual fixture user"
@@ -570,12 +566,11 @@ async fn test_sqlx_repository_e2e() {
     );
     assert_eq!(published.pointer.card_id, Some(namespace.card_id));
 
-    // Formal CURRENT V6 read: only the genuine published RuleSet ALLOW is effective.
-    let evidence = repo
-        .load_published_card_authorization(&namespace.evidence_scope())
-        .await
-        .expect("published card evidence read must not fail after a clean publication")
-        .expect("a cleanly published card must yield Ready evidence (never Ok(None))");
+    // Storage diagnostic: only the genuine published RuleSet ALLOW is effective.
+    let evidence =
+        astral_db::load_published_card_grant_evidence(&pool, &namespace.evidence_scope())
+            .await
+            .expect("published card evidence read must not fail after a clean publication");
     assert_eq!(evidence.gate.status, PublishedEvidenceGateStatus::Ready);
     assert_eq!(evidence.gate.effective_grant_count, 1);
     assert_eq!(evidence.effective_grants.len(), 1);
@@ -633,19 +628,14 @@ async fn test_sqlx_repository_e2e() {
         .all(|grant| grant.resource != "audit:*" && grant.action != "delete"));
 
     // No published pointer is PENDING, not an empty authorization success.
-    let missing = repo
-        .load_published_card_authorization(&namespace.unpublished_card_scope())
-        .await
-        .expect_err("a card without published evidence must fail closed");
-    match missing {
-        PolicyError::Repository(message) => {
-            assert!(
-                message.contains("published_card_evidence_not_ready"),
-                "unexpected policy error family: {message}"
-            );
-        }
-        other => panic!("missing evidence must map to Repository (PENDING), got: {other:?}"),
-    }
+    let missing =
+        astral_db::load_published_card_grant_evidence(&pool, &namespace.unpublished_card_scope())
+            .await
+            .expect_err("a card without published evidence must fail closed");
+    assert!(matches!(
+        missing,
+        astral_db::AuthorizationEvidenceError::NotReady(_)
+    ));
 
     cleanup_namespace(&pool, &namespace).await;
 }

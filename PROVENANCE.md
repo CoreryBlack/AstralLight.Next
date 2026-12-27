@@ -19,9 +19,9 @@ It includes executable Rust tests, authorization validation tools and formal inp
 workspace. This is a provenance fact, not their current runtime status: those
 production crates, Gateway route registrations/proxies, and API contracts are now
 historical baseline material only, retired and physically removed from this checkout.
-The independent public SDK consumer samples under `integrations/` are separate
-reference/test applications, not replacements for or deployments of the retired
-production services. Retained Redis fixtures and reports are historical comparison
+The standalone sample crates have also been removed. The root workspace now
+tests the public SDK with a generic, test-only owner.
+Retained Redis fixtures and reports are historical comparison
 or retired compatibility evidence only; they are not current runtime dependencies,
 current authorization gates, or real-integration `PASS` evidence. Current health
 semantics distinguish direct Monitor service health probes from the protected

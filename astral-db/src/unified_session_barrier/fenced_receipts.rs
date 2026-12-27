@@ -8,7 +8,7 @@ use std::{num::NonZeroU64, time::Duration};
 use astral_types::unified_authorization::{
     SessionFenceAckMaterial, SessionFenceAckPhase, SignedSessionFenceAck, SignedSessionFencePlan,
 };
-use sqlx::{Connection, MySqlPool, Row};
+use sqlx::{MySqlPool, Row};
 
 use crate::{
     unified_governance_fence::{ExpectedSessionFenceAck, SessionFenceVerifier},
@@ -46,8 +46,9 @@ pub async fn session_fenced_receipts_from_store(
     {
         return Err(Error::Conflict);
     }
-    let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = crate::UnifiedConnection::acquire(pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     let observed = async {
         let state = lock_session_barrier_state(
@@ -226,7 +227,7 @@ pub async fn session_fenced_receipts_from_store(
     }
     .await;
     tx.rollback().await.map_err(|_| Error::Unknown)?;
-    drop(connection);
+    connection.release();
     observed
 }
 

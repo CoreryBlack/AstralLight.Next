@@ -51,6 +51,15 @@ mod governance;
 mod governance_advance;
 mod governance_commit;
 mod governance_completion;
+// Only test builds emit fixed phase names. Never attach a request or SQL.
+macro_rules! governance_phase {
+    ($name:literal) => {
+        tracing::debug!(target:"astral::governance_progress",phase=$name,"governance progress");
+        #[cfg(feature = "test-support")]
+        tracing::event!(name: $name, target: "astral::governance_phase", tracing::Level::TRACE, boundary = true);
+    };
+}
+mod edit_receipt;
 mod governance_coordinator;
 mod governance_delivery;
 mod governance_fence;
@@ -67,9 +76,11 @@ mod governance_published_reconcile;
 mod governance_reconcile;
 mod governance_recovery;
 mod governance_start;
-mod guarded_response;
+use astral_common::unified_gateway::guarded_response;
 mod http;
-mod partition_reads;
+mod monitor;
+mod replica_reads;
+pub(crate) use replica_reads::HostedIdentity;
 mod rule_set_collection;
 mod rule_set_creation;
 mod rule_set_creation_http;
@@ -79,15 +90,16 @@ mod sdk_business_reconcile;
 mod sdk_business_recovery_http;
 mod sdk_business_registry;
 mod sdk_denial_http;
+mod sdk_effect;
+pub use sdk_effect::reconcile_sdk_dispatch;
 mod sdk_locked_policy;
 mod sdk_locked_read_policy;
 mod sdk_locked_read_transaction;
 mod sdk_mapping_governance;
 mod sdk_mapping_governance_http;
 mod sdk_policy;
-#[cfg(feature = "test-support")]
-mod sdk_read_http;
 mod sdk_recovery_ticket;
+mod sdk_replica;
 mod sdk_write_execution_http;
 mod sdk_write_transaction;
 mod session_fence_node;
@@ -100,7 +112,6 @@ pub use governance::TrustedUnifiedGovernanceRequest;
 pub use governance_advance::FenceReadinessBudget;
 pub use governance_commit::UnifiedGovernanceCommitError;
 pub use governance_completion::{FenceCompletionObservationError, LockedPublishedAllApplied};
-pub(crate) use governance_delivery::GovernanceDelivery;
 pub use governance_delivery::{
     FenceDeliveryAttempt, FenceDeliveryError, FenceDeliveryLease, FenceDeliveryState,
     FenceNoticeContext,
@@ -148,8 +159,6 @@ pub use sdk_locked_read_transaction::{
 };
 pub use sdk_mapping_governance::UnifiedSdkMappingGovernance;
 pub use sdk_policy::{UnifiedSdkPolicyRepository, UnifiedSdkWriteProbe};
-#[cfg(feature = "test-support")]
-pub use sdk_read_http::CandidateUnifiedSdkReadApi;
 pub use sdk_recovery_ticket::{UnifiedSdkRecoveryTicket, UnifiedSdkRecoveryTicketError};
 pub use sdk_write_execution_http::CandidateUnifiedSdkWriteApi;
 pub use sdk_write_transaction::{
@@ -222,6 +231,8 @@ pub struct UnifiedBootstrapAuthorityConfig {
 pub enum UnifiedBootstrapAuthorityError {
     #[error("invalid trusted unified authority configuration")]
     Configuration,
+    #[error("invalid governance batch or confirmation limit exceeded")]
+    InvalidBatch,
     #[error("unified gateway request is invalid or unavailable")]
     Request,
 }
@@ -236,20 +247,15 @@ struct RecoveredPublications {
 
 /// Long-lived, deployment-owned authority. Neither keys nor signatures are
 /// accepted from an HTTP client, and no generic signing method is exposed.
-#[cfg_attr(
-    not(feature = "test-support"),
-    doc = r#"
-The isolated SDK read router is unavailable in a normal service build.
-
-```compile_fail
-use astral_trustgraph::service::unified_bootstrap_authority::CandidateUnifiedSdkReadApi;
-```
-"#
-)]
 pub struct UnifiedBootstrapSelfAuthority {
+    sdk_writer: OnceLock<(
+        MySqlPool,
+        UnifiedDatabaseAuthority,
+        astral_types::unified_authorization::RegistrySnapshot,
+    )>,
+    replica_stage: OnceLock<replica_reads::Stage>,
     shared_rules: shared_rules::SharedRules,
     pool: MySqlPool,
-    read_pool: MySqlPool,
     database: UnifiedDatabaseAuthority,
     gateway_secret: Vec<u8>,
     signer: SigningKey,
@@ -258,10 +264,12 @@ pub struct UnifiedBootstrapSelfAuthority {
     registry_hash: [u8; 32],
     anchors: BTreeMap<ScopeKey, PublicationBootstrapAnchor>,
     limits: UnifiedSnapshotLimits,
+    confirmation_limit: usize,
     max_gateway_skew_ms: u64,
     authority_digest: [u8; 32],
     instance_id: AuthorizationId,
     recovered_publications: OnceLock<RecoveredPublications>,
+    platform_tenant: Option<AuthorizationId>,
     local_request_fence: Option<Arc<policy_engine::unified_request_fence::LocalRequestFence>>,
     governance_fence_verifier:
         Option<Arc<astral_db::unified_governance_fence::GovernanceFenceVerifier>>,
@@ -313,7 +321,6 @@ impl UnifiedBootstrapSelfAuthority {
             hash.update(field.as_bytes());
         }
         Ok(Self {
-            read_pool: pool.clone(),
             pool,
             database: config.database,
             gateway_secret: config.gateway_secret,
@@ -323,10 +330,16 @@ impl UnifiedBootstrapSelfAuthority {
             registry_hash: config.registry_hash,
             anchors,
             limits: config.limits,
+            confirmation_limit: astral_common::config::MemoryV1ConfirmationBatchLimit::from_env()
+                .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)?
+                .get(),
             max_gateway_skew_ms: config.max_gateway_skew_ms,
             authority_digest: hash.finalize().into(),
+            sdk_writer: OnceLock::new(),
+            replica_stage: OnceLock::new(),
             shared_rules: shared_rules::SharedRules::default(),
             instance_id: AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
+            platform_tenant: None,
             local_request_fence: None,
             recovered_publications: OnceLock::new(),
             governance_fence_verifier: None,
@@ -335,12 +348,6 @@ impl UnifiedBootstrapSelfAuthority {
             governance_rollback: OnceLock::new(),
             distributed_governance_required: false,
         })
-    }
-
-    /// Production distributed assembly must not fall back to the local-only
-    /// governance commit when distributed fencing is not yet available.
-    pub(crate) fn read_pool(&self) -> &MySqlPool {
-        &self.read_pool
     }
 
     pub(crate) fn pool(&self) -> &MySqlPool {
@@ -472,14 +479,6 @@ impl UnifiedBootstrapSelfAuthority {
             .ok_or(UnifiedBootstrapAuthorityError::Configuration)
     }
 
-    /// The installed distributed governance writer when present. Assemblies
-    /// without an external witness legitimately return `None`.
-    pub(crate) fn rollback_writer(
-        &self,
-    ) -> Option<&Arc<astral_db::unified_rollback_request_guard::GovernanceRollback>> {
-        self.governance_rollback.get()
-    }
-
     /// Compare the live source marker with its independent witness head.
     /// Production startup installs the guard before workers and routes exist.
     pub(crate) async fn check_rollback_witness(
@@ -506,12 +505,31 @@ impl UnifiedBootstrapSelfAuthority {
         let engine =
             PolicyEngine::new_with_unified_authority(self.signer.verifying_key().to_bytes())
                 .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)?;
-        let engine = engine.with_unified_rule_index(Arc::clone(&self.shared_rules.read_index));
-        let engine = match &self.local_request_fence {
-            Some(fence) => engine.with_unified_local_fence(Arc::clone(fence)),
+        Ok(self.configure_policy_engine(engine))
+    }
+
+    /// Keep the local issuer at the replica owner. Other engine users only
+    /// receive the engine and cannot attest caller-supplied local facts.
+    fn local_policy_engine(
+        &self,
+    ) -> Result<(PolicyEngine, policy_engine::LocalReplicaIssuer), UnifiedBootstrapAuthorityError>
+    {
+        let (engine, issuer) =
+            PolicyEngine::new_with_local_replica_authority(self.signer.verifying_key().to_bytes())
+                .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)?;
+        Ok((self.configure_policy_engine(engine), issuer))
+    }
+
+    fn configure_policy_engine(&self, engine: PolicyEngine) -> PolicyEngine {
+        let engine = match self.platform_tenant {
+            Some(tenant) => engine.with_unified_platform_tenant(tenant),
             None => engine,
         };
-        Ok(engine)
+        let engine = engine.with_unified_rule_index(Arc::clone(&self.shared_rules.read_index));
+        match &self.local_request_fence {
+            Some(fence) => engine.with_unified_local_fence(Arc::clone(fence)),
+            None => engine,
+        }
     }
 
     /// Verify the actual request with the pinned Gateway key. The resulting
@@ -622,8 +640,8 @@ impl UnifiedBootstrapSelfAuthority {
         // Discovery selects scope identities only. A deployment pin or signed
         // dynamic genesis is verified before the independently checked snapshot.
         let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT DISTINCT LEFT(b.rule_set_id,17) FROM unified_auth_card_rule_set_binding b \
-             JOIN unified_auth_user_card c ON c.user_card_id=b.user_card_id \
+            "SELECT DISTINCT LEFT(b.rule_set_id,17) FROM memory_card_rule_set_binding b \
+             JOIN memory_user_card c ON c.user_card_id=b.user_card_id \
              WHERE b.user_card_id=? AND c.user_id=? AND c.tenant_id=? AND b.removed_at IS NULL \
              ORDER BY 1 LIMIT ?",
         )
@@ -631,7 +649,7 @@ impl UnifiedBootstrapSelfAuthority {
         .bind(identity.user_id.as_bytes().as_slice())
         .bind(identity.tenant_id.as_bytes().as_slice())
         .bind(authority.limits.max_scopes as u64)
-        .fetch_all(&authority.read_pool)
+        .fetch_all(&authority.pool)
         .await
         .map_err(|_| UnifiedPolicyRepositoryError)?;
         if rows.len() >= authority.limits.max_scopes {
@@ -749,7 +767,7 @@ impl UnifiedPolicyRepository for UnifiedBootstrapSelfRequest<'_> {
             .await
             .map_err(|_| UnifiedPolicyRepositoryError)??;
         let snapshot = capture_bound_unified_snapshot_at_database_time(
-            &authority.read_pool,
+            &authority.pool,
             &authority.database,
             &self.bound,
             &anchors,
@@ -775,6 +793,19 @@ impl UnifiedPolicyRepository for UnifiedBootstrapSelfRequest<'_> {
     ) -> Result<UnifiedDenyAuditReceipt, UnifiedPolicyRepositoryError> {
         if !self.transport_is_current() {
             return Err(UnifiedPolicyRepositoryError);
+        }
+        if self.authority.distributed_governance_required
+            || self.authority.replica_stage.get().is_some()
+        {
+            return self
+                .authority
+                .replica_stage
+                .get()
+                .ok_or(UnifiedPolicyRepositoryError)?
+                .control
+                .record_denial(intent)
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError);
         }
         let observation = self.authority.read_source_observation().await?;
         if !self.transport_is_current() {

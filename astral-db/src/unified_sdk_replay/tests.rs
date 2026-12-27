@@ -1,10 +1,10 @@
 use super::*;
 
 use astral_common::unified_gateway::{
-    sign_unified_gateway_context, verify_unified_gateway_context, verify_unified_sdk_envelope,
-    ObservedGatewayRequest, UnifiedSdkEnvelopeInput,
+    sign_unified_gateway_context, verify_unified_gateway_context,
+    verify_unified_sdk_read_execution, ObservedGatewayRequest, UnifiedSdkEnvelopeInput,
 };
-use astral_sdk_contracts::{AUTHORIZATION_PATH, MAX_REQUEST_BODY_BYTES};
+use astral_sdk_contracts::{MAX_REQUEST_BODY_BYTES, UNIFIED_SDK_READ_EXECUTION_PATH};
 
 use crate::{
     commit_fault_proxy,
@@ -35,7 +35,7 @@ fn intent_binds_app_nonce_request_and_unique_server_attempt() {
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
@@ -49,7 +49,7 @@ fn intent_binds_app_nonce_request_and_unique_server_attempt() {
         MAX_REQUEST_BODY_BYTES,
     )
     .unwrap();
-    let different_card = verify_unified_sdk_envelope(UnifiedSdkEnvelopeInput {
+    let different_card = verify_unified_sdk_read_execution(UnifiedSdkEnvelopeInput {
         gateway: &gateway,
         body: &body,
         manifest: &manifest,

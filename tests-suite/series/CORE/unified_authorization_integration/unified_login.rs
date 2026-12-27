@@ -153,20 +153,20 @@ async fn fixture() -> Fixture {
     let password = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let verifier = astral_identity::auth::hash_password(&password).unwrap();
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(identity.user_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(identity.identity_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice())
         .execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(identity.tenant_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(identity.user_card_id.as_bytes().as_slice()).bind(identity.user_id.as_bytes().as_slice())
         .bind(identity.tenant_id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_credential (credential_id,user_id,login_name,password_hash,credential_state,generation,mfa_required) VALUES (?,?,?,?,'ACTIVE',1,0)")
@@ -998,10 +998,10 @@ async fn credential_operation_schema_rejects_constraint_drift() {
         )
     };
     assert_eq!(verify().await, Ok(()));
-    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP CHECK ck_unified_session_op_kind, ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','OTHER'))")
+    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP CHECK ck_unified_session_op_kind, ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','FACTOR','OTHER'))")
         .execute(&pool).await.unwrap();
     assert!(verify().await.is_err());
-    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP CHECK ck_unified_session_op_kind, ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV'))")
+    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP CHECK ck_unified_session_op_kind, ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','FACTOR'))")
         .execute(&pool).await.unwrap();
     assert_eq!(verify().await, Ok(()));
 
@@ -1013,7 +1013,7 @@ async fn credential_operation_schema_rejects_constraint_drift() {
         verify().await,
         Err(astral_db::unified_session_operation_schema::SessionOperationSchemaError::Mismatch)
     );
-    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP CHECK ck_unified_session_op_kind, ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV'))")
+    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP CHECK ck_unified_session_op_kind, ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','FACTOR'))")
         .execute(&pool).await.unwrap();
     assert_eq!(verify().await, Ok(()));
 
@@ -1358,15 +1358,19 @@ async fn refresh_rotates_once_and_rejects_replay_or_credential_change() {
 #[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
 async fn login_token_expiry_never_exceeds_identity_card_expiry() {
     let f = fixture().await;
-    sqlx::query("UPDATE unified_auth_identity_card SET valid_until=UNIX_TIMESTAMP()+120 WHERE identity_card_id=?")
-        .bind(f.identity.identity_card_id.as_bytes().as_slice()).execute(&f.pool).await.unwrap();
-    let until: i64 = sqlx::query_scalar(
-        "SELECT valid_until FROM unified_auth_identity_card WHERE identity_card_id=?",
+    sqlx::query(
+        "UPDATE memory_identity_card SET valid_until=UNIX_TIMESTAMP()+120 WHERE identity_card_id=?",
     )
     .bind(f.identity.identity_card_id.as_bytes().as_slice())
-    .fetch_one(&f.pool)
+    .execute(&f.pool)
     .await
     .unwrap();
+    let until: i64 =
+        sqlx::query_scalar("SELECT valid_until FROM memory_identity_card WHERE identity_card_id=?")
+            .bind(f.identity.identity_card_id.as_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
     let first = f
         .service
         .issue(id(), &f.login, f.password.clone(), f.identity.user_card_id)
@@ -1467,4 +1471,63 @@ async fn refresh_and_logout_of_same_session_cannot_both_succeed() {
         ),
     }
     assert_eq!(refresh_count + logout_count, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
+async fn user_factor_covers_new_credentials_and_rotated_families() {
+    let f = fixture().await;
+    let card = f.identity.user_card_id;
+    let first = f
+        .service
+        .issue(id(), &f.login, f.password.clone(), card)
+        .await
+        .unwrap();
+    let code = Uuid::new_v4().simple().to_string();
+    let user = f.identity.user_id.as_bytes().as_slice();
+    sqlx::query("INSERT INTO unified_auth_user_mfa(user_id,generation,recovery_hashes) VALUES (?,1,JSON_ARRAY(?))")
+       .bind(user).bind(format!("{:x}",Sha256::digest(code.as_bytes()))).execute(&f.pool).await.unwrap();
+    let other = format!("other-{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO unified_auth_credential(credential_id,user_id,login_name,password_hash,credential_state,generation,mfa_required) SELECT ?,user_id,?,password_hash,'ACTIVE',1,0 FROM unified_auth_credential WHERE credential_id=?")
+       .bind(id().as_bytes().as_slice()).bind(&other).bind(f.credential.as_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    for login in [&f.login, &other] {
+        assert!(matches!(
+            f.service.issue(id(), login, f.password.clone(), card).await,
+            Err(UnifiedLoginError::MfaRequired)
+        ));
+    }
+    let op = id();
+    assert!(f
+        .service
+        .refresh_session(op, first.refresh_token(), &test_fence_context(op))
+        .await
+        .is_err());
+    let issued = f
+        .service
+        .issue_with_factor(id(), &other, f.password.clone(), card, Some(code.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.service
+            .issue_with_factor(id(), &f.login, f.password.clone(), card, Some(code))
+            .await,
+        Err(UnifiedLoginError::InvalidCredentials)
+    ));
+    let op = id();
+    let refreshed = f
+        .service
+        .refresh_session(op, issued.refresh_token(), &test_fence_context(op))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE unified_auth_user_mfa SET generation=generation+1 WHERE user_id=?")
+        .bind(user)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let op = id();
+    assert!(f
+        .service
+        .refresh_session(op, refreshed.refresh_token(), &test_fence_context(op))
+        .await
+        .is_err());
 }

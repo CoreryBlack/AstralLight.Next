@@ -8,7 +8,6 @@ description = "Optional MySQL recovery claim adapter for AstralLight SDK hosts"
 [dependencies]
 astral-db = { path = "../astral-db" }
 astral-sdk = { path = "../astral-sdk" }
-astral-sdk-axum = { path = "../astral-sdk-axum" }
 astral-sdk-contracts = { path = "../astral-sdk-contracts" }
 hex = { workspace = true }
 sqlx = { workspace = true }

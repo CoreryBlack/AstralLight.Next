@@ -115,7 +115,7 @@ async fn response_fenced_authority(
         id(),
         database.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(id(), key.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(), id(), key.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let fence = Arc::new(LocalRequestFence::new(32, 32).unwrap());
@@ -131,35 +131,9 @@ async fn response_fenced_authority(
     (Arc::new(authority), fence)
 }
 
-async fn assert_http_response_holds_fence(
-    router: axum::Router,
-    context: &UnifiedGatewayContext,
-    path: &str,
-    fence: &policy_engine::unified_request_fence::LocalRequestFence,
-    identity: CandidateIdentity,
-) {
-    use policy_engine::unified_request_fence::LocalFenceScope;
-    let response = router
-        .oneshot(signed_collection_request(context, path))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let operation = id();
-    let scope = LocalFenceScope::Card {
-        tenant: identity.tenant_id,
-        card: identity.user_card_id,
-    };
-    fence.begin(operation, [81; 32], &[scope]).unwrap();
-    assert_eq!(fence.operation_drained(operation, [81; 32]), Ok(false));
-    assert!(!axum::body::to_bytes(response.into_body(), 64 * 1024)
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(fence.operation_drained(operation, [81; 32]), Ok(true));
-    fence
-        .finish_after_external_reconciliation(operation, [81; 32])
-        .unwrap();
-}
+#[path = "bootstrap_terminal.rs"]
+mod terminal;
+use terminal::{assert_denial_holds_fence, assert_http_response_holds_fence};
 
 #[tokio::test]
 #[ignore = "requires isolated MySQL with the current unified schema"]
@@ -203,50 +177,6 @@ async fn fenced_rule_set_responses_hold_registration_until_body_emission() {
     ] {
         assert_http_response_holds_fence(router.clone(), &context, &path, &fence, f.identity).await;
     }
-}
-
-async fn assert_denial_holds_fence(
-    pool: &MySqlPool,
-    router: axum::Router,
-    context: &UnifiedGatewayContext,
-    path: &str,
-    fence: &policy_engine::unified_request_fence::LocalRequestFence,
-    identity: CandidateIdentity,
-) {
-    use policy_engine::unified_request_fence::LocalFenceScope;
-    let response = router
-        .oneshot(signed_collection_request(context, path))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
-    let audit: AuthorizationId = response.headers()["x-authorization-audit-id"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let stored: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM unified_auth_deny_audit WHERE audit_id=? AND tenant_id=?",
-    )
-    .bind(audit.as_bytes().as_slice())
-    .bind(identity.tenant_id.as_bytes().as_slice())
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(stored, 1);
-    let operation = id();
-    let scope = LocalFenceScope::Card {
-        tenant: identity.tenant_id,
-        card: identity.user_card_id,
-    };
-    fence.begin(operation, [86; 32], &[scope]).unwrap();
-    assert_eq!(fence.operation_drained(operation, [86; 32]), Ok(false));
-    let _ = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    assert_eq!(fence.operation_drained(operation, [86; 32]), Ok(true));
-    fence
-        .finish_after_external_reconciliation(operation, [86; 32])
-        .unwrap();
 }
 
 #[tokio::test]
@@ -319,28 +249,15 @@ async fn fenced_self_denial_holds_registration_until_body_emission() {
     fence
         .finish_after_external_reconciliation(direct_op, [84; 32])
         .unwrap();
-    let response = authority
-        .self_read_router()
-        .oneshot(signed_collection_request(&context, "/main/api/v1/test"))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
-    let operation = id();
-    fence
-        .begin(
-            operation,
-            [83; 32],
-            &[LocalFenceScope::Card {
-                tenant: f.identity.tenant_id,
-                card: f.identity.user_card_id,
-            }],
-        )
-        .unwrap();
-    assert_eq!(fence.operation_drained(operation, [83; 32]), Ok(false));
-    let _ = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    assert_eq!(fence.operation_drained(operation, [83; 32]), Ok(true));
+    assert_denial_holds_fence(
+        &pool,
+        authority.self_read_router(),
+        &context,
+        "/main/api/v1/test",
+        &fence,
+        f.identity,
+    )
+    .await;
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_deny_audit WHERE tenant_id=?")
             .bind(f.identity.tenant_id.as_bytes().as_slice())
@@ -352,19 +269,33 @@ async fn fenced_self_denial_holds_registration_until_body_emission() {
 
 #[tokio::test]
 #[ignore = "requires isolated MySQL with the current unified schema"]
-async fn response_expires_at_original_service_lease_even_after_renewal() {
+async fn response_expires_at_original_deadline_even_after_admission() {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     let pool = isolated_pool().await;
     let fixture = fixture(&pool).await;
     let (context, _) = database_clock::live_context(&pool, &fixture, 600).await;
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(64, 64).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(64, 64).unwrap());
     let checkpoint = fence.recovery_checkpoint().unwrap();
     let observed_at = std::time::Instant::now();
     let original_deadline = observed_at + Duration::from_secs(3);
     fence
-        .install_recovery_service_lease(&checkpoint, observed_at, Duration::from_secs(3))
+        .install_recovery_window(&checkpoint, observed_at, Duration::from_secs(3))
         .unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
+    // Install the live owner before admitting the response. Renewing that
+    // owner's horizon later cannot extend an already admitted request.
+    let extended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let horizon = extended.clone();
+    let _owner = fence
+        .bind_generation(Arc::new(move || {
+            let extra = if horizon.load(std::sync::atomic::Ordering::Acquire) {
+                5
+            } else {
+                0
+            };
+            Some(original_deadline + Duration::from_secs(extra))
+        }))
+        .unwrap();
     let authority = Arc::new(
         configured(&pool, &fixture, context.issued_at_ms / 1_000)
             .await
@@ -376,15 +307,7 @@ async fn response_expires_at_original_service_lease_even_after_renewal() {
         .await
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let epoch = fence.service_lease_epoch().unwrap();
-    fence
-        .renew_service_lease_for_plans(
-            &epoch,
-            std::time::Instant::now(),
-            Duration::from_secs(5),
-            &[],
-        )
-        .unwrap();
+    extended.store(true, std::sync::atomic::Ordering::Release);
     let operation = id();
     let scope = LocalFenceScope::Card {
         tenant: fixture.identity.tenant_id,
@@ -397,6 +320,59 @@ async fn response_expires_at_original_service_lease_even_after_renewal() {
     assert!(axum::body::to_bytes(response.into_body(), 4096)
         .await
         .is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh, empty run-owned MySQL 8 schema before any audited reads"]
+async fn audit_schema_rejects_regrouped_sensitive_read_ids() {
+    let pool = isolated_pool().await;
+    // MySQL validates existing rows when adding an enforced CHECK. The
+    // deliberately malformed expression coerces binary IDs to numbers.
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_sensitive_read_audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "run this DDL fixture on a fresh schema");
+    astral_db::unified_sensitive_read_audit::verify_sensitive_read_schema(
+        &pool,
+        &authority(),
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    // Identical tokens with different grouping do not mean the same CHECK.
+    sqlx::query(
+        "ALTER TABLE unified_auth_sensitive_read_audit DROP CHECK ck_unified_sensitive_read_ids",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE unified_auth_sensitive_read_audit ADD CONSTRAINT ck_unified_sensitive_read_ids CHECK (audit_id <> (0x00000000000000000000000000000000 AND tenant_id <> 0x00000000000000000000000000000000) AND actor_user_id <> 0x00000000000000000000000000000000 AND actor_identity_card_id <> 0x00000000000000000000000000000000 AND actor_user_card_id <> 0x00000000000000000000000000000000 AND session_id <> 0x00000000000000000000000000000000 AND target_id <> 0x00000000000000000000000000000000)")
+        .execute(&pool).await.unwrap();
+    assert_eq!(
+        astral_db::unified_sensitive_read_audit::verify_sensitive_read_schema(
+            &pool,
+            &authority(),
+            CAPTURE_DEADLINE,
+        )
+        .await,
+        Err(astral_db::unified_sensitive_read_audit::SensitiveReadAuditError::Conflict)
+    );
+    sqlx::query(
+        "ALTER TABLE unified_auth_sensitive_read_audit DROP CHECK ck_unified_sensitive_read_ids",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE unified_auth_sensitive_read_audit ADD CONSTRAINT ck_unified_sensitive_read_ids CHECK (audit_id <> 0x00000000000000000000000000000000 AND tenant_id <> 0x00000000000000000000000000000000 AND actor_user_id <> 0x00000000000000000000000000000000 AND actor_identity_card_id <> 0x00000000000000000000000000000000 AND actor_user_card_id <> 0x00000000000000000000000000000000 AND session_id <> 0x00000000000000000000000000000000 AND target_id <> 0x00000000000000000000000000000000)")
+        .execute(&pool).await.unwrap();
+    astral_db::unified_sensitive_read_audit::verify_sensitive_read_schema(
+        &pool,
+        &authority(),
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -453,32 +429,6 @@ async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
     .await
     .unwrap();
     sqlx::query("ALTER TABLE unified_auth_sensitive_read_audit ADD CONSTRAINT ck_unified_sensitive_read_time CHECK (created_at > 0)")
-        .execute(&pool).await.unwrap();
-    // Identical tokens with different grouping do not mean the same CHECK.
-    sqlx::query(
-        "ALTER TABLE unified_auth_sensitive_read_audit DROP CHECK ck_unified_sensitive_read_ids",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("ALTER TABLE unified_auth_sensitive_read_audit ADD CONSTRAINT ck_unified_sensitive_read_ids CHECK (audit_id <> (0x00000000000000000000000000000000 AND tenant_id <> 0x00000000000000000000000000000000) AND actor_user_id <> 0x00000000000000000000000000000000 AND actor_identity_card_id <> 0x00000000000000000000000000000000 AND actor_user_card_id <> 0x00000000000000000000000000000000 AND session_id <> 0x00000000000000000000000000000000 AND target_id <> 0x00000000000000000000000000000000)")
-        .execute(&pool).await.unwrap();
-    assert_eq!(
-        astral_db::unified_sensitive_read_audit::verify_sensitive_read_schema(
-            &pool,
-            &authority(),
-            CAPTURE_DEADLINE,
-        )
-        .await,
-        Err(astral_db::unified_sensitive_read_audit::SensitiveReadAuditError::Conflict)
-    );
-    sqlx::query(
-        "ALTER TABLE unified_auth_sensitive_read_audit DROP CHECK ck_unified_sensitive_read_ids",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("ALTER TABLE unified_auth_sensitive_read_audit ADD CONSTRAINT ck_unified_sensitive_read_ids CHECK (audit_id <> 0x00000000000000000000000000000000 AND tenant_id <> 0x00000000000000000000000000000000 AND actor_user_id <> 0x00000000000000000000000000000000 AND actor_identity_card_id <> 0x00000000000000000000000000000000 AND actor_user_card_id <> 0x00000000000000000000000000000000 AND session_id <> 0x00000000000000000000000000000000 AND target_id <> 0x00000000000000000000000000000000)")
         .execute(&pool).await.unwrap();
     sqlx::query(
         "ALTER TABLE unified_auth_sensitive_read_audit ALTER COLUMN created_at SET DEFAULT 1",
@@ -620,7 +570,7 @@ async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
     assert_eq!(body["state"], "ACTIVE");
 
     let other_card = id();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(other_card.as_bytes().as_slice())
         .bind(f.confirmer.as_bytes().as_slice())
         .bind(f.identity.tenant_id.as_bytes().as_slice())
@@ -642,12 +592,12 @@ async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
 
     let foreign_tenant = id();
     let foreign_card = id();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(foreign_tenant.as_bytes().as_slice())
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(foreign_card.as_bytes().as_slice())
         .bind(f.identity.user_id.as_bytes().as_slice())
         .bind(foreign_tenant.as_bytes().as_slice())
@@ -664,13 +614,13 @@ async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
     );
 
     let another_own_card = id();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(another_own_card.as_bytes().as_slice())
         .bind(f.identity.user_id.as_bytes().as_slice())
         .bind(f.identity.tenant_id.as_bytes().as_slice())
         .execute(&pool).await.unwrap();
     let another_path = format!("/main/api/v1/user-cards/{another_own_card}");
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?")
         .bind(another_own_card.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -746,7 +696,7 @@ async fn user_card_read_checks_owner_tenant_session_and_durable_deny() {
         UnifiedSelfReadGateway::new(
             &profile,
             vec![42; 32],
-            &format!("http://{address}"),
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{address}")).unwrap(),
             astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH.into(),
         )
         .unwrap(),
@@ -952,9 +902,10 @@ async fn user_card_read_lost_audit_commit_response_remains_unknown_and_reconcile
     .unwrap();
     let options = (*pool.connect_options()).clone();
     let upstream = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, options.get_port()));
-    let (proxy_address, proxy) = super::super::commit_fault_proxy::start(upstream, false)
-        .await
-        .unwrap();
+    let (proxy_address, proxy) =
+        super::super::commit_fault_proxy::lose_sensitive_audit_reply(upstream)
+            .await
+            .unwrap();
     let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
     let proxy_pool = MySqlPoolOptions::new()
         .max_connections(1)
@@ -1109,7 +1060,7 @@ async fn rule_set_collection_checks_scope_publication_and_bounded_pagination() {
     let mut extra = Vec::new();
     for _ in 0..7 {
         let set = id();
-        sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)")
+        sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)")
             .bind(set.as_bytes().as_slice()).bind(f.identity.tenant_id.as_bytes().as_slice())
             .bind(b"1".as_slice()).execute(&pool).await.unwrap();
         extra.push(set);
@@ -1182,7 +1133,7 @@ async fn rule_set_collection_checks_scope_publication_and_bounded_pagination() {
     }
     tx.rollback().await.unwrap();
     for set in extra {
-        sqlx::query("DELETE FROM unified_auth_rule_set WHERE rule_set_id=?")
+        sqlx::query("DELETE FROM memory_rule_set WHERE rule_set_id=?")
             .bind(set.as_bytes().as_slice())
             .execute(&pool)
             .await
@@ -1370,7 +1321,7 @@ async fn locked_governance_probe_and_recheck_use_the_same_authoritative_transact
         id(),
         owner.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(id(), node.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(id(), id(), node.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let verifier = GovernanceFenceVerifier::new(owner.fingerprint(), membership).unwrap();
@@ -1613,7 +1564,7 @@ async fn exercise_locked_governance_action(commit_atomic: bool, with_witness: bo
                     "validity": binding.validity, "ownerScope": binding.owner_scope,
                     "tenantScope": binding.tenant_scope},
                 "confirmationSetDigest": hex::encode(confirmation_digest),
-                "affectedScope": "scope", "removedAt": now}
+                "affectedScope": "scope"}
         }]
     })).unwrap();
     context.method = "POST".into();
@@ -1756,7 +1707,7 @@ async fn exercise_locked_governance_action(commit_atomic: bool, with_witness: bo
             owner: Some(owner), tenant: Some(tenant), ..
         } if owner == f.identity.user_id && tenant == f.identity.tenant_id));
         let repository = service_authority
-            .governance_policy_repository(&mut scope, &trusted, requirement, &action)
+            .governance_policy_repository(&mut scope, &trusted, vec![(requirement, &action)])
             .unwrap();
         let probe = UnifiedMutationProbe::new(&policy).unwrap();
         let UnifiedMutationProbeDecision::Candidate(candidate) =
@@ -1945,7 +1896,7 @@ async fn exercise_locked_governance_action(commit_atomic: bool, with_witness: bo
             assert_eq!(row.1, expected_digest.as_slice());
             assert_eq!(row.2, 1);
             let source_generation: u64 = sqlx::query_scalar(
-                "SELECT binding_set_generation FROM unified_auth_user_card WHERE user_card_id=?",
+                "SELECT binding_set_generation FROM memory_user_card WHERE user_card_id=?",
             )
             .bind(f.identity.user_card_id.as_bytes().as_slice())
             .fetch_one(&pool)
@@ -2211,7 +2162,8 @@ async fn exercise_locked_governance_action(commit_atomic: bool, with_witness: bo
         astral_gateway::unified_governance::UnifiedGovernanceGateway::new(
             &profile,
             vec![42; 32],
-            &format!("http://{policy_addr}"),
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{policy_addr}"))
+                .unwrap(),
         )
         .unwrap(),
     );
@@ -2265,7 +2217,7 @@ async fn exercise_locked_governance_action(commit_atomic: bool, with_witness: bo
     assert_eq!(committed.ledger().operation_count(), 1);
     assert_eq!(committed.admission().material.batch_id, batch_id);
     let generations: (u64, u64) = sqlx::query_as(
-        "SELECT c.binding_set_generation,p.source_generation FROM unified_auth_user_card c JOIN unified_auth_atomic_scope_head p ON p.aggregate_id=c.user_card_id AND p.tenant_id=c.tenant_id AND p.event_kind='CARD_BINDING_CHANGED' WHERE c.user_card_id=?",
+        "SELECT c.binding_set_generation,p.source_generation FROM memory_user_card c JOIN unified_auth_atomic_scope_head p ON p.aggregate_id=c.user_card_id AND p.tenant_id=c.tenant_id AND p.event_kind='CARD_BINDING_CHANGED' WHERE c.user_card_id=?",
     )
     .bind(f.identity.user_card_id.as_bytes().as_slice())
     .fetch_one(&pool)
@@ -2353,48 +2305,43 @@ async fn inactive_identity_and_tenant_never_authorize() {
     let request = bound.policy_request(id(), CAPTURE_DEADLINE).unwrap();
     let engine = authority.policy_engine().unwrap();
     for (table, column, key, value) in [
+        ("memory_user", "user_state", f.identity.user_id, "DISABLED"),
         (
-            "unified_auth_user",
-            "user_state",
-            f.identity.user_id,
-            "DISABLED",
-        ),
-        (
-            "unified_auth_identity_card",
+            "memory_identity_card",
             "identity_state",
             f.identity.identity_card_id,
             "DISABLED",
         ),
         (
-            "unified_auth_tenant",
+            "memory_tenant",
             "tenant_state",
             f.identity.tenant_id,
             "DISABLED",
         ),
         (
-            "unified_auth_user_card",
-            "card_state",
+            "memory_user_card",
+            "status",
             f.identity.user_card_id,
             "REVOKED",
         ),
     ] {
         // The SQL strings are fixed test cases, never composed from a request.
         let (disable, restore) = match (table, column) {
-            ("unified_auth_user", "user_state") => (
-                "UPDATE unified_auth_user SET user_state=? WHERE user_id=?",
-                "UPDATE unified_auth_user SET user_state='ACTIVE' WHERE user_id=?",
+            ("memory_user", "user_state") => (
+                "UPDATE memory_user SET user_state=? WHERE user_id=?",
+                "UPDATE memory_user SET user_state='ACTIVE' WHERE user_id=?",
             ),
-            ("unified_auth_identity_card", "identity_state") => (
-                "UPDATE unified_auth_identity_card SET identity_state=? WHERE identity_card_id=?",
-                "UPDATE unified_auth_identity_card SET identity_state='ACTIVE' WHERE identity_card_id=?",
+            ("memory_identity_card", "identity_state") => (
+                "UPDATE memory_identity_card SET identity_state=? WHERE identity_card_id=?",
+                "UPDATE memory_identity_card SET identity_state='ACTIVE' WHERE identity_card_id=?",
             ),
-            ("unified_auth_tenant", "tenant_state") => (
-                "UPDATE unified_auth_tenant SET tenant_state=? WHERE tenant_id=?",
-                "UPDATE unified_auth_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?",
+            ("memory_tenant", "tenant_state") => (
+                "UPDATE memory_tenant SET tenant_state=? WHERE tenant_id=?",
+                "UPDATE memory_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?",
             ),
-            ("unified_auth_user_card", "card_state") => (
-                "UPDATE unified_auth_user_card SET card_state=? WHERE user_card_id=?",
-                "UPDATE unified_auth_user_card SET card_state='ACTIVE' WHERE user_card_id=?",
+            ("memory_user_card", "status") => (
+                "UPDATE memory_user_card SET status=? WHERE user_card_id=?",
+                "UPDATE memory_user_card SET status='ACTIVE' WHERE user_card_id=?",
             ),
             _ => unreachable!(),
         };
@@ -2415,7 +2362,7 @@ async fn inactive_identity_and_tenant_never_authorize() {
             .await
             .unwrap();
     }
-    sqlx::query("UPDATE unified_auth_identity_card SET valid_until=? WHERE identity_card_id=?")
+    sqlx::query("UPDATE memory_identity_card SET valid_until=? WHERE identity_card_id=?")
         .bind(context.issued_at_ms / 1_000 - 1)
         .bind(f.identity.identity_card_id.as_bytes().as_slice())
         .execute(&pool)
@@ -2457,7 +2404,7 @@ async fn approved_deny_is_durable_and_source_tampering_fails_closed() {
             .unwrap();
     assert_eq!(count, 1);
 
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -2475,7 +2422,7 @@ async fn audited_deny_becomes_pending_when_its_response_validity_expires() {
     let pool = isolated_pool().await;
     let f = fixture_with_effect(&pool, false, "DENY").await;
     let (context, _) = database_clock::live_context(&pool, &f, 600).await;
-    sqlx::query("UPDATE unified_auth_identity_card SET valid_until=? WHERE identity_card_id=?")
+    sqlx::query("UPDATE memory_identity_card SET valid_until=? WHERE identity_card_id=?")
         .bind(context.issued_at_ms / 1_000 + 45)
         .bind(f.identity.identity_card_id.as_bytes().as_slice())
         .execute(&pool)
@@ -2495,14 +2442,21 @@ async fn audited_deny_becomes_pending_when_its_response_validity_expires() {
         UnifiedPolicyDecision::Deny { validity, .. } => validity.remaining().expect("fresh denial"),
         other => panic!("expected durable denial, got {other:?}"),
     };
-    let first = astral_common::unified_gateway::unified_policy_denial_response(&decision);
+    let deadline = std::time::Instant::now() + remaining + Duration::from_secs(5);
+    let first = astral_common::unified_gateway::guarded_response::hold_denial_response(
+        decision.clone(),
+        deadline,
+    )
+    .unwrap();
     assert_eq!(first.status(), axum::http::StatusCode::FORBIDDEN);
     assert_eq!(
         first.headers()["x-authorization-audit-id"],
         audit_id.to_string()
     );
     tokio::time::sleep(remaining + Duration::from_millis(25)).await;
-    let expired = astral_common::unified_gateway::unified_policy_denial_response(&decision);
+    let expired =
+        astral_common::unified_gateway::guarded_response::hold_denial_response(decision, deadline)
+            .unwrap();
     assert_eq!(
         expired.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -2573,9 +2527,17 @@ async fn http_deny_audit_failure_returns_reconciliation_id_and_never_403() {
     assert_eq!(count, 0);
 }
 
-#[tokio::test]
-#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
-async fn http_gateway_and_service_use_current_authority_end_to_end() {
+#[cfg(feature = "sdk-mapping-test-support")]
+#[path = "read_lifecycle.rs"]
+mod read_lifecycle;
+
+async fn self_read_fixture() -> (
+    MySqlPool,
+    Fixture,
+    UnifiedGatewayContext,
+    astral_common::config::JwtTokenProfile,
+    String,
+) {
     let pool = isolated_pool().await;
     let f = fixture_with_resource_and_effect(
         &pool,
@@ -2585,7 +2547,6 @@ async fn http_gateway_and_service_use_current_authority_end_to_end() {
     )
     .await;
     let (context, expiry) = database_clock::live_context(&pool, &f, 600).await;
-    let path = astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH;
     let profile = astral_common::config::JwtTokenProfile {
         algorithm: "HS256".into(),
         secret: "isolated-access-key-for-tests-0123456789".into(),
@@ -2632,6 +2593,14 @@ async fn http_gateway_and_service_use_current_authority_end_to_end() {
         .await
         .unwrap();
 
+    (pool, f, context, profile, token)
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
+async fn http_gateway_and_service_use_current_authority_end_to_end() {
+    let (pool, f, context, profile, token) = self_read_fixture().await;
+    let path = astral_common::unified_gateway::UNIFIED_SELF_CONTEXT_PATH;
     let authority = Arc::new(configured_route(&pool, &f, context.issued_at_ms / 1_000, path).await);
     let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -2650,7 +2619,8 @@ async fn http_gateway_and_service_use_current_authority_end_to_end() {
         UnifiedSelfReadGateway::new(
             &profile,
             vec![42; 32],
-            &format!("http://{upstream_addr}"),
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{upstream_addr}"))
+                .unwrap(),
             path.into(),
         )
         .unwrap(),
@@ -2796,13 +2766,19 @@ async fn real_login_gateway_and_policy_engine_form_one_authorization_chain() {
             .unwrap();
     });
     let login_gateway = Arc::new(
-        UnifiedLoginGateway::new(vec![42; 32], &format!("http://{identity_addr}")).unwrap(),
+        UnifiedLoginGateway::new(
+            vec![42; 32],
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{identity_addr}"))
+                .unwrap(),
+        )
+        .unwrap(),
     );
     let read_gateway = Arc::new(
         UnifiedSelfReadGateway::new(
             &profile,
             vec![42; 32],
-            &format!("http://{policy_addr}"),
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{policy_addr}"))
+                .unwrap(),
             path.into(),
         )
         .unwrap(),
@@ -3023,13 +2999,14 @@ async fn self_read_uses_only_memory_after_loading_and_stops_on_isolation() {
     use policy_engine::unified_request_fence::LocalRequestFence;
     let pool = crate::fresh_test_pool().await;
     let f = fixture(&pool).await;
+    complete_replica_fixture(&pool, &f).await;
     let (context, _) = database_clock::live_context(&pool, &f, 600).await;
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(64, 64).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(64, 64).unwrap());
     let checkpoint = fence.recovery_checkpoint().unwrap();
     let started = std::time::Instant::now();
-    let ttl = policy_engine::unified_request_fence::MAX_LOCAL_SERVICE_LEASE;
+    let ttl = policy_engine::unified_request_fence::MAX_RECOVERY_WINDOW;
     fence
-        .install_recovery_service_lease(&checkpoint, started, ttl)
+        .install_recovery_window(&checkpoint, started, ttl)
         .unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
     let authority = Arc::new(
@@ -3060,6 +3037,35 @@ async fn self_read_uses_only_memory_after_loading_and_stops_on_isolation() {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["userCardId"], f.identity.user_card_id.to_string());
     }
+    // A valid Gateway signature cannot substitute another identity or session
+    // for the facts installed in this node's replica.
+    let mut wrong_user = context.clone();
+    wrong_user.identity.user_id = id();
+    let mut wrong_session = context.clone();
+    wrong_session.session_id = id();
+    for wrong in [&wrong_user, &wrong_session] {
+        let response = app
+            .clone()
+            .oneshot(signed_collection_request(wrong, observed().path_and_query))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let response = app
+        .clone()
+        .oneshot(signed_collection_request(
+            &context,
+            observed().path_and_query,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
     let buffered = app
         .clone()
         .oneshot(signed_collection_request(
@@ -3084,4 +3090,471 @@ async fn self_read_uses_only_memory_after_loading_and_stops_on_isolation() {
         response.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned unified MySQL with Monitor tables"]
+async fn monitor_transaction_rechecks_and_rolls_back_duplicate_operation() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let pool = isolated_pool().await;
+    let fixture = fixture_with_rules(
+        &pool,
+        false,
+        "ALLOW",
+        "monitor".into(),
+        &["read", "create", "update", "delete"],
+        true,
+    )
+    .await;
+    let (mut context, _) = database_clock::live_context(&pool, &fixture, 600).await;
+    let authority = Arc::new(configured(&pool, &fixture, context.issued_at_ms / 1000).await);
+    let app = authority.monitor_router().await.unwrap();
+    let body = br#"{"name":"latency test","metric":"latency","threshold":100}"#;
+    let operation = id();
+    context.path_and_query = "/api/v1/monitor/alerts".into();
+    context.operation_id = Some(operation);
+    context.method = "POST".into();
+    context.body_digest = unified_gateway_body_digest(body);
+    let headers = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    for (bytes, expected) in [
+        (b"{}".as_slice(), 401),
+        (body.as_slice(), 200),
+        (body.as_slice(), 409),
+    ] {
+        let mut req = Request::post(&context.path_and_query)
+            .body(Body::from(bytes))
+            .unwrap();
+        *req.headers_mut() = headers.clone();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), expected);
+        if expected == 200 {
+            assert_eq!(
+                resp.headers()["x-authorization-audit-id"],
+                operation.to_string()
+            );
+            let data = to_bytes(resp.into_body(), 4096).await.unwrap();
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&data).unwrap()["success"]
+                    .as_bool()
+                    .unwrap()
+            );
+        }
+    }
+    context.method = "GET".into();
+    context.operation_id = None;
+    context.body_digest = unified_gateway_body_digest(b"");
+    let mut req = Request::get(&context.path_and_query)
+        .body(Body::empty())
+        .unwrap();
+    *req.headers_mut() = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let data = to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&data).unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM monitor_operation WHERE tenant_id=? AND actor_card_id=?",
+    )
+    .bind(context.identity.tenant_id.as_bytes().as_slice())
+    .bind(context.identity.user_card_id.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO monitor_separation (tenant_id,resource_a,action_a,resource_b,action_b) VALUES (?,'monitor','create','monitor','read')")
+        .bind(context.identity.tenant_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    let mut req = Request::get(&context.path_and_query)
+        .body(Body::empty())
+        .unwrap();
+    *req.headers_mut() = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let denied = app.oneshot(req).await.unwrap();
+    assert_eq!(denied.status().as_u16(), 403);
+    assert!(denied.headers().contains_key("x-authorization-audit-id"));
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
+async fn personal_security_requires_actor_and_consumes_recovery_once() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    let pool = isolated_pool().await;
+    let f = fixture_with_rules(
+        &pool,
+        false,
+        "ALLOW",
+        "personal_security".into(),
+        &["read", "verify"],
+        false,
+    )
+    .await;
+    let (mut context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let app = configured_identity(&pool, &f, &context)
+        .await
+        .security_router();
+    context.audience = "identity".into();
+    context.path_and_query = "/api/v1/auth/mfa/status".into();
+    context.method = "GET".into();
+    context.operation_id = None;
+    context.body_digest = unified_gateway_body_digest(b"");
+    let mut req = Request::get(&context.path_and_query)
+        .body(Body::empty())
+        .unwrap();
+    *req.headers_mut() = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["enabled"],
+        false
+    );
+    let code = uuid::Uuid::new_v4().simple().to_string();
+    sqlx::query("INSERT INTO unified_auth_user_mfa(user_id,generation,recovery_hashes) VALUES (?,1,JSON_ARRAY(?))")
+       .bind(context.identity.user_id.as_bytes().as_slice()).bind(format!("{:x}",Sha256::digest(code.as_bytes()))).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO unified_auth_mfa_attempt(operation_id,user_id,credential_id,credential_generation,factor_generation,family_id,outcome,attempted_at) SELECT ?,user_id,credential_id,credential_generation,1,family_id,'TOTP',UNIX_TIMESTAMP() FROM unified_auth_session WHERE session_id=?")
+       .bind(id().as_bytes().as_slice()).bind(context.session_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    context.path_and_query = "/api/v1/auth/mfa/verify".into();
+    context.method = "POST".into();
+    for (input, status, ok) in [
+        (serde_json::json!({"code":code,"userId":id()}), 400, false),
+        (serde_json::json!({"code":code}), 200, true),
+        (serde_json::json!({"code":code}), 200, false),
+    ] {
+        let body = serde_json::to_vec(&input).unwrap();
+        context.operation_id = Some(id());
+        context.body_digest = unified_gateway_body_digest(&body);
+        let mut req = Request::post(&context.path_and_query)
+            .body(Body::from(body))
+            .unwrap();
+        *req.headers_mut() = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), status);
+        if status == 200 {
+            let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["verified"],
+                ok
+            );
+        }
+    }
+}
+use astral_db::unified_bootstrap_manifest::UnifiedBootstrapManifest;
+use astral_identity::unified_identity_authority::{
+    UnifiedIdentityAuthority, UnifiedIdentityAuthorityConfig,
+};
+use ed25519_dalek::SigningKey;
+async fn configured_identity(
+    pool: &MySqlPool,
+    f: &Fixture,
+    context: &UnifiedGatewayContext,
+) -> Arc<UnifiedIdentityAuthority> {
+    let captured = capture_card_candidates(
+        pool,
+        f.identity,
+        context.issued_at_ms / 1000,
+        CaptureBudget::new(8, CAPTURE_DEADLINE).unwrap(),
+    )
+    .await
+    .unwrap();
+    let registry = captured.registry.as_ref().unwrap();
+    Arc::new(
+        UnifiedIdentityAuthority::new(
+            pool.clone(),
+            UnifiedIdentityAuthorityConfig {
+                manifest: UnifiedBootstrapManifest {
+                    database: authority(),
+                    registry_generation: registry.generation(),
+                    registry_hash: *registry.content_hash(),
+                    anchors: f.anchors.clone(),
+                },
+                governance_public_key: SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+                gateway_secret: vec![42; 32],
+                limits: limits(),
+                max_gateway_skew_ms: 60_000,
+            },
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly guarded, run-owned MySQL 8 schema"]
+async fn personal_security_enrollment_drains_and_revokes_every_credential() {
+    use astral_common::{config::JwtTokenProfile, unified_gateway::UnifiedAccessVerifier};
+    use astral_db::{
+        unified_governance_admission::UnifiedGovernanceAdmissionVerifier,
+        unified_governance_fence::{GovernanceFenceVerifier, SessionFenceVerifier},
+    };
+    use astral_identity::auth::unified::{
+        SessionBarrierAuthorityPins, SessionBarrierRelayAuthorities, UnifiedLoginService,
+        UnifiedSessionFenceSigner,
+    };
+    use astral_types::unified_authorization::{FenceMember, FenceMembership};
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use std::num::NonZeroU64;
+    use uuid::Uuid;
+    let pool = isolated_pool().await;
+    let f = fixture_with_rules(
+        &pool,
+        false,
+        "ALLOW",
+        "personal_security".into(),
+        &["enable", "read"],
+        false,
+    )
+    .await;
+    let (mut context, _) = database_clock::live_context(&pool, &f, 600).await;
+    let owner = configured_identity(&pool, &f, &context).await;
+    let user = f.identity.user_id.as_bytes().as_slice();
+    let login = Uuid::new_v4().to_string();
+    let password = Uuid::new_v4().to_string();
+    let hash = astral_identity::auth::hash_password(&password).unwrap();
+    sqlx::query("UPDATE unified_auth_credential SET login_name=?,password_hash=? WHERE user_id=?")
+        .bind(&login)
+        .bind(&hash)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO unified_auth_credential(credential_id,user_id,login_name,password_hash,credential_state,generation,mfa_required) VALUES (?,?,?,?,'ACTIVE',1,0)").bind(id().as_bytes().as_slice()).bind(user).bind(&other).bind(&hash).execute(&pool).await.unwrap();
+    let access_profile = JwtTokenProfile {
+        algorithm: "HS256".into(),
+        secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        kid: "login-access".into(),
+        issuer: "identity".into(),
+        audience: "api".into(),
+        expiry_seconds: 600,
+        ..Default::default()
+    };
+    let refresh_profile = JwtTokenProfile {
+        algorithm: "HS256".into(),
+        secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        kid: "login-refresh".into(),
+        issuer: "identity".into(),
+        audience: "session".into(),
+        expiry_seconds: 900,
+        ..Default::default()
+    };
+    let service = Arc::new(
+        UnifiedLoginService::new(
+            pool.clone(),
+            authority(),
+            &access_profile,
+            &refresh_profile,
+            CAPTURE_DEADLINE,
+        )
+        .unwrap(),
+    );
+
+    let issued = service
+        .issue(id(), &login, password.clone(), f.identity.user_card_id)
+        .await
+        .unwrap();
+    let second = service
+        .issue(id(), &other, password.clone(), f.identity.user_card_id)
+        .await
+        .unwrap();
+    let verified = UnifiedAccessVerifier::new(&access_profile)
+        .unwrap()
+        .verify(issued.access_token())
+        .unwrap();
+    let claims = verified.claims();
+    let token = verified.candidate_token_session();
+    context.session_id = claims.session_id;
+    context.family_id = claims.family_id;
+    context.session_generation = claims.session_version;
+    context.session_epoch = claims.session_epoch;
+    context.token_id = claims.token_id;
+    context.token_digest = token.token_digest;
+    context.token_expires_at = token.token_expires_at;
+    context.audience = "identity".into();
+    context.method = "POST".into();
+    context.path_and_query = "/api/v1/auth/mfa/enable".into();
+    let authority = authority();
+    let node_key = SigningKey::from_bytes(&[61; 32]);
+    let governance_key = SigningKey::from_bytes(&[62; 32]);
+    let signer = UnifiedSessionFenceSigner::new([63; 32]).unwrap();
+    let member = FenceMember::new(id(), id(), node_key.verifying_key().to_bytes()).unwrap();
+    let membership =
+        FenceMembership::prepare(id(), authority.fingerprint(), NonZeroU64::MIN, [member]).unwrap();
+    let node_verifier =
+        GovernanceFenceVerifier::new(authority.fingerprint(), membership.clone()).unwrap();
+    let governance_verifier = UnifiedGovernanceAdmissionVerifier::new(
+        authority.clone(),
+        governance_key.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let session_verifier = SessionFenceVerifier::new(
+        authority.fingerprint(),
+        membership.clone(),
+        signer.verification_key(),
+    )
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO unified_auth_gf_cluster (cluster_id,database_fingerprint,membership_generation,membership_digest,member_count,barrier_count,revision) VALUES (?,?,1,?,1,0,1)")
+        .bind(membership.cluster_id().as_bytes().as_slice()).bind(authority.fingerprint().as_slice())
+        .bind(membership.digest().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO unified_auth_gf_member (cluster_id,node_id,verification_key,incarnation_id,node_generation,membership_generation,node_state,reconciled_digest) VALUES (?,?,?,NULL,0,1,'ISOLATED',NULL)")
+        .bind(membership.cluster_id().as_bytes().as_slice()).bind(member.node_id().as_bytes().as_slice())
+        .bind(member.verification_key().as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO unified_auth_sf_cluster_state (cluster_id,barrier_count,revision) VALUES (?,0,1)")
+        .bind(membership.cluster_id().as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let incarnation = id();
+    sqlx::query("UPDATE unified_auth_gf_member SET incarnation_id=?,node_generation=1,node_state='READY',reconciled_digest=? WHERE cluster_id=? AND node_id=?")
+        .bind(incarnation.as_bytes().as_slice()).bind([64_u8; 32].as_slice())
+        .bind(membership.cluster_id().as_bytes().as_slice()).bind(member.node_id().as_bytes().as_slice())
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE unified_auth_gf_cluster SET revision=2 WHERE cluster_id=?")
+        .bind(membership.cluster_id().as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fence = std::sync::Arc::new(
+        policy_engine::unified_request_fence::LocalRequestFence::new(32, 16).unwrap(),
+    );
+    let checkpoint = fence.recovery_checkpoint().unwrap();
+    fence.record_externally_reconciled(&checkpoint).unwrap();
+    let node = astral_trustgraph::service::unified_governance_fence_node::GovernanceFenceNode::new(
+        astral_trustgraph::service::unified_governance_fence_node::GovernanceFenceNodeConfig {
+            pool: pool.clone(),
+            database: authority.clone(),
+            membership: membership.clone(),
+            node: member.node_id(),
+            incarnation,
+            generation: NonZeroU64::MIN,
+            signing_seed: [61; 32],
+            governance_key: governance_key.verifying_key().to_bytes(),
+            fence: std::sync::Arc::clone(&fence),
+        },
+    )
+    .unwrap();
+
+    let session_verifier = Arc::new(session_verifier);
+    let pins = SessionBarrierAuthorityPins {
+        relay_enabled: true,
+        authorities: Some(Arc::new(SessionBarrierRelayAuthorities {
+            membership,
+            governance_fence: Arc::new(node_verifier),
+            governance_admission: Arc::new(governance_verifier),
+            session_fence: session_verifier.clone(),
+        })),
+        signer: Some(Arc::new(signer)),
+    };
+    let app = Arc::new(Arc::try_unwrap(owner).ok().unwrap().with_security_writer(
+        service.clone(),
+        pins,
+        "local".into(),
+    ))
+    .security_router();
+    let request = |op, body: serde_json::Value| {
+        let mut context = context.clone();
+        let body = serde_json::to_vec(&body).unwrap();
+        context.operation_id = Some(op);
+        context.body_digest = unified_gateway_body_digest(&body);
+        let mut req = Request::post(&context.path_and_query)
+            .body(Body::from(body))
+            .unwrap();
+        *req.headers_mut() = encode_unified_gateway_headers(&[42; 32], &context).unwrap();
+        req
+    };
+    let enrollment = id();
+    let prepared = app
+        .clone()
+        .oneshot(request(
+            enrollment,
+            serde_json::json!({"method":"RECOVERY","password":password,"loginName":login}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prepared.status().as_u16(), 200);
+    let data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(prepared.into_body(), 4096).await.unwrap()).unwrap();
+    let op = id();
+    let req = request(
+        op,
+        serde_json::json!({"enrollmentId":enrollment,"newCode":data["recoveryCodes"][0],"password":password,"loginName":login,"refreshToken":issued.refresh_token()}),
+    );
+    let task = tokio::spawn(async move { app.oneshot(req).await.unwrap() });
+    let wire=tokio::time::timeout(Duration::from_secs(10),async{
+        loop{
+            if let Some(row)=sqlx::query("SELECT wire_bytes FROM unified_auth_sf_outbox WHERE operation_id=? AND notice_kind='PREPARE'").bind(op.as_bytes().as_slice()).fetch_optional(&pool).await.unwrap(){
+                break row.get::<Vec<u8>,_>("wire_bytes");
+            }
+            if task.is_finished(){break vec![];}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    if wire.is_empty() {
+        panic!("missing prepare: {}", task.await.unwrap().status());
+    }
+    let broker_id = astral_mq::unified_session_barrier::UnifiedSessionBarrierNotice::decode(&wire)
+        .unwrap()
+        .message_id()
+        .to_string();
+    let prepared = node
+        .prepare_session_message(&session_verifier, &wire, Some(&broker_id), CAPTURE_DEADLINE)
+        .await
+        .unwrap();
+    node.persist_session_ack(&prepared, &session_verifier, CAPTURE_DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(task.await.unwrap().status().as_u16(), 200);
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM unified_auth_session WHERE user_id=? AND session_state='ACTIVE'",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 0);
+    let marked:i64=sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_credential WHERE user_id=? AND credential_state='ACTIVE' AND mfa_required=1 AND generation=2").bind(user).fetch_one(&pool).await.unwrap();
+    assert_eq!(marked, 2);
+    let rejected = id();
+    let ctx = astral_mq::unified_session_fence::SessionFenceContext::new(
+        "local".into(),
+        rejected.to_string(),
+    )
+    .unwrap();
+    assert!(service
+        .refresh_session(rejected, second.refresh_token(), &ctx)
+        .await
+        .is_err());
+    astral_db::unified_identity_security_schema::verify_identity_security_schema(
+        &pool,
+        &authority,
+        CAPTURE_DEADLINE,
+    )
+    .await
+    .unwrap();
+    assert!(service
+        .issue_with_factor(
+            id(),
+            &other,
+            password,
+            f.identity.user_card_id,
+            Some(data["recoveryCodes"][1].as_str().unwrap().to_owned())
+        )
+        .await
+        .is_ok());
+}
+
+#[cfg(feature = "sdk-mapping-test-support")]
+async fn complete_replica_fixture(pool: &MySqlPool, f: &Fixture) {
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+        .bind(id().as_bytes().as_slice()).bind(f.confirmer.as_bytes().as_slice()).execute(pool).await.unwrap();
 }

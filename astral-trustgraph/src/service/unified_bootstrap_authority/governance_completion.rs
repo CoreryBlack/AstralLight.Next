@@ -154,64 +154,42 @@ impl UnifiedBootstrapSelfAuthority {
 }
 
 impl UnifiedBootstrapSelfAuthority {
-    pub(crate) async fn peers_covered(&self, plan: &FencePlan, request_digest: &[u8; 32]) -> bool {
-        let Ok(mut tx) = self.pool.begin().await else {
-            return false;
-        };
-        let observed = self
-            .lock_published_all_applied(
-                &mut tx,
-                plan,
-                request_digest,
-                self.limits.timeout.min(Duration::from_secs(30)),
-            )
-            .await
-            .is_ok();
-        if tx.rollback().await.is_err() {
-            return false;
+    /// The live publication worker never arbitrates across SQL participants.
+    /// Exact local persistence and the staged root are necessary, but the
+    /// distributed hold stays installed until all members confirm the result.
+    pub(in crate::service) fn finish_local_publication(
+        &self,
+        plan: &FencePlan,
+        drain: &policy_engine::unified_request_fence::LocalDrainEvidence,
+    ) -> Result<(), FenceCompletionObservationError> {
+        use policy_engine::unified_request_fence::LocalGovernanceFencePlan;
+        use FenceCompletionObservationError as Error;
+        let stage = self.replica_stage.get().ok_or(Error::Unknown)?;
+        let control = &stage.control;
+        let book = control.admitted().map_err(|_| Error::Unknown)?;
+        let op = plan.batch_id();
+        let receipt = book.receipt(op).ok_or(Error::Unknown)?;
+        let entry = book.plan(op).ok_or(Error::Unknown)?;
+        let local = LocalGovernanceFencePlan::from_fence_plan(plan).map_err(|_| Error::Conflict)?;
+        if entry.kind != astral_generation::Change::Governance
+            || entry.digest != *plan.batch_digest()
+            || entry.scopes != local.scopes()
+            || receipt.digest != entry.digest
+            || receipt.divergence.is_some()
+            || receipt.barrier_position().is_none()
+            || !receipt.status.decided()
+            || !book.drained_by(op, control.cluster().instance())
+            || !book.turn(op)
+            || self
+                .local_request_fence
+                .as_ref()
+                .is_none_or(|f| !std::sync::Arc::ptr_eq(f, control.owner().fence()))
+        {
+            return Err(Error::Conflict);
         }
-        if observed {
-            return true;
-        }
-        // Separate eligibility proof for peer drain release. It cannot be
-        // returned to callers asking for historical all-APPLIED completion.
-        let Some(pin) = self.governance_fence_verifier.as_ref() else {
-            return false;
-        };
-        let Ok(governance) = self.governance_admission_verifier() else {
-            return false;
-        };
-        let Ok(mut tx) = self.pool.begin().await else {
-            return false;
-        };
-        let timeout = self.limits.timeout.min(Duration::from_secs(30));
-        let ok = tokio::time::timeout(timeout, async {
-            let ledger = astral_db::unified_governance_fence::lock_replacement_coverage(
-                &mut tx,
-                &self.database,
-                plan,
-                request_digest,
-                pin,
-                &governance,
-                timeout,
-            )
-            .await
-            .ok()?;
-            super::governance_recovery::verify_notice_history(
-                &mut tx,
-                plan,
-                ledger.created_at(),
-                ledger.published_at(),
-                governance.pinned_key(),
-            )
-            .await
-            .ok()?;
-            self.verify_atomic_governance_plan(&mut tx, plan, &governance)
-                .await
-                .ok()?;
-            Some(())
-        })
-        .await;
-        tx.rollback().await.is_ok() && matches!(ok, Ok(Some(())))
+        control
+            .owner()
+            .finish_published_governance(plan, drain, receipt.proposal)
+            .map_err(|_| Error::Unknown)
     }
 }

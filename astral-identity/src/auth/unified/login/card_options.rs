@@ -174,6 +174,9 @@ impl UnifiedLoginService {
         after: Option<AuthorizationId>,
     ) -> Result<UnifiedCardOptions, UnifiedLoginError> {
         let credential = self.authenticate(&login, password).await?;
+        if astral_generation::request_control().is_some() {
+            return self.live_options(operation, credential, after).await;
+        }
         let mut connection = self.pool.acquire().await.map_err(unknown)?;
         connection.close_on_drop();
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -256,7 +259,7 @@ impl UnifiedLoginService {
         self.authority.verify_in_tx(tx).await.map_err(unknown)?;
         lock_authenticated_credential(tx, credential).await?;
         let now = database_time(tx).await?;
-        let identity = sqlx::query("SELECT LEFT(i.identity_card_id,17) AS identity_card_id,i.generation,i.valid_until FROM unified_auth_user u JOIN unified_auth_identity_card i ON i.user_id=u.user_id WHERE u.user_id=? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) FOR UPDATE")
+        let identity = sqlx::query("SELECT LEFT(i.identity_card_id,17) AS identity_card_id,i.generation,i.valid_until FROM memory_user u JOIN memory_identity_card i ON i.user_id=u.user_id WHERE u.user_id=? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) FOR UPDATE")
             .bind(credential.user.as_bytes().as_slice()).bind(now).bind(now)
             .fetch_optional(&mut **tx).await.map_err(unknown)?
             .ok_or(UnifiedLoginError::InvalidCredentials)?;
@@ -264,7 +267,7 @@ impl UnifiedLoginService {
         let identity_generation =
             decode_generation(identity.try_get("generation").map_err(unknown)?)?;
         let identity_until: Option<i64> = identity.try_get("valid_until").map_err(unknown)?;
-        let base = "SELECT LEFT(c.user_card_id,17) AS user_card_id,LEFT(c.tenant_id,17) AS tenant_id,c.valid_until FROM unified_auth_user_card c JOIN unified_auth_tenant t ON t.tenant_id=c.tenant_id WHERE c.user_id=? AND c.card_state='ACTIVE' AND t.tenant_state='ACTIVE' AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?)";
+        let base = "SELECT LEFT(c.user_card_id,17) AS user_card_id,LEFT(c.tenant_id,17) AS tenant_id,c.valid_until FROM memory_user_card c JOIN memory_tenant t ON t.tenant_id=c.tenant_id WHERE c.user_id=? AND c.status='ACTIVE' AND t.tenant_state='ACTIVE' AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?)";
         let statement = if after.is_some() {
             format!("{base} AND c.user_card_id>? ORDER BY c.user_card_id LIMIT 32 FOR UPDATE")
         } else {

@@ -16,10 +16,6 @@ use crate::repository::authorization_source_transaction::{
     AuthorizationSourceTransaction, InvalidationReceipt,
 };
 
-pub(crate) fn install_origin_region(region: impl Into<String>) -> Result<(), AstralError> {
-    astral_mq::invalidation::install_origin_region(region).map_err(AstralError::Config)
-}
-
 /// 进程级 origin region 只读访问：ELIGIBILITY durable invalidation intent 与
 /// evidence invalidation 共用 astral-mq 的唯一进程身份单例。
 pub(crate) fn origin_region() -> Result<String, AstralError> {

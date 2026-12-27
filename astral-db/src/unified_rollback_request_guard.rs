@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod governance;
+pub mod replica;
 pub use governance::GovernanceRollback;
 
 const ENV_WITNESS_SERVER_ID: &str = "ASTRAL_UNIFIED_WITNESS_SERVER_ID";
@@ -36,6 +37,13 @@ pub struct UnifiedRollbackRequestGuard {
 }
 
 impl UnifiedRollbackRequestGuard {
+    /// Witness a cold commitment without advancing the online rollback head.
+    pub async fn archive_commitment(
+        &self,
+        row: &crate::generation_archive::WitnessRow<'_>,
+    ) -> Result<(), crate::generation_archive::ArchiveError> {
+        self.witness.archive(row).await
+    }
     pub fn new(
         source_pool: MySqlPool,
         source_authority: UnifiedDatabaseAuthority,
@@ -76,6 +84,15 @@ impl UnifiedRollbackRequestGuard {
         Ok(guard)
     }
 
+    /// Validate pinned source, witness and root-schedule identities locally.
+    /// This constructor cannot qualify a root. Only the archive consumer
+    /// opens its connection, verifying the server identity on commit.
+    pub async fn archive_from_env(
+        pool: MySqlPool,
+        authority: UnifiedDatabaseAuthority,
+    ) -> Result<Self, WitnessError> {
+        Self::load(pool, authority, 2).await
+    }
     async fn load(
         source_pool: MySqlPool,
         source_authority: UnifiedDatabaseAuthority,
@@ -117,11 +134,12 @@ impl UnifiedRollbackRequestGuard {
             &schedule_bytes,
         )?;
         let witness_pool = MySqlPoolOptions::new()
+            // The first SQL exchange already fails closed on a stale connection.
+            // COM_PING cannot establish authority or predict a later disconnect.
+            .test_before_acquire(false)
             .max_connections(witness_connections)
             .acquire_timeout(DEFAULT_TIMEOUT)
-            .connect_with(options)
-            .await
-            .map_err(|_| WitnessError::Unknown)?;
+            .connect_lazy_with(options);
         Self::new(
             source_pool,
             source_authority,
@@ -163,6 +181,15 @@ impl UnifiedRollbackRequestGuard {
     pub async fn verified_head(
         &self,
     ) -> Result<crate::unified_rollback_source::SourceRollbackObservation, WitnessError> {
+        let source = self.read_source_head().await?;
+        let witness = self.witness.observe_head().await?;
+        compare_rollback_observations(&source, &witness)?;
+        Ok(source)
+    }
+
+    async fn read_source_head(
+        &self,
+    ) -> Result<crate::unified_rollback_source::SourceRollbackObservation, WitnessError> {
         let mut tx = self
             .source_pool
             .begin()
@@ -172,8 +199,6 @@ impl UnifiedRollbackRequestGuard {
         let rolled_back = tx.rollback().await;
         let source = source?;
         rolled_back.map_err(|_| WitnessError::Unknown)?;
-        let witness = self.witness.observe_head().await?;
-        compare_rollback_observations(&source, &witness)?;
         Ok(source)
     }
 }

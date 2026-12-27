@@ -59,7 +59,7 @@ pub async fn stage_dynamic_card_creation(
         if now < material.issued_at || now >= material.valid_until {
             return Err(Error::Conflict);
         }
-        sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+        sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
             .bind(material.user_card_id.as_bytes().as_slice())
             .bind(material.beneficiary_user_id.as_bytes().as_slice())
             .bind(material.tenant_id.as_bytes().as_slice())
@@ -71,6 +71,7 @@ pub async fn stage_dynamic_card_creation(
                 | ScopeBootstrapError::Incomplete | ScopeBootstrapError::BudgetExceeded => Error::Conflict,
                 ScopeBootstrapError::Unknown => Error::Unknown,
             })?;
+        crate::unified_rollback_request_guard::replica::inventory::record_creation(scope.transaction(), crate::unified_rollback_request_guard::replica::inventory::Creation::Card(*material.user_card_id.as_bytes())).await.map_err(|_| Error::Unknown)?;
         let later = scope.database_time(authority, timeout).await.map_err(|_| Error::Unknown)?;
         if later < now || later >= material.valid_until {
             return Err(Error::Conflict);

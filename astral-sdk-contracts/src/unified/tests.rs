@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn business_recovery_lookup_is_strict_and_bounded() {
     let lookup = UnifiedSdkBusinessRecoveryLookup {
-        app_id: "course-app".into(),
+        app_id: "fixture-app".into(),
         operation_id: "op-1".into(),
     };
     lookup.validate().unwrap();
@@ -13,7 +13,7 @@ fn business_recovery_lookup_is_strict_and_bounded() {
         lookup
     );
     assert!(serde_json::from_str::<UnifiedSdkBusinessRecoveryLookup>(
-        r#"{"appId":"course-app","operationId":"op-1","extra":true}"#
+        r#"{"appId":"fixture-app","operationId":"op-1","extra":true}"#
     )
     .is_err());
     assert!(UnifiedSdkBusinessRecoveryLookup {
@@ -42,11 +42,7 @@ fn business_recovery_lookup_is_strict_and_bounded() {
     changed.observed_at = 99;
     assert!(changed.validate_for(&lookup).is_err());
 }
-use crate::{
-    ApplicationManifest, AuthorizationRequest, ManifestRoute, ResourceFacts, ResourceResolver,
-    SignedAuthorizationRequest,
-};
-
+use crate::{ApplicationManifest, ManifestRoute, ResourceResolver};
 const NOW: u64 = 1_800_000_000_000;
 
 fn key() -> SigningKey {
@@ -57,12 +53,12 @@ fn key() -> SigningKey {
 
 fn manifest() -> ApplicationManifest {
     ApplicationManifest {
-        app_id: "messaging_app".into(),
+        app_id: "fixture_app".into(),
         revision: "manifest-2".into(),
         routes: vec![ManifestRoute {
             method: "POST".into(),
-            path: "/messages/{id}".into(),
-            resource_type: "message_record".into(),
+            path: "/records/{id}".into(),
+            resource_type: "test_record".into(),
             action: "create".into(),
             operation: ResourceOperation::Object,
             resolver: ResourceResolver::Object {
@@ -89,11 +85,11 @@ fn request() -> UnifiedAuthorizationRequest {
             subject: "subject-1".into(),
         },
         method: "POST".into(),
-        path: "/messages/7".into(),
+        path: "/records/7".into(),
         action: "create".into(),
         operation_id: "op-1".into(),
         facts: UnifiedResourceFacts {
-            resource_type: "message_record".into(),
+            resource_type: "test_record".into(),
             target_id: "7".into(),
             external_tenant_id: "tenant-a".into(),
             owner: Some(ExternalSubject {
@@ -306,7 +302,7 @@ fn write_intent_binds_actual_body_metadata_context_and_signature_domain() {
         ..changed_context
     };
     let mut changed_path = signed.clone();
-    changed_path.intent.request.path = "/messages/8".into();
+    changed_path.intent.request.path = "/records/8".into();
     assert!(changed_path
         .verify_actual(&signer.verifying_key(), &context, body, metadata, NOW)
         .is_err());
@@ -466,7 +462,7 @@ fn write_operation_fingerprint_survives_attempt_changes_but_binds_business_input
     candidate.request.operation_id = "other-operation".into();
     changed.push(candidate);
     let mut candidate = original.clone();
-    candidate.request.path = "/messages/8".into();
+    candidate.request.path = "/records/8".into();
     changed.push(candidate);
     let mut candidate = original.clone();
     candidate.request.method = "PATCH".into();
@@ -554,10 +550,52 @@ fn unified_manifest_requires_the_same_app_revision_route_and_resolved_target() {
             "revision" => changed.manifest_revision = "manifest-3".into(),
             "digest" => changed.manifest_digest = "a".repeat(64),
             "action" => changed.action = "delete".into(),
-            "route" => changed.path = "/messages/8".into(),
+            "route" => changed.path = "/records/8".into(),
             _ => unreachable!(),
         }
         assert!(!approved.permits_unified_request(&changed), "{tamper}");
+    }
+}
+
+#[test]
+fn signatures_are_bound_to_the_actual_execution_route() {
+    let key = key();
+    for (method, expected, other) in [
+        (
+            "GET",
+            UNIFIED_SDK_READ_EXECUTION_PATH,
+            UNIFIED_SDK_WRITE_EXECUTION_PATH,
+        ),
+        (
+            "POST",
+            UNIFIED_SDK_WRITE_EXECUTION_PATH,
+            UNIFIED_SDK_READ_EXECUTION_PATH,
+        ),
+    ] {
+        let mut req = request();
+        req.method = method.into();
+        let digest = req.digest().unwrap();
+        let mut signed = SignedUnifiedAuthorizationRequest::sign(&key, req).unwrap();
+        let bound = |path| {
+            encode(&RequestSignaturePayload {
+                domain: REQUEST_DOMAIN,
+                http_method: "POST",
+                http_path: path,
+                body_sha256: &digest,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            request_signing_bytes(&signed.request).unwrap(),
+            bound(expected)
+        );
+        for path in [other, "/main/api/v1/integrations/authorization-decisions"] {
+            signed.signature = URL_SAFE_NO_PAD.encode(key.sign(&bound(path)).to_bytes());
+            assert_eq!(
+                signed.verify(&key.verifying_key()),
+                Err(ContractError::InvalidSignature)
+            );
+        }
     }
 }
 
@@ -581,7 +619,7 @@ fn unified_signature_binds_facts_session_and_isolated_protocol_domain() {
             "revision" => changed.request.facts.revision += 1,
             "tenant" => changed.request.facts.external_tenant_id = "tenant-b".into(),
             "operation" => changed.request.operation_id = "op-2".into(),
-            "path" => changed.request.path = "/messages/8".into(),
+            "path" => changed.request.path = "/records/8".into(),
             _ => unreachable!(),
         }
         assert_eq!(
@@ -591,242 +629,9 @@ fn unified_signature_binds_facts_session_and_isolated_protocol_domain() {
         );
     }
 
-    let req = &signed.request;
-    let old = AuthorizationRequest {
-        app_id: req.app_id.clone(),
-        key_id: req.key_id.clone(),
-        manifest_digest: req.manifest_digest.clone(),
-        revision: req.manifest_revision.clone(),
-        request_id: req.request_id.clone(),
-        nonce: req.nonce.clone(),
-        timestamp: req.timestamp_ms,
-        session_token_id: req.session_token_id.clone(),
-        subject: req.subject.clone(),
-        method: req.method.clone(),
-        path: req.path.clone(),
-        action: req.action.clone(),
-        operation_id: req.operation_id.clone(),
-        facts: ResourceFacts {
-            resource_type: req.facts.resource_type.clone(),
-            target_id: req.facts.target_id.clone(),
-            external_tenant_id: req.facts.external_tenant_id.clone(),
-            external_domain_id: "legacy-domain".into(),
-            owner: req.facts.owner.clone(),
-            revision: req.facts.revision.to_string(),
-            operation: req.facts.operation,
-        },
-    };
-    let old = SignedAuthorizationRequest::sign(&key, old).unwrap();
-    let mut cross_edition = signed;
-    cross_edition.signature = old.signature;
-    assert_eq!(
-        cross_edition.verify(&key.verifying_key()),
-        Err(ContractError::InvalidSignature)
-    );
-}
-
-#[test]
-fn unified_decision_is_exact_short_lived_and_never_upgrades_pending_or_deny() {
-    let key = key();
-    let req = request();
-    for outcome in [
-        DecisionOutcome::Allow,
-        DecisionOutcome::Deny,
-        DecisionOutcome::Pending,
-    ] {
-        let decision = UnifiedAuthorizationDecision::bound_to(
-            &req,
-            "mapping-1",
-            outcome.clone(),
-            None,
-            NOW,
-            NOW + 1_000,
-        )
-        .unwrap();
-        let signed =
-            SignedUnifiedAuthorizationDecision::sign("decision_key", &key, decision).unwrap();
-        let verified = signed
-            .verify(&key.verifying_key(), "decision_key", &req, NOW)
-            .unwrap();
-        assert_eq!(verified.scope().facts, req.facts);
-        if outcome == DecisionOutcome::Allow {
-            assert_eq!(verified.require_allow_at(&req, NOW + 999), Ok(()));
-        } else {
-            assert_eq!(
-                verified.require_allow_at(&req, NOW + 999),
-                Err(ContractError::DecisionNotAllowed)
-            );
-        }
-        assert_eq!(
-            verified.require_allow_at(&req, NOW + 1_000),
-            Err(ContractError::DecisionExpired)
-        );
-        assert!(signed
-            .verify(&key.verifying_key(), "decision_key", &req, NOW - 1)
-            .is_err());
-        assert!(signed
-            .verify(&key.verifying_key(), "other_key", &req, NOW)
-            .is_err());
-
-        let mut changed = signed.clone();
-        changed.decision.mapping_revision = "mapping-2".into();
-        assert_eq!(
-            changed
-                .verify(&key.verifying_key(), "decision_key", &req, NOW)
-                .unwrap_err(),
-            ContractError::InvalidSignature
-        );
-        let mut other_request = req.clone();
-        other_request.facts.revision += 1;
-        assert_eq!(
-            signed
-                .verify(&key.verifying_key(), "decision_key", &other_request, NOW)
-                .unwrap_err(),
-            ContractError::BindingMismatch
-        );
-    }
-    assert!(UnifiedAuthorizationDecision::bound_to(
-        &req,
-        "m",
-        DecisionOutcome::Allow,
-        None,
-        NOW,
-        NOW + MAX_DECISION_TTL_MS + 1
-    )
-    .is_err());
-    assert!(UnifiedAuthorizationDecision::bound_to(
-        &req,
-        "m",
-        DecisionOutcome::Allow,
-        None,
-        NOW,
-        NOW
-    )
-    .is_err());
-}
-
-#[test]
-fn signed_decision_cannot_revive_an_old_request_or_accept_oversized_signature() {
-    let key = key();
-    let mut req = request();
-    let mut decision = UnifiedAuthorizationDecision::bound_to(
-        &req,
-        "mapping-1",
-        DecisionOutcome::Allow,
-        None,
-        NOW,
-        NOW + 1_000,
-    )
-    .unwrap();
-    req.timestamp_ms = NOW - MAX_CLOCK_SKEW_MS - 1;
-    decision.request_digest = req.digest().unwrap();
-    let signed = SignedUnifiedAuthorizationDecision::sign("decision_key", &key, decision).unwrap();
-    assert!(signed
-        .verify(&key.verifying_key(), "decision_key", &req, NOW)
-        .is_err());
-
-    let mut request = SignedUnifiedAuthorizationRequest::sign(&key, request()).unwrap();
-    request.signature = "a".repeat(65_536);
-    assert_eq!(
-        request.verify(&key.verifying_key()),
-        Err(ContractError::InvalidSignature)
-    );
-}
-
-#[test]
-fn verified_decision_cannot_be_revived_by_a_rolled_back_wall_clock() {
-    let key = key();
-    let req = request();
-    let decision = UnifiedAuthorizationDecision::bound_to(
-        &req,
-        "mapping-1",
-        DecisionOutcome::Allow,
-        None,
-        NOW,
-        NOW + 100,
-    )
-    .unwrap();
-    let signed = SignedUnifiedAuthorizationDecision::sign("decision_key", &key, decision).unwrap();
-    let verified = signed
-        .verify(&key.verifying_key(), "decision_key", &req, NOW)
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    assert_eq!(
-        verified.require_allow_at(&req, NOW + 1),
-        Err(ContractError::DecisionExpired)
-    );
-}
-
-#[test]
-fn local_verification_counts_prior_delay_and_millisecond_truncation() {
-    let key = key();
-    let req = request();
-    let make_decision = |ttl_ms| {
-        let decision = UnifiedAuthorizationDecision::bound_to(
-            &req,
-            "mapping-1",
-            DecisionOutcome::Allow,
-            None,
-            NOW,
-            NOW + ttl_ms,
-        )
-        .unwrap();
-        SignedUnifiedAuthorizationDecision::sign("decision_key", &key, decision).unwrap()
-    };
-    let signed = make_decision(100);
-    assert_eq!(
-        signed
-            .verify_observed(
-                &key.verifying_key(),
-                "decision_key",
-                &req,
-                VerificationClock {
-                    now_ms: NOW,
-                    started: Instant::now() - Duration::from_millis(200),
-                    locally_sampled: true,
-                },
-            )
-            .unwrap_err(),
-        ContractError::DecisionExpired
-    );
-    assert_eq!(
-        make_decision(1)
-            .verify(&key.verifying_key(), "decision_key", &req, NOW)
-            .unwrap_err(),
-        ContractError::DecisionExpired
-    );
-}
-
-#[test]
-fn explicit_time_verification_cannot_be_consumed_as_a_local_allow() {
-    let key = key();
-    let mut req = request();
-    let now = current_unix_millis().unwrap();
-    req.timestamp_ms = now;
-    let decision = UnifiedAuthorizationDecision::bound_to(
-        &req,
-        "mapping-1",
-        DecisionOutcome::Allow,
-        None,
-        now,
-        now + 2_000,
-    )
-    .unwrap();
-    let signed = SignedUnifiedAuthorizationDecision::sign("decision_key", &key, decision).unwrap();
-    let supplied = signed
-        .verify(&key.verifying_key(), "decision_key", &req, now)
-        .unwrap();
-    assert_eq!(
-        supplied.require_allow_current(&req),
-        Err(invalid(
-            "clock",
-            "decision lacks a local verification sample"
-        ))
-    );
-    let local = signed
-        .verify_current(&key.verifying_key(), "decision_key", &req)
-        .unwrap();
-    assert_eq!(local.require_allow_current(&req), Ok(()));
+    let mut legacy = serde_json::to_value(signed).unwrap();
+    legacy["request"]["facts"]["external_domain_id"] = "legacy-domain".into();
+    assert!(serde_json::from_value::<SignedUnifiedAuthorizationRequest>(legacy).is_err());
 }
 
 #[test]

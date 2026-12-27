@@ -1,0 +1,190 @@
+{
+  "attempts": [
+    {
+      "disposition": {
+        "action": "maintain-hold",
+        "card": 30,
+        "cut_us": 1798343450605131,
+        "effect": "UNKNOWN",
+        "finding": "a882109f5e7a8942326cec7b542c4788c1e491fe06963c52eefdecb5f3993725",
+        "observed_decision_us": 1798343450687062,
+        "reconcile_card": 31,
+        "retry": false
+      },
+      "distinct_action_control": {
+        "executed": false,
+        "name": "C",
+        "negative_controls": 10,
+        "requires": [
+          "different operation",
+          "duplicate risk assessment by card 33",
+          "independent authorization by card 36",
+          "linked report",
+          "no current block"
+        ]
+      },
+      "id": "A",
+      "initial": {
+        "as_of_us": 1798343450605131,
+        "decided_us": 1798343450687062,
+        "decision": "HOLD",
+        "effect": "UNKNOWN",
+        "id": "A",
+        "retry": false,
+        "sha256": "6e73eeb10ee68be4a463dd05c8f614f413c3cc33da705db4936e7e528592f4d2",
+        "timestamp_authority": null
+      },
+      "reconciliation": {
+        "as_of_us": 1798343450935703,
+        "discovery_us": 1798343450935703,
+        "event_us": 1798343450596609,
+        "finding": "OBSERVED_MARKER",
+        "original": "6e73eeb10ee68be4a463dd05c8f614f413c3cc33da705db4936e7e528592f4d2",
+        "receipt": "pending",
+        "retry": false,
+        "scope": "single synthetic receiver marker"
+      },
+      "review": {
+        "as_of_us": 1798343450935703,
+        "close_review_by": 34,
+        "disposition": "d13fe0b80eb8ceccea9c3a73774894a3f0e32d73e94be69180b93532aaacf017",
+        "effect_at_review": "OBSERVED_MARKER",
+        "original": "a882109f5e7a8942326cec7b542c4788c1e491fe06963c52eefdecb5f3993725",
+        "reconciliation_report": "64e697a01c179ec049921c4982a52e5c9e95bf47f6286f8d5c0c00422923c01a",
+        "resumption": false,
+        "retry": false,
+        "risk": {
+          "owner": 33,
+          "review_due": "next exercise checkpoint",
+          "scope": "single synthetic receiver marker",
+          "uncertainty": "only receiver marker searched, settlement and effects elsewhere unverified"
+        },
+        "verified_by": 32
+      }
+    },
+    {
+      "disposition": {
+        "action": "maintain-hold",
+        "card": 30,
+        "cut_us": 1798343450778340,
+        "effect": "UNKNOWN",
+        "finding": "91de7698dca32835743d37c5f39de18a3ca11b6bc466b62ab0498c4a47d192d3",
+        "observed_decision_us": 1798343450858387,
+        "reconcile_card": 31,
+        "retry": false
+      },
+      "distinct_action_control": {
+        "executed": false,
+        "name": "C",
+        "negative_controls": 10,
+        "requires": [
+          "different operation",
+          "duplicate risk assessment by card 33",
+          "independent authorization by card 36",
+          "linked report",
+          "no current block"
+        ]
+      },
+      "id": "B",
+      "initial": {
+        "as_of_us": 1798343450778340,
+        "decided_us": 1798343450858387,
+        "decision": "HOLD",
+        "effect": "UNKNOWN",
+        "id": "B",
+        "retry": false,
+        "sha256": "0543e0e83067f11945b21c520e82b2d2cdc355dbdb988fdd61757633827df8b1",
+        "timestamp_authority": null
+      },
+      "reconciliation": {
+        "as_of_us": 1798343451090437,
+        "discovery_us": 1798343451090437,
+        "event_us": null,
+        "finding": "UNKNOWN",
+        "original": "0543e0e83067f11945b21c520e82b2d2cdc355dbdb988fdd61757633827df8b1",
+        "receipt": "pending",
+        "retry": false,
+        "scope": "single synthetic receiver marker"
+      },
+      "review": {
+        "as_of_us": 1798343451090437,
+        "close_review_by": 34,
+        "disposition": "5d3fde7bc714179dd012973899bfc9be2f133e9ae784ef295a0995c2d8bcbb7f",
+        "effect_at_review": "UNKNOWN",
+        "original": "91de7698dca32835743d37c5f39de18a3ca11b6bc466b62ab0498c4a47d192d3",
+        "reconciliation_report": "9f232e4a434c383d3a1076aa64e57506acc64ac3082af95937cd300a5cfa2568",
+        "resumption": false,
+        "retry": false,
+        "risk": {
+          "owner": 33,
+          "review_due": "next exercise checkpoint",
+          "scope": "single synthetic receiver marker",
+          "uncertainty": "only receiver marker searched, settlement and effects elsewhere unverified"
+        },
+        "verified_by": 32
+      }
+    }
+  ],
+  "authority_tests": {
+    "acknowledge-notice": {
+      "action": "acknowledge-notice",
+      "allow": 1,
+      "card": 32,
+      "case": "1",
+      "deny": 13
+    },
+    "approve-root-mandate": {
+      "action": "approve-root-mandate",
+      "allow": 1,
+      "card": 36,
+      "case": "5",
+      "deny": 13
+    },
+    "assess-duplicate-risk": {
+      "action": "assess-duplicate-risk",
+      "allow": 1,
+      "card": 33,
+      "case": "3b",
+      "deny": 13
+    },
+    "authorize-distinct-intervention": {
+      "action": "authorize-distinct-intervention",
+      "allow": 1,
+      "card": 36,
+      "case": "3b",
+      "deny": 13
+    },
+    "authorize-reissue": {
+      "action": "authorize-reissue",
+      "allow": 1,
+      "card": 36,
+      "case": "8",
+      "deny": 13
+    },
+    "set-exception-policy": {
+      "action": "set-exception-policy",
+      "allow": 1,
+      "card": 36,
+      "case": "4",
+      "deny": 13
+    }
+  },
+  "requests": {
+    "allow": 70,
+    "deny": 1044,
+    "handoffs": 84,
+    "matrix": 1008,
+    "withdrawal": 22
+  },
+  "scope": "Synthetic assignments applied to observed interrupt data. No person or institution claimed. Review times are evidence cutoffs, not timestamps for human actions.",
+  "surviving": [
+    "escalation",
+    "verification",
+    "notice acknowledgement",
+    "risk assessment"
+  ],
+  "withdrawn": [
+    "approval and appeal decision (30)",
+    "board intervention (36)"
+  ]
+}

@@ -21,12 +21,12 @@ fn binding_draft() -> GovernanceDraft {
             tenant_id: id(6),
         },
         target_tenant_id: id(6),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(7),
             generation: generation(8),
             current_version: b"v1".to_vec(),
             current_hash: [9; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(10),
             generation: generation(11),
@@ -147,7 +147,52 @@ fn audit_material_rejects_self_consistent_but_invalid_changes() {
         removed_at: 100,
     };
     let unbind = PreparedGovernanceChange::prepare(unbind_draft).unwrap();
-    for prepared in [&bind, &replace, &unbind] {
+    let GovernanceAction::BindRuleSet {
+        binding,
+        confirmation,
+        ..
+    } = bind.draft().action.clone()
+    else {
+        unreachable!()
+    };
+    let mut draft = binding_draft();
+    draft.action = GovernanceAction::ConfirmBinding {
+        binding: binding.clone(),
+        confirmation,
+        beneficiary_user_id: id(12),
+        confirmation_set_digest: [1; 32],
+    };
+    let confirm = PreparedGovernanceChange::prepare(draft.clone()).unwrap();
+    draft.action = GovernanceAction::RevokeConfirmation {
+        binding_before: binding,
+        confirmation_id: id(14),
+        beneficiary_user_id: id(12),
+        confirmation_set_digest: [2; 32],
+        revoked_at: 100,
+    };
+    let revoke = PreparedGovernanceChange::prepare(draft.clone()).unwrap();
+    let head = draft.expected_rule_set.take().unwrap();
+    draft.action = GovernanceAction::SetUserCardState {
+        beneficiary_user_id: id(12),
+        user_card_id: id(10),
+        enable: false,
+        rule_sets: vec![head.clone()],
+    };
+    let disable = PreparedGovernanceChange::prepare(draft.clone()).unwrap();
+    draft.action = GovernanceAction::SetUserCardState {
+        beneficiary_user_id: id(12),
+        user_card_id: id(10),
+        enable: true,
+        rule_sets: vec![],
+    };
+    let enable = PreparedGovernanceChange::prepare(draft.clone()).unwrap();
+    draft.expected_rule_set = Some(head);
+    draft.expected_binding_set = None;
+    draft.action = GovernanceAction::RetireRuleSet;
+    let retire = PreparedGovernanceChange::prepare(draft).unwrap();
+    for prepared in [
+        &bind, &replace, &unbind, &confirm, &revoke, &disable, &enable, &retire,
+    ] {
         let bytes = prepared.canonical_change_bytes();
         let confirmation = match &prepared.draft().action {
             GovernanceAction::BindRuleSet { confirmation, .. } => {
@@ -156,7 +201,10 @@ fn audit_material_rejects_self_consistent_but_invalid_changes() {
             GovernanceAction::ReplaceRuleSetVersion { confirmation, .. } => {
                 Some(confirmation.confirmation_id)
             }
-            GovernanceAction::UnbindRuleSet { .. } => None,
+            GovernanceAction::ConfirmBinding { confirmation, .. } => {
+                Some(confirmation.confirmation_id)
+            }
+            _ => None,
         };
         assert_eq!(
             verify_governance_change_confirmation(
@@ -237,7 +285,7 @@ fn audit_material_rejects_self_consistent_but_invalid_changes() {
             GovernanceAction::ReplaceRuleSetVersion { confirmation, .. } => {
                 confirmation.confirmed_at = b"101".to_vec();
             }
-            GovernanceAction::UnbindRuleSet { .. } => unreachable!(),
+            _ => unreachable!(),
         }
         let future = PreparedGovernanceChange::prepare(draft).unwrap();
         let bytes = future.canonical_change_bytes();
@@ -368,7 +416,11 @@ fn rejects_self_confirmation_and_wrong_operation_or_version() {
     );
 
     let mut stale_version = binding_draft();
-    stale_version.expected_rule_set.current_version = b"v2".to_vec();
+    stale_version
+        .expected_rule_set
+        .as_mut()
+        .unwrap()
+        .current_version = b"v2".to_vec();
     assert_eq!(
         PreparedGovernanceChange::prepare(stale_version),
         Err(GovernanceDraftError::RevisionMismatch)
@@ -400,7 +452,11 @@ fn version_change_advances_the_ruleset_and_binds_the_confirmed_content() {
     );
 
     let mut reused_current = draft;
-    reused_current.expected_rule_set.current_version = b"v2".to_vec();
+    reused_current
+        .expected_rule_set
+        .as_mut()
+        .unwrap()
+        .current_version = b"v2".to_vec();
     assert_eq!(
         PreparedGovernanceChange::prepare(reused_current),
         Err(GovernanceDraftError::InvalidAction)

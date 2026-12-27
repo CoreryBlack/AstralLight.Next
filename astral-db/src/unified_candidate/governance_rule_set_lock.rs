@@ -130,10 +130,19 @@ async fn lock_inner(
     batch: &GovernanceBatch,
 ) -> Result<(Vec<RuleSetStepCandidate>, Vec<RuleSetVersionCandidate>), GovernanceBindingLockError> {
     authority.verify_in_tx(transaction).await.map_err(unknown)?;
+    let rows = lock_rows(transaction, batch).await?;
+    authority.verify_in_tx(transaction).await.map_err(unknown)?;
+    Ok(rows)
+}
+
+pub(super) async fn lock_rows(
+    transaction: &mut Transaction<'_, MySql>,
+    batch: &GovernanceBatch,
+) -> Result<(Vec<RuleSetStepCandidate>, Vec<RuleSetVersionCandidate>), GovernanceBindingLockError> {
     let mut sets = BTreeSet::new();
     let mut new_versions = BTreeSet::new();
     for change in batch.changes() {
-        sets.insert(change.draft().expected_rule_set.rule_set_id);
+        sets.extend(change.draft().rule_sets().iter().map(|h| h.rule_set_id));
         if let GovernanceAction::ReplaceRuleSetVersion {
             rule_set_id,
             version,
@@ -152,13 +161,15 @@ async fn lock_inner(
     let mut versions = Vec::with_capacity(sets.len());
     let mut remaining_bytes = MAX_TOTAL_BYTES;
     for set_id in sets {
-        let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id, LEFT(current_version,256) AS current_version, LEFT(rule_set_state,17) AS rule_set_state, generation FROM unified_auth_rule_set WHERE rule_set_id=? FOR UPDATE")
+        let row = sqlx::query("SELECT LEFT(owner_tenant_id,17) AS owner_tenant_id, LEFT(current_version_bytes,256) AS current_version_bytes, LEFT(status,17) AS status, r.generation,LEFT(version_bytes,256) AS version_bytes, LEFT(content_bytes,16777217) AS content_bytes, LEFT(timestamp_bytes,256) AS timestamp_bytes, LEFT(hash_input_bytes,16778241) AS hash_input_bytes, LEFT(hash_bytes,33) AS hash_bytes
+         FROM memory_rule_set r STRAIGHT_JOIN memory_rule_set_version v
+         ON v.rule_set_id=r.rule_set_id AND v.version_bytes=r.current_version_bytes WHERE r.rule_set_id=? FOR UPDATE")
             .bind(set_id.as_bytes().as_slice())
             .fetch_optional(&mut **transaction).await.map_err(unknown)?
             .ok_or(GovernanceBindingLockError::Conflict)?;
         let owner = id(row.try_get("owner_tenant_id").map_err(unknown)?).map_err(conflict)?;
-        let version: Vec<u8> = row.try_get("current_version").map_err(unknown)?;
-        let state: Vec<u8> = row.try_get("rule_set_state").map_err(unknown)?;
+        let version: Vec<u8> = row.try_get("current_version_bytes").map_err(unknown)?;
+        let state: Vec<u8> = row.try_get("status").map_err(unknown)?;
         let revision = generation(row.try_get("generation").map_err(unknown)?).map_err(conflict)?;
         if owner != batch.target_tenant_id() || version.is_empty() || version.len() > 255 {
             return Err(GovernanceBindingLockError::Conflict);
@@ -168,10 +179,6 @@ async fn lock_inner(
             b"RETIRED" => RuleSetState::Retired,
             _ => return Err(GovernanceBindingLockError::Conflict),
         };
-        let row = sqlx::query("SELECT LEFT(version_bytes,256) AS version_bytes, LEFT(content_bytes,16777217) AS content_bytes, LEFT(timestamp_bytes,256) AS timestamp_bytes, LEFT(hash_input_bytes,16778241) AS hash_input_bytes, LEFT(hash_bytes,33) AS hash_bytes FROM unified_auth_rule_set_version WHERE rule_set_id=? AND version_bytes=? FOR UPDATE")
-            .bind(set_id.as_bytes().as_slice()).bind(&version)
-            .fetch_optional(&mut **transaction).await.map_err(unknown)?
-            .ok_or(GovernanceBindingLockError::Conflict)?;
         let stored_version: Vec<u8> = row.try_get("version_bytes").map_err(unknown)?;
         let content: Vec<u8> = row.try_get("content_bytes").map_err(unknown)?;
         let timestamp: Vec<u8> = row.try_get("timestamp_bytes").map_err(unknown)?;
@@ -220,7 +227,7 @@ async fn lock_inner(
         });
     }
     for (set_id, version) in new_versions {
-        let existing = sqlx::query("SELECT version_bytes FROM unified_auth_rule_set_version WHERE rule_set_id=? AND version_bytes=? FOR UPDATE")
+        let existing = sqlx::query("SELECT version_bytes FROM memory_rule_set_version WHERE rule_set_id=? AND version_bytes=? FOR UPDATE")
             .bind(set_id.as_bytes().as_slice()).bind(version)
             .fetch_optional(&mut **transaction).await.map_err(unknown)?;
         if existing.is_some() {
@@ -233,6 +240,5 @@ async fn lock_inner(
         | RuleSetSequenceError::Incomplete
         | RuleSetSequenceError::Conflict => GovernanceBindingLockError::Conflict,
     })?;
-    authority.verify_in_tx(transaction).await.map_err(unknown)?;
     Ok((steps, versions))
 }

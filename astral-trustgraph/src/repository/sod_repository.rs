@@ -4,13 +4,7 @@
 //! 冲突检测的比对逻辑（内存循环）保留在 service/handler，数据访问收口本层。
 //!
 //! 卡权限读取（`card_permissions` / `card_has_permission`）一律派生自
-//! Rust-owned published card evidence：读取统一经
-//! `astral_db::cached_load_published_card_grant_evidence`（进程内 evidence
-//! 缓存 + 指针对牌：命中前提是当前指针版本组 + 缓存时代与填充时刻逐项相等
-//! 且复读未漂移；miss/漂移回源严格 reader
-//! `astral_db::load_published_card_grant_evidence` 在单个短事务内锁定并整链
-//! 校验）；不存在 legacy 快照 / 旧链 head / raw source 回退——对牌失败与
-//! 读取失败同样报错，绝不降级为空证据。
+//! 保留业务的诊断读取只使用锁定的已发布证据，失败时拒绝。
 //!
 //! ## sod_policy 写路径 source writer 栅栏
 //!
@@ -27,7 +21,7 @@ use sqlx::MySqlPool;
 
 use astral_db::memory_projection_hub::SourceTransactionGuard;
 use astral_db::{
-    cached_load_published_card_grant_evidence, sod_load_card_tenant, sod_partner_matches_grant,
+    load_published_card_grant_evidence, sod_load_card_tenant, sod_partner_matches_grant,
     sod_resource_type_from_scoped_key, AuthorizationEvidenceError,
 };
 use astral_db::{validate_dynamic_sod_condition_script, MAX_DYNAMIC_CONDITION_SCRIPT_BYTES};
@@ -224,7 +218,7 @@ impl SqlxSodRepository {
     /// - tenant 定位输入：`sod_load_card_tenant`（`user_card.tenant_id`；缺失/
     ///   非正 → 稳定前缀 `sod_card_tenant_missing;` 报错，绝不折算成空证据）；
     /// - 卡级 lens：不按 user 收窄、不限 domain（对齐 astral-db 卡级摘要语义）；
-    /// - 读取经进程内 evidence 缓存 + 指针对牌（miss/漂移回源）：严格 reader
+    /// - 读取锁定的已发布证据：严格 reader
     ///   在单短事务内 FOR UPDATE 锁定当前指针并复核未漂移，"读取后复核"语义
     ///   由 reader 与对牌双读协议共同承担；
     /// - Ready 证据再过一次合同校验（纵深防御，对齐 astral-db 卡级摘要）：
@@ -235,7 +229,7 @@ impl SqlxSodRepository {
     async fn load_card_evidence(
         &self,
         card_id: i64,
-    ) -> Result<std::sync::Arc<PublishedCardAuthorization>, AstralError> {
+    ) -> Result<PublishedCardAuthorization, AstralError> {
         let tenant_id = sod_load_card_tenant(&self.db, card_id)
             .await
             .map_err(db_error)?;
@@ -246,7 +240,7 @@ impl SqlxSodRepository {
             user_filter: None,
             domain: DomainScopeRequirement::Unconstrained,
         };
-        match cached_load_published_card_grant_evidence(&self.db, &scope).await {
+        match load_published_card_grant_evidence(&self.db, &scope).await {
             Ok(evidence) => {
                 if let Err(contract_error) = evidence.validate() {
                     return Err(AstralError::Database(format!(
@@ -710,8 +704,8 @@ mod tests {
         assert!(!production.contains("ensure_sod_card_gate_readable"));
         assert!(!production.contains("ensure_sod_card_gate_unchanged"));
 
-        // 新链数据通路在位（经指针对牌的进程内 evidence 缓存入口回源严格 reader）
-        assert!(production.contains("cached_load_published_card_grant_evidence"));
+        // 新链数据通路在位（锁定的已发布证据）
+        assert!(production.contains("load_published_card_grant_evidence"));
         assert!(production.contains("sod_load_card_tenant"));
         assert!(production.contains("PublishedCardEvidenceScope"));
         assert!(production.contains("sod_resource_type_from_scoped_key"));

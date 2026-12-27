@@ -19,10 +19,6 @@ use tower::ServiceExt;
 
 use super::*;
 
-#[cfg(unix)]
-#[path = "sdk_mapping_governance/process_deployment.rs"]
-mod process_deployment;
-
 #[path = "sdk_mapping_governance/expiry.rs"]
 mod expiry;
 #[path = "sdk_mapping_governance/reconcile_http.rs"]
@@ -366,20 +362,18 @@ async fn governance_creation_denials_hold_fence_until_body_is_consumed() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-            "user_card" => sqlx::query_scalar(
-                "SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?",
-            )
-            .bind(target.as_bytes().as_slice())
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-            _ => {
-                sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+            "user_card" => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?")
                     .bind(target.as_bytes().as_slice())
                     .fetch_one(&pool)
                     .await
                     .unwrap()
             }
+            _ => sqlx::query_scalar("SELECT COUNT(*) FROM memory_rule_set WHERE rule_set_id=?")
+                .bind(target.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
         };
         assert_eq!(changed, 0);
     }
@@ -469,13 +463,13 @@ async fn creation_success_and_reconcile_hold_fence_until_body_is_consumed() {
                 .unwrap();
         }
         let count: i64 = if resource == "user_card" {
-            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?")
                 .bind(target.as_bytes().as_slice())
                 .fetch_one(&pool)
                 .await
                 .unwrap()
         } else {
-            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_rule_set WHERE rule_set_id=?")
                 .bind(target.as_bytes().as_slice())
                 .fetch_one(&pool)
                 .await
@@ -581,13 +575,13 @@ async fn creation_holds_fence_during_delayed_commit_reply() {
         );
         assert_eq!(fence.operation_drained(fence_operation, [92; 32]), Ok(true));
         let count: i64 = if resource == "user_card" {
-            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?")
                 .bind(target.as_bytes().as_slice())
                 .fetch_one(&pool)
                 .await
                 .unwrap()
         } else {
-            sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_rule_set WHERE rule_set_id=?")
                 .bind(target.as_bytes().as_slice())
                 .fetch_one(&pool)
                 .await
@@ -893,15 +887,15 @@ async fn lost_commit_reply_isolates_creation_and_mapping_nodes() {
             .unwrap());
         assert_eq!(fence.is_isolated(), Ok(true));
         let count: i64 = match resource {
-            "user_card" => sqlx::query_scalar(
-                "SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?",
-            )
-            .bind(target.as_bytes().as_slice())
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
+            "user_card" => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?")
+                    .bind(target.as_bytes().as_slice())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
             "rule_set" => {
-                sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?")
+                sqlx::query_scalar("SELECT COUNT(*) FROM memory_rule_set WHERE rule_set_id=?")
                     .bind(target.as_bytes().as_slice())
                     .fetch_one(&pool)
                     .await
@@ -988,7 +982,7 @@ async fn cancelling_dispatched_creation_isolates_before_fence_release() {
     assert!(request_task.await.unwrap_err().is_cancelled());
     assert_eq!(fence.is_isolated(), Ok(true));
     let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?")
             .bind(target.as_bytes().as_slice())
             .fetch_one(&pool)
             .await
@@ -1013,8 +1007,14 @@ async fn sdk_mapping_governance_commits_rechecks_and_rejects_replay() {
     .await;
     let (context, expiry) = database_clock::live_context(&pool, &f, 600).await;
     let child = id();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,?,'ACTIVE')")
-        .bind(child.as_bytes().as_slice()).bind(f.identity.tenant_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO memory_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,?,'ACTIVE')",
+    )
+    .bind(child.as_bytes().as_slice())
+    .bind(f.identity.tenant_id.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE unified_auth_tenant_tree_head SET generation=2 WHERE singleton_id=1")
         .execute(&pool)
         .await
@@ -1324,8 +1324,14 @@ async fn sdk_mapping_governance_move_requires_permission_in_both_tenants() {
     .await;
     let (context, expiry) = database_clock::live_context(&pool, &f, 600).await;
     let child = id();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,?,'ACTIVE')")
-        .bind(child.as_bytes().as_slice()).bind(f.identity.tenant_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO memory_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,?,'ACTIVE')",
+    )
+    .bind(child.as_bytes().as_slice())
+    .bind(f.identity.tenant_id.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE unified_auth_tenant_tree_head SET generation=2 WHERE singleton_id=1")
         .execute(&pool)
         .await
@@ -1376,7 +1382,7 @@ async fn sdk_mapping_governance_move_requires_permission_in_both_tenants() {
 }
 
 #[tokio::test]
-#[ignore = "requires an empty run-owned MySQL 8 database and built service binaries"]
+#[ignore = "requires an empty run-owned MySQL 8 database and the SDK inspection CLI"]
 async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
     use astral_db::unified_sdk_mapping::{
         inspect_sdk_mapping_trigger_absence, verify_sdk_mapping_writer_privileges,
@@ -1386,8 +1392,12 @@ async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
     use sqlx::mysql::MySqlPoolOptions;
 
     let pool = isolated_pool().await;
-    #[cfg(unix)]
-    process_deployment::initialize_fresh_schema(&pool).await;
+    sqlx::raw_sql(include_str!(
+        "../../../../astral-db/fresh-schema/unified_authorization.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let f = fixture_with_rules(
         &pool,
         false,
@@ -1420,42 +1430,8 @@ async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
     .execute(&pool)
     .await
     .unwrap();
-    let names: Vec<String> = sqlx::query_scalar("SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'")
-        .fetch_all(&pool).await.unwrap();
-    for table in names {
-        assert!(table
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
-        if [
-            "unified_auth_sdk_mapping_history",
-            "unified_auth_sdk_mapping_change",
-            "unified_auth_deny_audit",
-            "unified_auth_governance_audit",
-            "unified_auth_identity_security_audit",
-        ]
-        .contains(&table.as_str())
-        {
-            sqlx::raw_sql(&format!(
-                "GRANT SELECT,INSERT ON `{database}`.`{table}` TO '{user}'@'%'"
-            ))
-            .execute(&pool)
-            .await
-            .unwrap();
-        } else if !table.ends_with("_run") {
-            sqlx::raw_sql(&format!(
-                "GRANT SELECT,INSERT,UPDATE ON `{database}`.`{table}` TO '{user}'@'%'"
-            ))
-            .execute(&pool)
-            .await
-            .unwrap();
-        } else {
-            sqlx::raw_sql(&format!(
-                "GRANT SELECT ON `{database}`.`{table}` TO '{user}'@'%'"
-            ))
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
+    for grant in crate::mapping_writer_grants(&pool, &database, &user).await {
+        sqlx::raw_sql(&grant).execute(&pool).await.unwrap();
     }
     let options = (*pool.connect_options())
         .clone()
@@ -1751,8 +1727,12 @@ async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
             .unwrap();
     });
     let gateway = Arc::new(
-        UnifiedGovernanceGateway::new(&profile, vec![42; 32], &format!("http://{address}/"))
-            .unwrap(),
+        UnifiedGovernanceGateway::new(
+            &profile,
+            vec![42; 32],
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+        )
+        .unwrap(),
     )
     .sdk_mapping_router();
     let gateway_operation = id();
@@ -1801,21 +1781,6 @@ async fn sdk_mapping_governance_works_with_append_only_history_privileges() {
         .await
         .unwrap()
         .unwrap();
-    #[cfg(unix)]
-    process_deployment::exercise(process_deployment::RuntimeCase {
-        pool: &pool,
-        fixture: &f,
-        context: &context,
-        database: &database,
-        writer_url: writer_url.as_str(),
-        statement: &statement,
-        deployment_public,
-        bearer: &bearer,
-        profile: &profile,
-        expires_at: expiry,
-        temporary: &temporary,
-    })
-    .await;
     restricted.close().await;
     sqlx::raw_sql(&format!("DROP USER '{user}'@'%'"))
         .execute(&pool)
@@ -1887,8 +1852,12 @@ async fn sdk_mapping_governance_lost_commit_reply_reconciles_original_operation(
             .unwrap();
     });
     let gateway = Arc::new(
-        UnifiedGovernanceGateway::new(&profile, vec![42; 32], &format!("http://{address}/"))
-            .unwrap(),
+        UnifiedGovernanceGateway::new(
+            &profile,
+            vec![42; 32],
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{address}/")).unwrap(),
+        )
+        .unwrap(),
     )
     .sdk_mapping_router();
     let response = gateway

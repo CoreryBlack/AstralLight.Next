@@ -13,11 +13,14 @@ base64 = "0.22.1"
 ed25519-dalek = "2.2.0"
 getrandom = "0.3.4"
 thiserror = "2.0.20"
-uuid = { version = "1.24.0", features = ["v4"] }
 http = "1.5.0"
 tokio = { version = "1.53.1", features = ["sync", "time"] }
 
 [dev-dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = "0.29"
+uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "net"] }
 tower = { version = "0.5.3", features = ["util"] }
 http = "1.5.0"

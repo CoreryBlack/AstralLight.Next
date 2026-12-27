@@ -171,6 +171,7 @@ impl AuthorizedGovernanceTransaction<'_> {
             // This private construction is unreachable from production until
             // actual admission and all revalidation are implemented here.
             AuthorizedGovernanceWrite {
+                action_at: self.request.gateway().context().issued_at_ms / 1000,
                 guard: impacts,
                 batch,
                 admission_digest: self.admission_digest,

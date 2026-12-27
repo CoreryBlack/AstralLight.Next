@@ -6,10 +6,8 @@
 
 use std::time::Instant;
 
-use astral_db::{
-    unified_deny_audit::UnifiedPolicyDenyAuditStore,
-    unified_snapshot::capture_bound_unified_snapshot_in_transaction,
-};
+#[cfg(any(test, feature = "test-support"))]
+use astral_db::unified_snapshot::capture_bound_unified_snapshot_in_transaction;
 use astral_types::unified_authorization::AuthorizationId;
 use policy_engine::{
     unified_rules::TargetDependency, UnifiedCaptureNonce, UnifiedDenyAuditIntent,
@@ -17,6 +15,7 @@ use policy_engine::{
     UnifiedPolicyEvidence, UnifiedPolicyRepository, UnifiedPolicyRepositoryError,
     UnifiedPolicyRequest, UnifiedRequestKind,
 };
+#[cfg(any(test, feature = "test-support"))]
 use sqlx::Connection;
 use uuid::Uuid;
 
@@ -73,7 +72,7 @@ impl UnifiedBootstrapSelfAuthority {
             || bound.target_dependency() == TargetDependency::TypeOnly
             || bound.gateway().context().audience != self.route.audience
             || !admission.matches_policy_pins(
-                self.database.fingerprint(),
+                self.sdk_database().fingerprint(),
                 &self.gateway_secret,
                 self.signer.verifying_key().to_bytes(),
             )
@@ -104,6 +103,7 @@ impl UnifiedBootstrapSelfAuthority {
                 AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
                 self.limits.timeout,
             )
+            .and_then(|r| r.with_sdk_fence(admission.application_id()))
             .map_err(|_| UnifiedBootstrapAuthorityError::Request)?;
         let probe = UnifiedMutationProbe::new(&request)
             .map_err(|_| UnifiedBootstrapAuthorityError::Request)?;
@@ -118,80 +118,129 @@ impl UnifiedSdkPolicyRepository<'_> {
         request: &UnifiedPolicyRequest,
         nonce: UnifiedCaptureNonce,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        #[cfg(any(test, feature = "test-support"))]
         let started = Instant::now();
         let authority = self.authority;
         let bound = self.admitted.bound();
-        let anchors = authority.anchors_for(bound).await?;
-        phase("anchors", started);
-        let mut connection = authority
-            .pool
-            .acquire()
-            .await
-            .map_err(|_| UnifiedPolicyRepositoryError)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| UnifiedPolicyRepositoryError)?;
-        let mut transaction = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            .await
-            .map_err(|_| UnifiedPolicyRepositoryError)?;
-        let captured = async {
-            self.admission
-                .recheck_mappings_in_transaction(self.admitted, &mut transaction)
+        if authority.replica_stage.get().is_some() {
+            use ed25519_dalek::Signer;
+            let mut tx = authority
+                .sdk_pool()
+                .begin()
                 .await
                 .map_err(|_| UnifiedPolicyRepositoryError)?;
-            capture_bound_unified_snapshot_in_transaction(
-                &mut transaction,
-                &authority.database,
-                bound,
-                &anchors,
-                request.rule_read_plan(),
-                authority.limits,
-            )
-            .await
-            .map_err(|_| UnifiedPolicyRepositoryError)
+            self.admission
+                .recheck_mappings_in_transaction(self.admitted, &mut tx)
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            tx.rollback()
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            let owner = self
+                .admission
+                .refresh_for_policy(self.admitted, nonce)
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            self.admission
+                .check_replay_for_policy(self.admitted)
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            let evidence = authority
+                .sdk_evidence(bound, request, authority.authority_digest, true)?
+                .with_fresh_target_observation(
+                    owner.valid_until,
+                    owner.started_offset_ms,
+                    owner.valid_for_ms,
+                )?;
+            let message =
+                policy_engine::unified_authority_attestation_message(request, &evidence, nonce)?;
+            return Ok(evidence.with_authority_proof(
+                policy_engine::UnifiedAuthorityProof::from_signature(
+                    authority.signer.sign(&message).to_bytes(),
+                ),
+            ));
         }
-        .await;
-        let rolled_back = transaction
-            .rollback()
-            .await
-            .map_err(|_| UnifiedPolicyRepositoryError);
-        let snapshot = captured?;
-        rolled_back?;
-        drop(connection);
-        phase("snapshot", started);
-        // Refresh the owner only after the database snapshot has closed. A
-        // slow snapshot must not consume a short owner observation before it
-        // can be used, and no owner network call occurs inside a transaction.
-        let owner = self
-            .admission
-            .refresh_for_policy(self.admitted, nonce)
-            .await
-            .map_err(|_| UnifiedPolicyRepositoryError)?;
-        phase("owner", started);
-        // The receipt is never renewed: its original monotonic deadline and
-        // exact committed row are rechecked before signing the observation.
-        self.admission
-            .check_replay_for_policy(self.admitted)
-            .await
-            .map_err(|_| UnifiedPolicyRepositoryError)?;
-        phase("replay", started);
-        let evidence = authority.attest_snapshot(
-            bound,
-            request,
-            nonce,
-            &anchors,
-            &snapshot,
-            Some((
-                owner.valid_until,
-                owner.started_offset_ms,
-                owner.valid_for_ms,
-            )),
-        )?;
-        phase("attested", started);
-        Ok(evidence)
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            Err(UnifiedPolicyRepositoryError)
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            if authority.distributed_governance_required {
+                return Err(UnifiedPolicyRepositoryError);
+            }
+            let anchors = authority.anchors_for(bound).await?;
+            phase("anchors", started);
+            let mut connection = authority
+                .sdk_pool()
+                .acquire()
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            connection.close_on_drop();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *connection)
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            let mut transaction = connection
+                .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            let captured = async {
+                self.admission
+                    .recheck_mappings_in_transaction(self.admitted, &mut transaction)
+                    .await
+                    .map_err(|_| UnifiedPolicyRepositoryError)?;
+                capture_bound_unified_snapshot_in_transaction(
+                    &mut transaction,
+                    authority.sdk_database(),
+                    bound,
+                    &anchors,
+                    request.rule_read_plan(),
+                    authority.limits,
+                )
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)
+            }
+            .await;
+            let rolled_back = transaction
+                .rollback()
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError);
+            let snapshot = captured?;
+            rolled_back?;
+            drop(connection);
+            phase("snapshot", started);
+            // Refresh the owner only after the database snapshot has closed. A
+            // slow snapshot must not consume a short owner observation before it
+            // can be used, and no owner network call occurs inside a transaction.
+            let owner = self
+                .admission
+                .refresh_for_policy(self.admitted, nonce)
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            phase("owner", started);
+            // The receipt is never renewed: its original monotonic deadline and
+            // exact committed row are rechecked before signing the observation.
+            self.admission
+                .check_replay_for_policy(self.admitted)
+                .await
+                .map_err(|_| UnifiedPolicyRepositoryError)?;
+            phase("replay", started);
+            let evidence = authority.attest_snapshot(
+                bound,
+                request,
+                nonce,
+                &anchors,
+                &snapshot,
+                Some((
+                    owner.valid_until,
+                    owner.started_offset_ms,
+                    owner.valid_for_ms,
+                )),
+            )?;
+            phase("attested", started);
+            Ok(evidence)
+        }
     }
 }
 
@@ -220,18 +269,11 @@ impl UnifiedPolicyRepository for UnifiedSdkPolicyRepository<'_> {
         &self,
         intent: &UnifiedDenyAuditIntent,
     ) -> Result<UnifiedDenyAuditReceipt, UnifiedPolicyRepositoryError> {
-        UnifiedPolicyDenyAuditStore::new(
-            &self.authority.pool,
-            &self.authority.database,
-            self.authority.limits.timeout,
-        )
-        .map_err(|_| UnifiedPolicyRepositoryError)?
-        .persist(intent)
-        .await
-        .map_err(|_| UnifiedPolicyRepositoryError)
+        self.authority.sdk_denial(intent).await
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn phase(name: &'static str, started: Instant) {
     metrics::histogram!("astral_unified_sdk_policy_phase_seconds", "phase" => name)
         .record(started.elapsed().as_secs_f64());

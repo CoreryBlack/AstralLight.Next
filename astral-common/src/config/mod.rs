@@ -12,6 +12,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigValidationError {
+    #[error("ASTRAL_MEMORY_V1_CONFIRMATION_BATCH_MAX must be an integer from 1 through 64")]
+    InvalidMemoryV1ConfirmationBatchMax,
+
     #[error("JWT_SECRET must be at least 32 characters for HS256")]
     JwtSecretTooShort,
     #[error("JWT_SECRET must not use a known placeholder value")]
@@ -91,12 +94,7 @@ impl MessageTransport {
 
 // ===== ORG_SCOPE 部署旗标（default-off，跨宿主共享契约） =====
 //
-// `SqlxRuleRepository::new()` 默认 org_scope 关闭；每个 PolicyEngine 宿主
-// （trustgraph / identity / monitor）必须在启动期用本节共享解析器解析
-// `ASTRAL_ORG_SCOPE_ENABLED` 并把冻结值传入它构造的每个正式仓储
-// （`.with_org_scope_enabled(...)`）。共享同一个解析器与默认关闭语义，防止
-// 同一受管租户在一个宿主被准入、另一个宿主被 ORG_AUTHORITY_DISABLED 拒绝
-// （split-brain）。解析只发生在进程启动期，授权路径绝不读取 env。
+// 仅供保留的组织业务和投影读取使用。统一引擎不从组织关系推导授权。
 
 /// ORG_SCOPE 部署旗标的唯一 env 名（严格 bool，default-off）。
 pub const ORG_SCOPE_ENABLED_ENV: &str = "ASTRAL_ORG_SCOPE_ENABLED";
@@ -188,9 +186,73 @@ pub fn validate_gateway_hmac_secret(secret: &str) -> Result<(), ConfigValidation
     Ok(())
 }
 
+/// Startup-frozen operational limit for a binding confirmation batch.
+/// The policy engine retains its independent hard resource ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryV1ConfirmationBatchLimit(usize);
+
+impl MemoryV1ConfirmationBatchLimit {
+    pub fn from_env() -> Result<Self, ConfigValidationError> {
+        match std::env::var(MEMORY_V1_CONFIRMATION_BATCH_MAX_ENV) {
+            Ok(value) => parse_memory_v1_confirmation_batch_limit(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(ConfigValidationError::InvalidMemoryV1ConfirmationBatchMax)
+            }
+        }
+    }
+    /// memory—v1: Validate an operator-selected limit against the engine ceiling.
+    pub fn new(value: usize) -> Result<Self, ConfigValidationError> {
+        if (1..=policy_engine::memory_v1_batch::MAX_MEMORY_V1_BINDING_CONFIRMATION_BATCH)
+            .contains(&value)
+        {
+            Ok(Self(value))
+        } else {
+            Err(ConfigValidationError::InvalidMemoryV1ConfirmationBatchMax)
+        }
+    }
+
+    /// memory—v1: Return the immutable limit to request processing.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for MemoryV1ConfirmationBatchLimit {
+    // memory—v1: Preserve the previous hard-limit behavior when not configured.
+    fn default() -> Self {
+        Self(policy_engine::memory_v1_batch::MAX_MEMORY_V1_BINDING_CONFIRMATION_BATCH)
+    }
+}
+
+/// Environment override for the startup-frozen confirmation batch limit.
+pub const MEMORY_V1_CONFIRMATION_BATCH_MAX_ENV: &str = "ASTRAL_MEMORY_V1_CONFIRMATION_BATCH_MAX";
+
+// memory—v1: Parse a present value strictly; missing values use the prior limit.
+fn parse_memory_v1_confirmation_batch_limit(
+    raw: Option<&str>,
+) -> Result<MemoryV1ConfirmationBatchLimit, ConfigValidationError> {
+    let Some(raw) = raw else {
+        return Ok(MemoryV1ConfirmationBatchLimit::default());
+    };
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ConfigValidationError::InvalidMemoryV1ConfirmationBatchMax);
+    }
+    let value = raw
+        .parse()
+        .map_err(|_| ConfigValidationError::InvalidMemoryV1ConfirmationBatchMax)?;
+    MemoryV1ConfirmationBatchLimit::new(value)
+}
+
 /// 全局应用配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
+    /// memory—v1: Confirmation batch limit, parsed once at startup. A missing
+    /// override retains the existing hard ceiling; invalid values fail startup.
+    #[serde(skip)]
+    pub memory_v1_confirmation_batch_limit: MemoryV1ConfirmationBatchLimit,
+
     #[serde(default)]
     pub identity_service_uri: String,
     #[serde(default)]
@@ -297,6 +359,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            memory_v1_confirmation_batch_limit: MemoryV1ConfirmationBatchLimit::default(),
+
             identity_service_uri: String::new(),
             gateway_service_uri: String::new(),
             trust_graph_uri: String::new(),
@@ -624,6 +688,9 @@ fn validate_jwt_profile(
 ///   部署旗标 `ASTRAL_ORG_SCOPE_ENABLED`（下方 ORG_SCOPE 块，经
 ///   [`parse_org_scope_enabled`] 严格解析并冻结到 [`AppConfig::org_scope_enabled`]）。
 fn apply_flat_env_overrides(cfg: &mut AppConfig) -> Result<(), config::ConfigError> {
+    cfg.memory_v1_confirmation_batch_limit = MemoryV1ConfirmationBatchLimit::from_env()
+        .map_err(ConfigValidationError::into_config_error)?;
+
     fn optional_env(name: &str) -> Option<String> {
         match std::env::var(name) {
             Ok(value) if !value.trim().is_empty() => Some(value),
@@ -722,11 +789,7 @@ fn apply_flat_env_overrides(cfg: &mut AppConfig) -> Result<(), config::ConfigErr
     if let Some(value) = optional_env("GATEWAY_HMAC_SECRET") {
         cfg.gateway.hmac_secret = value;
     }
-    // ORG_SCOPE 部署旗标（default-off）：所有 PolicyEngine 宿主（trustgraph /
-    // identity / monitor）经共享严格解析器在启动期一次解析并冻结到本字段，
-    // 中间件 / 检查端点构造正式 SqlxRuleRepository 时统一传入，防止跨宿主
-    // org_scope 准入 split-brain。非法值 fail-fast（配置加载即失败，启动拒绝，
-    // 绝不静默降级）；env 缺失/空白保留默认 false。
+    // 未替换的组织业务共享启动期配置，非法值拒绝启动，缺省关闭。
     if let Some(value) = optional_env(ORG_SCOPE_ENABLED_ENV) {
         cfg.org_scope_enabled = parse_org_scope_enabled(Some(&value))
             .map_err(ConfigValidationError::into_config_error)?;
@@ -873,6 +936,14 @@ impl AppConfig {
             }
             Err(_) => Ok(Duration::from_secs(self.db_acquire_timeout_seconds)),
         }
+    }
+
+    pub fn validate_runtime_for(
+        &self,
+        role: JwtValidationRole,
+    ) -> Result<(), ConfigValidationError> {
+        self.validate_secrets_for(role)?;
+        self.validate_runtime_safety(Self::is_test_profile())
     }
 
     fn validate_runtime_safety(&self, test_profile: bool) -> Result<(), ConfigValidationError> {

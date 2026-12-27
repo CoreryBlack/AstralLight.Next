@@ -26,7 +26,7 @@ use crate::service::unified_bootstrap_authority::{
 
 use super::{
     validate_timeout, GovernanceFenceNode, GovernanceFenceNodeError,
-    SessionPublishedNodeObservation,
+    SessionPublishedNodeObservation, UnsettledDeliveryGuard,
 };
 
 pub struct SessionPublishedNodeContent {
@@ -76,6 +76,7 @@ impl GovernanceFenceNode {
         {
             return Err(Error::Invalid);
         }
+        let capture = astral_generation::Phase::start("session_content", observed.operation_id());
         let content = authority
             .apply_session_published_content(
                 &observed.plan().material,
@@ -95,6 +96,7 @@ impl GovernanceFenceNode {
         {
             return Err(Error::Unknown);
         }
+        capture.finish();
         Ok(SessionPublishedNodeContent { observed, content })
     }
 
@@ -175,26 +177,25 @@ impl GovernanceFenceNode {
             fenced: observed.fenced(),
             applied: &applied,
         };
-        let receipt = match reconcile_session_applied_ack(
-            &self.pool,
-            &self.database,
-            verifier,
-            proof,
-            timeout,
-        )
-        .await
-        {
-            Ok(receipt) => receipt,
-            Err(SessionAppliedAckError::Unknown) => {
-                stage_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
-                    .await
-                    .map_err(session_ack_error)?;
-                reconcile_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
-                    .await
-                    .map_err(session_ack_error)?
-            }
-            Err(error) => return Err(session_ack_error(error)),
-        };
+        // A verified PUBLISHED snapshot already identified our participant.
+        // Never interpret an unknown read as permission to write. The staging
+        // transaction checks the FENCED predecessor and CAS again. A duplicate
+        // or a lost response takes only the fresh, exact readback path.
+        if !observed.already_applied {
+            let write =
+                astral_generation::Phase::start("session_apply_write", observed.operation_id());
+            stage_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
+                .await
+                .map_err(session_ack_error)?;
+            write.finish();
+        }
+        let read =
+            astral_generation::Phase::start("session_apply_readback", observed.operation_id());
+        let receipt =
+            reconcile_session_applied_ack(&self.pool, &self.database, verifier, proof, timeout)
+                .await
+                .map_err(session_ack_error)?;
+        read.finish();
         if receipt.operation_id() != observed.plan().material.operation_id()
             || receipt.node_id() != self.node
             || receipt.incarnation_id() != self.incarnation
@@ -228,24 +229,8 @@ impl GovernanceFenceNode {
             return Err(Error::Unknown);
         }
         self.fence
-            .finish_after_external_reconciliation(
-                observed.plan().material.operation_id(),
-                *observed.local().digest(),
-            )
+            .finish_published_session(observed.local(), observed.drain(), observed.binding)
             .map_err(|_| Error::Unknown)
-    }
-}
-
-struct UnsettledSessionPublicationGuard<'a> {
-    fence: &'a policy_engine::unified_request_fence::LocalRequestFence,
-    acknowledged: bool,
-}
-
-impl Drop for UnsettledSessionPublicationGuard<'_> {
-    fn drop(&mut self) {
-        if !self.acknowledged {
-            let _ = self.fence.isolate();
-        }
     }
 }
 
@@ -261,16 +246,12 @@ impl GovernanceFenceNode {
         timeout: Duration,
     ) -> Result<(), GovernanceFenceNodeError> {
         use GovernanceFenceNodeError as Error;
-        let mut guard = UnsettledSessionPublicationGuard {
-            fence: &self.fence,
-            acknowledged: false,
-        };
-        validate_timeout(timeout)?;
-        authority
-            .check_rollback_witness()
-            .await
-            .map_err(|_| Error::Unknown)?;
-        let result = tokio::time::timeout(timeout, async {
+        let guard = UnsettledDeliveryGuard::begin(&self.fence, timeout)?;
+        tokio::time::timeout_at(guard.deadline.into(), async {
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| Error::Unknown)?;
             let observed = self
                 .observe_session_published_message(
                     verifier,
@@ -289,21 +270,15 @@ impl GovernanceFenceNode {
                 .check_rollback_witness()
                 .await
                 .map_err(|_| Error::Unknown)?;
-            self.release_session_published_content(&authority, content, &receipt)
+            self.release_session_published_content(&authority, content, &receipt)?;
+            authority
+                .check_rollback_witness()
+                .await
+                .map_err(|_| Error::Unknown)
         })
         .await
-        .unwrap_or(Err(Error::Unknown));
-        result?;
-        authority
-            .check_rollback_witness()
-            .await
-            .map_err(|_| Error::Unknown)?;
-        tokio::time::timeout(timeout, delivery.ack())
-            .await
-            .map_err(|_| Error::Unknown)?
-            .map_err(|_| Error::Unknown)?;
-        guard.acknowledged = true;
-        Ok(())
+        .map_err(|_| Error::Unknown)??;
+        guard.acknowledge(delivery.ack(), || Ok(())).await
     }
 }
 

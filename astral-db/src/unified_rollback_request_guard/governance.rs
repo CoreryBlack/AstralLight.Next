@@ -53,7 +53,11 @@ impl GovernanceRollback {
         governance_public: [u8; 32],
         max_bindings: usize,
     ) -> Result<Self, WitnessError> {
-        let guard = UnifiedRollbackRequestGuard::load(pool, authority.clone(), 2).await?;
+        let mut guard = UnifiedRollbackRequestGuard::load(pool, authority.clone(), 2).await?;
+        guard.witness.configure_writer_budget(
+            astral_common::unified_runtime::unified_authority_timeout()
+                .map_err(|_| WitnessError::Conflict)?,
+        )?;
         let signer = load_rollback_signer_from_env()?;
         let owner = Self {
             guard: Arc::new(guard),
@@ -120,7 +124,13 @@ impl GovernanceRollback {
         &self,
         batch: &GovernanceBatch,
     ) -> Result<ReservedWitnessIntent, WitnessError> {
-        let keys = self.guard.witness.observe_current_keyset().await?;
+        // Read both independent heads concurrently. A mismatched pair is
+        // rejected; reserve still performs the witness CAS and the source
+        // transaction must recheck the signed predecessor under lock.
+        let (keys, source) = tokio::try_join!(
+            self.guard.witness.observe_current_keyset(),
+            self.guard.read_source_head()
+        )?;
         let previous = keys.head().checkpoint;
         if self.signer.public_key()
             != self
@@ -132,15 +142,7 @@ impl GovernanceRollback {
         {
             return Err(WitnessError::Conflict);
         }
-        let mut tx = self
-            .guard
-            .source_pool
-            .begin()
-            .await
-            .map_err(|_| WitnessError::Unknown)?;
-        let source = self.guard.source.observe_in_transaction(&mut tx).await;
-        tx.rollback().await.map_err(|_| WitnessError::Unknown)?;
-        compare_rollback_observations(&source?, keys.head())?;
+        compare_rollback_observations(&source, keys.head())?;
         let transition = RollbackTransition::prepare(
             self.authority.fingerprint(),
             batch.batch_id(),
@@ -169,6 +171,18 @@ impl GovernanceRollback {
     /// Sign completion only after reading the exact committed marker, batch
     /// signature, audit ledger and live scope versions from the source.
     pub async fn complete(&self, reservation: &ReservedWitnessIntent) -> Result<(), WitnessError> {
+        self.complete_with_receipt(reservation, std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Independently read the committed source and reconcile the caller's
+    /// fenced receipt concurrently. Neither read authorizes completion alone.
+    /// Both transactions must be closed before signing or writing the witness.
+    pub async fn complete_with_receipt<T>(
+        &self,
+        reservation: &ReservedWitnessIntent,
+        receipt: impl std::future::Future<Output = Result<T, WitnessError>>,
+    ) -> Result<T, WitnessError> {
         let signed = reservation.signed();
         let intent = &signed.transition;
         if intent.previous().keyset_commitment != intent.next().keyset_commitment
@@ -182,25 +196,34 @@ impl GovernanceRollback {
         {
             return Err(WitnessError::Conflict);
         }
-        let exact = self.guard.witness.reobserve_reserved(reservation).await?;
-        let mut tx = self
-            .guard
-            .source_pool
-            .begin()
-            .await
-            .map_err(|_| WitnessError::Unknown)?;
-        let verified = observe_pending_witnessed_atomic_governance_in_transaction(
-            &mut tx,
-            &self.authority,
-            &self.guard.source,
-            &exact,
-            self.max_bindings,
-            DEFAULT_TIMEOUT,
-        )
-        .await;
-        tx.rollback().await.map_err(|_| WitnessError::Unknown)?;
-        let verified = verified.map_err(|_| WitnessError::Unknown)?;
-        if verified.plan().batch_id() != intent.operation_id() || !exact.is_live() {
+        let verify = async {
+            let exact = self.guard.witness.reobserve_reserved(reservation).await?;
+            let mut tx = self
+                .guard
+                .source_pool
+                .begin()
+                .await
+                .map_err(|_| WitnessError::Unknown)?;
+            let verified = observe_pending_witnessed_atomic_governance_in_transaction(
+                &mut tx,
+                &self.authority,
+                &self.guard.source,
+                &exact,
+                self.max_bindings,
+                DEFAULT_TIMEOUT,
+            )
+            .await;
+            tx.rollback().await.map_err(|_| WitnessError::Unknown)?;
+            let verified = verified.map_err(|_| WitnessError::Unknown)?;
+            if verified.plan().batch_id() != intent.operation_id() || !exact.is_live() {
+                return Err(WitnessError::Unknown);
+            }
+            Ok::<_, WitnessError>(exact)
+        };
+        let (verified, reconciled) = tokio::join!(verify, receipt);
+        let exact = verified?;
+        let result = reconciled?;
+        if !exact.is_live() {
             return Err(WitnessError::Unknown);
         }
         let proof = self
@@ -208,12 +231,22 @@ impl GovernanceRollback {
             .sign_digest(&completion_signature_message(intent))?;
         // Reconcile even when the final COMMIT response was lost. No replay.
         let _result = self.guard.witness.finalize(signed, &proof).await;
-        if self.guard.witness.observe_operation(signed).await?
-            != WitnessOperationObservation::Current
+        // Preserve source-before-witness ordering. The recovery snapshot
+        // authenticates the transition, completion, active keys and head
+        // together. Comparing that exact head avoids a second witness read.
+        let source = self.guard.read_source_head().await?;
+        let recovered = self
+            .guard
+            .witness
+            .recover_operation(intent.operation_id())
+            .await?;
+        if recovered.signed() != signed
+            || recovered.observation() != WitnessOperationObservation::Current
         {
             return Err(WitnessError::Unknown);
         }
-        self.guard.check().await
+        compare_rollback_observations(&source, recovered.head())?;
+        Ok(result)
     }
 
     /// Authenticate the exact operation even after subsequent batches have
@@ -222,7 +255,7 @@ impl GovernanceRollback {
         &self,
         batch: AuthorizationId,
         digest: &[u8; 32],
-    ) -> Result<(), WitnessError> {
+    ) -> Result<[u8; 32], WitnessError> {
         let operation = self.guard.witness.recover_operation(batch).await?;
         let transition = &operation.signed().transition;
         if operation.observation() == WitnessOperationObservation::Pending
@@ -232,16 +265,31 @@ impl GovernanceRollback {
         {
             return Err(WitnessError::Unknown);
         }
-        self.guard.check().await
+        self.guard.check().await?;
+        Ok(transition.next().source_commitment)
     }
 
     /// Reconcile one lost post-COMMIT response: re-read the exact pending
     /// reservation and complete it from the committed source. A missing
     /// reservation, a failed source proof or a finalization conflict remains
     /// UNKNOWN; this never replays the source transaction.
-    pub async fn complete_pending(&self, batch: AuthorizationId) -> Result<(), WitnessError> {
+    pub async fn reconcile_commitment(
+        &self,
+        batch: AuthorizationId,
+        digest: &[u8; 32],
+    ) -> Result<[u8; 32], WitnessError> {
+        if let Ok(proof) = self.require_confirmed(batch, digest).await {
+            return Ok(proof);
+        }
         let reservation = self.guard.witness.observe_reserved(batch).await?;
-        self.complete(&reservation).await
+        let intent = &reservation.signed().transition;
+        if intent.operation_id() != batch
+            || intent.mutation_digest() != &witness_governance_identity_digest(batch, digest)
+        {
+            return Err(WitnessError::Conflict);
+        }
+        self.complete(&reservation).await?;
+        self.require_confirmed(batch, digest).await
     }
 
     /// Hold one relay attempt while this batch's witnessed operation is still

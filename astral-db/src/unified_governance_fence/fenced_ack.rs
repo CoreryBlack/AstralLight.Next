@@ -211,7 +211,36 @@ pub(super) async fn verify_stored_plan(
     verifier: &GovernanceFenceVerifier,
     governance: &UnifiedGovernanceAdmissionVerifier,
 ) -> Result<(), FenceAckWriteError> {
-    verify_stored_plan_state(tx, plan, verifier, governance, StoredPlanState::Preparing).await
+    verify_stored_plan_state(tx, plan, verifier, governance, StoredPlanState::Preparing)
+        .await
+        .map(|_| ())
+}
+
+/// A coordinator can observe the last signed FENCED row before its writer
+/// opens the independent read-back transaction. Only read-back may follow
+/// this progression. Staging and admission still require PREPARING/1.
+/// The caller also verifies the current participant is still FENCED, its
+/// history and exact signature. This never certifies APPLIED or activation.
+pub(super) async fn verify_fenced_receipt_plan(
+    tx: &mut Transaction<'_, MySql>,
+    plan: &FencePlan,
+    verifier: &GovernanceFenceVerifier,
+    governance: &UnifiedGovernanceAdmissionVerifier,
+) -> Result<(), FenceAckWriteError> {
+    use FenceAckWriteError as Error;
+    let rows = lock_plan_rows(tx, plan.batch_id()).await?;
+    let transition: u64 = rows
+        .first()
+        .ok_or(Error::Conflict)?
+        .try_get("transition_generation")
+        .map_err(|_| Error::Unknown)?;
+    let expected = match transition {
+        1 => StoredPlanState::Preparing,
+        2 => StoredPlanState::Committed,
+        3 => StoredPlanState::Published,
+        _ => return Err(Error::Conflict),
+    };
+    verify_plan_rows(&rows, plan, verifier, governance, expected).map(|_| ())
 }
 
 #[derive(Clone, Copy)]
@@ -227,10 +256,37 @@ async fn verify_stored_plan_state(
     verifier: &GovernanceFenceVerifier,
     governance: &UnifiedGovernanceAdmissionVerifier,
     expected: StoredPlanState,
-) -> Result<(), FenceAckWriteError> {
+) -> Result<([u8; 32], i64, i64), FenceAckWriteError> {
+    let rows = lock_plan_rows(tx, plan.batch_id()).await?;
+    verify_plan_rows(&rows, plan, verifier, governance, expected)
+}
+
+async fn lock_plan_rows(
+    tx: &mut Transaction<'_, MySql>,
+    batch_id: AuthorizationId,
+) -> Result<Vec<sqlx::mysql::MySqlRow>, FenceAckWriteError> {
+    // The barrier PK is unique. Lock it before the ordered scope range.
+    macro_rules! plan_sql {($lock:literal)=>{concat!("SELECT cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,CAST(barrier_state AS CHAR) AS barrier_state,transition_generation,created_at,updated_at,
+         s.scope_ordinal,CAST(s.scope_kind AS CHAR) AS scope_kind,s.tenant_id,s.aggregate_id
+         FROM unified_auth_gf_barrier b STRAIGHT_JOIN unified_auth_gf_scope s ON s.batch_id=b.batch_id
+         WHERE b.batch_id=? ORDER BY s.scope_ordinal LIMIT ? ", $lock)}}
+    sqlx::query(plan_sql!("FOR UPDATE"))
+        .bind(batch_id.as_bytes().as_slice())
+        .bind(65u64)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|_| FenceAckWriteError::Unknown)
+}
+
+fn verify_plan_rows(
+    rows: &[sqlx::mysql::MySqlRow],
+    plan: &FencePlan,
+    verifier: &GovernanceFenceVerifier,
+    governance: &UnifiedGovernanceAdmissionVerifier,
+    expected: StoredPlanState,
+) -> Result<([u8; 32], i64, i64), FenceAckWriteError> {
     use FenceAckWriteError as Error;
-    let row = sqlx::query("SELECT cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,CAST(barrier_state AS CHAR) AS barrier_state,transition_generation,created_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE")
-        .bind(plan.batch_id().as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Conflict)?;
+    let row = rows.first().ok_or(Error::Conflict)?;
     let cluster = id(row.try_get("cluster_id").map_err(|_| Error::Unknown)?)?;
     let batch_digest = digest(row.try_get("batch_digest").map_err(|_| Error::Unknown)?)?;
     let plan_digest = digest(row.try_get("plan_digest").map_err(|_| Error::Unknown)?)?;
@@ -321,13 +377,10 @@ async fn verify_stored_plan_state(
     verifier
         .verify_plan_admission(plan, &admission, governance)
         .map_err(|_| Error::Conflict)?;
-    let rows = sqlx::query("SELECT scope_ordinal,CAST(scope_kind AS CHAR) AS scope_kind,tenant_id,aggregate_id FROM unified_auth_gf_scope WHERE batch_id=? ORDER BY scope_ordinal LIMIT ? FOR UPDATE")
-        .bind(plan.batch_id().as_bytes().as_slice()).bind((plan.scopes().items().len() + 1) as u64)
-        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     if rows.len() != plan.scopes().items().len() {
         return Err(Error::Conflict);
     }
-    for (index, (row, expected)) in rows.into_iter().zip(plan.scopes().items()).enumerate() {
+    for (index, (row, expected)) in rows.iter().zip(plan.scopes().items()).enumerate() {
         let ordinal: u16 = row.try_get("scope_ordinal").map_err(|_| Error::Unknown)?;
         let kind: String = row.try_get("scope_kind").map_err(|_| Error::Unknown)?;
         let tenant: Vec<u8> = row.try_get("tenant_id").map_err(|_| Error::Unknown)?;
@@ -349,7 +402,11 @@ async fn verify_stored_plan_state(
             return Err(Error::Conflict);
         }
     }
-    Ok(())
+    Ok((
+        admission.request_digest,
+        created_at,
+        row.try_get("updated_at").map_err(|_| Error::Unknown)?,
+    ))
 }
 
 /// Verify the original signed plan and exact request while the committed
@@ -360,7 +417,7 @@ pub(super) async fn verify_committed_plan_under_membership(
     request_digest: &[u8; 32],
     verifier: &GovernanceFenceVerifier,
     governance: &UnifiedGovernanceAdmissionVerifier,
-) -> Result<(), FenceAckWriteError> {
+) -> Result<(i64, i64), FenceAckWriteError> {
     verify_advanced_plan_under_membership(
         membership,
         plan,
@@ -378,7 +435,7 @@ pub(super) async fn verify_published_plan_under_membership(
     request_digest: &[u8; 32],
     verifier: &GovernanceFenceVerifier,
     governance: &UnifiedGovernanceAdmissionVerifier,
-) -> Result<(), FenceAckWriteError> {
+) -> Result<(i64, i64), FenceAckWriteError> {
     verify_advanced_plan_under_membership(
         membership,
         plan,
@@ -397,23 +454,17 @@ async fn verify_advanced_plan_under_membership(
     verifier: &GovernanceFenceVerifier,
     governance: &UnifiedGovernanceAdmissionVerifier,
     state: StoredPlanState,
-) -> Result<(), FenceAckWriteError> {
+) -> Result<(i64, i64), FenceAckWriteError> {
     if !membership.matches_membership(plan.membership()) || request_digest == &[0; 32] {
         return Err(FenceAckWriteError::Conflict);
     }
     let tx = membership.transaction();
-    verify_stored_plan_state(tx, plan, verifier, governance, state).await?;
-    let stored: Vec<u8> = sqlx::query_scalar(
-        "SELECT request_digest FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE",
-    )
-    .bind(plan.batch_id().as_bytes().as_slice())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|_| FenceAckWriteError::Unknown)?;
-    if stored.as_slice() != request_digest.as_slice() {
+    let (stored, created_at, updated_at) =
+        verify_stored_plan_state(tx, plan, verifier, governance, state).await?;
+    if &stored != request_digest {
         return Err(FenceAckWriteError::Conflict);
     }
-    Ok(())
+    Ok((created_at, updated_at))
 }
 
 /// Read-only validation while holding the exact membership locks. This proves
@@ -426,23 +477,18 @@ pub async fn verify_preparing_plan_under_membership(
     request_digest: &[u8; 32],
     verifier: &GovernanceFenceVerifier,
     governance: &UnifiedGovernanceAdmissionVerifier,
-) -> Result<(), FenceAckWriteError> {
+) -> Result<(i64, i64), FenceAckWriteError> {
     if !membership.matches_membership(plan.membership()) || request_digest == &[0; 32] {
         return Err(FenceAckWriteError::Conflict);
     }
     let tx = membership.transaction();
-    verify_stored_plan(tx, plan, verifier, governance).await?;
-    let stored: Vec<u8> = sqlx::query_scalar(
-        "SELECT request_digest FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE",
-    )
-    .bind(plan.batch_id().as_bytes().as_slice())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|_| FenceAckWriteError::Unknown)?;
-    if stored.as_slice() != request_digest.as_slice() {
+    let (stored, created_at, updated_at) =
+        verify_stored_plan_state(tx, plan, verifier, governance, StoredPlanState::Preparing)
+            .await?;
+    if &stored != request_digest {
         return Err(FenceAckWriteError::Conflict);
     }
-    Ok(())
+    Ok((created_at, updated_at))
 }
 
 /// A signature-verified stored plan observed in a still-held transaction. It
@@ -612,18 +658,27 @@ pub(super) async fn recover_plan_inner(
         return Err(Error::Conflict);
     }
     let pin = membership.membership().clone();
-    let tx = membership.transaction();
-    let row = sqlx::query("SELECT batch_digest,request_digest FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE")
-        .bind(batch_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Conflict)?;
+    let rows = lock_plan_rows(membership.transaction(), batch_id).await?;
+    recover_rows(rows, pin, batch_id, verifier, governance, expected)
+}
+
+fn recover_rows(
+    rows: Vec<sqlx::mysql::MySqlRow>,
+    pin: astral_types::unified_authorization::FenceMembership,
+    batch_id: AuthorizationId,
+    verifier: &GovernanceFenceVerifier,
+    governance: &UnifiedGovernanceAdmissionVerifier,
+    expected: StoredPlanState,
+) -> Result<(FencePlan, [u8; 32]), FenceAckWriteError> {
+    use FenceAckWriteError as Error;
+    let row = rows.first().ok_or(Error::Conflict)?;
     let batch_digest = digest(row.try_get("batch_digest").map_err(|_| Error::Unknown)?)?;
     let request_digest = digest(row.try_get("request_digest").map_err(|_| Error::Unknown)?)?;
-    let rows = sqlx::query("SELECT scope_ordinal,CAST(scope_kind AS CHAR) AS scope_kind,tenant_id,aggregate_id FROM unified_auth_gf_scope WHERE batch_id=? ORDER BY scope_ordinal LIMIT 65 FOR UPDATE")
-        .bind(batch_id.as_bytes().as_slice()).fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     if rows.is_empty() || rows.len() > 64 {
         return Err(Error::Conflict);
     }
     let mut ordered = Vec::with_capacity(rows.len());
-    for (index, row) in rows.into_iter().enumerate() {
+    for (index, row) in rows.iter().enumerate() {
         let ordinal: u16 = row.try_get("scope_ordinal").map_err(|_| Error::Unknown)?;
         let kind: String = row.try_get("scope_kind").map_err(|_| Error::Unknown)?;
         let tenant: Vec<u8> = row.try_get("tenant_id").map_err(|_| Error::Unknown)?;
@@ -649,6 +704,6 @@ pub(super) async fn recover_plan_inner(
     }
     let plan =
         FencePlan::recover(batch_id, batch_digest, pin, scopes).map_err(|_| Error::Conflict)?;
-    verify_stored_plan_state(tx, &plan, verifier, governance, expected).await?;
+    verify_plan_rows(&rows, &plan, verifier, governance, expected)?;
     Ok((plan, request_digest))
 }

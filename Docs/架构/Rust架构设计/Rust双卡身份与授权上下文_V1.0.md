@@ -3,7 +3,7 @@
 > 版本：V1.0
 > 核对基线：2026-08-22
 > 文档性质：当前事实 / 证据索引 / 缺口与目标决策
-> 适用范围：当前 checkout 的 Gateway、Identity、TrustGraph、公共权限上下文与认证会话链路。Learn/Chat 生产 runtime 已退役并物理移除；独立 SDK consumer sample 与历史资料不属于当前服务链路。
+> 适用范围：当前 checkout 的 Gateway、Identity、TrustGraph、公共权限上下文与认证会话链路。Learn/Chat 生产 runtime 已退役并物理移除。对应独立样例也已移除。
 > 后续目标：以[主线统一访问控制与分布式简化设计](Rust主线统一访问控制与分布式简化设计_V0.1.md)统一单用户身份卡与用户卡、显式确认和规则集绑定；保留 Gateway、Identity 的分布式可信边界。目标中的 domain/模板/等级简化不改变本文所记录的现有 schema、头或会话合同。
 
 ## 0. 阅读口径
@@ -39,7 +39,7 @@ PlatformUser 的 ACCESS credential 必须带完整双卡 scope；历史 `APP_USE
 
 ### 2.2 owner 结论
 
-**当前事实**：Identity owner 认证身份与 PlatformUser session/token；TrustGraph owner user-card、模板、规则和授权投影。Learn/Chat 生产 runtime 已退役，独立 SDK consumer sample 不属于当前授权服务链路。
+**当前事实**：Identity owner 认证身份与 PlatformUser session/token；TrustGraph owner user-card、模板、规则和授权投影。Learn/Chat 生产 runtime 与独立样例均已退役。
 
 **缺口**：历史 baseline 仍把两张卡描述成旧字段组合，不能单独作为当前运行 schema 证据，见第 10 节。任何跨 owner 的卡片变更仍需同时检查 session projection、eligibility projection、规则快照和审计副作用。
 
@@ -186,9 +186,9 @@ Gateway HMAC v3 是当前唯一的 Gateway→下游可信转发协议。其 cano
 
 ### 10.1 已确认的漂移
 
-历史 baseline 的 `identity_card` 使用 `id`、`card_number`、`valid_from/valid_until`，`user_card` 使用 `id`、`status`、`identity_card_id` 等字段；见 [`20240630000001_baseline.sql:100-139`](../../../astral-db/migrations/20240630000001_baseline.sql#L100-L139)。当前 Rust runtime SQL 则使用 `identity_card.card_id/status/token_version/expires_at` 与 `user_card.card_id/card_status/valid_from/valid_until` 等 canonical 名称，见 [`card_repository.rs:85-112`](../../../astral-identity/src/srv/card_repository.rs#L85-L112)、[`eligibility.rs:249-277`](../../../astral-db/src/eligibility.rs#L249-L277)。因此 baseline 文件本身不能证明当前部署库已经具备 runtime 所需列。
+历史 baseline 的 `identity_card` 使用 `id`、`card_number`、`valid_from/valid_until`，`user_card` 使用 `id`、`status`、`identity_card_id` 等字段；见 `20240630000001_baseline.sql:100-139`（已退役文件 `20240630000001_baseline.sql`）。当前 Rust runtime SQL 则使用 `identity_card.card_id/status/token_version/expires_at` 与 `user_card.card_id/card_status/valid_from/valid_until` 等 canonical 名称，见 [`card_repository.rs:85-112`](../../../astral-identity/src/srv/card_repository.rs#L85-L112)、[`eligibility.rs:249-277`](../../../astral-db/src/eligibility.rs#L249-L277)。因此 baseline 文件本身不能证明当前部署库已经具备 runtime 所需列。
 
-认证会话 schema 已有明确的 canonicalization 轨迹：旧 family/session 标识会迁移到 BIGINT `family_id` / `session_id` 与 `family_key`，并显式说明旧部署存在不同列类型；见 [`20260714000001_auth_family_schema_contract.sql:1-11`](../../../astral-db/migrations/20260714000001_auth_family_schema_contract.sql#L1-L11)。`auth_device_session` 的当前 baseline contract 包含 `current_user_card_id`、`session_state`、`session_version`、`session_epoch`；见 [`20240630000005_auth_session.sql:7-34`](../../../astral-db/migrations/20240630000005_auth_session.sql#L7-L34)，resilience migration 还会补齐并归一化版本/epoch；见 [`20260728000001_auth_session_resilience.sql:1-28`](../../../astral-db/migrations/20260728000001_auth_session_resilience.sql#L1-L28)。
+认证会话 schema 已有明确的 canonicalization 轨迹：旧 family/session 标识会迁移到 BIGINT `family_id` / `session_id` 与 `family_key`，并显式说明旧部署存在不同列类型；见 `20260714000001_auth_family_schema_contract.sql:1-11`（已退役文件 `20260714000001_auth_family_schema_contract.sql`）。`auth_device_session` 的当前 baseline contract 包含 `current_user_card_id`、`session_state`、`session_version`、`session_epoch`；见 `20240630000005_auth_session.sql:7-34`（已退役文件 `20240630000005_auth_session.sql`），resilience migration 还会补齐并归一化版本/epoch；见 `20260728000001_auth_session_resilience.sql:1-28`（已退役文件 `20260728000001_auth_session_resilience.sql`）。
 
 ### 10.2 当前验证边界
 

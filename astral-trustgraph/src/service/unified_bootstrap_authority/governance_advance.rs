@@ -5,9 +5,9 @@
 
 use astral_common::unified_gateway::UNIFIED_GOVERNANCE_BATCH_PATH;
 use astral_db::unified_governance_fence::{lock_all_fenced_from_store, CommittedFenceReceipt};
+use astral_db::UnifiedConnection;
 use astral_types::unified_authorization::FencePlan;
 use policy_engine::unified_request_fence::LocalFenceError;
-use sqlx::Connection;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -93,6 +93,10 @@ impl UnifiedBootstrapSelfAuthority {
             .ok_or(Error::Conflict)?
             .min(trusted.gateway_deadline);
         let result = tokio::time::timeout_at(deadline.into(), async {
+            if let Some(stage)=self.replica_stage.get(){
+                stage.control.cluster().wait(budget.timeout,|b|b.receipt(plan.batch_id()).is_some_and(|r|r.barrier_position().is_some()))
+                    .await.map_err(|_|Error::Unknown)?;
+            }
             for check in 0..budget.max_checks {
                 if Instant::now() >= deadline {
                     return Err(Error::Unknown);
@@ -106,13 +110,23 @@ impl UnifiedBootstrapSelfAuthority {
                     ) => None,
                     Err(_) => return Err(Error::Unknown),
                 };
-                if let Some(permit) = permit {
+                // Only schedule the locked verification once both consumers
+                // have persisted their rows. This hint cannot prove a drain.
+                let ready = if self.replica_stage.get().is_some(){permit.is_some()}else if permit.is_some() {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_gf_participant WHERE batch_id=? AND participant_state='FENCED'"
+                    ).bind(plan.batch_id().as_bytes().as_slice()).fetch_one(&self.pool)
+                    .await.map_err(|_|Error::Unknown)?;
+                    count == plan.membership().members().len() as i64
+                } else { false };
+                if let Some(permit) = permit.filter(|_|ready) {
                     let remaining = deadline
                         .checked_duration_since(Instant::now())
                         .filter(|v| !v.is_zero())
                         .ok_or(Error::Unknown)?;
-                    let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-                    connection.close_on_drop();
+                    let mut connection = UnifiedConnection::acquire(&self.pool)
+                        .await
+                        .map_err(|_| Error::Unknown)?;
                     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
                     let locked = lock_all_fenced_from_store(
                         &mut tx,
@@ -127,9 +141,13 @@ impl UnifiedBootstrapSelfAuthority {
                     let all_fenced = locked.is_ok();
                     drop(locked);
                     tx.rollback().await.map_err(|_| Error::Unknown)?;
-                    drop(connection);
+                    connection.release();
+
                     if all_fenced {
                         let intent = self.prepare_fenced_commit(trusted, plan)?;
+                        if let Some(stage) = self.replica_stage.get() {
+                            stage.control.check_write(plan.batch_id()).map_err(|_|Error::Unknown)?;
+                        }
                         // The distributed writer first reserves the exact
                         // rollback transition on the independent witness. The
                         // reservation blocks further witness progress even when
@@ -180,8 +198,12 @@ impl UnifiedBootstrapSelfAuthority {
                                 return Err(error);
                             }
                         };
-                        // The coordinator finalized the witness inside the
-                        // commit; the head advance is what the guard compares.
+                        // The commit verified this exact signed transition.
+                        // Never substitute a later observation of the SQL head.
+                        if let Some(stage)=self.replica_stage.get(){
+                            let proof=reservation.signed().transition.next().source_commitment;
+                            stage.control.confirm_persistence(plan.batch_id(),*trusted.request().batch().digest(),proof).await.map_err(|_|Error::Unknown)?;
+                        }
                         return Ok(receipt.take_fence());
                     }
                 }

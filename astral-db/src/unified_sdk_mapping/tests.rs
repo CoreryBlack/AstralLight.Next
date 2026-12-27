@@ -370,15 +370,15 @@ async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_con
     let app = format!("mapping_{}", Uuid::new_v4().simple());
     let registration = [41; 32];
     for (user, card) in [(id(1), id(2)), (id(10), id(11))] {
-        sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?, 'ACTIVE')")
+        sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?, 'ACTIVE')")
             .bind(user.as_bytes().as_slice())
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+        sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
             .bind(card.as_bytes().as_slice()).bind(user.as_bytes().as_slice()).execute(&pool).await.unwrap();
     }
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,NULL,'ACTIVE'),(?,?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,NULL,'ACTIVE'),(?,?,'ACTIVE')")
         .bind(id(4).as_bytes().as_slice()).bind(id(12).as_bytes().as_slice()).bind(id(4).as_bytes().as_slice())
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_tenant_tree_head (singleton_id,generation) VALUES (1,1)")
@@ -608,9 +608,9 @@ async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_con
             3 => sqlx::query("SELECT generation FROM unified_auth_sdk_mapping_tenant WHERE app_id=? AND external_tenant_id=? FOR UPDATE")
                 .bind(app.as_bytes()).bind(b"tenant-1".as_slice()),
             4 => sqlx::query("SELECT generation FROM unified_auth_tenant_tree_head WHERE singleton_id=1 FOR UPDATE"),
-            5 => sqlx::query("SELECT user_state FROM unified_auth_user WHERE user_id=? FOR UPDATE")
+            5 => sqlx::query("SELECT user_state FROM memory_user WHERE user_id=? FOR UPDATE")
                 .bind(id(10).as_bytes().to_vec()),
-            _ => sqlx::query("SELECT generation FROM unified_auth_identity_card WHERE identity_card_id=? AND user_id=? FOR UPDATE")
+            _ => sqlx::query("SELECT generation FROM memory_identity_card WHERE identity_card_id=? AND user_id=? FOR UPDATE")
                 .bind(id(11).as_bytes().to_vec()).bind(id(10).as_bytes().to_vec()),
         };
         let blocked = tokio::time::timeout(
@@ -703,7 +703,7 @@ async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_con
     .await
     .unwrap();
     assert_eq!(snapshot.candidate(), first);
-    sqlx::query("UPDATE unified_auth_user SET user_state='DISABLED' WHERE user_id=?")
+    sqlx::query("UPDATE memory_user SET user_state='DISABLED' WHERE user_id=?")
         .bind(id(10).as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -723,7 +723,7 @@ async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_con
     ));
     identity_tx.rollback().await.unwrap();
     drop(identity_connection);
-    sqlx::query("UPDATE unified_auth_user SET user_state='ACTIVE' WHERE user_id=?")
+    sqlx::query("UPDATE memory_user SET user_state='ACTIVE' WHERE user_id=?")
         .bind(id(10).as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -1116,7 +1116,7 @@ async fn isolated_mysql_mapping_capture_rejects_tampering_and_keeps_snapshot_con
         .unwrap()
         .candidate();
     assert_ne!(before.mapping_digest, after.mapping_digest);
-    sqlx::query("UPDATE unified_auth_user SET user_state='DISABLED' WHERE user_id=?")
+    sqlx::query("UPDATE memory_user SET user_state='DISABLED' WHERE user_id=?")
         .bind(id(1).as_bytes().as_slice())
         .execute(&pool)
         .await

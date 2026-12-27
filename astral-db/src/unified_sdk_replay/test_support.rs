@@ -2,13 +2,13 @@
 
 use astral_common::unified_gateway::{
     sign_unified_gateway_context, unified_gateway_body_digest, verify_unified_gateway_context,
-    verify_unified_sdk_envelope, ObservedGatewayRequest, UnifiedGatewayContext,
+    verify_unified_sdk_read_execution, ObservedGatewayRequest, UnifiedGatewayContext,
     UnifiedSdkEnvelopeInput, VerifiedUnifiedSdkEnvelope,
 };
 use astral_sdk_contracts::{
     ApplicationManifest, ExternalSubject, ManifestRoute, ResourceOperation, ResourceResolver,
-    SignedUnifiedAuthorizationRequest, UnifiedAuthorizationRequest, UnifiedResourceFacts,
-    AUTHORIZATION_PATH, MAX_REQUEST_BODY_BYTES, UNIFIED_AUTHORIZATION_SCHEMA_VERSION,
+    SignedUnifiedSdkBusinessReadRequest, UnifiedAuthorizationRequest, UnifiedResourceFacts,
+    MAX_REQUEST_BODY_BYTES, UNIFIED_AUTHORIZATION_SCHEMA_VERSION, UNIFIED_SDK_READ_EXECUTION_PATH,
 };
 use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
 use ed25519_dalek::SigningKey;
@@ -89,8 +89,9 @@ pub(crate) fn envelope_fixture(
         },
     };
     let key = SigningKey::from_bytes(&random32());
-    let body = serde_json::to_vec(&SignedUnifiedAuthorizationRequest::sign(&key, request).unwrap())
-        .unwrap();
+    let body =
+        serde_json::to_vec(&SignedUnifiedSdkBusinessReadRequest::sign(&key, request).unwrap())
+            .unwrap();
     let context = UnifiedGatewayContext {
         identity: CandidateIdentity {
             user_id: id(1),
@@ -107,7 +108,7 @@ pub(crate) fn envelope_fixture(
         token_digest: random32(),
         audience: "trustgraph".into(),
         method: "POST".into(),
-        path_and_query: AUTHORIZATION_PATH.into(),
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH.into(),
         body_digest: unified_gateway_body_digest(&body),
         operation_id: None,
         issued_at_ms: now as i64,
@@ -115,7 +116,7 @@ pub(crate) fn envelope_fixture(
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
@@ -131,7 +132,7 @@ pub(crate) fn envelope_fixture(
         MAX_REQUEST_BODY_BYTES,
     )
     .unwrap();
-    let envelope = verify_unified_sdk_envelope(UnifiedSdkEnvelopeInput {
+    let envelope = verify_unified_sdk_read_execution(UnifiedSdkEnvelopeInput {
         gateway: &gateway,
         body: &body,
         manifest: &manifest,

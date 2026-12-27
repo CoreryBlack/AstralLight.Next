@@ -1,9 +1,6 @@
 //! Exact anonymous login transport. Identity verifies the password and card.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 use astral_common::unified_login_transport::{
     sign_card_options_transport, sign_credential_reconcile_transport,
@@ -40,45 +37,20 @@ pub struct UnifiedLoginGatewayError;
 
 pub struct UnifiedLoginGateway {
     secret: Vec<u8>,
-    upstream: reqwest::Url,
-    client: reqwest::Client,
+    authority: crate::GatewayTarget,
 }
 
 impl UnifiedLoginGateway {
-    pub fn new(secret: Vec<u8>, upstream_base: &str) -> Result<Self, UnifiedLoginGatewayError> {
+    pub fn new(
+        secret: Vec<u8>,
+        authority: impl Into<crate::GatewayTarget>,
+    ) -> Result<Self, UnifiedLoginGatewayError> {
         if !(32..=1024).contains(&secret.len()) {
             return Err(UnifiedLoginGatewayError);
         }
-        let mut upstream =
-            reqwest::Url::parse(upstream_base).map_err(|_| UnifiedLoginGatewayError)?;
-        if !matches!(upstream.scheme(), "http" | "https")
-            || upstream.host().is_none()
-            || (upstream.scheme() == "http"
-                && !upstream
-                    .host_str()
-                    .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-                    .is_some_and(|ip| ip.is_loopback()))
-            || !upstream.username().is_empty()
-            || upstream.password().is_some()
-            || upstream.path() != "/"
-            || upstream.query().is_some()
-            || upstream.fragment().is_some()
-        {
-            return Err(UnifiedLoginGatewayError);
-        }
-        upstream.set_path(UNIFIED_LOGIN_PATH);
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(35))
-            .build()
-            .map_err(|_| UnifiedLoginGatewayError)?;
         Ok(Self {
             secret,
-            upstream,
-            client,
+            authority: authority.into(),
         })
     }
 
@@ -143,12 +115,8 @@ async fn forward(State(gateway): State<Arc<UnifiedLoginGateway>>, request: Reque
         Ok(Ok(body)) if !body.is_empty() => body,
         _ => return status(StatusCode::BAD_REQUEST),
     };
-    let now = match SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|v| v.as_millis().try_into().ok())
-    {
-        Some(now) => now,
+    let now = match crate::hosted::request_time() {
+        Some(time) => time.issued,
         None => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
     let headers = match match path {
@@ -172,21 +140,19 @@ async fn forward(State(gateway): State<Arc<UnifiedLoginGateway>>, request: Reque
         Ok(headers) => headers,
         Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
-    let mut upstream_url = gateway.upstream.clone();
-    upstream_url.set_path(path);
+    let Ok(uri) = path.parse::<axum::http::Uri>() else {
+        return status(StatusCode::BAD_REQUEST);
+    };
     let mut upstream = match gateway
-        .client
-        .post(upstream_url)
-        .headers(headers)
-        .header(CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
+        .authority
+        .send(axum::http::Method::POST, uri, headers, body)
         .await
     {
         Ok(response) => response,
         Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
     let upstream_status = upstream.status();
+    tracing::debug!(target:"astral::generation_phase", %path, %upstream_status, "issuer HTTP result");
     if !matches!(
         upstream_status,
         StatusCode::OK
@@ -207,7 +173,10 @@ async fn forward(State(gateway): State<Arc<UnifiedLoginGateway>>, request: Reque
                 body.extend_from_slice(&chunk)
             }
             Ok(None) => break,
-            _ => return status(StatusCode::SERVICE_UNAVAILABLE),
+            _ => {
+                tracing::warn!(target:"astral::generation_phase",%path,"issuer response stream interrupted");
+                return status(StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
     }
     let mut response = Response::new(Body::from(body));
@@ -244,8 +213,7 @@ mod runtime_route_tests {
             uuid::Uuid::new_v4().simple()
         )
         .into_bytes();
-        let upstream = format!("http://{}:1234/", std::net::Ipv4Addr::LOCALHOST);
-        let gateway = Arc::new(UnifiedLoginGateway::new(secret, &upstream).unwrap());
+        let gateway = Arc::new(UnifiedLoginGateway::new(secret, axum::Router::new()).unwrap());
         let request = || {
             Request::builder()
                 .method("POST")

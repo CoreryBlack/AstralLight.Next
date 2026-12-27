@@ -37,6 +37,7 @@ const MAX_SKEW_MS: u64 = 30_000;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnifiedLoginRequest {
+    pub factor_code: Option<String>,
     pub operation_id: AuthorizationId,
     pub login_name: String,
     pub password: String,

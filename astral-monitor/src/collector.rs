@@ -119,17 +119,22 @@ impl Drop for CollectorHandle {
 
 /// Start the collector under an explicit owner. Keep the handle alive and call
 /// `shutdown` after HTTP admission closes.
-pub fn spawn_collector(state: AppState) -> CollectorHandle {
+pub fn spawn_collector(state: AppState) -> anyhow::Result<CollectorHandle> {
+    let shares = crate::sharing::MetricShares::load()?;
     let (stop, stop_rx) = watch::channel(false);
-    let join = tokio::spawn(async move { run_collector(state, stop_rx).await });
-    CollectorHandle {
+    let join = tokio::spawn(async move { run_collector(state, shares, stop_rx).await });
+    Ok(CollectorHandle {
         stop,
         join: Some(join),
         terminal_result: None,
-    }
+    })
 }
 
-async fn run_collector(state: AppState, mut stop: watch::Receiver<bool>) -> Result<(), String> {
+async fn run_collector(
+    state: AppState,
+    shares: crate::sharing::MetricShares,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), String> {
     let mut dispatch_failed = false;
     let mut fast = interval(Duration::from_secs(30));
     let mut slow = interval(Duration::from_secs(60));
@@ -142,7 +147,7 @@ async fn run_collector(state: AppState, mut stop: watch::Receiver<bool>) -> Resu
         tokio::select! {
             _ = wait_for_shutdown(&mut stop) => break,
             _ = fast.tick() => {
-                run_probe_and_evaluate(&state, &mut dispatch_tasks, &mut dispatch_failed).await;
+                run_probe_and_evaluate(&state, &shares, &stop, &mut dispatch_tasks, &mut dispatch_failed).await;
             }
             _ = slow.tick() => {
                 run_system_collection(&state).await;
@@ -218,6 +223,8 @@ async fn drain_dispatches(dispatch_tasks: &mut JoinSet<()>) -> bool {
 
 async fn run_probe_and_evaluate(
     state: &AppState,
+    shares: &crate::sharing::MetricShares,
+    stop: &watch::Receiver<bool>,
     dispatch_tasks: &mut JoinSet<()>,
     dispatch_failed: &mut bool,
 ) {
@@ -229,17 +236,36 @@ async fn run_probe_and_evaluate(
         .record(cycle_start.elapsed().as_secs_f64());
 
     let eval_start = Instant::now();
-    match state.monitor_service.evaluate_alert_rules(60).await {
-        Ok(alerts) => {
-            for alert in alerts {
-                let monitor_service = state.monitor_service.clone();
-                spawn_bounded_dispatch(dispatch_tasks, dispatch_failed, async move {
-                    dispatch::dispatch_alert(monitor_service.as_ref(), &alert).await;
-                })
-                .await;
+    for tenant in shares.iter() {
+        if *stop.borrow() {
+            break;
+        }
+        let tenant = std::sync::Arc::new(tenant.clone());
+        let repo =
+            crate::repository::SqlxMonitorRepository::collector(state.db.clone(), tenant.clone());
+        let service = std::sync::Arc::new(crate::service::MonitorService::new(
+            std::sync::Arc::new(repo),
+        ));
+        match service.evaluate_alert_rules(60).await {
+            Ok(alerts) => {
+                for alert in alerts {
+                    if *stop.borrow() {
+                        break;
+                    }
+                    let monitor_service = service.clone();
+                    let scope = tenant.clone();
+                    spawn_bounded_dispatch(dispatch_tasks, dispatch_failed, async move {
+                        if scope.service(&alert.metric).is_some() {
+                            dispatch::dispatch_alert(monitor_service.as_ref(), &alert).await;
+                        }
+                    })
+                    .await;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(tenant_id = %tenant.tenant_id, %error, "tenant alert evaluation failed")
             }
         }
-        Err(error) => tracing::warn!(error = %error, "alert rule evaluation failed"),
     }
     metrics::histogram!("astral_monitor_alert_evaluation_seconds")
         .record(eval_start.elapsed().as_secs_f64());

@@ -32,12 +32,12 @@ fn change(
             tenant_id: id(4),
         },
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(rule_set),
             generation: generation(1),
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(card),
             generation: generation(revision),

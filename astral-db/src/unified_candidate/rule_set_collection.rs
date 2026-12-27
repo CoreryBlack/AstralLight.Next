@@ -12,7 +12,7 @@ use astral_common::unified_gateway::{
 };
 use astral_types::unified_authorization::{AuthorizationId, CandidateIdentity};
 use policy_engine::unified_rules::{CandidateTokenSession, TenantRelation};
-use sqlx::{MySql, MySqlPool, Row, Transaction};
+use sqlx::{MySql, Row, Transaction};
 
 use super::{
     generation, id, identity_lock_error, rule_set_read::lock_rule_set_read_target,
@@ -78,28 +78,6 @@ pub fn rule_set_collection_target(
     }
 }
 
-/// Background discovery only. Compare this candidate to the independently
-/// verified actor snapshot before installation and to the locked page on use.
-pub async fn collection_tree_generation(
-    pool: &MySqlPool,
-    authority: &UnifiedDatabaseAuthority,
-) -> Result<NonZeroU64, Error> {
-    let mut tx = pool.begin().await.map_err(|_| Error::Unknown)?;
-    authority
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    let tree: u64 = sqlx::query_scalar(
-        "SELECT generation FROM unified_auth_tenant_tree_head WHERE singleton_id=1",
-    )
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| Error::Unknown)?
-    .ok_or(Error::Conflict)?;
-    tx.rollback().await.map_err(|_| Error::Unknown)?;
-    generation(tree).map_err(|_| Error::Conflict)
-}
-
 impl<'a, 'db> LockedRuleSetPage<'a, 'db> {
     pub async fn lock(
         tx: &'a mut Transaction<'db, MySql>,
@@ -136,13 +114,13 @@ impl<'a, 'db> LockedRuleSetPage<'a, 'db> {
             // Under REPEATABLE READ the ordered range remains protected
             // through publication verification. No page operation writes.
             let rows = if let Some(cursor) = cursor {
-                sqlx::query("SELECT rule_set_id,owner_tenant_id FROM unified_auth_rule_set WHERE owner_tenant_id=? AND rule_set_id>? ORDER BY rule_set_id LIMIT 8 FOR SHARE")
+                sqlx::query("SELECT rule_set_id,owner_tenant_id FROM memory_rule_set WHERE owner_tenant_id=? AND rule_set_id>? ORDER BY rule_set_id LIMIT 8 FOR SHARE")
                     .bind(context.identity.tenant_id.as_bytes().as_slice())
                     .bind(cursor.as_bytes().as_slice())
                     .fetch_all(&mut **tx)
                     .await
             } else {
-                sqlx::query("SELECT rule_set_id,owner_tenant_id FROM unified_auth_rule_set WHERE owner_tenant_id=? ORDER BY rule_set_id LIMIT 8 FOR SHARE")
+                sqlx::query("SELECT rule_set_id,owner_tenant_id FROM memory_rule_set WHERE owner_tenant_id=? ORDER BY rule_set_id LIMIT 8 FOR SHARE")
                     .bind(context.identity.tenant_id.as_bytes().as_slice())
                     .fetch_all(&mut **tx)
                     .await

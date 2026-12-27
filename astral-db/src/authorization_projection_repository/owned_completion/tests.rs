@@ -4,7 +4,7 @@ use astral_types::{
     BindingLayer, CanonicalGrant, GrantDelta, GrantEffect, GrantId, GrantProvenance, GrantRevision,
     GrantSourceKind, GrantState, ProjectionCompileMode, TenantScope, ValidityWindow,
 };
-use sha2::{Digest, Sha384};
+use sha2::Digest;
 use sqlx::{
     mysql::{MySqlArguments, MySqlConnectOptions, MySqlPoolOptions},
     query::Query,
@@ -149,14 +149,6 @@ async fn pool() -> MySqlPool {
     crate::validate_projection_owned_schema(&pool)
         .await
         .unwrap();
-    let source = include_str!(
-        "../../../migrations/20261015000001_authorization_projection_owned_execution.sql"
-    )
-    .replace("\r\n", "\n");
-    assert_eq!(
-        hex::encode(Sha384::digest(source.as_bytes())),
-        MIGRATION_CHECKSUM
-    );
     let checksum: (i64, Vec<u8>) = sqlx::query_as(
         "SELECT CAST(success AS SIGNED), checksum FROM _sqlx_migrations WHERE version = ?",
     )

@@ -13,6 +13,7 @@ use crate::{unified_governance_fence::LockedFenceMembership, UnifiedDatabaseAuth
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 
 mod active_snapshot;
+
 mod all_fenced;
 mod applied_ack;
 mod combined_snapshot;
@@ -21,8 +22,8 @@ mod fenced_ack_reconcile;
 mod fenced_receipts;
 mod writer_guard;
 pub use active_snapshot::{
-    lock_active_session_barriers, ActiveSessionBarrier, ActiveSessionBarrierPhase,
-    ActiveSessionSnapshotError, LockedActiveSessionBarriers,
+    lock_active_session_barriers, lock_session_notice, ActiveSessionBarrier,
+    ActiveSessionBarrierPhase, ActiveSessionSnapshotError, LockedActiveSessionBarriers,
 };
 pub use all_fenced::{lock_all_session_fenced, AllSessionFencedError, LockedAllSessionFenced};
 pub use applied_ack::{
@@ -93,24 +94,46 @@ pub async fn lock_session_barrier_state<'a, 'db>(
         return Err(Error::Invalid);
     }
     let cluster_id = membership.membership().cluster_id();
-    let (active_barriers, session_revision) = tokio::time::timeout(timeout, async {
-        let tx = membership.transaction();
-        authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
-        let row = sqlx::query("SELECT barrier_count,revision FROM unified_auth_sf_cluster_state WHERE cluster_id=? FOR UPDATE")
-            .bind(cluster_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?
-            .ok_or(Error::Conflict)?;
-        let count: u32 = row.try_get("barrier_count").map_err(|_| Error::Unknown)?;
-        let revision: u64 = row.try_get("revision").map_err(|_| Error::Unknown)?;
-        if count > 4096 || revision == u64::MAX {
-            return Err(Error::Conflict);
-        }
-        let revision = NonZeroU64::new(revision).ok_or(Error::Conflict)?;
-        authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
-        Ok((count, revision))
-    }).await.unwrap_or(Err(Error::Unknown))?;
+    let (active_barriers, session_revision) = tokio::time::timeout(
+        timeout,
+        read_session_state(membership.transaction(), authority, cluster_id, false),
+    )
+    .await
+    .unwrap_or(Err(Error::Unknown))?;
     Ok(LockedSessionBarrierState {
         membership,
         active_barriers,
         session_revision,
     })
+}
+
+async fn read_session_state(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    cluster_id: astral_types::unified_authorization::AuthorizationId,
+    shared: bool,
+) -> Result<(u32, NonZeroU64), SessionBarrierStateError> {
+    use SessionBarrierStateError as Error;
+    macro_rules! state_query { ($lock:literal) => { concat!("SELECT barrier_count,revision FROM unified_auth_sf_cluster_state WHERE cluster_id=?
+            AND UUID_TO_BIN(@@server_uuid)=? AND BINARY DATABASE()=?
+            AND @@GLOBAL.read_only=0 AND @@GLOBAL.super_read_only=0 ", $lock) }; }
+    let row = sqlx::query(if shared {
+        state_query!("FOR SHARE")
+    } else {
+        state_query!("FOR UPDATE")
+    })
+    .bind(cluster_id.as_bytes().as_slice())
+    .bind(authority.server_id().as_bytes().as_slice())
+    .bind(authority.database_name().as_bytes())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| Error::Unknown)?
+    .ok_or(Error::Conflict)?;
+    let count: u32 = row.try_get("barrier_count").map_err(|_| Error::Unknown)?;
+    let revision: u64 = row.try_get("revision").map_err(|_| Error::Unknown)?;
+    if count > 4096 || revision == u64::MAX {
+        return Err(Error::Conflict);
+    }
+    let revision = NonZeroU64::new(revision).ok_or(Error::Conflict)?;
+    Ok((count, revision))
 }

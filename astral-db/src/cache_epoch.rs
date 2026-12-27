@@ -60,6 +60,7 @@ pub fn reset_cache_epoch() -> String {
 }
 
 /// Strict currentness: unknown epochs and mismatches are always cache misses.
+#[cfg(test)]
 pub(crate) fn cache_epoch_is_current(current: Option<&str>, entry: Option<&str>) -> bool {
     matches!((current, entry), (Some(current), Some(entry)) if current == entry)
 }

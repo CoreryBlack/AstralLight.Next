@@ -501,6 +501,7 @@ impl ResourceRegistry {
         self.register("authorization", &["read", "update"]);
         self.register("audit", &["read", "export"]);
         self.register("audit_quarantine", &["read", "replay"]);
+        self.register("platform_monitor", &["read"]);
         // TrustGraph monitor operations use explicit write actions rather than
         // relying on POST→create or wildcard grants: alert rules (create/update/delete),
         // consistency scans, stats reset, and the arbiter control plane.
@@ -540,6 +541,10 @@ impl ResourceRegistry {
             "identity_users",
             &["read", "create", "update", "delete", "reset-password"],
         );
+        self.register(
+            "personal_security",
+            &["read", "verify", "enable", "disable", "regenerate"],
+        );
         self.register("identity_card", &["read", "create", "update", "delete"]);
         self.register(
             "identity_level_template",
@@ -550,7 +555,10 @@ impl ResourceRegistry {
             &["read", "create", "update", "delete"],
         );
         // 系统管理
-        self.register("user_card", &["read", "create", "update", "delete"]);
+        self.register(
+            "user_card",
+            &["read", "create", "update", "delete", "enable", "disable"],
+        );
         self.register("sdk_application", &["create", "update", "delete"]);
         self.register("sdk_subject_mapping", &["create", "update", "delete"]);
         self.register("sdk_tenant_mapping", &["create", "update", "delete"]);
@@ -561,7 +569,13 @@ impl ResourceRegistry {
         );
         self.register(
             "binding",
-            &["create", "confirm", "remove", "create-overlay-only"],
+            &[
+                "create",
+                "confirm",
+                "remove",
+                "revoke-confirmation",
+                "create-overlay-only",
+            ],
         );
         self.register(
             "rule_set",
@@ -571,6 +585,7 @@ impl ResourceRegistry {
                 "update",
                 "delete",
                 "version-publish",
+                "retire",
                 "confirm-change",
             ],
         );

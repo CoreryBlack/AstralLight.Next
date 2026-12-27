@@ -2,8 +2,7 @@
 //!
 //! The Java `SecurityBoundaryTest` asserts that client-supplied roles and
 //! cross-tenant data cannot replace the authoritative authorization facts.
-//! These tests exercise the same purpose through the Rust strict published
-//! evidence path; they do not claim to reproduce Java service wiring.
+//! These tests exercise the same purpose through the retired context; they do not claim to reproduce Java service wiring.
 
 #[allow(dead_code)]
 #[path = "support/published.rs"]
@@ -36,11 +35,8 @@ async fn client_supplied_roles_do_not_authorize_without_published_grant() {
 
     let decision = PolicyEngine::new().evaluate(&ctx, &repo).await;
 
-    assert_deny(&decision, "DEFAULT_DENY");
-    assert!(
-        repo.published_reads() >= 1,
-        "strict evaluation must read published evidence"
-    );
+    assert_deny(&decision, "AUTHORIZATION_PENDING");
+    assert_eq!(repo.published_reads(), 0);
 }
 
 #[tokio::test]
@@ -65,7 +61,7 @@ async fn foreign_tenant_or_other_action_grant_does_not_authorize() {
     let cross_tenant_decision = PolicyEngine::new()
         .evaluate(&cross_tenant_ctx, &cross_tenant)
         .await;
-    assert_deny(&cross_tenant_decision, "DEFAULT_DENY");
+    assert_deny(&cross_tenant_decision, "AUTHORIZATION_PENDING");
 
     let other_action = PublishedRepo::from_evidence(vec![ready_evidence(
         100,
@@ -84,5 +80,5 @@ async fn foreign_tenant_or_other_action_grant_does_not_authorize() {
     let other_action_decision = PolicyEngine::new()
         .evaluate(&other_action_ctx, &other_action)
         .await;
-    assert_deny(&other_action_decision, "DEFAULT_DENY");
+    assert_deny(&other_action_decision, "AUTHORIZATION_PENDING");
 }

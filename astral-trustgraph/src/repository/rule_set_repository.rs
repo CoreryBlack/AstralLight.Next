@@ -49,14 +49,6 @@ use read_model::{
     CardRuleSetBindingSqlRow, RuleSetEntrySqlRow, RuleSetSqlRow, ENTRY_SELECT, RULE_SET_SELECT,
 };
 
-/// 新建规则集参数；`source_type` 表示 RuleSet 所有权。
-#[derive(Debug)]
-pub struct NewRuleSet {
-    pub name: String,
-    pub source_type: String,
-    pub description: Option<String>,
-}
-
 /// 规则集更新补丁（generic update 只允许变更 name/description）。
 /// source_type 不可变，因而不在该 patch 中表达。
 #[derive(Debug)]
@@ -89,21 +81,7 @@ pub struct RuleSetEntryPatch {
 
 #[async_trait]
 pub trait RuleSetRepository: Send + Sync {
-    /// 全量总数
-    async fn count_rule_sets(&self) -> Result<i64, AstralError>;
-    /// 分页列表（ORDER BY rule_set_id）
-    async fn list_rule_sets(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<RuleSetSummary>, AstralError>;
     async fn get_rule_set(&self, rule_set_id: i64) -> Result<Option<RuleSetSummary>, AstralError>;
-    /// 新建，返回新 rule_set_id（code 取 name 作为默认值，对齐现有 handler）
-    async fn create_rule_set(
-        &self,
-        new: &NewRuleSet,
-        context: &RuleSetMutationContext,
-    ) -> Result<i64, AstralError>;
     /// 更新规则集。source_type 是所有权判别器，generic update 不可变：patch 只
     /// 携带 name/description；无实际变更时不写投影/审计。返回前 context 已被
     /// 升级为可证明稳定 operation identity（缺失 request id 时按锁定代次派生）。
@@ -610,7 +588,6 @@ fn event_type_for_entries(entries: &[NewRuleSetEntry]) -> &'static str {
 /// 保证不同动作（同聚合、同代次重放窗口外）永不共享同一 operation 身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuleSetLedgerOperationKind {
-    CreateRuleSet,
     UpdateRuleSet,
     AddEntry,
     UpdateEntry,
@@ -623,7 +600,6 @@ enum RuleSetLedgerOperationKind {
 impl RuleSetLedgerOperationKind {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::CreateRuleSet => "create-rule-set",
             Self::UpdateRuleSet => "update-rule-set",
             Self::AddEntry => "add-entry",
             Self::UpdateEntry => "update-entry",
@@ -2176,30 +2152,6 @@ pub(crate) async fn replace_rule_set_entries_churn_with_ledger_in_tx(
         .len())
 }
 
-/// generic create 的 source_type 所有权预留门禁（纯函数，INSERT 前调用）。
-///
-/// `rule_set.source_type` 是所有权判别器：`TEMPLATE` 只属于模板投影路径
-/// （`create_rule_set_from_template` 写入 `source_type='TEMPLATE'` 并指向模板），
-/// generic create 占用它会把模板所有权重写为无 source_id 的悬空所有权，破坏
-/// 模板同步与所有权归因。空 source_type 同样 fail-closed —— 判别器必须可判别。
-/// 校验对大小写与首尾空白不敏感；非保留值原样写入，不做静默归一化。
-pub(crate) fn validate_generic_rule_set_source_type(source_type: &str) -> Result<(), AstralError> {
-    let trimmed = source_type.trim();
-    if trimmed.is_empty() {
-        return Err(AstralError::Validation(
-            "rule set source_type must not be empty".into(),
-        ));
-    }
-    if trimmed.eq_ignore_ascii_case("TEMPLATE") {
-        return Err(AstralError::Validation(
-            "source_type 'TEMPLATE' is reserved for the template projection path; \
-             generic rule set creation must use a non-reserved ownership discriminator"
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 /// generic update 的实际变更集（纯检测，锁定行读回后调用）。
 ///
 /// source_type 是所有权判别器，不在可变字段集合里 —— 该结构体没有它的位置是
@@ -2231,32 +2183,6 @@ fn generic_rule_set_update_changes(
 
 #[async_trait]
 impl RuleSetRepository for SqlxRuleSetRepository {
-    async fn count_rule_sets(&self) -> Result<i64, AstralError> {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM rule_set")
-            .fetch_one(&self.db)
-            .await
-            .map_err(db_error)
-    }
-
-    async fn list_rule_sets(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<RuleSetSummary>, AstralError> {
-        let rows = sqlx::query_as::<_, RuleSetSqlRow>(&format!(
-            "SELECT {RULE_SET_SELECT} FROM rule_set ORDER BY rule_set_id LIMIT ? OFFSET ?"
-        ))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.db)
-        .await
-        .map_err(db_error)?
-        .into_iter()
-        .map(RuleSetDefinition::from)
-        .collect();
-        summarize(&self.db, rows).await
-    }
-
     async fn get_rule_set(&self, rule_set_id: i64) -> Result<Option<RuleSetSummary>, AstralError> {
         let row = sqlx::query_as::<_, RuleSetSqlRow>(&format!(
             "SELECT {RULE_SET_SELECT} FROM rule_set WHERE rule_set_id=?"
@@ -2272,77 +2198,6 @@ impl RuleSetRepository for SqlxRuleSetRepository {
             .await?
             .into_iter()
             .next())
-    }
-
-    async fn create_rule_set(
-        &self,
-        new: &NewRuleSet,
-        context: &RuleSetMutationContext,
-    ) -> Result<i64, AstralError> {
-        // source_type 是所有权判别器：generic create 不得创建空所有权，也不得
-        // 占用模板投影路径专属的 TEMPLATE 判别器；INSERT 前 fail-closed。
-        validate_generic_rule_set_source_type(&new.source_type)?;
-        // 对齐 platform_v4：code (UNIQUE NOT NULL) 用 name 作为默认值，source_type 存储 ref_type。
-        // source mutation 与 RULE_SET durable projection 在同一事务内提交。
-        let mut tx = AuthorizationSourceTransaction::begin(&self.db).await?;
-        let result = sqlx::query(
-            "INSERT INTO rule_set (name, code, source_type, description, enabled) VALUES (?, ?, ?, ?, 1)",
-        )
-        .bind(&new.name)
-        .bind(&new.name)
-        .bind(&new.source_type)
-        .bind(&new.description)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_error)?;
-        let rule_set_id = result.last_insert_id() as i64;
-        // Operation identity 前置：projection/audit durable 写入之前把上下文升级
-        // 为可证明稳定身份；缺失 header 时以锁定 head 代次确定性派生。新聚合 head
-        // 缺失 ⇒ 代次 0，create 身份由新聚合主键 + kind token 保证唯一。
-        let context = &stabilize_rule_set_operation_context(
-            &mut tx,
-            RuleSetLedgerOperationKind::CreateRuleSet,
-            rule_set_id,
-            context,
-        )
-        .await?;
-        let projection = append_rule_set_projection_in_tx(
-            &mut tx,
-            rule_set_id,
-            EVENT_TYPE_RULE_SET_UPDATE,
-            astral_db::ProjectionEventMetadata {
-                actor_id: context.actor_id(),
-                operation_id: context.operation_id(),
-            },
-        )
-        .await?;
-        let new_value = serde_json::json!({
-            "name": new.name,
-            "refType": new.source_type,
-            "description": new.description,
-        })
-        .to_string();
-        insert_rule_set_projection_audit_in_tx(
-            &mut tx,
-            &RuleSetProjectionAuditEntry {
-                rule_set_id,
-                entry_id: None,
-                aggregate_type: ProjectionAggregate::RuleSet.as_str(),
-                aggregate_id: rule_set_id,
-                event_id: &projection.event_id,
-                source_generation: projection.source_generation,
-                operation_id: context.operation_id(),
-                actor_id: context.actor_id(),
-                change_type: "CREATE",
-                old_value_json: None,
-                new_value_json: Some(&new_value),
-                tenant_id: projection.tenant_id,
-            },
-        )
-        .await?;
-        let receipts = tx.commit_consuming_with_receipts().await?;
-        crate::service::sync_publish::require_committed_receipts(&self.db, &receipts).await?;
-        Ok(rule_set_id)
     }
 
     async fn update_rule_set(
@@ -3513,50 +3368,13 @@ mod tests {
     }
 
     #[test]
-    fn generic_create_source_type_reservation_is_fail_closed() {
-        // TEMPLATE 是模板投影路径专属的所有权判别器，大小写与首尾空白不敏感保留。
-        for rejected in [
-            "TEMPLATE",
-            "template",
-            "Template",
-            " TEMPLATE ",
-            "\ttemplate\n",
-        ] {
-            let error = validate_generic_rule_set_source_type(rejected).unwrap_err();
-            assert!(
-                matches!(&error, AstralError::Validation(message) if message.contains("reserved")),
-                "rejected={rejected:?} unexpected={error:?}"
-            );
-        }
-        // 空 source_type 让所有权判别器失去判别能力，同样 INSERT 前 fail-closed。
-        for empty in ["", "   "] {
-            let error = validate_generic_rule_set_source_type(empty).unwrap_err();
-            assert!(
-                matches!(&error, AstralError::Validation(message) if message.contains("must not be empty")),
-                "empty={empty:?} unexpected={error:?}"
-            );
-        }
-        for accepted in ["BASE", "OVERLAY", "CUSTOM", " platform "] {
-            validate_generic_rule_set_source_type(accepted)
-                .unwrap_or_else(|error| panic!("accepted={accepted:?} unexpected={error:?}"));
-        }
-    }
-
-    #[test]
     fn parent_rule_set_writes_have_dedicated_operation_kinds() {
-        // create/update 也写 durable projection + audit correlation，必须与既有
-        // 条目/绑定操作共享同一 operation identity 契约：专属 kind token。
-        assert_eq!(
-            RuleSetLedgerOperationKind::CreateRuleSet.as_str(),
-            "create-rule-set"
-        );
         assert_eq!(
             RuleSetLedgerOperationKind::UpdateRuleSet.as_str(),
             "update-rule-set"
         );
         // 穷举锁定 kind token 集合：新增 variant 必须带来唯一 token。
         let kinds = [
-            RuleSetLedgerOperationKind::CreateRuleSet,
             RuleSetLedgerOperationKind::UpdateRuleSet,
             RuleSetLedgerOperationKind::AddEntry,
             RuleSetLedgerOperationKind::UpdateEntry,
@@ -3577,26 +3395,26 @@ mod tests {
     }
 
     #[test]
-    fn create_and_update_operation_identity_is_kind_scoped_and_generation_derived() {
+    fn update_and_delete_operation_identity_is_kind_scoped_and_generation_derived() {
         // 派生是确定性的：同 kind + 同聚合 + 同代次重放得到同一 operation id。
-        let create = derive_rule_set_operation_id(RuleSetLedgerOperationKind::CreateRuleSet, 42, 7);
+        let delete = derive_rule_set_operation_id(RuleSetLedgerOperationKind::DeleteRuleSet, 42, 7);
         assert_eq!(
-            create,
-            derive_rule_set_operation_id(RuleSetLedgerOperationKind::CreateRuleSet, 42, 7)
+            delete,
+            derive_rule_set_operation_id(RuleSetLedgerOperationKind::DeleteRuleSet, 42, 7)
         );
         assert!(
-            create.starts_with("rule-set:create-rule-set:42:gen:7"),
-            "unexpected derivation shape: {create}"
+            delete.starts_with("rule-set:delete-rule-set:42:gen:7"),
+            "unexpected derivation shape: {delete}"
         );
         // 同聚合同代次：不同操作种类必然分叉（与既有条目/绑定操作不共享身份）。
         assert_ne!(
-            create,
+            delete,
             derive_rule_set_operation_id(RuleSetLedgerOperationKind::UpdateRuleSet, 42, 7)
         );
         // 代次推进派生新身份；不同聚合天然分叉。
         assert_ne!(
-            create,
-            derive_rule_set_operation_id(RuleSetLedgerOperationKind::CreateRuleSet, 42, 8)
+            delete,
+            derive_rule_set_operation_id(RuleSetLedgerOperationKind::DeleteRuleSet, 42, 8)
         );
         assert_ne!(
             derive_rule_set_operation_id(RuleSetLedgerOperationKind::UpdateRuleSet, 42, 7),

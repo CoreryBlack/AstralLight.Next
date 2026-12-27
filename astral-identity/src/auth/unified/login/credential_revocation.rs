@@ -109,6 +109,19 @@ impl UnifiedLoginService {
         operation: AuthorizationId,
         refresh_token: &str,
     ) -> Result<(), UnifiedLoginError> {
+        if astral_generation::request_control().is_some() {
+            return self
+                .live_change(
+                    operation,
+                    refresh_token,
+                    astral_generation::Change::Credential,
+                    None,
+                    true,
+                )
+                .await?
+                .map_or(Ok(()), |_| Err(UnifiedLoginError::Unknown));
+        }
+
         if operation.as_bytes() == &[0; 16] {
             return Err(UnifiedLoginError::InvalidInput);
         }
@@ -168,7 +181,7 @@ impl UnifiedLoginService {
             .stage_credential_revocation(&mut tx, operation, refresh, context)
             .await
         {
-            Ok(true) => tx.commit().await.map_err(unknown)?,
+            Ok(true) => self.commit_credential(tx).await.map_err(unknown)?,
             Ok(false) => tx.rollback().await.map_err(unknown)?,
             Err(error) => {
                 tx.rollback().await.map_err(unknown)?;

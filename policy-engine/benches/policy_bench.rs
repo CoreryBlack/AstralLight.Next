@@ -1,167 +1,35 @@
-//! PolicyEngine benchmarks for the strict published-evidence authorization path.
-//!
-//! The repository fixture models typed published evidence only. It does not prove
-//! durable publication; correctness checks assert current strict evidence reads.
-
-#[allow(dead_code)]
-#[path = "../../tests-suite/series/MT-E1/support/published.rs"]
-mod published;
-
+use astral_types::unified_authorization::{Rule, RuleEffect, RuleSetContent};
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 
 use astral_types::PolicyContext;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use policy_engine::{
-    Condition, ConditionEvaluator, IpRangeCondition, PolicyEngine, ScopeCondition,
-    TimeRangeCondition,
+    Condition, ConditionEvaluator, IpRangeCondition, ScopeCondition, TimeRangeCondition,
 };
-use published::{assert_allow, assert_deny, canonical_grant, strict_context, PublishedRepo};
-
-fn bench_strict_published_engine(c: &mut Criterion) {
-    let engine = PolicyEngine::new();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-
-    let allow_repo = PublishedRepo::from_grants_without_scope_recording(vec![canonical_grant(
-        1,
-        10,
-        Some(11),
-        20,
-        30,
-        "learn_subject:42",
-        "read",
-    )]);
-    let allow_ctx = strict_context(30, 20, 10, Some(11), "learn_subject:42", "read");
-    let allow_decision = rt.block_on(engine.evaluate(&allow_ctx, &allow_repo));
-    assert_allow(&allow_decision);
-    assert_eq!(allow_repo.published_reads(), 2);
-    allow_repo.reset_counters();
-
-    c.bench_function("engine/published_ready_allow", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                black_box(engine.evaluate(&allow_ctx, &allow_repo).await);
-            });
+// Measure the DarkStar index alone. No candidate is a permission decision.
+fn bench_rule_index(c: &mut Criterion) {
+    for size in [8, 9, 128, 129, 512] {
+        let rules = RuleSetContent::from_rules(
+            (0..size)
+                .map(|i| Rule {
+                    rule_id: format!("rule_{i}"),
+                    resource: format!("invoice_{i}"),
+                    action: "read".into(),
+                    effect: RuleEffect::Allow,
+                    validity: None,
+                    owner_scope: Default::default(),
+                    tenant_scope: Default::default(),
+                })
+                .collect(),
+        )
+        .unwrap();
+        let resource = format!("invoice_{}", size - 1);
+        assert_eq!(rules.matching(&resource, "read").count(), 1);
+        assert_eq!(rules.matching(&resource, "delete").count(), 0);
+        c.bench_function(&format!("darkstar/rule_index_{size}"), |b| {
+            b.iter(|| black_box(rules.matching(black_box(&resource), "read").count()));
         });
-    });
-    assert!(allow_repo.published_reads() > 0);
-    assert_eq!(allow_repo.published_reads() % 2, 0);
-
-    let empty_repo =
-        PublishedRepo::from_evidence_without_scope_recording(vec![published::ready_evidence(
-            10,
-            20,
-            vec![],
-        )]);
-    let empty_decision = rt.block_on(engine.evaluate(&allow_ctx, &empty_repo));
-    assert_deny(&empty_decision, "DEFAULT_DENY");
-    assert_eq!(empty_repo.published_reads(), 1);
-    empty_repo.reset_counters();
-
-    c.bench_function("engine/published_ready_empty_deny", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                black_box(engine.evaluate(&allow_ctx, &empty_repo).await);
-            });
-        });
-    });
-    assert!(empty_repo.published_reads() > 0);
-
-    let unavailable_repo = PublishedRepo::unavailable_without_scope_recording();
-    let unavailable_decision = rt.block_on(engine.evaluate(&allow_ctx, &unavailable_repo));
-    assert_deny(&unavailable_decision, "AUTHORIZATION_PENDING");
-    assert_eq!(unavailable_repo.published_reads(), 1);
-    unavailable_repo.reset_counters();
-
-    c.bench_function("engine/published_unavailable_pending", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                black_box(engine.evaluate(&allow_ctx, &unavailable_repo).await);
-            });
-        });
-    });
-    assert!(unavailable_repo.published_reads() > 0);
-
-    let nonmatching_repo = PublishedRepo::from_grants_without_scope_recording(
-        (0..500u64)
-            .map(|index| {
-                canonical_grant(
-                    10 + index,
-                    10,
-                    Some(11),
-                    20,
-                    30,
-                    &format!("nonmatching_resource_{index}:42"),
-                    "read",
-                )
-            })
-            .collect(),
-    );
-    let nonmatching_decision = rt.block_on(engine.evaluate(&allow_ctx, &nonmatching_repo));
-    assert_deny(&nonmatching_decision, "DEFAULT_DENY");
-    assert_eq!(nonmatching_repo.published_reads(), 1);
-    nonmatching_repo.reset_counters();
-
-    c.bench_function("engine/published_ready_nonmatching_set", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                black_box(engine.evaluate(&allow_ctx, &nonmatching_repo).await);
-            });
-        });
-    });
-    assert!(nonmatching_repo.published_reads() > 0);
-
-    let gradient_repo = Arc::new(PublishedRepo::from_grants(
-        (0..32u64)
-            .map(|index| {
-                canonical_grant(
-                    100 + index,
-                    1000 + index as i64,
-                    Some(2000 + index as i64),
-                    3000 + index as i64,
-                    4000 + index as i64,
-                    &format!("gradient_resource:{}", index + 1),
-                    "read",
-                )
-            })
-            .collect(),
-    ));
-    for index in [0i64, 31] {
-        let resource_index = index + 1;
-        let ctx = strict_context(
-            4000 + index,
-            3000 + index,
-            1000 + index,
-            Some(2000 + index),
-            &format!("gradient_resource:{resource_index}"),
-            "read",
-        );
-        let decision = rt.block_on(engine.evaluate(&ctx, gradient_repo.as_ref()));
-        assert_allow(&decision);
     }
-    gradient_repo.reset_counters();
-
-    c.bench_function("engine/published_tenant_gradient_32", |b| {
-        let mut index = 0i64;
-        b.iter(|| {
-            let current = index % 32;
-            index += 1;
-            let resource_index = current + 1;
-            let ctx = strict_context(
-                4000 + current,
-                3000 + current,
-                1000 + current,
-                Some(2000 + current),
-                &format!("gradient_resource:{resource_index}"),
-                "read",
-            );
-            rt.block_on(async {
-                black_box(engine.evaluate(&ctx, gradient_repo.as_ref()).await);
-            });
-        });
-    });
-    assert!(gradient_repo.published_reads() > 0);
-    assert_eq!(gradient_repo.published_reads() % 2, 0);
 }
 
 fn bench_condition_components(c: &mut Criterion) {
@@ -222,7 +90,7 @@ criterion_group! {
     config = Criterion::default()
         .sample_size(1000)
         .confidence_level(0.95);
-    targets = bench_strict_published_engine
+    targets = bench_rule_index
 }
 
 criterion_group! {

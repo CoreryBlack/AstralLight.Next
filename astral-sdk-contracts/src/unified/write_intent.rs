@@ -34,6 +34,23 @@ pub struct UnifiedWriteContext<'a> {
     pub facts: &'a UnifiedResourceFacts,
 }
 
+impl UnifiedWriteContext<'_> {
+    fn check_request(&self, request: &UnifiedAuthorizationRequest) -> Result<(), ContractError> {
+        if self.app_id != request.app_id
+            || self.subject != &request.subject
+            || self.session_token_id != request.session_token_id
+            || self.method != request.method
+            || self.path_and_query != request.path
+            || self.action != request.action
+            || self.operation_id != request.operation_id
+            || self.facts != &request.facts
+        {
+            return Err(invalid("write_intent", "actual business request differs"));
+        }
+        Ok(())
+    }
+}
+
 /// Metadata is a deterministic representation of every request header and
 /// precondition that changes the operation, supplied by the business owner.
 /// No bearer token, business body, or metadata bytes are retained here.
@@ -49,6 +66,18 @@ pub struct UnifiedWriteIntent {
 }
 
 impl UnifiedWriteIntent {
+    /// Bind the trusted local context before hashing the actual input once.
+    /// Independent receivers must still call matches_actual.
+    pub fn from_bound_request(
+        request: UnifiedAuthorizationRequest,
+        context: &UnifiedWriteContext<'_>,
+        body: &[u8],
+        metadata: &[u8],
+    ) -> Result<Self, ContractError> {
+        context.check_request(&request)?;
+        Self::from_actual(request, body, metadata)
+    }
+
     pub fn from_actual(
         request: UnifiedAuthorizationRequest,
         body: &[u8],
@@ -108,15 +137,8 @@ impl UnifiedWriteIntent {
         {
             return Err(ContractError::PayloadTooLarge);
         }
-        if context.app_id != self.request.app_id
-            || context.subject != &self.request.subject
-            || context.session_token_id != self.request.session_token_id
-            || context.method != self.request.method
-            || context.path_and_query != self.request.path
-            || context.action != self.request.action
-            || context.operation_id != self.request.operation_id
-            || context.facts != &self.request.facts
-            || self.body_length != body.len() as u64
+        context.check_request(&self.request)?;
+        if self.body_length != body.len() as u64
             || self.metadata_length != metadata.len() as u64
             || self.body_sha256 != digest_hex(body)
             || self.metadata_sha256 != digest_hex(metadata)

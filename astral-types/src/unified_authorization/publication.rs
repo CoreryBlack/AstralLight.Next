@@ -10,13 +10,13 @@ use sha2::{Digest, Sha256};
 
 use super::AuthorizationId;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublicationScopeKind {
     CardBindings,
     SharedRuleSet,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicationScope {
     pub tenant_id: AuthorizationId,
     pub aggregate_id: AuthorizationId,
@@ -25,7 +25,7 @@ pub struct PublicationScope {
 
 /// The last observed scope version. Its authority and current source are
 /// verified by the database owner under a consistent transaction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PublicationBoundary {
     pub scope: PublicationScope,
     pub publication_revision: NonZeroU64,

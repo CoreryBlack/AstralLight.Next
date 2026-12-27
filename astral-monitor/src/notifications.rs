@@ -1,11 +1,11 @@
 //! 通知渠道管理 — HTTP adapter + transport test dispatch。
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::AppState;
+use crate::MonitorRequest;
 use astral_common::contract::{ApiResponse, EmptyResponse};
 use astral_common::error::AppError;
 
@@ -39,17 +39,16 @@ pub struct TestResult {
     pub delivery_status: &'static str,
 }
 
-pub fn notification_routes() -> Router<AppState> {
+pub fn notification_routes() -> Router {
     Router::new()
         .route("/notifications", get(list_channels))
         .route("/notifications", post(create_channel))
         .route("/notifications/{id}", put(update_channel))
         .route("/notifications/{id}/test", post(test_channel))
-        .route("/channels", get(list_channels))
 }
 
 async fn list_channels(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
 ) -> Result<Json<ApiResponse<Vec<NotificationChannel>>>, AppError> {
     Ok(Json(ApiResponse::success(
         state.monitor_service.list_notification_channels().await?,
@@ -57,7 +56,7 @@ async fn list_channels(
 }
 
 async fn create_channel(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Json(request): Json<CreateChannelReq>,
 ) -> Result<Json<ApiResponse<NotificationChannel>>, AppError> {
     let config = request.config.as_ref().map(ToString::to_string);
@@ -70,7 +69,7 @@ async fn create_channel(
 }
 
 async fn update_channel(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Path(id): Path<i64>,
     Json(request): Json<CreateChannelReq>,
 ) -> Result<Json<ApiResponse<EmptyResponse>>, AppError> {
@@ -82,54 +81,72 @@ async fn update_channel(
     Ok(Json(ApiResponse::success(EmptyResponse)))
 }
 
+/// The outer owner dispatches only after commit and durable audit reconciliation.
+#[derive(Clone)]
+pub struct PendingTest(NotificationChannel);
+
 async fn test_channel(
-    State(state): State<AppState>,
+    axum::Extension(state): axum::Extension<MonitorRequest>,
     Path(id): Path<i64>,
-) -> Result<Json<ApiResponse<TestResult>>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    use axum::response::IntoResponse;
     let channel = state.monitor_service.get_notification_channel(id).await?;
-    if channel.enabled == 0 {
-        return Ok(Json(ApiResponse::success(TestResult {
-            success: false,
-            message: "通知渠道已禁用，请先启用".into(),
-            channel_type: channel.channel_type,
-            delivery_status: "NOT_ATTEMPTED",
-        })));
+    Ok(axum::Extension(PendingTest(channel)).into_response())
+}
+
+impl PendingTest {
+    pub async fn deliver(
+        self,
+        db: sqlx::MySqlPool,
+        tenant: astral_types::unified_authorization::AuthorizationId,
+    ) -> Result<Json<ApiResponse<TestResult>>, AppError> {
+        let channel = self.0;
+        let service = crate::service::MonitorService::new(std::sync::Arc::new(
+            crate::repository::SqlxMonitorRepository::for_tenant(db, tenant)?,
+        ));
+        if channel.enabled == 0 {
+            return Ok(Json(ApiResponse::success(TestResult {
+                success: false,
+                message: "通知渠道已禁用，请先启用".into(),
+                channel_type: channel.channel_type,
+                delivery_status: "NOT_ATTEMPTED",
+            })));
+        }
+
+        let result = match channel.channel_type.as_str() {
+            "EMAIL" => send_test_email(&channel).await,
+            "SMS" => send_test_sms(&channel).await,
+            "WEBHOOK" => send_test_webhook(&channel).await,
+            "DINGTALK" => send_test_dingtalk(&channel).await,
+            "WECHAT" => send_test_wechat(&channel).await,
+            _ => TestResult {
+                success: false,
+                message: format!("不支持的渠道类型: {}", channel.channel_type),
+                channel_type: channel.channel_type.clone(),
+                delivery_status: "UNSUPPORTED",
+            },
+        };
+
+        let detail = serde_json::json!({
+            "channel_id": channel.id,
+            "channel_type": channel.channel_type,
+            "success": result.success,
+            "delivery_status": result.delivery_status,
+            "message": result.message,
+        })
+        .to_string();
+        service
+            .record_activity(
+                "notification_test",
+                &format!("测试通知 [{}] {}", channel.channel_type, channel.name),
+                &detail,
+                if result.success { "info" } else { "warn" },
+                "astral-monitor",
+            )
+            .await?;
+
+        Ok(Json(ApiResponse::success(result)))
     }
-
-    let result = match channel.channel_type.as_str() {
-        "EMAIL" => send_test_email(&channel).await,
-        "SMS" => send_test_sms(&channel).await,
-        "WEBHOOK" => send_test_webhook(&channel).await,
-        "DINGTALK" => send_test_dingtalk(&channel).await,
-        "WECHAT" => send_test_wechat(&channel).await,
-        _ => TestResult {
-            success: false,
-            message: format!("不支持的渠道类型: {}", channel.channel_type),
-            channel_type: channel.channel_type.clone(),
-            delivery_status: "UNSUPPORTED",
-        },
-    };
-
-    let detail = serde_json::json!({
-        "channel_id": channel.id,
-        "channel_type": channel.channel_type,
-        "success": result.success,
-        "delivery_status": result.delivery_status,
-        "message": result.message,
-    })
-    .to_string();
-    state
-        .monitor_service
-        .record_activity(
-            "notification_test",
-            &format!("测试通知 [{}] {}", channel.channel_type, channel.name),
-            &detail,
-            if result.success { "info" } else { "warn" },
-            "astral-monitor",
-        )
-        .await?;
-
-    Ok(Json(ApiResponse::success(result)))
 }
 
 async fn send_test_email(_channel: &NotificationChannel) -> TestResult {

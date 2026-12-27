@@ -34,7 +34,7 @@ async fn case_2_purchasing() {
     let pool = isolated_pool().await;
     let h = scoped_harness(&pool, "ALLOW", "source", "approve", "source").await;
     tables(&pool).await;
-    let binding:String=sqlx::query_scalar("SELECT HEX(binding_id) FROM unified_auth_card_rule_set_binding WHERE user_card_id=? AND removed_at IS NULL").bind(h.context.identity.user_card_id.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
+    let binding:String=sqlx::query_scalar("SELECT HEX(binding_id) FROM memory_card_rule_set_binding WHERE user_card_id=? AND removed_at IS NULL").bind(h.context.identity.user_card_id.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
     let key = key();
     let (url, _tg) = http::serve(routes(&h, h.authority.clone(), &key).await).await;
     let (profile, token) = super::super::sdk_mapping_governance::gateway_bearer(
@@ -106,9 +106,7 @@ async fn case_2_purchasing() {
     let identity = json!({"operation":post.operation_id,"action":post.action,"request_digest":post.digest().unwrap(),"intent_digest":intent.digest().unwrap(),"body_sha256":intent.body_sha256,"metadata_sha256":intent.metadata_sha256});
     let changed = br#"{"vendor":"north","currency":"EUR","amount_cents":185000}"#;
     assert!(matches!(
-        client
-            .execute_unified_business_write(&bundle, changed, b"if-match:7", &bearer)
-            .await,
+        dispatch_from_independent_host(&client, &bundle, changed, b"if-match:7", &bearer).await,
         Err(SdkWriteExecutionError::BeforeDispatch(SdkError::Contract(
             _
         )))
@@ -117,27 +115,14 @@ async fn case_2_purchasing() {
         "CASE2 {}",
         json!({"scope":common,"write":identity,"probe":"amount_substitution","presented_sha256":hex::encode(Sha256::digest(changed)),"decision":"BeforeDispatch.Contract","receiver":check_receiver(&pool,0).await})
     );
-    let denied = client
-        .execute_unified_business_write(&bundle, PURCHASE, b"if-match:7", &bearer)
-        .await;
+    let denied =
+        dispatch_from_independent_host(&client, &bundle, PURCHASE, b"if-match:7", &bearer).await;
     let Err(SdkWriteExecutionError::Denied { audit_id }) = denied else {
         panic!("expected audited denial: {denied:?}")
     };
     let id: AuthorizationId = audit_id.parse().unwrap();
     let (payload,audit_digest,decided_at):(Vec<u8>,Vec<u8>,i64)=sqlx::query_as("SELECT payload,payload_digest,decided_at FROM unified_auth_deny_audit WHERE audit_id=? AND action_code='approve' AND resource_type=?").bind(id.as_bytes().as_slice()).bind(&post.facts.resource_type).fetch_one(&pool).await.unwrap();
-    // Decode the length-prefixed policy v1 payload independently of the SDK response.
-    assert_eq!(Sha256::digest(&payload).as_slice(), audit_digest);
-    let mut bytes = payload
-        .strip_prefix(b"astrallight/unified-policy-deny-audit/1\0")
-        .unwrap();
-    let mut fields = Vec::new();
-    while !bytes.is_empty() {
-        let len = u64::from_be_bytes(bytes[..8].try_into().unwrap()) as usize;
-        let (value, rest) = bytes[8..].split_at(len);
-        fields.push(value);
-        bytes = rest;
-    }
-    assert_eq!(fields.len(), 12);
+    let fields = policy_audit_fields(&payload, &audit_digest);
     assert_eq!(fields[0], id.as_bytes());
     assert_eq!(fields[3], h.context.identity.user_card_id.as_bytes());
     assert_eq!(fields[6], post.facts.resource_type.as_bytes());
@@ -158,9 +143,8 @@ async fn case_2_purchasing() {
         "CASE2 {}",
         json!({"scope":common,"write":identity,"probe":"approve_1750_eur","decision":"Denied","audit_id":audit_id,"audit_digest":hex::encode(audit_digest),"reason":"NoMatchingAllow","policy_request_sha256":hex::encode(fields[9]),"engine_evidence_sha256":hex::encode(fields[10]),"decided_at":decided_at,"receiver":check_receiver(&pool,1).await})
     );
-    let replay = client
-        .execute_unified_business_write(&bundle, PURCHASE, b"if-match:7", &bearer)
-        .await;
+    let replay =
+        dispatch_from_independent_host(&client, &bundle, PURCHASE, b"if-match:7", &bearer).await;
     assert_eq!(claims().await.unwrap(), 2);
     assert!(matches!(replay, Err(SdkWriteExecutionError::Unknown)));
     println!(

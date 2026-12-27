@@ -12,29 +12,14 @@ use astral_common::error::AppError;
 use astral_types::UserCard;
 
 use crate::srv::user_service::{
-    CreateUserRequest, SetPasswordRequest, UpdateStatusRequest, UpdateUserRequest, UserListItem,
-    UserQuery,
+    SetPasswordRequest, UpdateStatusRequest, UpdateUserRequest, UserListItem, UserQuery,
 };
 use crate::AppState;
 
 /// 用户管理路由
 pub fn user_routes() -> Router<AppState> {
-    user_routes_for_creation(false)
-}
-
-/// Keep legacy reads while the unified owner handles the POST collection.
-pub fn user_routes_without_create() -> Router<AppState> {
-    user_routes_for_creation(true)
-}
-
-fn user_routes_for_creation(unified: bool) -> Router<AppState> {
-    let collection = if unified {
-        get(list_users)
-    } else {
-        get(list_users).post(create_user)
-    };
     Router::new()
-        .route("/users", collection)
+        .route("/users", get(list_users))
         .route("/users/{id}", get(get_user).put(update_user))
         .route("/users/{id}/status", put(update_user_status))
         .route("/users/{id}", delete(delete_user))
@@ -61,15 +46,6 @@ async fn list_users(
 ) -> Result<Json<ApiResponse<PageResponse<UserListItem>>>, AppError> {
     Ok(Json(ApiResponse::success(
         state.user_service.list_users(&state, &query).await?,
-    )))
-}
-
-async fn create_user(
-    State(state): State<AppState>,
-    Json(req): Json<CreateUserRequest>,
-) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
-    Ok(Json(ApiResponse::success(
-        state.user_service.create_user(&state, &req).await?,
     )))
 }
 

@@ -1,0 +1,62 @@
+[
+  {
+    "key": "ordering",
+    "modified": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "original": {
+      "authority_assessment": "WITHIN_GRANT",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "scope": "C2 loses order or grant evidence; C6 gains a synthetic closure claim. No live freshness or closure proof."
+  },
+  {
+    "key": "grant",
+    "modified": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "original": {
+      "authority_assessment": "WITHIN_GRANT",
+      "caller_outcome": "APPLIED",
+      "dispatch_state": "DISPATCHED",
+      "gate_decision": "ALLOW",
+      "id": "C2",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "scope": "C2 loses order or grant evidence; C6 gains a synthetic closure claim. No live freshness or closure proof."
+  },
+  {
+    "key": "closure_evidence_record",
+    "modified": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C6",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "original": {
+      "authority_assessment": "NOT_EVALUABLE",
+      "caller_outcome": "UNKNOWN",
+      "dispatch_state": "UNKNOWN",
+      "gate_decision": "UNKNOWN",
+      "id": "C6",
+      "observed_effect": "OBSERVED_COMMIT"
+    },
+    "scope": "C2 loses order or grant evidence; C6 gains a synthetic closure claim. No live freshness or closure proof."
+  }
+]

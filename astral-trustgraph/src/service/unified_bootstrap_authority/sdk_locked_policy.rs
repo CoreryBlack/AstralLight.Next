@@ -7,17 +7,12 @@
 use std::time::{Duration, Instant};
 
 use astral_common::unified_gateway::BoundUnifiedRequest;
-use astral_db::{
-    unified_deny_audit::UnifiedPolicyDenyAuditStore,
-    unified_policy_snapshot::UnifiedPolicySnapshotPins,
-    unified_sdk_business_operation::{
-        UnifiedSdkBusinessOperation, UnifiedSdkBusinessOperationStore,
-    },
+use astral_db::unified_sdk_business_operation::{
+    UnifiedSdkBusinessOperation, UnifiedSdkBusinessOperationStore,
 };
-use astral_types::unified_authorization::{
-    AuthorizationId, PublicationScope, PublicationScopeKind,
-};
+use astral_types::unified_authorization::AuthorizationId;
 use ed25519_dalek::Signer;
+use policy_engine::RequestOwner;
 use policy_engine::{
     unified_authority_attestation_message, unified_rules::TargetDependency, UnifiedAuthorityProof,
     UnifiedCaptureNonce, UnifiedDenyAuditIntent, UnifiedDenyAuditReceipt, UnifiedMutationCandidate,
@@ -27,7 +22,6 @@ use policy_engine::{
     UnifiedRequestKind,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::service::unified_target_owner::{
@@ -41,6 +35,8 @@ const LOCAL_TARGET_TTL_SECONDS: i64 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum UnifiedSdkLockedPolicyError {
+    #[error("transactional effect scope blocked")]
+    Blocked,
     #[error("invalid locked SDK policy input")]
     Invalid,
     #[error("locked SDK policy evidence is unavailable or changed")]
@@ -57,8 +53,6 @@ pub struct UnifiedSdkLockedPolicy<'g, 'a, 'db, 'r, 'o> {
     bound: BoundUnifiedRequest,
     request: UnifiedPolicyRequest,
     candidate: Box<UnifiedMutationCandidate>,
-    card_scope: PublicationScope,
-    rule_scopes: Vec<PublicationScope>,
     authority_digest: [u8; 32],
 }
 
@@ -77,6 +71,11 @@ pub(super) struct SdkCommitDeadline {
 }
 
 impl SdkCommitDeadline {
+    pub(super) fn observation(
+        &self,
+    ) -> Option<&policy_engine::unified_request_fence::LocalFenceObservation> {
+        self.candidate.local_fence_observation()
+    }
     pub(super) fn into_response_guard(self) -> UnifiedMutationCandidate {
         *self.candidate
     }
@@ -136,10 +135,8 @@ impl UnifiedSdkStagedBusinessOperation<'_, '_, '_, '_, '_> {
 
 struct LockedRepository<'g, 'a, 'db, 'r, 'o> {
     authority: &'g UnifiedBootstrapSelfAuthority,
-    target: Mutex<&'g mut UnifiedSdkLocalTargetLock<'a, 'db, 'r, 'o>>,
+    target: RequestOwner<&'g mut UnifiedSdkLocalTargetLock<'a, 'db, 'r, 'o>>,
     bound: &'g BoundUnifiedRequest,
-    card_scope: PublicationScope,
-    rule_scopes: &'g [PublicationScope],
     authority_digest: [u8; 32],
 }
 
@@ -163,27 +160,14 @@ impl UnifiedBootstrapSelfAuthority {
             || bound.token() != target.token()
             || target.rule_sets().len() + 1 > self.limits.max_scopes
             || !target.admission().matches_policy_pins(
-                self.database.fingerprint(),
+                self.sdk_database().fingerprint(),
                 &self.gateway_secret,
                 self.signer.verifying_key().to_bytes(),
             )
         {
             return Err(Error::Invalid);
         }
-        let card_scope = PublicationScope {
-            tenant_id: actor.tenant_id,
-            aggregate_id: actor.user_card_id,
-            kind: PublicationScopeKind::CardBindings,
-        };
-        let rule_scopes: Vec<_> = target
-            .rule_sets()
-            .iter()
-            .map(|set| PublicationScope {
-                tenant_id: actor.tenant_id,
-                aggregate_id: *set,
-                kind: PublicationScopeKind::SharedRuleSet,
-            })
-            .collect();
+
         let mut hash = Sha256::new();
         hash.update(b"astrallight/unified-sdk/locked-write-policy/1\0");
         hash.update(self.authority_digest);
@@ -195,21 +179,21 @@ impl UnifiedBootstrapSelfAuthority {
                 AuthorizationId::from_bytes(*Uuid::new_v4().as_bytes()),
                 self.limits.timeout,
             )
+            .and_then(|request| request.with_sdk_fence(target.admission().application_id()))
             .map_err(|_| Error::Invalid)?;
         let engine = self.policy_engine().map_err(|_| Error::Unavailable)?;
         let repository = LockedRepository {
             authority: self,
-            target: Mutex::new(&mut *target),
+            target: RequestOwner::new(&mut *target),
             bound: &bound,
-            card_scope,
-            rule_scopes: &rule_scopes,
             authority_digest,
         };
         let probe = UnifiedMutationProbe::new(&request).map_err(|_| Error::Invalid)?;
         let candidate = match engine.evaluate(&probe, &repository).await {
             UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
             UnifiedMutationProbeDecision::Rejected(
-                decision @ UnifiedPolicyDecision::Deny { .. },
+                decision @ (UnifiedPolicyDecision::Deny { .. }
+                | UnifiedPolicyDecision::WithheldDeny { .. }),
             ) => return Err(Error::Denied(Box::new(decision))),
             UnifiedMutationProbeDecision::Rejected(_) => return Err(Error::Unavailable),
         };
@@ -219,20 +203,51 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(Error::Unavailable);
         }
+        drop(repository);
         Ok(UnifiedSdkLockedPolicy {
             authority: self,
             target,
             bound,
             request,
             candidate,
-            card_scope,
-            rule_scopes,
             authority_digest,
         })
     }
 }
 
 impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedPolicy<'g, 'a, 'db, 'r, 'o> {
+    async fn order_effect(&mut self) -> Result<(), UnifiedSdkLockedPolicyError> {
+        use UnifiedSdkLockedPolicyError::Unavailable;
+        let Some(stage) = self.authority.replica_stage.get() else {
+            if self.authority.distributed_governance_required {
+                return Err(Unavailable);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            return Ok(());
+            #[cfg(not(any(test, feature = "test-support")))]
+            return Err(Unavailable);
+        };
+        let observation = self
+            .candidate
+            .local_fence_observation()
+            .ok_or(Unavailable)?;
+        let owner = &stage.control;
+        let book = owner.admitted().map_err(|_| Unavailable)?;
+        book.check_effect(observation.dependencies())
+            .map_err(|error| match error {
+                astral_generation::Error::Pending => UnifiedSdkLockedPolicyError::Blocked,
+                _ => Unavailable,
+            })?;
+        owner
+            .owner()
+            .fence()
+            .recheck(observation)
+            .map_err(|_| Unavailable)?;
+        if self.candidate.remaining().is_none() {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
     pub fn request_digest(&self) -> &[u8; 32] {
         self.request.request_digest()
     }
@@ -247,10 +262,8 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedPolicy<'g, 'a, 'db, 'r, 'o> {
             .map_err(|_| Error::Unavailable)?;
         let repository = LockedRepository {
             authority: self.authority,
-            target: Mutex::new(&mut *self.target),
+            target: RequestOwner::new(&mut *self.target),
             bound: &self.bound,
-            card_scope: self.card_scope,
-            rule_scopes: &self.rule_scopes,
             authority_digest: self.authority_digest,
         };
         let recheck = UnifiedMutationRecheck::new(&self.request, &self.candidate)
@@ -273,9 +286,10 @@ impl<'g, 'a, 'db, 'r, 'o> UnifiedSdkLockedPolicy<'g, 'a, 'db, 'r, 'o> {
     ) -> Result<UnifiedSdkStagedBusinessOperation<'g, 'a, 'db, 'r, 'o>, UnifiedSdkLockedPolicyError>
     {
         use UnifiedSdkLockedPolicyError as Error;
-        if ledger.writer_fingerprint() != self.authority.database.fingerprint() {
+        if ledger.writer_fingerprint() != self.authority.sdk_database().fingerprint() {
             return Err(Error::Invalid);
         }
+        self.order_effect().await?;
         self.recheck().await?;
         let signed = &self.target.local().write().bundle().write.intent;
         let app_id = signed.request.app_id.clone();
@@ -340,32 +354,27 @@ impl UnifiedPolicyRepository for LockedRepository<'_, '_, '_, '_, '_> {
         nonce: UnifiedCaptureNonce,
     ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
         let started = Instant::now();
-        let mut target = self.target.lock().await;
-        let pins = UnifiedPolicySnapshotPins {
-            database: &self.authority.database,
-            governance_public_key: self.authority.signer.verifying_key().to_bytes(),
-            registry_generation: self.authority.registry_generation,
-            registry_hash: self.authority.registry_hash,
-            anchors: &self.authority.anchors,
-            limits: self.authority.limits,
-            max_gateway_skew_ms: self.authority.max_gateway_skew_ms,
+        let target = self.target.take()?;
+        let evidence = if self.authority.replica_stage.get().is_some() {
+            self.authority
+                .sdk_evidence(self.bound, request, self.authority_digest, true)?
+        } else {
+            #[cfg(not(any(test, feature = "test-support")))]
+            return Err(UnifiedPolicyRepositoryError);
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let sets = target.rule_sets().to_vec();
+                self.authority
+                    .sdk_fixture(
+                        target.transaction(),
+                        self.bound,
+                        request,
+                        self.authority_digest,
+                        &sets,
+                    )
+                    .await?
+            }
         };
-        let evidence = self
-            .authority
-            .capture_locked_source(
-                target.transaction(),
-                &pins,
-                super::source_policy::LockedCandidateInput {
-                    bound: self.bound,
-                    request,
-                    scopes: astral_db::unified_policy_snapshot::UnifiedPolicyScopes {
-                        card: self.card_scope,
-                        rule_sets: self.rule_scopes,
-                    },
-                    authority_digest: self.authority_digest,
-                },
-            )
-            .await?;
         // Start the short target window only after the source snapshot. The
         // owner must use this transaction and must not perform RPC here.
         let offset =
@@ -391,6 +400,7 @@ impl UnifiedPolicyRepository for LockedRepository<'_, '_, '_, '_, '_> {
         ));
         metrics::histogram!("astral_unified_sdk_locked_policy_capture_seconds")
             .record(started.elapsed().as_secs_f64());
+        self.target.complete(target);
         Ok(evidence)
     }
 
@@ -398,14 +408,6 @@ impl UnifiedPolicyRepository for LockedRepository<'_, '_, '_, '_, '_> {
         &self,
         intent: &UnifiedDenyAuditIntent,
     ) -> Result<UnifiedDenyAuditReceipt, UnifiedPolicyRepositoryError> {
-        UnifiedPolicyDenyAuditStore::new(
-            &self.authority.pool,
-            &self.authority.database,
-            self.authority.limits.timeout,
-        )
-        .map_err(|_| UnifiedPolicyRepositoryError)?
-        .persist(intent)
-        .await
-        .map_err(|_| UnifiedPolicyRepositoryError)
+        self.authority.sdk_denial(intent).await
     }
 }

@@ -10,18 +10,16 @@ use std::{
 
 use astral_common::unified_gateway::{
     bind_verified_unified_sdk_request, verify_unified_gateway_headers_local,
-    verify_unified_sdk_envelope, verify_unified_sdk_read_execution,
-    verify_unified_sdk_write_envelope, verify_unified_sdk_write_execution, BoundUnifiedRequest,
+    verify_unified_sdk_read_execution, verify_unified_sdk_write_execution, BoundUnifiedRequest,
     ObservedGatewayRequest, UnifiedSdkEnvelopeInput, UnifiedSdkMappedTarget,
-    VerifiedUnifiedGatewayContext, VerifiedUnifiedSdkEnvelope, VerifiedUnifiedSdkWriteEnvelope,
-    VerifiedUnifiedSdkWriteExecution,
+    VerifiedUnifiedGatewayContext, VerifiedUnifiedSdkEnvelope, VerifiedUnifiedSdkWriteExecution,
 };
 use astral_sdk_contracts::{
     ApplicationManifest, SignedUnifiedAuthorizationRequest, SignedUnifiedTargetChallenge,
     SignedUnifiedTargetObservation, UnifiedTargetChallenge, VerifiedUnifiedTargetObservation,
-    AUTHORIZATION_PATH, MAX_REQUEST_BODY_BYTES, MAX_UNIFIED_TARGET_CHALLENGE_TTL_MS,
-    MAX_UNIFIED_WRITE_TRANSPORT_BYTES, UNIFIED_SDK_READ_EXECUTION_PATH,
-    UNIFIED_SDK_WRITE_EXECUTION_PATH, UNIFIED_TARGET_OBSERVATION_PATH,
+    MAX_REQUEST_BODY_BYTES, MAX_UNIFIED_TARGET_CHALLENGE_TTL_MS, MAX_UNIFIED_WRITE_TRANSPORT_BYTES,
+    UNIFIED_SDK_READ_EXECUTION_PATH, UNIFIED_SDK_WRITE_EXECUTION_PATH,
+    UNIFIED_TARGET_OBSERVATION_PATH,
 };
 use axum::http::HeaderMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -145,45 +143,6 @@ impl UnifiedTargetOwnerClient {
         self.registration_digest
     }
 
-    /// Verify Gateway and app before any replay reservation or owner lookup.
-    fn verify_gateway_http_request(
-        &self,
-        gateway_secret: &[u8],
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-        max_clock_skew_ms: u64,
-    ) -> Result<VerifiedUnifiedSdkEnvelope, UnifiedTargetOwnerClientError> {
-        let gateway =
-            self.verify_gateway_context(gateway_secret, headers, actual, max_clock_skew_ms)?;
-        let envelope = self.verify_gateway_request(&gateway, actual.body)?;
-        if !matches!(
-            envelope.signed_request().request.method.as_str(),
-            "GET" | "HEAD"
-        ) {
-            return Err(UnifiedTargetOwnerClientError::InvalidRequest);
-        }
-        Ok(envelope)
-    }
-
-    fn verify_gateway_http_write_request(
-        &self,
-        gateway_secret: &[u8],
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-        max_clock_skew_ms: u64,
-    ) -> Result<VerifiedUnifiedSdkWriteEnvelope, UnifiedTargetOwnerClientError> {
-        let gateway =
-            self.verify_gateway_context(gateway_secret, headers, actual, max_clock_skew_ms)?;
-        verify_unified_sdk_write_envelope(UnifiedSdkEnvelopeInput {
-            gateway: &gateway,
-            body: actual.body,
-            manifest: &self.config.manifest,
-            app_key_id: &self.config.app_key_id,
-            app_key: &self.config.app_key,
-        })
-        .map_err(|_| UnifiedTargetOwnerClientError::InvalidRequest)
-    }
-
     fn verify_gateway_http_read_execution_request(
         &self,
         gateway_secret: &[u8],
@@ -206,14 +165,7 @@ impl UnifiedTargetOwnerClient {
             MAX_REQUEST_BODY_BYTES,
         )
         .map_err(|_| UnifiedTargetOwnerClientError::InvalidRequest)?;
-        verify_unified_sdk_read_execution(UnifiedSdkEnvelopeInput {
-            gateway: &gateway,
-            body: actual.body,
-            manifest: &self.config.manifest,
-            app_key_id: &self.config.app_key_id,
-            app_key: &self.config.app_key,
-        })
-        .map_err(|_| UnifiedTargetOwnerClientError::InvalidRequest)
+        self.verify_gateway_request(&gateway, actual.body)
     }
 
     fn verify_gateway_http_write_execution_request(
@@ -248,36 +200,12 @@ impl UnifiedTargetOwnerClient {
         .map_err(|_| UnifiedTargetOwnerClientError::InvalidRequest)
     }
 
-    fn verify_gateway_context(
-        &self,
-        gateway_secret: &[u8],
-        headers: &HeaderMap,
-        actual: &ObservedGatewayRequest<'_>,
-        max_clock_skew_ms: u64,
-    ) -> Result<VerifiedUnifiedGatewayContext, UnifiedTargetOwnerClientError> {
-        if actual.audience != "trustgraph"
-            || actual.method != "POST"
-            || actual.path_and_query != AUTHORIZATION_PATH
-            || actual.operation_id.is_some()
-        {
-            return Err(UnifiedTargetOwnerClientError::InvalidRequest);
-        }
-        verify_unified_gateway_headers_local(
-            gateway_secret,
-            headers,
-            actual,
-            max_clock_skew_ms,
-            MAX_REQUEST_BODY_BYTES,
-        )
-        .map_err(|_| UnifiedTargetOwnerClientError::InvalidRequest)
-    }
-
     fn verify_gateway_request(
         &self,
         gateway: &VerifiedUnifiedGatewayContext,
         body: &[u8],
     ) -> Result<VerifiedUnifiedSdkEnvelope, UnifiedTargetOwnerClientError> {
-        verify_unified_sdk_envelope(UnifiedSdkEnvelopeInput {
+        verify_unified_sdk_read_execution(UnifiedSdkEnvelopeInput {
             gateway,
             body,
             manifest: &self.config.manifest,

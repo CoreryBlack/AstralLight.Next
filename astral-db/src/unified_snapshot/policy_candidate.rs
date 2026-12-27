@@ -151,7 +151,7 @@ impl UnifiedSnapshotCandidate {
     }
 }
 
-fn validate_bound_policy_request(
+pub fn validate_bound_policy_request(
     bound: &BoundUnifiedRequest,
     request: &UnifiedPolicyRequest,
     observed_at: i64,
@@ -235,4 +235,185 @@ fn evidence_from_source(
             capture_started_at,
         },
     ))
+}
+
+impl crate::unified_rollback_request_guard::replica::PublishedReplica {
+    /// Convert one immutable published root and a separately fenced local
+    /// session. This function cannot mint authority or perform I/O.
+    pub fn unverified_read_evidence(
+        &self,
+        bound: &BoundUnifiedRequest,
+        request: &UnifiedPolicyRequest,
+        session: &crate::unified_session_candidate::SessionDependencyCandidate,
+        authority_digest: [u8; 32],
+        now: i64,
+    ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        let context = bound.gateway().context();
+        let ordinary = context.method == "GET" && context.operation_id.is_none();
+        if !ordinary && !bound.is_whole_edit_receipt_read() {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        let source = self
+            .root
+            .card_source(bound.identity(), now)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        self.replica_evidence(
+            bound,
+            request,
+            session,
+            authority_digest,
+            (now, Instant::now()),
+            &source,
+        )
+    }
+
+    /// Nomination only. The root supplies the actor, target revision and
+    /// source. No database row or caller-supplied target can confer a grant.
+    pub fn nomination_evidence(
+        &self,
+        bound: &BoundUnifiedRequest,
+        request: &UnifiedPolicyRequest,
+        session: &crate::unified_session_candidate::SessionDependencyCandidate,
+        authority_digest: [u8; 32],
+        now: i64,
+        max_scopes: usize,
+    ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        let context = bound.gateway().context();
+        if context.method != "POST"
+            || context.operation_id.is_none()
+            || request.requires_fresh_target_observation()
+        {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        let source = self
+            .root
+            .card_source(bound.identity(), now)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        if source.rules.rule_sets.len() >= max_scopes {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        self.replica_evidence(
+            bound,
+            request,
+            session,
+            authority_digest,
+            (now, Instant::now()),
+            &source,
+        )
+    }
+
+    pub fn sdk_evidence(
+        &self,
+        bound: &BoundUnifiedRequest,
+        request: &UnifiedPolicyRequest,
+        session: &crate::unified_session_candidate::SessionDependencyCandidate,
+        authority: [u8; 32],
+        now: i64,
+        max: usize,
+    ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        let source = self
+            .root
+            .card_source(bound.identity(), now)
+            .map_err(|_| UnifiedPolicyRepositoryError)?;
+        if source.rules.rule_sets.len() >= max {
+            return Err(UnifiedPolicyRepositoryError);
+        }
+        self.replica_evidence(
+            bound,
+            request,
+            session,
+            authority,
+            (now, Instant::now()),
+            &source,
+        )
+    }
+    pub(crate) fn replica_evidence(
+        &self,
+        bound: &BoundUnifiedRequest,
+        request: &UnifiedPolicyRequest,
+        session: &crate::unified_session_candidate::SessionDependencyCandidate,
+        authority_digest: [u8; 32],
+        (now, started): (i64, Instant),
+        source: &crate::unified_candidate::CardCandidateCapture,
+    ) -> Result<UnifiedPolicyEvidence, UnifiedPolicyRepositoryError> {
+        use policy_engine::unified_rules::{CandidateTarget, TenantRelation};
+        use UnifiedPolicyRepositoryError as Error;
+        validate_bound_policy_request(bound, request, now)?;
+        let id = bound.identity();
+        if id != session.identity
+            || bound.token() != session.dependency.token
+            || source.requested != id
+        {
+            return Err(Error);
+        }
+        let path = match bound.candidate_request(now).map_err(|_| Error)?.target {
+            CandidateTarget::TypeOnly => None,
+            CandidateTarget::Object {
+                tenant: Some(t),
+                relation: TenantRelation::Unknown,
+                ..
+            }
+            | CandidateTarget::TenantObject {
+                tenant: Some(t),
+                relation: TenantRelation::Unknown,
+            } if t == id.tenant_id => Some(*self.tenant_paths.get(&t).ok_or(Error)?),
+            CandidateTarget::Object {
+                tenant: Some(t),
+                relation,
+                ..
+            }
+            | CandidateTarget::TenantObject {
+                tenant: Some(t),
+                relation,
+            } => {
+                let observed = self
+                    .root
+                    .tenant_relation(id.tenant_id, t)
+                    .map_err(|_| Error)?;
+                if observed.candidate_relation() != relation {
+                    return Err(Error);
+                }
+                Some(*observed.path_hash())
+            }
+            _ => return Err(Error),
+        };
+        let card = self
+            .cards
+            .get(&(id.tenant_id, id.user_card_id))
+            .ok_or(Error)?;
+        if source.generations.binding_set != Some(card.source_generation) {
+            return Err(Error);
+        }
+        // Both the relationship commitment and the rule-set commitments were
+        // checked against this exact immutable root at publication. Reuse
+        // them with the parsed versions rather than hashing the same data on
+        // every request.
+        let source_hash = *self
+            .source_hashes
+            .get(&(id.tenant_id, id.user_card_id))
+            .ok_or(Error)?;
+        let rules = source.captured_rules_with_versions(&self.versions);
+        let deps = rules
+            .dependency_candidate_with_hash(
+                *bound.digest(),
+                session,
+                bound.target_dependency(),
+                path,
+                now,
+                Some(source_hash),
+            )
+            .map_err(|_| Error)?;
+        let mut heads = vec![card.clone()];
+        for (id, set) in &source.rules.rule_sets {
+            let head = self
+                .sets
+                .get(&(bound.identity().tenant_id, *id))
+                .ok_or(Error)?;
+            if Some(head.source_generation) != set.generation {
+                return Err(Error);
+            }
+            heads.push(head.clone());
+        }
+        evidence_from_source(&rules, deps.snapshot, heads, authority_digest, now, started)
+    }
 }

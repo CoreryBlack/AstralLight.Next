@@ -11,7 +11,7 @@
 //! that appends the row (the scope-counter row is locked until commit), so the
 //! sequence order equals the source-transaction commit order for each
 //! (queue_name, ordering_key) scope. See
-//! `migrations/20261001000005_invalidation_scope_sequence.sql`. Rows without a
+//! `historical-business/20261001000005_invalidation_scope_sequence.sql`. Rows without a
 //! scope (legacy or no ordering key) keep NULL and the claim guard falls back
 //! to the conservative (created_at, message_id) comparison.
 
@@ -1166,7 +1166,7 @@ mod tests {
     #[test]
     fn scope_sequence_migration_is_additive_and_re_entrant() {
         let migration =
-            include_str!("../migrations/20261001000005_invalidation_scope_sequence.sql");
+            include_str!("../historical-business/20261001000005_invalidation_scope_sequence.sql");
         assert!(migration.contains("TABLE_NAME = 'al_message_outbox'"));
         assert!(migration.contains("COLUMN_NAME = 'scope_sequence'"));
         assert!(migration.contains("IF(@c1 = 0,"));

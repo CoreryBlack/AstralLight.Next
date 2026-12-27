@@ -27,12 +27,12 @@ fn fixture() -> (GovernanceBatch, BatchLedgerCapture) {
         message_id: id(2),
         actor,
         target_tenant_id: id(6),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(7),
             generation: NonZeroU64::MIN,
             current_version: b"v1".to_vec(),
             current_hash: [9; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(10),
             generation: NonZeroU64::MIN,

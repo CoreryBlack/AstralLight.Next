@@ -17,6 +17,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 struct Mock {
@@ -80,12 +81,12 @@ async fn prepared_read_binds_actual_request_before_single_dispatch() {
         .unwrap();
     let application_key = SigningKey::from_bytes(&[7; 32]);
     let decision_key = SigningKey::from_bytes(&[8; 32]);
-    let binding = ApplicationBinding {
-        app_id: "sample_app".into(),
-        key_id: "app_key".into(),
-        manifest: Arc::new(builder.build().unwrap()),
-        signing_key: application_key.clone(),
-    };
+    let binding = ApplicationBinding::new(
+        Arc::new(builder.build().unwrap()),
+        "app_key".into(),
+        application_key.clone(),
+    )
+    .unwrap();
     let subject = ExternalSubject {
         issuer: "issuer.example".into(),
         subject: "subject-1".into(),
@@ -120,15 +121,39 @@ async fn prepared_read_binds_actual_request_before_single_dispatch() {
         .unwrap();
     assert_eq!(request.path, "/items/7?view=1");
     assert_eq!(request.action, "read");
-    let input = || UnifiedReadSigningInput {
+    let input = || UnifiedSigningInput {
         request: request.clone(),
         parts: &parts,
         actor: &actor,
         operation_id: "op-1",
         facts: &facts,
         body: b"",
-        semantic_metadata: b"",
+        metadata: b"",
     };
+    // Externally supplied candidates must re-establish their registration.
+    for field in [
+        "app", "key", "digest", "revision", "action", "session", "subject",
+    ] {
+        let mut candidate = input();
+        let r = &mut candidate.request;
+        match field {
+            "app" => r.app_id.push('x'),
+            "key" => r.key_id.push('x'),
+            "digest" => r.manifest_digest = "0".repeat(64),
+            "revision" => r.manifest_revision.push('1'),
+            "action" => r.action = "export".into(),
+            "session" => r.session_token_id.push('x'),
+            "subject" => r.subject.subject.push('x'),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                binding.prepare_unified_read(candidate),
+                Err(UnifiedSigningError::Mismatch)
+            ),
+            "{field}"
+        );
+    }
     let wrong_parts = http::Request::builder()
         .method("GET")
         .uri("/items/7?view=2")
@@ -137,33 +162,33 @@ async fn prepared_read_binds_actual_request_before_single_dispatch() {
         .into_parts()
         .0;
     assert!(binding
-        .prepare_unified_read(UnifiedReadSigningInput {
+        .prepare_unified_read(UnifiedSigningInput {
             parts: &wrong_parts,
             ..input()
         })
         .is_err());
     assert!(binding
-        .prepare_unified_read(UnifiedReadSigningInput {
+        .prepare_unified_read(UnifiedSigningInput {
             operation_id: "other-op",
             ..input()
         })
         .is_err());
     assert!(binding
-        .prepare_unified_read(UnifiedReadSigningInput {
+        .prepare_unified_read(UnifiedSigningInput {
             body: b"body",
             ..input()
         })
         .is_err());
     assert!(binding
-        .prepare_unified_read(UnifiedReadSigningInput {
-            semantic_metadata: b"if-match:7",
+        .prepare_unified_read(UnifiedSigningInput {
+            metadata: b"if-match:7",
             ..input()
         })
         .is_err());
     let mut changed_facts = facts.clone();
     changed_facts.revision = 8;
     assert!(binding
-        .prepare_unified_read(UnifiedReadSigningInput {
+        .prepare_unified_read(UnifiedSigningInput {
             facts: &changed_facts,
             ..input()
         })

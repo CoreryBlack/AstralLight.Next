@@ -1,0 +1,10 @@
+aad221419_grantF_0.log:test snapshot::governance_grant::fenced_source_write_and_barrier_transition_commit_atomically ... ok
+aad221419_grantF_0.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 2.09s
+aad221419_grantF_1.log:test snapshot::governance_grant::published_fence_recovers_after_restart_without_the_request_body ... ok
+aad221419_grantF_1.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 2.05s
+aad221419_grantF_2.log:test snapshot::governance_grant::distributed_commit_lost_reply_isolates_if_reconcile_is_unavailable ... ok
+aad221419_grantF_2.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 4.32s
+aad221419_grantF_3.log:test snapshot::governance_grant::distributed_commit_cancel_isolates_before_preflight_release ... ok
+aad221419_grantF_3.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 1.51s
+aad221419_grantF_4.log:test snapshot::governance_grant::signed_prepare_stages_complete_membership_and_outbox_atomically ... ok
+aad221419_grantF_4.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 1.11s

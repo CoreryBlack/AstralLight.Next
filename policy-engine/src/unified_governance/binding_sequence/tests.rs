@@ -43,19 +43,19 @@ fn prepared(operation: u8, generation: u64, action: GovernanceAction) -> Prepare
     let set = match &action {
         GovernanceAction::BindRuleSet { binding, .. } => binding.rule_set_id,
         GovernanceAction::UnbindRuleSet { binding_before, .. } => binding_before.rule_set_id,
-        GovernanceAction::ReplaceRuleSetVersion { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     PreparedGovernanceChange::prepare(GovernanceDraft {
         operation_id: id(operation),
         message_id: id(operation + 40),
         actor: actor(),
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: set,
             generation: gen(1),
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(9),
             generation: gen(generation),
@@ -225,4 +225,29 @@ fn empty_unbounded_window_matches_the_persisted_null_representation() {
     let empty = plan_binding_sequence(&batch, &[candidate(vec![same])]).unwrap();
     assert_eq!(absent[0].before_digest(), empty[0].before_digest());
     assert_eq!(absent[0].after_digest(), empty[0].after_digest());
+}
+
+#[test]
+fn card_state_changes_require_all_and_only_the_current_binding_heads() {
+    let b = row(10, 11, BindingLayer::Base);
+    let mut draft = bind(14, 1, b.clone()).draft().clone();
+    let head = draft.expected_rule_set.take().unwrap();
+    let batch = |rule_sets| {
+        let mut draft = draft.clone();
+        draft.action = GovernanceAction::SetUserCardState {
+            user_card_id: id(9),
+            beneficiary_user_id: id(5),
+            enable: true,
+            rule_sets,
+        };
+        GovernanceBatch::prepare(
+            id(30),
+            vec![PreparedGovernanceChange::prepare(draft).unwrap()],
+        )
+        .unwrap()
+    };
+    assert!(plan_binding_sequence(&batch(vec![]), &[candidate(vec![])]).is_ok());
+    assert!(plan_binding_sequence(&batch(vec![]), &[candidate(vec![b.clone()])]).is_err());
+    assert!(plan_binding_sequence(&batch(vec![head.clone()]), &[candidate(vec![])]).is_err());
+    assert!(plan_binding_sequence(&batch(vec![head]), &[candidate(vec![b])]).is_ok());
 }

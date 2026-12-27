@@ -1,0 +1,83 @@
+{
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "25b36eada46f9a5410a8ff87c1ebd06c443eeaaaeacf2bc24f3d25ac89658f8e",
+    "scope": "private_record",
+    "sources": [
+      {
+        "claim": "Source, binary and per-attempt hashes including failures and excluded setup events",
+        "sha256": "c232c060b371e7b39c19ed587d03731598a704ec9714da3360dafbb8f659e3fe",
+        "uri": "current/manifest.json"
+      },
+      {
+        "claim": "Source subset at the staged-write test revision",
+        "sha256": "84e24a82d4a13a46c23845b30c8790ab6873ece567cf5ce893f7c6e938ffefde",
+        "uri": "engine.tar.gz"
+      },
+      {
+        "claim": "Final local mandate tests and two test-only lint changes relative to that subset",
+        "sha256": "a8c97e40b7494601b0b8c4fbdfc703e82f4d8ed01bae72cc246891a7b8c782a1",
+        "uri": "local-final.patch"
+      },
+      {
+        "claim": "Separate synthetic response and closure records",
+        "sha256": "1e0e0ac6ee686dabb9ba869df1525ab829298129cefc95c27437b70258373c23",
+        "uri": "evidence/organization.json"
+      },
+      {
+        "claim": "Peer evidence comparison, four regimes, no peer runtime execution",
+        "sha256": "a321c5d642d5a94b18613a51bc828bdebae3c4b1d94ce8e6190096087248b605",
+        "uri": "evidence/combined.json"
+      },
+      {
+        "claim": "Offline verification of timestamp-linked records O1 to O5",
+        "sha256": "73ac7b76972b917c002f01b923bc9736a9ccc74abcc4626dbb6aa75ddf238d1e",
+        "uri": "evidence/timestamps.json"
+      },
+      {
+        "claim": "34 bounded before and after projections, including historical and composite observations",
+        "sha256": "0fadc92c1fe6c44a90a60c8efe1acf731ba6d3959a8c4b319231fba6a4ef7187",
+        "uri": "evidence/withheld.json"
+      },
+      {
+        "claim": "Historical versus current receiver evidence",
+        "sha256": "010d330d4a8d1260671c955734a7dd39ce92c498ff1e7529c0081f3c5f113562",
+        "uri": "evidence/nine-comparison.json"
+      },
+      {
+        "claim": "Observed binlog positions",
+        "sha256": "20f1d9748902e136f584ad894d61bcb7eda65cc015a28b3c3a30c66f38344e96",
+        "uri": "raw/sequence.tsv"
+      },
+      {
+        "claim": "Nine independent database readbacks",
+        "sha256": "29d346770f0afa16cc366a23d38821e33f44f6bec5a3c2294a5ba2ada2862985",
+        "uri": "raw/receiver.jsonl"
+      },
+      {
+        "claim": "Staging, recheck and archive controls",
+        "sha256": "601f8c44c7717eb2d86d76d80c8512d631e9b2879713f8451cd1a277a74727d7",
+        "uri": "evidence/composite.json"
+      }
+    ],
+    "uri": "evidence/ordering.jsonl"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "CoreryBlack local project test environment",
+    "release": "v0.3 local experimental with Issue 22 fixtures",
+    "revision": "b00d22e2cceb6d28c392a34406acf0356b73cb0d",
+    "served_revision": "Git tree of engine.tar.gz, based on 01baaf89 with uncommitted changes. Manifest distinguishes original, staged, offline models, diagnostic test patches, and final local test changes. No single published commit.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "Three status-first refusals and three payment-first commits. In three further runs SQL PREPARING alone did not install a local cut. All three returned Applied with a receiver commit instead of the expected Unknown. Four explicit local hold controls stopped before dispatch.",
+    "notes": "Evidence level: mixed, includes failures. See the run manifest and the retained failures. Local supplementary exercise."
+  },
+  "residual": "Unresolved mismatch to the historical missing-order fixture. In those three failures no formal governance commit was seen. No payment after completed revocation is established. The separate three-node runs cover installed cuts only.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

@@ -36,8 +36,13 @@ async fn http(service: Arc<UnifiedLoginService>) -> Http {
     let identity = tokio::spawn(async move {
         axum::serve(listener, identity.router()).await.unwrap();
     });
-    let gateway =
-        Arc::new(UnifiedLoginGateway::new(vec![42; 32], &format!("http://{address}")).unwrap());
+    let gateway = Arc::new(
+        UnifiedLoginGateway::new(
+            vec![42; 32],
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{address}")).unwrap(),
+        )
+        .unwrap(),
+    );
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -67,7 +72,7 @@ async fn login(client: &reqwest::Client, http: &Http, f: &Fixture) -> serde_json
 }
 
 async fn insert_card(pool: &MySqlPool, card: CandidateIdentity) {
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(card.user_card_id.as_bytes().as_slice()).bind(card.user_id.as_bytes().as_slice())
         .bind(card.tenant_id.as_bytes().as_slice()).execute(pool).await.unwrap();
 }
@@ -295,7 +300,7 @@ async fn gateway_switch_recovers_lost_commit_and_fences_old_credentials() {
     );
 
     let another_user = id();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(another_user.as_bytes().as_slice())
         .execute(&f.pool)
         .await
@@ -423,7 +428,7 @@ async fn gateway_switch_rolls_back_and_separates_refresh_operations() {
     );
 
     let cross_tenant = id();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(cross_tenant.as_bytes().as_slice())
         .execute(&f.pool)
         .await
@@ -436,7 +441,7 @@ async fn gateway_switch_rolls_back_and_separates_refresh_operations() {
     insert_card(&f.pool, cross_target).await;
     let fresh = login(&client, &server, &f).await;
     let fresh_refresh = fresh["refreshToken"].as_str().unwrap();
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .execute(&f.pool)
         .await
@@ -451,12 +456,12 @@ async fn gateway_switch_rolls_back_and_separates_refresh_operations() {
             .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='ACTIVE' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='ACTIVE' WHERE user_card_id=?")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE unified_auth_tenant SET tenant_state='DISABLED' WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET tenant_state='DISABLED' WHERE tenant_id=?")
         .bind(f.identity.tenant_id.as_bytes().as_slice())
         .execute(&f.pool)
         .await
@@ -471,7 +476,7 @@ async fn gateway_switch_rolls_back_and_separates_refresh_operations() {
             .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
-    sqlx::query("UPDATE unified_auth_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?")
+    sqlx::query("UPDATE memory_tenant SET tenant_state='ACTIVE' WHERE tenant_id=?")
         .bind(f.identity.tenant_id.as_bytes().as_slice())
         .execute(&f.pool)
         .await

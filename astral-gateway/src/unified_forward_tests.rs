@@ -138,7 +138,14 @@ async fn internal_forwarders_do_not_replay_when_the_upstream_response_is_lost() 
     let (profile, bearer) = token();
 
     let (upstream, server) = disconnecting_upstream().await;
-    let login = Arc::new(UnifiedLoginGateway::new(vec![42; 32], &upstream).unwrap()).router();
+    let login = Arc::new(
+        UnifiedLoginGateway::new(
+            vec![42; 32],
+            crate::GatewayTarget::loopback_fixture(&upstream).unwrap(),
+        )
+        .unwrap(),
+    )
+    .router();
     let request = Request::builder()
         .method("POST")
         .uri(UNIFIED_LOGIN_PATH)
@@ -148,9 +155,15 @@ async fn internal_forwarders_do_not_replay_when_the_upstream_response_is_lost() 
     expect_single_unknown(login, request, server).await;
 
     let (upstream, server) = disconnecting_upstream().await;
-    let governance =
-        Arc::new(UnifiedGovernanceGateway::new(&profile, vec![42; 32], &upstream).unwrap())
-            .sdk_mapping_router();
+    let governance = Arc::new(
+        UnifiedGovernanceGateway::new(
+            &profile,
+            vec![42; 32],
+            crate::GatewayTarget::loopback_fixture(&upstream).unwrap(),
+        )
+        .unwrap(),
+    )
+    .sdk_mapping_router();
     let operation = id(9);
     let request = Request::builder()
         .method("POST")
@@ -170,7 +183,7 @@ async fn internal_forwarders_do_not_replay_when_the_upstream_response_is_lost() 
         UnifiedSelfReadGateway::new(
             &profile,
             vec![42; 32],
-            &upstream,
+            crate::GatewayTarget::loopback_fixture(&upstream).unwrap(),
             UNIFIED_SELF_CONTEXT_PATH.into(),
         )
         .unwrap(),

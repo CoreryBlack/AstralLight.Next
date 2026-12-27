@@ -93,14 +93,16 @@ pub async fn lock_unified_sdk_mapping_sources_in_transaction<'a, 'db>(
                 identities.insert(key, identity);
             }
         }
-        let head: Option<u64> = sqlx::query_scalar(
+        if verifier.replica.is_none() {
+            let head: Option<u64> = sqlx::query_scalar(
             "SELECT generation FROM unified_auth_tenant_tree_head WHERE singleton_id=1 FOR SHARE",
         )
         .fetch_optional(&mut **tx)
         .await
         .map_err(|_| Error::Unknown)?;
-        if head != Some(tree_generation.get()) {
-            return Err(Error::Conflict);
+            if head != Some(tree_generation.get()) {
+                return Err(Error::Conflict);
+            }
         }
         let mut sources: BTreeMap<[u8; 32], SdkMappingRecord> = BTreeMap::new();
         for record in captured.source_records {
@@ -124,8 +126,10 @@ pub async fn lock_unified_sdk_mapping_sources_in_transaction<'a, 'db>(
                 return Err(Error::Conflict);
             }
         }
-        for identity in identities.values() {
-            rows::share_identity_matches(&mut *tx, identity).await?;
+        if verifier.replica.is_none() {
+            for identity in identities.values() {
+                rows::share_identity_matches(&mut *tx, identity).await?;
+            }
         }
         verifier
             .authority()

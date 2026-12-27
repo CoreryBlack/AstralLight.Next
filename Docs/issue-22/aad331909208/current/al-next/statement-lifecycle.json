@@ -1,0 +1,41 @@
+{
+  "declared": {
+    "status": "not_measured"
+  },
+  "evidence": {
+    "record_sha256": "725074bf374950b075f1aa1c5a3fb2d79ab5d31a4d0a775874fe15071732b553",
+    "scope": "published_bundle",
+    "sources": [
+      {
+        "claim": "Local source subset",
+        "sha256": "7bdbbef6380b9758db0901b3524e604f4813feee2f56cdb3b7c9de5798728423"
+      },
+      {
+        "claim": "Run manifest with individual evidence hashes",
+        "sha256": "6eecd8afded86a0e2bb64827d1a00f042dc0334dd311ba8b657027de3a31cffd"
+      },
+      {
+        "claim": "Three published batches following interrupted replies",
+        "sha256": "3b03c28fd0ac925779031b02dade0e9f199dd2f8eb7349db52cfaa69bc99042b",
+        "uri": "fresh/governance.tsv"
+      }
+    ],
+    "uri": "evidence/controls.jsonl"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "Codex (local operator for CoreryBlack)",
+    "release": "v0.3 local experimental Linux debug",
+    "revision": "bd4ba467fd26c126ff4d536d9ac073af52f61efe",
+    "served_revision": "Git tree ID of the supplied workspace source subset (engine.tar.gz), not a commit. Base 01baaf8 plus local changes. See build manifest for executable digests.",
+    "synthetic": true
+  },
+  "kind": "statement",
+  "observation": {
+    "mechanism": "Lifecycle and failure controls, including pending changes and lost replies.",
+    "notes": "Payment reconciliation succeeded. Governance reconciliation returned Conflict in three fresh runs despite PUBLISHED. See fresh/governance.tsv and the original failure logs in run.json."
+  },
+  "residual": "Specialized fixtures only. No escrow, multi-hop attenuation, actual payment rail, service-level bound or automatic governance recovery demonstrated.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

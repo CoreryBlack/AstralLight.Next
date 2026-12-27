@@ -1884,7 +1884,7 @@ mod tests {
     const MASK_UUID: &str = "2a1b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
     const MEMBERSHIP_UUID: &str = "3b2c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
     const ORG_SCOPE_AUTHORITY_MIGRATION_SQL: &str =
-        include_str!("../../migrations/20260922000001_org_scope_authority.sql");
+        include_str!("../../historical-business/20260922000001_org_scope_authority.sql");
 
     fn assert_local_actor_tenant_mismatch(error: AstralError) {
         match error {

@@ -18,7 +18,7 @@
 - **JSA/历史材料**：解释规则模型的来源和演进，不作为当前 Rust 已实现能力的证明。
 - **跨专题技术分析与运行测量**：[技术专题解析与架构取舍（2026-10-25）](../../技术专题解析与架构取舍_2026-10-25.md)区分迁移决策、当前实现与候选方案；[授权执行期能力曲线（2026-10-25）](../../实验/基准测试/授权执行期能力曲线_20261025.md)只说明本机 fixture 下的完整 `PolicyEngine::evaluate()` CPU 测量，不替代本文引用的授权源码、迁移或集成证据。
 
-`astral-learn` 与 `astral-chat` 的生产 runtime 已从当前 checkout 退役并物理移除；历史资料不构成当前服务或路由。独立 SDK consumer 样例 `integrations/` 位于 workspace 的 exclude 范围，须单独验证；依据见 [`Cargo.toml`](../../../Cargo.toml)。
+`astral-learn` 与 `astral-chat` 的生产 runtime 已从当前 checkout 退役并物理移除；历史资料不构成当前服务或路由。[通用 SDK 测试](../../../astral-sdk-axum/tests/sdk_lifecycle.rs)由主工作区执行。
 
 ## 2. 当前结论（CURRENT V6）
 

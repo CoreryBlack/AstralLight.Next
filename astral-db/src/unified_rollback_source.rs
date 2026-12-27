@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Observed in the caller's transaction. It is not a freshness proof.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceRollbackObservation {
     pub checkpoint: RollbackCheckpoint,
     pub root_schedule_commitment: [u8; 32],
@@ -141,10 +141,10 @@ impl RollbackSourceWriter {
         tx: &mut Transaction<'_, MySql>,
     ) -> Result<SourceRollbackObservation, WitnessError> {
         tokio::time::timeout(self.timeout, async {
-            self.authority.verify_in_tx(tx).await.map_err(|_| WitnessError::Unknown)?;
-            let row = sqlx::query("SELECT generation,source_commitment,keyset_commitment,root_schedule_commitment,operation_id FROM unified_auth_rollback_head WHERE source_authority=?")
+            let row = sqlx::query(concat!(crate::unified_authority::endpoint_select!(), ",generation,source_commitment,keyset_commitment,root_schedule_commitment,operation_id FROM unified_auth_rollback_head WHERE source_authority=?"))
                 .bind(self.authority.fingerprint().as_slice()).fetch_optional(&mut **tx).await
                 .map_err(|_| WitnessError::Unknown)?.ok_or(WitnessError::Unknown)?;
+            self.authority.check_endpoint_row(&row).map_err(|_| WitnessError::Unknown)?;
             let generation: u64 = row.try_get("generation").map_err(|_| WitnessError::Unknown)?;
             let source: Vec<u8> = row.try_get("source_commitment").map_err(|_| WitnessError::Unknown)?;
             let keyset: Vec<u8> = row.try_get("keyset_commitment").map_err(|_| WitnessError::Unknown)?;

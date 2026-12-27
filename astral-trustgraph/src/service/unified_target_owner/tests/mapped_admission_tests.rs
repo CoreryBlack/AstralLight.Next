@@ -164,14 +164,14 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
     let client =
         UnifiedTargetOwnerClient::new(config(endpoint.clone(), &app, &platform, &owner)).unwrap();
     let registration = client.registration_digest();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(id(1).as_bytes().as_slice())
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(id(2).as_bytes().as_slice()).bind(id(1).as_bytes().as_slice()).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,NULL,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,NULL,'ACTIVE')")
         .bind(id(4).as_bytes().as_slice()).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_tenant_tree_head (singleton_id,generation) VALUES (1,1)")
         .execute(&pool)
@@ -277,12 +277,14 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
     let bare_actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &bare_body,
         operation_id: None,
     };
     assert!(matches!(
-        admission.begin(&bare_headers, &bare_actual).await,
+        admission
+            .begin_read_execution(&bare_headers, &bare_actual)
+            .await,
         Err(UnifiedSdkAdmissionError::Invalid)
     ));
     let count: i64 =
@@ -293,22 +295,26 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
             .unwrap();
     assert_eq!(count, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let signed = SignedUnifiedAuthorizationRequest::sign(&app, request()).unwrap();
+    let signed =
+        astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(&app, request()).unwrap();
     let body = serde_json::to_vec(&signed).unwrap();
     let gateway = self::gateway(&body);
     let headers = encode_unified_gateway_headers(&secret, gateway.context()).unwrap();
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
-    let candidate = admission.begin(&headers, &actual).await.unwrap();
+    let candidate = admission
+        .begin_read_execution(&headers, &actual)
+        .await
+        .unwrap();
     assert_eq!(candidate.bound().kind(), UnifiedRequestKind::Read);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        admission.begin(&headers, &actual).await,
+        admission.begin_read_execution(&headers, &actual).await,
         Err(UnifiedSdkAdmissionError::Replay)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -336,20 +342,30 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
         UnifiedWriteIntent::from_actual(write_request.clone(), b"write-one", b"etag:7").unwrap(),
     )
     .unwrap();
-    let write_body = serde_json::to_vec(&bundle).unwrap();
+    let write_body = serde_json::to_vec(
+        &astral_sdk_contracts::UnifiedSdkWriteExecution::new(
+            bundle.clone(),
+            b"write-one",
+            b"etag:7",
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let write_gateway = self::gateway(&write_body);
     let write_headers = encode_unified_gateway_headers(&secret, write_gateway.context()).unwrap();
     let write_actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_WRITE_EXECUTION_PATH,
         body: &write_body,
         operation_id: None,
     };
-    let write = admission
-        .begin_write(&write_headers, &write_actual)
+    let (write, actual_body, actual_metadata) = admission
+        .begin_write_execution(&write_headers, &write_actual)
         .await
         .unwrap();
+    assert_eq!(actual_body, b"write-one");
+    assert_eq!(actual_metadata, b"etag:7");
     assert_eq!(write.request().bound().kind(), UnifiedRequestKind::Mutation);
     assert_eq!(write.bundle(), &bundle);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -404,7 +420,9 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
         .unwrap();
     tx.rollback().await.unwrap();
     assert!(matches!(
-        admission.begin_write(&write_headers, &write_actual).await,
+        admission
+            .begin_write_execution(&write_headers, &write_actual)
+            .await,
         Err(UnifiedSdkAdmissionError::Replay)
     ));
     let different = SignedUnifiedWriteBundle::sign(
@@ -412,20 +430,28 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
         UnifiedWriteIntent::from_actual(write_request, b"write-two", b"etag:7").unwrap(),
     )
     .unwrap();
-    let different_body = serde_json::to_vec(&different).unwrap();
+    let different_body = serde_json::to_vec(
+        &astral_sdk_contracts::UnifiedSdkWriteExecution::new(
+            different.clone(),
+            b"write-two",
+            b"etag:7",
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let different_gateway = self::gateway(&different_body);
     let different_headers =
         encode_unified_gateway_headers(&secret, different_gateway.context()).unwrap();
     let different_actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_WRITE_EXECUTION_PATH,
         body: &different_body,
         operation_id: None,
     };
     assert!(matches!(
         admission
-            .begin_write(&different_headers, &different_actual)
+            .begin_write_execution(&different_headers, &different_actual)
             .await,
         Err(UnifiedSdkAdmissionError::Replay)
     ));
@@ -443,23 +469,24 @@ async fn isolated_mapped_admission_claims_then_reads_authority_before_owner() {
         Err(UnifiedSdkAdmissionError::Unavailable)
     ));
     tx.rollback().await.unwrap();
-    let signed = SignedUnifiedAuthorizationRequest::sign(&app, request()).unwrap();
+    let signed =
+        astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(&app, request()).unwrap();
     let body = serde_json::to_vec(&signed).unwrap();
     let gateway = self::gateway(&body);
     let headers = encode_unified_gateway_headers(&secret, gateway.context()).unwrap();
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: astral_sdk_contracts::AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &body,
         operation_id: None,
     };
     assert!(matches!(
-        admission.begin(&headers, &actual).await,
+        admission.begin_read_execution(&headers, &actual).await,
         Err(UnifiedSdkAdmissionError::Unavailable)
     ));
     assert!(matches!(
-        admission.begin(&headers, &actual).await,
+        admission.begin_read_execution(&headers, &actual).await,
         Err(UnifiedSdkAdmissionError::Replay)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);

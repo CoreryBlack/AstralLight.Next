@@ -2,27 +2,19 @@
 use super::{
     forward_business_response, identity_encoding_only, one_json_header, status, UnifiedSdkGateway,
 };
-use astral_common::unified_gateway::{
-    encode_unified_gateway_headers, unified_gateway_body_digest, UnifiedGatewayContext,
-};
+use astral_common::unified_gateway::{unified_gateway_body_digest, UnifiedGatewayContext};
 use astral_sdk_contracts::{
     UnifiedSdkWriteExecution, MAX_UNIFIED_WRITE_TRANSPORT_BYTES, UNIFIED_SDK_WRITE_EXECUTION_PATH,
 };
 use axum::{
     body::to_bytes,
     extract::{Request, State},
-    http::{
-        header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE},
-        Method, StatusCode,
-    },
+    http::{header::AUTHORIZATION, Method, StatusCode},
     response::Response,
     routing::post,
     Router,
 };
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 impl UnifiedSdkGateway {
     /// Host must explicitly select and secure the matching trusted owner.
@@ -73,11 +65,7 @@ async fn forward_execution(
         Ok(value) => value,
         Err(_) => return status(StatusCode::BAD_REQUEST),
     };
-    let Some(now) = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|v| u64::try_from(v.as_millis()).ok())
-    else {
+    let Some(time) = crate::hosted::request_time() else {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     };
     if execution.decode_inputs().is_err()
@@ -85,7 +73,7 @@ async fn forward_execution(
             .bundle
             .authorization
             .request
-            .validate_at(now)
+            .validate_at(time.farthest(execution.bundle.authorization.request.timestamp_ms))
             .is_err()
         || execution.bundle.authorization.request.session_token_id
             != verified.claims().token_id.to_string()
@@ -95,9 +83,7 @@ async fn forward_execution(
     // Only attach the operation selected from the already bound request;
     // never forward a caller-supplied response correlation header.
     let operation_id = execution.bundle.authorization.request.operation_id.clone();
-    let Ok(issued_at_ms) = i64::try_from(now) else {
-        return status(StatusCode::SERVICE_UNAVAILABLE);
-    };
+    let issued_at_ms = time.issued;
     let claims = verified.claims();
     let token = verified.candidate_token_session();
     let context = UnifiedGatewayContext {
@@ -116,18 +102,18 @@ async fn forward_execution(
         operation_id: None,
         issued_at_ms,
     };
-    let headers = match encode_unified_gateway_headers(&gateway.secret, &context) {
+    let headers = match gateway.authority.signed(&gateway.secret, context) {
         Ok(value) => value,
         Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
     let upstream = match gateway
-        .client
-        .post(gateway.execution_upstream.clone())
-        .headers(headers)
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT_ENCODING, "identity")
-        .body(body)
-        .send()
+        .authority
+        .send(
+            axum::http::Method::POST,
+            axum::http::Uri::from_static(astral_sdk_contracts::UNIFIED_SDK_WRITE_EXECUTION_PATH),
+            headers,
+            body,
+        )
         .await
     {
         Ok(value) => value,

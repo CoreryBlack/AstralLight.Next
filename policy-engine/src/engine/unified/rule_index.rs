@@ -7,8 +7,8 @@ use super::{
 use arc_swap::ArcSwap;
 use astral_types::unified_authorization::RuleSetContent;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -17,7 +17,7 @@ const MAX_SETS: usize = 1024;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(600);
 
-type Slots = BTreeMap<Key, Arc<ArcSwap<Entry>>>;
+type Slots = im::HashMap<Key, Arc<Entry>>;
 
 #[derive(Clone)]
 struct Entry {
@@ -29,27 +29,27 @@ struct Entry {
     bytes: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Directory {
     entries: Slots,
-    age: BTreeSet<(Instant, Key)>,
+    age: im::OrdSet<(Instant, Key)>,
     bytes: usize,
 }
 
 impl Directory {
-    // Keep a bounded revision marker. Return the heavy data to the caller so
-    // destruction never runs inside the shared directory's critical section.
-    fn unload(&mut self, key: Key, head: PublicationBoundary) -> Arc<Entry> {
-        let slot = &self.entries[&key];
-        let old = slot.swap(Arc::new(Entry {
-            head,
-            ready: false,
-            bytes: 0,
-            installed: slot.load().installed,
-            version: None,
-        }));
+    fn unload(&mut self, key: Key, head: PublicationBoundary) {
+        let old = &self.entries[&key];
         self.bytes -= old.bytes;
-        old
+        self.entries.insert(
+            key,
+            Arc::new(Entry {
+                head,
+                ready: false,
+                bytes: 0,
+                installed: old.installed,
+                version: None,
+            }),
+        );
     }
 }
 
@@ -67,9 +67,7 @@ pub trait VerifiedRuleConsumer: Send + Sync {
 /// Its only insertion path accepts integrity-checked versions after attestation.
 #[derive(Default)]
 pub struct UnifiedRuleIndex {
-    // Only the writer updates accounting. Readers follow one stable slot.
-    directory: Mutex<Directory>,
-    slots: ArcSwap<Slots>,
+    directory: ArcSwap<Directory>,
     consumer: Option<Arc<dyn VerifiedRuleConsumer>>,
 }
 
@@ -129,23 +127,28 @@ impl UnifiedRuleIndex {
         }
     }
 
-    pub(super) fn resident(&self, head: &PublicationBoundary) -> bool {
-        self.lookup((head.scope.tenant_id, head.scope.aggregate_id))
-            .ok()
-            .flatten()
-            .is_some_and(|entry| {
-                entry.ready
-                    && entry.installed.elapsed() < TTL
-                    && entry.head == *head
-                    && entry.version.is_some()
-            })
+    fn lookup(&self, key: Key) -> Result<Option<Arc<Entry>>, UnifiedPendingReason> {
+        Ok(self.directory.load().entries.get(&key).cloned())
     }
 
-    fn lookup(&self, key: Key) -> Result<Option<Arc<Entry>>, UnifiedPendingReason> {
-        if self.directory.is_poisoned() {
-            return Err(UnifiedPendingReason::Unavailable);
+    // Revision, byte accounting and age index are published together. No
+    // callback, metric or database operation is repeated by the CAS loop.
+    fn update<T>(
+        &self,
+        apply: impl Fn(&mut Directory) -> Result<T, UnifiedPendingReason>,
+    ) -> Result<T, UnifiedPendingReason> {
+        for _ in 0..64 {
+            let old = self.directory.load_full();
+            let mut next = (*old).clone();
+            let value = apply(&mut next)?;
+            if Arc::ptr_eq(
+                &old,
+                &*self.directory.compare_and_swap(&old, Arc::new(next)),
+            ) {
+                return Ok(value);
+            }
         }
-        Ok(self.slots.load().get(&key).map(|slot| slot.load_full()))
+        Err(UnifiedPendingReason::Unavailable)
     }
 
     // Never compare a directory epoch: unrelated publications are independent.
@@ -181,7 +184,6 @@ impl UnifiedRuleIndex {
 
     /// Retire the previous payload synchronously, without waiting for a new
     /// request. Keep the verified boundary so a late capture cannot refill it.
-    /// Dropping a full version and any last rule references happens outside the lock.
     pub fn publication_installed(
         &self,
         head: PublicationBoundary,
@@ -191,34 +193,33 @@ impl UnifiedRuleIndex {
         }
         let key = (head.scope.tenant_id, head.scope.aggregate_id);
         let revision = head.publication_revision.get();
-        let mut dir = self
-            .directory
-            .lock()
-            .map_err(|_| UnifiedPendingReason::Unavailable)?;
-        let Some(entry) = dir.entries.get(&key).map(|slot| slot.load_full()) else {
-            return Ok(());
-        };
-        if entry.head.publication_revision > head.publication_revision {
-            return Ok(());
-        }
-        if entry.head.publication_revision < head.publication_revision {
-            if entry.head.source_generation >= head.source_generation {
+        let share = self.update(|dir| {
+            let Some(entry) = dir.entries.get(&key) else {
+                return Ok(false);
+            };
+            if entry.head.publication_revision > head.publication_revision {
+                return Ok(false);
+            }
+            if entry.head.publication_revision < head.publication_revision {
+                if entry.head.source_generation >= head.source_generation {
+                    return Err(UnifiedPendingReason::Changed);
+                }
+                dir.unload(key, head.clone());
+                return Ok(false);
+            }
+            if entry.head != head {
                 return Err(UnifiedPendingReason::Changed);
             }
-            let retired = dir.unload(key, head);
-            drop(dir);
-            drop(retired);
-            return Ok(());
+            Ok(true)
+        })?;
+        if share {
+            self.share_current(key.0, key.1, revision)?;
         }
-        if entry.head != head {
-            return Err(UnifiedPendingReason::Changed);
-        }
-        drop(dir);
-        self.share_current(key.0, key.1, revision)
+        Ok(())
     }
 
     /// Also used when a publisher installs after the first verified read.
-    /// Never call the consumer with the directory locked.
+    /// Consumer calls stay outside the publication loop.
     pub fn share_current(
         &self,
         tenant: AuthorizationId,
@@ -242,28 +243,25 @@ impl UnifiedRuleIndex {
             (entry.head.clone(), version.rules().clone(), entry.installed)
         };
         let result = consumer.share_verified(&head, &rules);
-        let mut dir = self
-            .directory
-            .lock()
-            .map_err(|_| UnifiedPendingReason::Unavailable)?;
-        let key = (tenant, set);
-        let slot = dir.entries.get(&key).ok_or(UnifiedPendingReason::Changed)?;
-        let entry = slot.load_full();
-        if entry.installed != installed || entry.head != head || entry.version.is_none() {
-            return Err(UnifiedPendingReason::Changed);
-        }
-        if result.is_ok() {
-            if !entry.ready {
-                slot.store(Arc::new(Entry {
-                    ready: true,
-                    ..(*entry).clone()
-                }));
+        self.update(|dir| {
+            let key = (tenant, set);
+            let entry = dir.entries.get(&key).ok_or(UnifiedPendingReason::Changed)?;
+            if entry.installed != installed || entry.head != head || entry.version.is_none() {
+                return Err(UnifiedPendingReason::Changed);
             }
-        } else {
-            let retired = dir.unload(key, head);
-            drop(dir);
-            drop(retired);
-        }
+            if result.is_err() {
+                dir.unload(key, head.clone());
+            } else if !entry.ready {
+                dir.entries.insert(
+                    key,
+                    Arc::new(Entry {
+                        ready: true,
+                        ..(**entry).clone()
+                    }),
+                );
+            }
+            Ok(())
+        })?;
         result
     }
 
@@ -351,86 +349,65 @@ impl UnifiedRuleIndex {
                 return Err(UnifiedPendingReason::Incomplete);
             }
             let key = (tenant, id);
-            let mut dir = self
-                .directory
-                .lock()
-                .map_err(|_| UnifiedPendingReason::Unavailable)?;
-            if let Some(old) = dir.entries.get(&key).map(|slot| slot.load_full()) {
-                if old.head.publication_revision > head.publication_revision
-                    || old.head.source_generation > head.source_generation
-                {
-                    return Err(UnifiedPendingReason::Changed);
-                }
-                if old.head.publication_revision == head.publication_revision {
-                    if old.head != *head
-                        || old
-                            .version
-                            .as_ref()
-                            .is_some_and(|v| v.hash() != version.hash())
+            let existing = self.update(|dir| {
+                if let Some(old) = dir.entries.get(&key) {
+                    if old.head.publication_revision > head.publication_revision
+                        || old.head.source_generation > head.source_generation
                     {
                         return Err(UnifiedPendingReason::Changed);
                     }
-                    if let Some(cached) = old
-                        .version
-                        .as_ref()
-                        .filter(|_| old.installed.elapsed() < TTL)
-                    {
-                        // Concurrent cold readers converge on the winner's allocation.
-                        let shared = cached.clone();
-                        let ready = old.ready;
-                        drop(dir);
-                        row.version = Some(shared);
-                        if !ready {
-                            self.share_current(tenant, id, head.publication_revision.get())?;
+                    if old.head.publication_revision == head.publication_revision {
+                        if old.head != *head
+                            || old
+                                .version
+                                .as_ref()
+                                .is_some_and(|v| v.hash() != version.hash())
+                        {
+                            return Err(UnifiedPendingReason::Changed);
                         }
-                        continue;
+                        if let Some(cached) = old
+                            .version
+                            .as_ref()
+                            .filter(|_| old.installed.elapsed() < TTL)
+                        {
+                            // Concurrent cold readers converge on the winner's allocation.
+                            return Ok(Some((cached.clone(), old.ready)));
+                        }
                     }
                 }
+                if let Some(old) = dir.entries.remove(&key) {
+                    dir.age.remove(&(old.installed, key));
+                    dir.bytes -= old.bytes;
+                }
+                while dir.entries.len() >= MAX_SETS || dir.bytes + bytes > MAX_BYTES {
+                    let oldest = *dir.age.get_min().ok_or(UnifiedPendingReason::Incomplete)?;
+                    dir.age.remove(&oldest);
+                    dir.bytes -= dir
+                        .entries
+                        .remove(&oldest.1)
+                        .ok_or(UnifiedPendingReason::Incomplete)?
+                        .bytes;
+                }
+                let installed = Instant::now();
+                dir.age.insert((installed, key));
+                let next = Arc::new(Entry {
+                    head: head.clone(),
+                    version: Some(version.clone()),
+                    installed,
+                    ready: self.consumer.is_none(),
+                    bytes,
+                });
+                dir.entries.insert(key, next);
+                dir.bytes += bytes;
+                Ok(None)
+            })?;
+            if let Some((shared, ready)) = existing {
+                row.version = Some(shared);
+                if !ready {
+                    self.share_current(tenant, id, head.publication_revision.get())?;
+                }
+                continue;
             }
-            let mut retired = Vec::new();
-            let existing = dir.entries.remove(&key);
-            if let Some(slot) = &existing {
-                let old = slot.load_full();
-                dir.age.remove(&(old.installed, key));
-                dir.bytes -= old.bytes;
-                retired.push(old);
-            }
-            while dir.entries.len() >= MAX_SETS || dir.bytes + bytes > MAX_BYTES {
-                let (_, oldest) = dir
-                    .age
-                    .pop_first()
-                    .ok_or(UnifiedPendingReason::Incomplete)?;
-                let old = dir
-                    .entries
-                    .remove(&oldest)
-                    .ok_or(UnifiedPendingReason::Incomplete)?;
-                let old = old.load_full();
-                dir.bytes -= old.bytes;
-                retired.push(old);
-            }
-            let installed = Instant::now();
-            dir.age.insert((installed, key));
-            let next = Arc::new(Entry {
-                head: head.clone(),
-                version: Some(version.clone()),
-                installed,
-                ready: self.consumer.is_none(),
-                bytes,
-            });
-            let refresh = existing.is_none() || retired.len() > 1;
-            let slot = if let Some(slot) = existing {
-                slot.store(next);
-                slot
-            } else {
-                Arc::new(ArcSwap::from(next))
-            };
-            dir.entries.insert(key, slot);
-            dir.bytes += bytes;
-            if refresh {
-                self.slots.store(Arc::new(dir.entries.clone()));
-            }
-            drop(dir);
-            drop(retired);
             self.share_current(tenant, id, head.publication_revision.get())?;
             metrics::counter!("astral_unified_rule_index_total", "result" => "cold").increment(1);
         }

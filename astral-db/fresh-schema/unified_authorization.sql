@@ -3,30 +3,248 @@
 -- grants, registry values, or cluster membership. Those are separate governed
 -- bootstrap actions. There is no schema-version table in this fresh profile.
 
-CREATE TABLE unified_auth_user (
+-- DarkStar d42be17, memory-v1. These nine definitions are the shared core.
+CREATE TABLE memory_user (
     user_id BINARY(16) NOT NULL,
-    user_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    CONSTRAINT ck_unified_user_state CHECK (user_state IN ('ACTIVE', 'DISABLED')),
     PRIMARY KEY (user_id)
 ) ENGINE=InnoDB;
 
-CREATE TABLE unified_auth_identity_card (
+CREATE TABLE memory_identity_card (
     identity_card_id BINARY(16) NOT NULL,
     user_id BINARY(16) NOT NULL,
-    generation BIGINT UNSIGNED NOT NULL,
-    identity_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    valid_from BIGINT NULL,
-    valid_until BIGINT NULL,
     PRIMARY KEY (identity_card_id),
-    UNIQUE KEY uq_unified_identity_card_user (user_id),
-    UNIQUE KEY uq_unified_identity_card_owner (identity_card_id, user_id),
-    CONSTRAINT ck_unified_identity_generation CHECK (generation > 0 AND generation < 18446744073709551615),
-    CONSTRAINT ck_unified_identity_state CHECK (identity_state IN ('ACTIVE', 'DISABLED', 'REVOKED')),
-    CONSTRAINT ck_unified_identity_window CHECK (valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until),
-    CONSTRAINT fk_unified_identity_card_user FOREIGN KEY (user_id)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+    UNIQUE KEY uq_memory_identity_card_user (user_id),
+    CONSTRAINT fk_memory_identity_card_user
+        FOREIGN KEY (user_id) REFERENCES memory_user (user_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
+CREATE TABLE memory_tenant (
+    tenant_id BINARY(16) NOT NULL,
+    parent_tenant_id BINARY(16) NULL,
+    PRIMARY KEY (tenant_id),
+    KEY ix_memory_tenant_parent (parent_tenant_id),
+    CONSTRAINT ck_memory_tenant_not_self_parent
+        CHECK (parent_tenant_id IS NULL OR parent_tenant_id <> tenant_id),
+    CONSTRAINT fk_memory_tenant_parent
+        FOREIGN KEY (parent_tenant_id) REFERENCES memory_tenant (tenant_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE memory_user_card (
+    user_card_id BINARY(16) NOT NULL,
+    user_id BINARY(16) NOT NULL,
+    tenant_id BINARY(16) NOT NULL,
+    status VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'ACTIVE',
+    PRIMARY KEY (user_card_id),
+    KEY ix_memory_user_card_user (user_id),
+    KEY ix_memory_user_card_tenant (tenant_id),
+    CONSTRAINT ck_memory_user_card_status CHECK (status IN ('ACTIVE', 'DISABLED')),
+    CONSTRAINT fk_memory_user_card_user
+        FOREIGN KEY (user_id) REFERENCES memory_user (user_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT fk_memory_user_card_tenant
+        FOREIGN KEY (tenant_id) REFERENCES memory_tenant (tenant_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE memory_rule_set (
+    rule_set_id BINARY(16) NOT NULL,
+    owner_tenant_id BINARY(16) NOT NULL,
+    current_version_bytes VARBINARY(255) NOT NULL,
+    status VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'ACTIVE',
+    PRIMARY KEY (rule_set_id),
+    KEY ix_memory_rule_set_owner (owner_tenant_id),
+    CONSTRAINT ck_memory_rule_set_status CHECK (status IN ('ACTIVE', 'RETIRED')),
+    CONSTRAINT fk_memory_rule_set_owner
+        FOREIGN KEY (owner_tenant_id) REFERENCES memory_tenant (tenant_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE memory_rule_set_version (
+    rule_set_id BINARY(16) NOT NULL,
+    version_bytes VARBINARY(255) NOT NULL,
+    content_bytes LONGBLOB NOT NULL,
+    timestamp_bytes VARBINARY(255) NOT NULL,
+    hash_input_bytes LONGBLOB NOT NULL,
+    hash_bytes VARBINARY(255) NOT NULL,
+    PRIMARY KEY (rule_set_id, version_bytes),
+    CONSTRAINT fk_memory_rule_set_version_owner
+        FOREIGN KEY (rule_set_id) REFERENCES memory_rule_set (rule_set_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE memory_card_rule_set_binding (
+    binding_id BINARY(16) NOT NULL,
+    user_card_id BINARY(16) NOT NULL,
+    rule_set_id BINARY(16) NOT NULL,
+    binding_layer VARCHAR(7) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    valid_from BIGINT NULL,
+    valid_until BIGINT NULL,
+    owner_scope VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    tenant_scope VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    removed_at BIGINT NULL,
+    removed_by VARBINARY(16) NULL,
+    active_user_card_id BINARY(16) GENERATED ALWAYS AS (CASE WHEN removed_at IS NULL THEN user_card_id ELSE NULL END) STORED,
+    active_rule_set_id BINARY(16) GENERATED ALWAYS AS (CASE WHEN removed_at IS NULL THEN rule_set_id ELSE NULL END) STORED,
+    overlay_guard BINARY(16) GENERATED ALWAYS AS (CASE WHEN removed_at IS NULL AND binding_layer = 'OVERLAY' THEN user_card_id ELSE NULL END) STORED,
+    PRIMARY KEY (binding_id),
+    UNIQUE KEY uq_binding_card_ruleset_active (active_user_card_id, active_rule_set_id),
+    UNIQUE KEY uq_binding_one_overlay_active (overlay_guard),
+    UNIQUE KEY uq_memory_binding_rule_set (binding_id, rule_set_id),
+    KEY ix_memory_binding_card (user_card_id),
+    KEY ix_memory_binding_rule_set (rule_set_id),
+    CONSTRAINT ck_memory_binding_layer CHECK (binding_layer IN ('BASE', 'OVERLAY')),
+    CONSTRAINT fk_memory_binding_card
+        FOREIGN KEY (user_card_id) REFERENCES memory_user_card (user_card_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT fk_memory_binding_rule_set
+        FOREIGN KEY (rule_set_id) REFERENCES memory_rule_set (rule_set_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE memory_binding_confirmation (
+    confirmation_id BINARY(16) NOT NULL,
+    binding_id BINARY(16) NOT NULL,
+    rule_set_id BINARY(16) NOT NULL,
+    version_bytes VARBINARY(255) NOT NULL,
+    confirmer_user_id BINARY(16) NOT NULL,
+    scope_bytes LONGBLOB NOT NULL,
+    operation_id VARBINARY(255) NOT NULL,
+    confirmed_at_bytes VARBINARY(255) NOT NULL,
+    revoked_at BIGINT NULL,
+    revoked_by VARBINARY(16) NULL,
+    PRIMARY KEY (confirmation_id),
+    KEY ix_memory_binding_confirmation_binding (binding_id, rule_set_id),
+    KEY ix_memory_binding_confirmation_version (rule_set_id, version_bytes),
+    KEY ix_memory_binding_confirmation_confirmer (confirmer_user_id),
+    KEY ix_memory_binding_confirmation_operation (operation_id),
+    CONSTRAINT fk_memory_binding_confirmation_binding
+        FOREIGN KEY (binding_id, rule_set_id)
+        REFERENCES memory_card_rule_set_binding (binding_id, rule_set_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT fk_memory_binding_confirmation_version
+        FOREIGN KEY (rule_set_id, version_bytes)
+        REFERENCES memory_rule_set_version (rule_set_id, version_bytes)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT fk_memory_binding_confirmation_user
+        FOREIGN KEY (confirmer_user_id) REFERENCES memory_user (user_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE memory_rule_set_change_confirmation (
+    confirmation_id BINARY(16) NOT NULL,
+    rule_set_id BINARY(16) NOT NULL,
+    version_bytes VARBINARY(255) NOT NULL,
+    confirmer_user_id BINARY(16) NOT NULL,
+    affected_scope_bytes LONGBLOB NOT NULL,
+    operation_id VARBINARY(255) NOT NULL,
+    confirmed_at_bytes VARBINARY(255) NOT NULL,
+    revoked_at BIGINT NULL,
+    revoked_by VARBINARY(16) NULL,
+    PRIMARY KEY (confirmation_id),
+    KEY ix_memory_change_confirmation_version (rule_set_id, version_bytes),
+    KEY ix_memory_change_confirmation_confirmer (confirmer_user_id),
+    KEY ix_memory_change_confirmation_operation (operation_id),
+    CONSTRAINT fk_memory_change_confirmation_version
+        FOREIGN KEY (rule_set_id, version_bytes)
+        REFERENCES memory_rule_set_version (rule_set_id, version_bytes)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT fk_memory_change_confirmation_user
+        FOREIGN KEY (confirmer_user_id) REFERENCES memory_user (user_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+-- Distributed profile for the empty core. No copies or compatibility views.
+ALTER TABLE memory_user
+    ADD COLUMN user_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    ADD CONSTRAINT ck_unified_user_state CHECK (user_state IN ('ACTIVE', 'DISABLED'));
+
+ALTER TABLE memory_identity_card
+    ADD COLUMN generation BIGINT UNSIGNED NOT NULL,
+    ADD COLUMN identity_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    ADD COLUMN valid_from BIGINT NULL,
+    ADD COLUMN valid_until BIGINT NULL,
+    ADD UNIQUE KEY uq_unified_identity_card_owner (identity_card_id, user_id),
+    ADD CONSTRAINT ck_unified_identity_generation CHECK (generation > 0 AND generation < 18446744073709551615),
+    ADD CONSTRAINT ck_unified_identity_state CHECK (identity_state IN ('ACTIVE', 'DISABLED', 'REVOKED')),
+    ADD CONSTRAINT ck_unified_identity_window CHECK (valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until);
+
+ALTER TABLE memory_tenant
+    ADD COLUMN tenant_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    ADD CONSTRAINT ck_unified_tenant_state CHECK (tenant_state IN ('ACTIVE', 'DISABLED'));
+
+ALTER TABLE memory_user_card
+    ALTER COLUMN status DROP DEFAULT,
+    DROP CHECK ck_memory_user_card_status,
+    ADD COLUMN binding_set_generation BIGINT UNSIGNED NOT NULL,
+    ADD COLUMN valid_from BIGINT NULL,
+    ADD COLUMN valid_until BIGINT NULL,
+    ADD UNIQUE KEY uq_unified_user_card_owner (user_card_id, user_id, tenant_id),
+    ADD CONSTRAINT ck_unified_user_card_state CHECK (status IN ('ACTIVE', 'DISABLED', 'REVOKED')),
+    ADD CONSTRAINT ck_unified_card_binding_generation CHECK (binding_set_generation > 0 AND binding_set_generation < 18446744073709551615),
+    ADD CONSTRAINT ck_unified_user_card_window
+        CHECK (valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until);
+
+ALTER TABLE memory_rule_set
+    ALTER COLUMN status DROP DEFAULT,
+    ADD COLUMN generation BIGINT UNSIGNED NOT NULL,
+    ADD CONSTRAINT ck_unified_rule_set_current_version CHECK (OCTET_LENGTH(current_version_bytes) > 0),
+    ADD CONSTRAINT ck_unified_ruleset_generation CHECK (generation > 0 AND generation < 18446744073709551615);
+
+ALTER TABLE memory_rule_set_version
+    MODIFY hash_bytes VARBINARY(32) NOT NULL,
+    ADD CONSTRAINT ck_unified_rule_version_nonempty CHECK (OCTET_LENGTH(version_bytes) > 0),
+    ADD CONSTRAINT ck_unified_rule_content_size
+        CHECK (OCTET_LENGTH(content_bytes) > 0 AND OCTET_LENGTH(content_bytes) <= 16777216),
+    ADD CONSTRAINT ck_unified_rule_timestamp_nonempty CHECK (OCTET_LENGTH(timestamp_bytes) > 0),
+    ADD CONSTRAINT ck_unified_rule_hash_input_nonempty CHECK (OCTET_LENGTH(hash_input_bytes) > 0),
+    ADD CONSTRAINT ck_unified_rule_hash_length CHECK (OCTET_LENGTH(hash_bytes) = 32);
+
+ALTER TABLE memory_card_rule_set_binding
+    MODIFY owner_scope VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    MODIFY tenant_scope VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    MODIFY removed_by BINARY(16) NULL,
+    ADD KEY ix_unified_binding_card (user_card_id, removed_at, removed_by, binding_id),
+    ADD CONSTRAINT ck_unified_binding_window
+        CHECK (valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until),
+    ADD CONSTRAINT ck_unified_binding_owner_scope CHECK (owner_scope IN ('SELF', 'ALL')),
+    ADD CONSTRAINT ck_unified_binding_tenant_scope CHECK (tenant_scope IN ('SELF', 'SELF_AND_DESCENDANTS')),
+    ADD CONSTRAINT ck_unified_binding_removal
+        CHECK ((removed_at IS NULL AND removed_by IS NULL) OR
+               (removed_at IS NOT NULL AND removed_at > 0 AND removed_by IS NOT NULL
+                AND removed_by <> X'00000000000000000000000000000000')),
+    ADD CONSTRAINT fk_unified_binding_removed_by FOREIGN KEY (removed_by)
+        REFERENCES memory_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
+
+ALTER TABLE memory_binding_confirmation
+    MODIFY revoked_by BINARY(16) NULL,
+    ADD COLUMN active_binding_id BINARY(16) GENERATED ALWAYS AS
+        (CASE WHEN revoked_at IS NULL THEN binding_id ELSE NULL END) STORED,
+    ADD UNIQUE KEY uq_unified_binding_confirmation_active (active_binding_id),
+    ADD CONSTRAINT ck_unified_binding_confirmation_scope CHECK (OCTET_LENGTH(scope_bytes) > 0),
+    ADD CONSTRAINT ck_unified_binding_confirmation_operation CHECK (OCTET_LENGTH(operation_id) > 0),
+    ADD CONSTRAINT ck_unified_binding_confirmation_time CHECK (OCTET_LENGTH(confirmed_at_bytes) > 0),
+    ADD CONSTRAINT ck_unified_binding_confirmation_revocation
+        CHECK ((revoked_at IS NULL AND revoked_by IS NULL) OR
+               (revoked_at IS NOT NULL AND revoked_at > 0 AND revoked_by IS NOT NULL
+                AND revoked_by <> X'00000000000000000000000000000000')),
+    ADD CONSTRAINT fk_unified_binding_confirmation_revoker FOREIGN KEY (revoked_by)
+        REFERENCES memory_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
+
+ALTER TABLE memory_rule_set_change_confirmation
+    MODIFY revoked_by BINARY(16) NULL,
+    ADD CONSTRAINT ck_unified_change_confirmation_scope CHECK (OCTET_LENGTH(affected_scope_bytes) > 0),
+    ADD CONSTRAINT ck_unified_change_confirmation_operation CHECK (OCTET_LENGTH(operation_id) > 0),
+    ADD CONSTRAINT ck_unified_change_confirmation_time CHECK (OCTET_LENGTH(confirmed_at_bytes) > 0),
+    ADD CONSTRAINT ck_unified_change_confirmation_revocation
+        CHECK ((revoked_at IS NULL AND revoked_by IS NULL) OR
+               (revoked_at IS NOT NULL AND revoked_at > 0 AND revoked_by IS NOT NULL
+                AND revoked_by <> X'00000000000000000000000000000000')),
+    ADD CONSTRAINT fk_unified_change_confirmation_revoker FOREIGN KEY (revoked_by)
+        REFERENCES memory_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
+
+-- Additional durable services and distributed coordination.
 CREATE TABLE unified_auth_credential (
     credential_id BINARY(16) NOT NULL,
     user_id BINARY(16) NOT NULL,
@@ -44,42 +262,7 @@ CREATE TABLE unified_auth_credential (
     CONSTRAINT ck_unified_credential_generation CHECK (generation > 0 AND generation < 18446744073709551615),
     CONSTRAINT ck_unified_credential_mfa CHECK (mfa_required IN (0, 1)),
     CONSTRAINT fk_unified_credential_user FOREIGN KEY (user_id)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_tenant (
-    tenant_id BINARY(16) NOT NULL,
-    parent_tenant_id BINARY(16) NULL,
-    tenant_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    PRIMARY KEY (tenant_id),
-    KEY ix_unified_tenant_parent (parent_tenant_id),
-    CONSTRAINT ck_unified_tenant_not_self_parent
-        CHECK (parent_tenant_id IS NULL OR parent_tenant_id <> tenant_id),
-    CONSTRAINT ck_unified_tenant_state CHECK (tenant_state IN ('ACTIVE', 'DISABLED')),
-    CONSTRAINT fk_unified_tenant_parent FOREIGN KEY (parent_tenant_id)
-        REFERENCES unified_auth_tenant (tenant_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_user_card (
-    user_card_id BINARY(16) NOT NULL,
-    user_id BINARY(16) NOT NULL,
-    tenant_id BINARY(16) NOT NULL,
-    card_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    binding_set_generation BIGINT UNSIGNED NOT NULL,
-    valid_from BIGINT NULL,
-    valid_until BIGINT NULL,
-    PRIMARY KEY (user_card_id),
-    UNIQUE KEY uq_unified_user_card_owner (user_card_id, user_id, tenant_id),
-    KEY ix_unified_user_card_user (user_id),
-    KEY ix_unified_user_card_tenant (tenant_id),
-    CONSTRAINT ck_unified_user_card_state CHECK (card_state IN ('ACTIVE', 'DISABLED', 'REVOKED')),
-    CONSTRAINT ck_unified_card_binding_generation CHECK (binding_set_generation > 0 AND binding_set_generation < 18446744073709551615),
-    CONSTRAINT ck_unified_user_card_window
-        CHECK (valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until),
-    CONSTRAINT fk_unified_user_card_user FOREIGN KEY (user_id)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_user_card_tenant FOREIGN KEY (tenant_id)
-        REFERENCES unified_auth_tenant (tenant_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+        REFERENCES memory_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 CREATE TABLE unified_auth_session_family (
@@ -94,7 +277,7 @@ CREATE TABLE unified_auth_session_family (
     CONSTRAINT ck_unified_family_state CHECK (family_state IN ('ACTIVE', 'REVOKED')),
     CONSTRAINT ck_unified_family_expiry CHECK (expires_at > 0),
     CONSTRAINT fk_unified_family_user FOREIGN KEY (user_id)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+        REFERENCES memory_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 CREATE TABLE unified_auth_session (
@@ -119,9 +302,9 @@ CREATE TABLE unified_auth_session (
     CONSTRAINT ck_unified_session_state CHECK (session_state IN ('ACTIVE', 'REVOKED')),
     CONSTRAINT ck_unified_session_expiry CHECK (expires_at > 0),
     CONSTRAINT fk_unified_session_identity FOREIGN KEY (identity_card_id, user_id)
-        REFERENCES unified_auth_identity_card (identity_card_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+        REFERENCES memory_identity_card (identity_card_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     CONSTRAINT fk_unified_session_user_card FOREIGN KEY (user_card_id, user_id, tenant_id)
-        REFERENCES unified_auth_user_card (user_card_id, user_id, tenant_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+        REFERENCES memory_user_card (user_card_id, user_id, tenant_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     CONSTRAINT fk_unified_session_family FOREIGN KEY (family_id, user_id)
         REFERENCES unified_auth_session_family (family_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     CONSTRAINT fk_unified_session_credential FOREIGN KEY (credential_id, user_id)
@@ -353,142 +536,6 @@ CREATE TABLE unified_auth_session_fence_inbox (
         REFERENCES unified_auth_session_rotation_outbox (message_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
-CREATE TABLE unified_auth_rule_set (
-    rule_set_id BINARY(16) NOT NULL,
-    owner_tenant_id BINARY(16) NOT NULL,
-    current_version VARBINARY(255) NOT NULL,
-    rule_set_state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    generation BIGINT UNSIGNED NOT NULL,
-    PRIMARY KEY (rule_set_id),
-    KEY ix_unified_rule_set_owner (owner_tenant_id),
-    CONSTRAINT ck_unified_rule_set_current_version CHECK (OCTET_LENGTH(current_version) > 0),
-    CONSTRAINT ck_unified_rule_set_state CHECK (rule_set_state IN ('ACTIVE', 'RETIRED')),
-    CONSTRAINT ck_unified_ruleset_generation CHECK (generation > 0 AND generation < 18446744073709551615),
-    CONSTRAINT fk_unified_rule_set_owner FOREIGN KEY (owner_tenant_id)
-        REFERENCES unified_auth_tenant (tenant_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_rule_set_version (
-    rule_set_id BINARY(16) NOT NULL,
-    version_bytes VARBINARY(255) NOT NULL,
-    content_bytes LONGBLOB NOT NULL,
-    timestamp_bytes VARBINARY(255) NOT NULL,
-    hash_input_bytes LONGBLOB NOT NULL,
-    hash_bytes VARBINARY(32) NOT NULL,
-    PRIMARY KEY (rule_set_id, version_bytes),
-    CONSTRAINT ck_unified_rule_version_nonempty CHECK (OCTET_LENGTH(version_bytes) > 0),
-    CONSTRAINT ck_unified_rule_content_size
-        CHECK (OCTET_LENGTH(content_bytes) > 0 AND OCTET_LENGTH(content_bytes) <= 16777216),
-    CONSTRAINT ck_unified_rule_timestamp_nonempty CHECK (OCTET_LENGTH(timestamp_bytes) > 0),
-    CONSTRAINT ck_unified_rule_hash_input_nonempty CHECK (OCTET_LENGTH(hash_input_bytes) > 0),
-    CONSTRAINT ck_unified_rule_hash_length CHECK (OCTET_LENGTH(hash_bytes) = 32),
-    CONSTRAINT fk_unified_rule_version_set FOREIGN KEY (rule_set_id)
-        REFERENCES unified_auth_rule_set (rule_set_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_card_rule_set_binding (
-    binding_id BINARY(16) NOT NULL,
-    user_card_id BINARY(16) NOT NULL,
-    rule_set_id BINARY(16) NOT NULL,
-    binding_layer VARCHAR(7) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    valid_from BIGINT NULL,
-    valid_until BIGINT NULL,
-    owner_scope VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    tenant_scope VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    removed_at BIGINT NULL,
-    removed_by BINARY(16) NULL,
-    active_user_card_id BINARY(16) GENERATED ALWAYS AS
-        (CASE WHEN removed_at IS NULL THEN user_card_id ELSE NULL END) STORED,
-    active_rule_set_id BINARY(16) GENERATED ALWAYS AS
-        (CASE WHEN removed_at IS NULL THEN rule_set_id ELSE NULL END) STORED,
-    overlay_guard BINARY(16) GENERATED ALWAYS AS
-        (CASE WHEN removed_at IS NULL AND binding_layer = 'OVERLAY' THEN user_card_id ELSE NULL END) STORED,
-    PRIMARY KEY (binding_id),
-    UNIQUE KEY uq_unified_card_ruleset_active (active_user_card_id, active_rule_set_id),
-    UNIQUE KEY uq_unified_card_overlay_active (overlay_guard),
-    UNIQUE KEY uq_unified_binding_set (binding_id, rule_set_id),
-    KEY ix_unified_binding_card (user_card_id, removed_at, removed_by, binding_id),
-    KEY ix_unified_binding_ruleset (rule_set_id),
-    CONSTRAINT ck_unified_binding_layer CHECK (binding_layer IN ('BASE', 'OVERLAY')),
-    CONSTRAINT ck_unified_binding_window
-        CHECK (valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until),
-    CONSTRAINT ck_unified_binding_owner_scope CHECK (owner_scope IN ('self', 'all')),
-    CONSTRAINT ck_unified_binding_tenant_scope CHECK (tenant_scope IN ('self', 'self+descendants')),
-    CONSTRAINT ck_unified_binding_removal
-        CHECK ((removed_at IS NULL AND removed_by IS NULL) OR
-               (removed_at IS NOT NULL AND removed_at > 0 AND removed_by IS NOT NULL
-                AND removed_by <> X'00000000000000000000000000000000')),
-    CONSTRAINT fk_unified_binding_card FOREIGN KEY (user_card_id)
-        REFERENCES unified_auth_user_card (user_card_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_binding_set FOREIGN KEY (rule_set_id)
-        REFERENCES unified_auth_rule_set (rule_set_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_binding_removed_by FOREIGN KEY (removed_by)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_binding_confirmation (
-    confirmation_id BINARY(16) NOT NULL,
-    binding_id BINARY(16) NOT NULL,
-    rule_set_id BINARY(16) NOT NULL,
-    observed_version VARBINARY(255) NOT NULL,
-    confirmer_user_id BINARY(16) NOT NULL,
-    scope_bytes LONGBLOB NOT NULL,
-    operation_id VARBINARY(255) NOT NULL,
-    confirmed_at_bytes VARBINARY(255) NOT NULL,
-    revoked_at BIGINT NULL,
-    revoked_by BINARY(16) NULL,
-    active_binding_id BINARY(16) GENERATED ALWAYS AS
-        (CASE WHEN revoked_at IS NULL THEN binding_id ELSE NULL END) STORED,
-    PRIMARY KEY (confirmation_id),
-    UNIQUE KEY uq_unified_binding_confirmation_active (active_binding_id),
-    KEY ix_unified_binding_confirmation_binding (binding_id, rule_set_id),
-    KEY ix_unified_binding_confirmation_version (rule_set_id, observed_version),
-    KEY ix_unified_binding_confirmation_operation (operation_id),
-    CONSTRAINT ck_unified_binding_confirmation_scope CHECK (OCTET_LENGTH(scope_bytes) > 0),
-    CONSTRAINT ck_unified_binding_confirmation_operation CHECK (OCTET_LENGTH(operation_id) > 0),
-    CONSTRAINT ck_unified_binding_confirmation_time CHECK (OCTET_LENGTH(confirmed_at_bytes) > 0),
-    CONSTRAINT ck_unified_binding_confirmation_revocation
-        CHECK ((revoked_at IS NULL AND revoked_by IS NULL) OR
-               (revoked_at IS NOT NULL AND revoked_at > 0 AND revoked_by IS NOT NULL
-                AND revoked_by <> X'00000000000000000000000000000000')),
-    CONSTRAINT fk_unified_binding_confirmation_binding FOREIGN KEY (binding_id, rule_set_id)
-        REFERENCES unified_auth_card_rule_set_binding (binding_id, rule_set_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_binding_confirmation_version FOREIGN KEY (rule_set_id, observed_version)
-        REFERENCES unified_auth_rule_set_version (rule_set_id, version_bytes) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_binding_confirmation_confirmer FOREIGN KEY (confirmer_user_id)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_binding_confirmation_revoker FOREIGN KEY (revoked_by)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
-CREATE TABLE unified_auth_rule_set_change_confirmation (
-    confirmation_id BINARY(16) NOT NULL,
-    rule_set_id BINARY(16) NOT NULL,
-    version_bytes VARBINARY(255) NOT NULL,
-    confirmer_user_id BINARY(16) NOT NULL,
-    affected_scope_bytes LONGBLOB NOT NULL,
-    operation_id VARBINARY(255) NOT NULL,
-    confirmed_at_bytes VARBINARY(255) NOT NULL,
-    revoked_at BIGINT NULL,
-    revoked_by BINARY(16) NULL,
-    PRIMARY KEY (confirmation_id),
-    KEY ix_unified_change_confirmation_version (rule_set_id, version_bytes),
-    KEY ix_unified_change_confirmation_operation (operation_id),
-    CONSTRAINT ck_unified_change_confirmation_scope CHECK (OCTET_LENGTH(affected_scope_bytes) > 0),
-    CONSTRAINT ck_unified_change_confirmation_operation CHECK (OCTET_LENGTH(operation_id) > 0),
-    CONSTRAINT ck_unified_change_confirmation_time CHECK (OCTET_LENGTH(confirmed_at_bytes) > 0),
-    CONSTRAINT ck_unified_change_confirmation_revocation
-        CHECK ((revoked_at IS NULL AND revoked_by IS NULL) OR
-               (revoked_at IS NOT NULL AND revoked_at > 0 AND revoked_by IS NOT NULL
-                AND revoked_by <> X'00000000000000000000000000000000')),
-    CONSTRAINT fk_unified_change_confirmation_version FOREIGN KEY (rule_set_id, version_bytes)
-        REFERENCES unified_auth_rule_set_version (rule_set_id, version_bytes) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_change_confirmation_confirmer FOREIGN KEY (confirmer_user_id)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_unified_change_confirmation_revoker FOREIGN KEY (revoked_by)
-        REFERENCES unified_auth_user (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-) ENGINE=InnoDB;
-
 CREATE TABLE unified_auth_tenant_tree_head (
     singleton_id TINYINT UNSIGNED NOT NULL,
     generation BIGINT UNSIGNED NOT NULL,
@@ -529,6 +576,7 @@ CREATE TABLE unified_auth_governance_batch (
     actor_tenant_id BINARY(16) NOT NULL,
     target_tenant_id BINARY(16) NOT NULL,
     operation_count SMALLINT UNSIGNED NOT NULL,
+    action_at BIGINT NOT NULL,
     batch_digest BINARY(32) NOT NULL,
     admission_digest BINARY(32) NOT NULL,
     scope_digest BINARY(32) NOT NULL,
@@ -542,7 +590,7 @@ CREATE TABLE unified_auth_governance_batch (
     PRIMARY KEY (batch_id),
     UNIQUE KEY uq_unified_batch_authority (batch_id, actor_user_id, actor_identity_card_id, actor_user_card_id, actor_tenant_id, target_tenant_id),
     CONSTRAINT ck_unified_batch_size CHECK (operation_count BETWEEN 1 AND 64),
-    CONSTRAINT ck_unified_batch_time CHECK (committed_at > 0),
+    CONSTRAINT ck_unified_batch_time CHECK (action_at > 0 AND action_at <= committed_at),
     CONSTRAINT ck_unified_batch_signed_admission CHECK (
         (admission_scope_id IS NULL AND admission_database_fingerprint IS NULL
             AND admission_observed_at IS NULL AND admission_issued_at IS NULL
@@ -756,13 +804,13 @@ CREATE TABLE unified_auth_identity_creation (
         CONSTRAINT ck_unified_identity_create_decision CHECK (decision_digest <> REPEAT(CHAR(0), 32)),
         CONSTRAINT ck_unified_identity_create_time CHECK (created_at > 0),
         CONSTRAINT fk_unified_identity_create_actor_identity FOREIGN KEY (actor_identity_card_id, actor_user_id)
-            REFERENCES unified_auth_identity_card (identity_card_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+            REFERENCES memory_identity_card (identity_card_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
         CONSTRAINT fk_unified_identity_create_actor_card FOREIGN KEY (actor_user_card_id, actor_user_id, tenant_id)
-            REFERENCES unified_auth_user_card (user_card_id, user_id, tenant_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+            REFERENCES memory_user_card (user_card_id, user_id, tenant_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
         CONSTRAINT fk_unified_identity_create_actor_session FOREIGN KEY (actor_session_id)
             REFERENCES unified_auth_session (session_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
         CONSTRAINT fk_unified_identity_create_identity FOREIGN KEY (created_identity_card_id, created_user_id)
-            REFERENCES unified_auth_identity_card (identity_card_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+            REFERENCES memory_identity_card (identity_card_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
         CONSTRAINT fk_unified_identity_create_credential FOREIGN KEY (created_credential_id, created_user_id)
             REFERENCES unified_auth_credential (credential_id, user_id) ON UPDATE RESTRICT ON DELETE RESTRICT
     ) ENGINE=InnoDB;
@@ -776,7 +824,7 @@ CREATE TABLE unified_auth_session_operation_key (
         KEY ix_unified_session_op_user (user_id, created_at),
         CONSTRAINT ck_unified_session_op_id CHECK (operation_id <> X'00000000000000000000000000000000'),
         CONSTRAINT ck_unified_session_op_user CHECK (user_id <> X'00000000000000000000000000000000'),
-        CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV')),
+        CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','FACTOR')),
         CONSTRAINT ck_unified_session_op_time CHECK (created_at > 0)
     ) ENGINE=InnoDB;
 
@@ -1216,6 +1264,7 @@ CREATE TABLE unified_auth_gf_barrier (
         admission_signature BINARY(64) NOT NULL, plan_signature BINARY(64) NOT NULL,
         barrier_state VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
         transition_generation BIGINT UNSIGNED NOT NULL, created_at BIGINT NOT NULL,
+        action_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL, PRIMARY KEY(batch_id),
         UNIQUE KEY uq_gf_barrier_cluster_batch(cluster_id,batch_id),
         KEY ix_gf_barrier_state(cluster_id,barrier_state,updated_at,batch_id),
@@ -1227,7 +1276,7 @@ CREATE TABLE unified_auth_gf_barrier (
             AND membership_generation BETWEEN 1 AND 18446744073709551614
             AND transition_generation BETWEEN 1 AND 18446744073709551614
             AND expected_nodes BETWEEN 1 AND 256 AND scope_count BETWEEN 1 AND 64
-            AND created_at>0 AND updated_at>=created_at),
+            AND action_at>0 AND action_at<=created_at AND updated_at>=created_at),
         CONSTRAINT ck_gf_barrier_state CHECK (barrier_state IN
             ('PREPARING','FENCED','COMMIT_UNKNOWN','COMMITTED','PUBLISHED','COMPLETE','ABORTED','QUARANTINED')),
         CONSTRAINT ck_gf_barrier_admission CHECK (actor_user_id<>0x00000000000000000000000000000000
@@ -1506,26 +1555,6 @@ CREATE TABLE unified_auth_sf_outbox (
             REFERENCES unified_auth_sf_barrier(operation_id) ON UPDATE RESTRICT ON DELETE RESTRICT
     ) ENGINE=InnoDB;
 
--- Read-image publisher ownership only. Never grants a business write.
-CREATE TABLE unified_auth_partition_lease (
-    tenant_id BINARY(16) NOT NULL,
-    cluster_id BINARY(16) NOT NULL,
-    node_id BINARY(16) NOT NULL,
-    incarnation_id BINARY(16) NOT NULL,
-    node_generation BIGINT UNSIGNED NOT NULL,
-    cluster_revision BIGINT UNSIGNED NOT NULL,
-    writer_epoch BIGINT UNSIGNED NOT NULL,
-    source_generation BIGINT UNSIGNED NOT NULL,
-    head_digest BINARY(32) NOT NULL,
-    operation_id BINARY(16) NOT NULL,
-    issued_us BIGINT NOT NULL,
-    expires_us BIGINT NOT NULL,
-    PRIMARY KEY (tenant_id),
-    CONSTRAINT fk_partition_lease_tenant FOREIGN KEY (tenant_id) REFERENCES unified_auth_tenant (tenant_id),
-    CONSTRAINT ck_partition_lease_time CHECK (issued_us > 0 AND expires_us > issued_us AND expires_us-issued_us <= 4000000),
-    CONSTRAINT ck_partition_lease_generation CHECK (node_generation > 0 AND cluster_revision > 0 AND writer_epoch > 0 AND writer_epoch < 18446744073709551615 AND source_generation > 0)
-) ENGINE=InnoDB;
-
 -- Current-instance recovery evidence. Never part of the original APPLIED history.
 CREATE TABLE unified_auth_gf_replacement_receipt (
     batch_id BINARY(16) NOT NULL,
@@ -1537,4 +1566,79 @@ CREATE TABLE unified_auth_gf_replacement_receipt (
     recorded_at BIGINT NOT NULL,
     PRIMARY KEY(batch_id,node_id,node_generation),
     CONSTRAINT ck_gf_replacement_generation CHECK (node_generation > 0 AND recorded_at > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE unified_auth_user_mfa (
+    user_id BINARY(16) NOT NULL PRIMARY KEY,
+    generation BIGINT UNSIGNED NOT NULL,
+    encrypted_secret VARBINARY(512) NULL,
+    last_counter BIGINT NULL,
+    recovery_hashes JSON NOT NULL,
+    failures INT UNSIGNED NOT NULL DEFAULT 0,
+    locked_until BIGINT NULL,
+    CHECK (generation > 0),
+    CHECK (JSON_TYPE(recovery_hashes)='ARRAY' AND JSON_LENGTH(recovery_hashes)<=16),
+    FOREIGN KEY (user_id) REFERENCES memory_user(user_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE unified_auth_mfa_attempt (
+    operation_id BINARY(16) NOT NULL PRIMARY KEY,
+    user_id BINARY(16) NOT NULL,
+    credential_id BINARY(16) NOT NULL,
+    credential_generation BIGINT UNSIGNED NOT NULL,
+    factor_generation BIGINT UNSIGNED NOT NULL,
+    family_id BINARY(16) NULL,
+    outcome VARBINARY(16) NOT NULL,
+    attempted_at BIGINT NOT NULL,
+    UNIQUE KEY uq_mfa_family(family_id),
+    CHECK ((family_id IS NULL AND outcome='DENIED') OR
+           (family_id IS NOT NULL AND outcome IN ('TOTP','RECOVERY'))),
+    FOREIGN KEY (family_id,user_id) REFERENCES unified_auth_session_family(family_id,user_id),
+    FOREIGN KEY (credential_id,user_id) REFERENCES unified_auth_credential(credential_id,user_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE unified_auth_mfa_enrollment (
+    user_id BINARY(16) NOT NULL PRIMARY KEY,
+    session_id BINARY(16) NOT NULL,
+    operation_id BINARY(16) NOT NULL UNIQUE,
+    action_code VARBINARY(16) NOT NULL,
+    encrypted_secret VARBINARY(512) NULL,
+    recovery_hashes JSON NOT NULL,
+    expires_at BIGINT NOT NULL,
+    CHECK (action_code IN ('enable','regenerate')),
+    CHECK (JSON_TYPE(recovery_hashes)='ARRAY' AND JSON_LENGTH(recovery_hashes) IN (9,10)),
+    FOREIGN KEY (user_id) REFERENCES memory_user(user_id),
+    FOREIGN KEY (session_id) REFERENCES unified_auth_session(session_id)
+) ENGINE=InnoDB;
+
+-- Ordered object identifiers for incremental installation after a committed creation.
+-- Slot zero serializes creation commits. Positive slots contain only object
+-- identifiers for a contiguous revision, never authorization decisions.
+CREATE TABLE unified_auth_replica_inventory (
+    slot BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    revision BIGINT UNSIGNED NOT NULL,
+    kind TINYINT UNSIGNED NOT NULL,
+    object_id BINARY(16) NULL,
+    identity_id BINARY(16) NULL,
+    CONSTRAINT ck_replica_inventory CHECK (revision > 0 AND (
+        (slot = 0 AND kind = 0 AND object_id IS NULL AND identity_id IS NULL)
+        OR (slot = revision AND object_id IS NOT NULL AND
+            ((kind = 1 AND identity_id IS NOT NULL) OR (kind IN (4,5) AND identity_id IS NULL)))
+    ))
+) ENGINE=InnoDB;
+
+-- Cold generation evidence. This append-only relation never authorizes a request.
+CREATE TABLE unified_auth_generation_archive (
+    cluster_id BINARY(32) NOT NULL,
+    message_id BINARY(32) NOT NULL,
+    operation_id BINARY(16) NOT NULL,
+    proposal BINARY(32) NOT NULL,
+    phase VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    control_position BIGINT UNSIGNED NOT NULL,
+    part_no INT UNSIGNED NOT NULL,
+    content_digest BINARY(32) NOT NULL,
+    signed_frame MEDIUMBLOB NOT NULL,
+    PRIMARY KEY (cluster_id, message_id),
+    UNIQUE KEY generation_fact (cluster_id, operation_id, proposal, phase, control_position, part_no),
+    CONSTRAINT generation_frame_length CHECK (OCTET_LENGTH(signed_frame) BETWEEN 1 AND 1048576)
 ) ENGINE=InnoDB;

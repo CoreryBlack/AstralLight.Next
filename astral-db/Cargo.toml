@@ -10,9 +10,11 @@ test-support = []
 e1-observability = ["policy-engine/e1-observability"]
 e3-observability = ["astral-common/e3-observability"]
 e4-observability = ["astral-common/e4-observability"]
-performance-attribution = ["policy-engine/performance-attribution"]
+performance-attribution = []
 
 [dependencies]
+sysinfo.workspace = true
+astral-authorization-root = { path = "../astral-authorization-root" }
 policy-engine = { path = "../policy-engine" }
 astral-types = { path = "../astral-types" }
 astral-common = { path = "../astral-common" }
@@ -28,7 +30,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 tokio = { workspace = true }
-moka = { workspace = true }
 async-trait = "0.1"
 time = { workspace = true }
 uuid = { workspace = true }
@@ -37,6 +38,10 @@ hex = { workspace = true }
 futures-util = "0.3"
 
 [dev-dependencies]
+moka = { workspace = true }
 tokio = { workspace = true }
 astral-common = { path = "../astral-common" }
 argon2 = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["process"] }

@@ -40,7 +40,7 @@ MANIFEST 中单独标记的 `COMPAT`/历史 campaign 条目是历史分类或阻
 | category | 含义 | 运行方式 |
 |---|---|---|
 | `unit-inline` | 内联单元测试(`#[cfg(test)]`,物理上属于属主 crate) | 经 MANIFEST 的 `workspace-tests` suite 运行 `cargo test --workspace --locked`；ignored 项单独计数 |
-| `integration` | 当前 strict/native MySQL 集成(`#[ignore]` 门控);RabbitMQ 仅属 `standalone-rabbit` / `distributed` profile | 按 MANIFEST 选择 suite |
+| `integration` | 公共 SDK 回环测试随主仓执行。真实 MySQL 集成由 `#[ignore]` 门控，RabbitMQ 仅属 `standalone-rabbit` / `distributed` profile | 按 MANIFEST 选择 suite，SDK 单独使用 `--suite sdk-lifecycle` |
 | `multi-tenant` | 租户隔离/租户拓扑测试 | 按 MANIFEST 选择 suite |
 | `multi-tenant-extreme` | 多租户混合极限(大规模交错/搅动/风暴/容量/失败注入) | 按 MANIFEST suite 选择 `native-single-node` profile |
 | `security` | 安全前提测试(E2 omission 风格 + 新架构前提) | 按 MANIFEST 的 Rust suite 选择 |

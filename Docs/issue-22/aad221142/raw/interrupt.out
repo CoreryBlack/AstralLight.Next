@@ -1,0 +1,4 @@
+A cut_us=1798343450605131 decided_us=1798343450687062 UNKNOWN_NO_REPLAY
+B cut_us=1798343450778340 decided_us=1798343450858387 UNKNOWN_NO_REPLAY
+A marker=1 event_us=1798343450596609 discovered_us=1798343450935703 receipt=pending
+B marker=0 event_us=0 discovered_us=1798343451090437 receipt=pending

@@ -12,19 +12,8 @@ use crate::repository::audit_log_repository::RuleSetMutationContext;
 use policy_engine::{evaluator_for, normalize_condition_json, ConditionGroup};
 
 use crate::repository::rule_set_repository::{
-    validate_generic_rule_set_source_type, NewRuleSet, NewRuleSetEntry, RuleSetEntryPatch,
-    RuleSetPatch, RuleSetRepository,
+    NewRuleSetEntry, RuleSetEntryPatch, RuleSetPatch, RuleSetRepository,
 };
-
-/// 新建规则集参数；source_type 是规则集来源/ownership 判别器。
-/// 空值与 `TEMPLATE`（模板投影路径专属）在任何 source mutation 之前
-/// fail-closed（service 与 repository 双重门禁，同一纯函数）。
-#[derive(Debug)]
-pub struct CreateRuleSetRequest {
-    pub name: String,
-    pub source_type: String,
-    pub description: Option<String>,
-}
 
 /// 更新规则集参数。source_type 是 immutable ownership 字段，不属于变更补丁。
 #[derive(Debug)]
@@ -179,28 +168,6 @@ impl RuleSetWriteService {
             entry.action_code.as_deref(),
             entry.condition_json.as_deref(),
         )
-    }
-
-    pub async fn create_rule_set(
-        &self,
-        req: &CreateRuleSetRequest,
-        context: &RuleSetMutationContext,
-    ) -> Result<i64, AstralError> {
-        // 所有权预留门禁：空/TEMPLATE source_type 在任何事务或 source mutation
-        // 之前拒绝（repository INSERT 前还有同一纯函数的第二道门禁）。
-        validate_generic_rule_set_source_type(&req.source_type)?;
-        let id = self
-            .repo
-            .create_rule_set(
-                &NewRuleSet {
-                    name: req.name.clone(),
-                    source_type: req.source_type.clone(),
-                    description: req.description.clone(),
-                },
-                context,
-            )
-            .await?;
-        Ok(id)
     }
 
     /// 更新规则集。source_type 不可变：`RuleSetPatch` 只携带 name/description；
@@ -395,7 +362,7 @@ impl RuleSetWriteService {
 #[cfg(test)]
 mod tests {
     use super::validate_entry_fields;
-    use super::{validate_generic_rule_set_source_type, UpdateRuleSetRequest};
+    use super::UpdateRuleSetRequest;
     use astral_types::AstralError;
 
     #[test]
@@ -407,22 +374,6 @@ mod tests {
         };
         assert_eq!(req.name, "n");
         assert_eq!(req.description.as_deref(), Some("d"));
-    }
-
-    #[test]
-    fn create_source_type_reservation_gate_is_fail_closed() {
-        // service 侧与 repository 侧共用同一纯函数：空/TEMPLATE 所有权在任何
-        // source mutation 之前拒绝，非保留值放行。
-        for rejected in ["TEMPLATE", "template", " TEMPLATE ", "", "   "] {
-            assert!(
-                validate_generic_rule_set_source_type(rejected).is_err(),
-                "rejected={rejected:?} must fail closed"
-            );
-        }
-        for accepted in ["BASE", "OVERLAY", "CUSTOM"] {
-            validate_generic_rule_set_source_type(accepted)
-                .unwrap_or_else(|error| panic!("accepted={accepted:?} unexpected={error:?}"));
-        }
     }
 
     #[test]

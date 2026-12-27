@@ -1,16 +1,8 @@
-//! 安全前提 P-Mapping:SDK 外部身份的强制映射契约(无旁路)。
-//!
-//! 架构契约(astral-trustgraph/src/service/integration_authorization/mod.rs):
-//! SDK 集成授权路径中,`(app_id, issuer, subject)` 到平台身份的映射是
-//! **强制前提**——映射缺失时服务返回 `INTEGRATION_NOT_AUTHORIZED`,绝不
-//! 回退到裸 token 或旧角色映射;映射绑定的 user/identity_card 与请求上下文
-//! 不一致同样拒绝。本前提在真实 MySQL 上验证映射读面的缺失/存在/跨应用
-//! 三种形态,与 `tests-suite/series/M5/integration_identity_mapping.rs`(表契约、
-//! 专用隔离库)互补。
-//!
+//! 旧 SDK 映射表的离线数据契约。只验证缺失、存在和跨应用读取。
+//! 不代表已退役的签名决定服务可用，也不验证统一 SDK 的业务授权。
 //! 运行:`cargo test -p testsuite --test premise_identity_mapping -- --ignored`
 
-use astral_db::{
+use astral_db::integration_identity_mapping::{
     create_integration_identity_mapping, read_integration_identity_mapping,
     CreateIntegrationIdentityMapping, IntegrationIdentityKey,
 };

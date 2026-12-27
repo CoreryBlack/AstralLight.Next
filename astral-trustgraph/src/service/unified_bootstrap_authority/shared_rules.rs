@@ -1,27 +1,27 @@
 //! Per-authority local publication state, never a policy admission source.
-//! The directory is held for handle lookup only. All IDs in a batch are locked
-//! in tenant/ID order before the first edit, with no await in the edit phase.
+//! Each batch transforms a persistent map and publishes every affected ID
+//! in one CAS. Receipts pin only a slot identity, never old rule bodies.
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use astral_db::unified_atomic_commit::AtomicScopeCurrentObservation;
 use astral_types::unified_authorization::{
     AuthorizationId, PublicationBoundary, PublicationScope, PublicationScopeKind, Rule, RuleDelta,
     RuleSetContent, SignedRuleDelta,
 };
 use policy_engine::{UnifiedPendingReason, UnifiedRuleIndex, VerifiedRuleConsumer};
-use tokio::sync::RwLock;
 
 use super::governance_published_content::FenceContentApplyError as Error;
 
 mod index;
 
 type Key = (AuthorizationId, AuthorizationId);
-type Slot = Arc<RwLock<Entry>>;
+type Directory = im::HashMap<Key, Arc<Entry>>;
 pub(super) const MAX_SETS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ const IDLE: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct Slots {
-    entries: Mutex<BTreeMap<Key, Slot>>,
+    entries: ArcSwap<Directory>,
 }
 
 pub(super) struct SharedRules {
@@ -59,33 +59,40 @@ impl VerifiedRuleConsumer for Slots {
             return Err(UnifiedPendingReason::Incomplete);
         }
         let key = (head.scope.tenant_id, head.scope.aggregate_id);
-        let slot = self
-            .entries
-            .lock()
-            .map_err(|_| UnifiedPendingReason::Unavailable)?
-            .get(&key)
-            .cloned();
-        let Some(slot) = slot else { return Ok(()) };
-        let mut entry = slot
-            .try_write()
-            .map_err(|_| UnifiedPendingReason::Unavailable)?;
         let expected = Head {
             revision: head.publication_revision.get(),
             generation: head.source_generation.get(),
             artifact: head.artifact_hash,
             commitment: head.commitment_hash,
         };
-        if let Some(current) = entry.head {
-            if current.revision > expected.revision {
+        for _ in 0..64 {
+            let base = self.entries.load_full();
+            let Some(entry) = base.get(&key) else {
+                return Ok(());
+            };
+            let Some(current) = entry.head else {
+                return Ok(());
+            };
+            if current.revision < expected.revision {
+                return Ok(());
+            }
+            if current != expected {
                 return Err(UnifiedPendingReason::Changed);
             }
-            if current.revision == expected.revision
-                && (current != expected || !entry.index.share(rules))
-            {
+            let mut next = (*base).clone();
+            let mut updated = (**entry).clone();
+            if !updated.index.share(rules) {
                 return Err(UnifiedPendingReason::Changed);
+            }
+            next.insert(key, Arc::new(updated));
+            if Arc::ptr_eq(
+                &base,
+                &*self.entries.compare_and_swap(&base, Arc::new(next)),
+            ) {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(UnifiedPendingReason::Unavailable)
     }
 }
 
@@ -156,76 +163,73 @@ impl Update {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Entry {
+    pin: Arc<()>,
     head: Option<Head>,
     index: index::Index,
     touched: Option<Instant>,
 }
 
 pub(super) struct Installed {
-    slot: Slot,
+    slots: Arc<Slots>,
+    key: Key,
+    pin: Arc<()>,
     head: Head,
     root: [u8; 32],
 }
 
 impl Installed {
     pub(super) fn current(&self) -> bool {
-        self.slot
-            .try_read()
-            .is_ok_and(|entry| entry.head == Some(self.head) && entry.index.root() == self.root)
+        self.slots
+            .entries
+            .load()
+            .get(&self.key)
+            .is_some_and(|entry| {
+                Arc::ptr_eq(&entry.pin, &self.pin)
+                    && entry.head == Some(self.head)
+                    && entry.index.root() == self.root
+            })
+    }
+    #[cfg(test)]
+    fn entry(&self) -> Arc<Entry> {
+        self.slots.entries.load()[&self.key].clone()
     }
 }
 
 impl SharedRules {
     pub(super) fn has_base(&self, scope: PublicationScope) -> Result<bool, Error> {
-        let slot = self
+        Ok(self
             .slots
             .entries
-            .lock()
-            .map_err(|_| Error::Unknown)?
+            .load()
             .get(&(scope.tenant_id, scope.aggregate_id))
-            .cloned();
-        match slot {
-            Some(slot) => Ok(slot.try_read().map_err(|_| Error::Unknown)?.head.is_some()),
-            None => Ok(false),
-        }
+            .is_some_and(|entry| entry.head.is_some()))
     }
-
-    fn slots_for(&self, updates: &[Update]) -> Result<Vec<Slot>, Error> {
-        let mut retired = Vec::new();
-        let mut slots = self.slots.entries.lock().map_err(|_| Error::Unknown)?;
-        let missing = updates
-            .iter()
-            .filter(|item| !slots.contains_key(&item.key))
-            .count();
-        let needed = (slots.len() + missing).saturating_sub(MAX_SETS);
-        if needed != 0 {
-            // Do not discard a predecessor that this batch must compare.
-            slots.retain(|key, slot| {
-                if retired.len() < needed
-                    && updates.binary_search_by_key(key, |item| item.key).is_err()
-                    && Arc::strong_count(slot) == 1
-                    && slot
-                        .try_read()
-                        .is_ok_and(|entry| entry.touched.is_none_or(|last| last.elapsed() >= IDLE))
-                {
-                    retired.push(Arc::clone(slot));
-                    return false;
-                }
-                true
-            });
-            if retired.len() < needed {
+    fn successor(base: &Directory, keys: &[Key]) -> Result<Directory, Error> {
+        let mut next = base.clone();
+        let missing = keys.iter().filter(|key| !base.contains_key(*key)).count();
+        let needed = (base.len() + missing).saturating_sub(MAX_SETS);
+        if needed > 0 {
+            for (key, _) in base
+                .iter()
+                .filter(|(key, entry)| {
+                    keys.binary_search(key).is_err()
+                        && Arc::strong_count(&entry.pin) == 1
+                        && entry.touched.is_none_or(|last| last.elapsed() >= IDLE)
+                })
+                .take(needed)
+            {
+                next.remove(key);
+            }
+            if next.len() + missing > MAX_SETS {
                 return Err(Error::Unknown);
             }
         }
-        let handles = updates
-            .iter()
-            .map(|item| Arc::clone(slots.entry(item.key).or_default()))
-            .collect();
-        drop(slots);
-        drop(retired);
-        Ok(handles)
+        for key in keys {
+            next.entry(*key).or_default();
+        }
+        Ok(next)
     }
 
     pub(super) async fn install(
@@ -272,19 +276,14 @@ impl SharedRules {
         if updates.windows(2).any(|pair| pair[0].key == pair[1].key) {
             return Err(Error::Conflict);
         }
-        let slots = self.slots_for(&updates)?;
-        let mut locked = Vec::with_capacity(slots.len());
-        for slot in &slots {
-            locked.push(
-                tokio::time::timeout_at(deadline.into(), slot.write())
-                    .await
-                    .map_err(|_| Error::Unknown)?,
-            );
-        }
+        let base = self.slots.entries.load_full();
+        let keys = updates.iter().map(|u| u.key).collect::<Vec<_>>();
+        let mut next = Self::successor(&base, &keys)?;
         // Cold entries can start from the complete verified current source.
         // Only an isolated node with an independently witnessed, complete
         // snapshot can bridge a gap. Never accept a same-revision fork.
-        for (entry, item) in locked.iter().zip(&updates) {
+        for item in &updates {
+            let entry = &next[&item.key];
             if let Some(removed) = &item.removed {
                 if entry.head != Some(item.after)
                     && (entry.head != Some(item.before)
@@ -308,12 +307,13 @@ impl SharedRules {
         if Instant::now() >= deadline || !still_fenced() {
             return Err(Error::Unknown);
         }
-        let mut heads = Vec::with_capacity(slots.len());
-        let mut installed = Vec::with_capacity(slots.len());
+        let mut heads = Vec::with_capacity(updates.len());
+        let mut installed = Vec::with_capacity(updates.len());
         let mut changes = 0;
         #[cfg(feature = "test-support")]
         let mut observations = Vec::new();
-        for ((entry, slot), item) in locked.iter_mut().zip(&slots).zip(updates) {
+        for item in updates {
+            let entry = Arc::make_mut(next.get_mut(&item.key).ok_or(Error::Unknown)?);
             if entry.head != Some(item.after) {
                 #[cfg(feature = "test-support")]
                 if std::env::var_os("ASTRAL_TEST_RULE_LIFETIME").is_some() {
@@ -355,12 +355,49 @@ impl SharedRules {
             });
             entry.touched = Some(Instant::now());
             installed.push(Installed {
-                slot: Arc::clone(slot),
+                slots: self.slots.clone(),
+                key: item.key,
+                pin: entry.pin.clone(),
                 head: item.after,
                 root: entry.index.root(),
             });
         }
-        drop(locked);
+        if Instant::now() >= deadline || !still_fenced() {
+            return Err(Error::Unknown);
+        }
+        // A concurrent publication for another tenant must not cause the
+        // prepared batch to overwrite it or trigger a second rule calculation.
+        let prepared = Arc::new(next);
+        let mut expected = base.clone();
+        let mut candidate = prepared.clone();
+        let mut published = false;
+        for _ in 0..64 {
+            let winner = self.slots.entries.compare_and_swap(&expected, candidate);
+            if Arc::ptr_eq(&expected, &*winner) {
+                published = true;
+                break;
+            }
+            if Instant::now() >= deadline || !still_fenced() {
+                return Err(Error::Unknown);
+            }
+            let mut merged = Self::successor(&winner, &keys)?;
+            for key in &keys {
+                match (base.get(key), winner.get(key)) {
+                    (None, None) => {}
+                    (Some(left), Some(right)) if Arc::ptr_eq(left, right) => {}
+                    _ => return Err(Error::Conflict),
+                }
+                merged.insert(*key, prepared[key].clone());
+            }
+            expected = arc_swap::Guard::into_inner(winner);
+            candidate = Arc::new(merged);
+        }
+        if !published {
+            return Err(Error::Unknown);
+        }
+        drop(expected);
+        drop(prepared);
+        drop(base);
         // Retire every affected payload even if one reconciliation fails.
         let mut failed = false;
         for head in heads {

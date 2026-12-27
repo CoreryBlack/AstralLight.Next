@@ -25,8 +25,8 @@ pub use deployment::{
 };
 pub use locked::{lock_sdk_mapping_scope, LockedSdkMappingScope, SdkMappingWriteError};
 pub use model::{
-    SdkMappingAdmission, SdkMappingAdmissionError, SdkMappingAdmissionVerifier, SdkMappingKind,
-    SdkMappingRecord, SdkMappingState, SdkMappingValue, SignedSdkMappingAdmission,
+    ReplicaProvider, SdkMappingAdmission, SdkMappingAdmissionError, SdkMappingAdmissionVerifier,
+    SdkMappingKind, SdkMappingRecord, SdkMappingState, SdkMappingValue, SignedSdkMappingAdmission,
     VerifiedSdkMapping,
 };
 pub use privileges::{
@@ -53,3 +53,26 @@ pub use transition::{SdkMappingAction, SdkMappingTransition};
 
 #[cfg(test)]
 mod tests;
+
+/// Candidate facts scoped to the business transaction. Authority is always
+/// re-established by the policy engine from the bound request.
+pub trait SdkActor<'db> {
+    fn actor(&self) -> astral_types::unified_authorization::CandidateIdentity;
+    fn token(&self) -> policy_engine::unified_rules::CandidateTokenSession;
+    fn rule_sets(&self) -> &[astral_types::unified_authorization::AuthorizationId];
+    fn transaction(&mut self) -> &mut sqlx::Transaction<'db, sqlx::MySql>;
+}
+impl<'db> SdkActor<'db> for crate::unified_candidate::LockedAuthenticatedActorPolicyScope<'_, 'db> {
+    fn actor(&self) -> astral_types::unified_authorization::CandidateIdentity {
+        self.actor()
+    }
+    fn token(&self) -> policy_engine::unified_rules::CandidateTokenSession {
+        self.token()
+    }
+    fn rule_sets(&self) -> &[astral_types::unified_authorization::AuthorizationId] {
+        self.rule_sets()
+    }
+    fn transaction(&mut self) -> &mut sqlx::Transaction<'db, sqlx::MySql> {
+        self.transaction()
+    }
+}

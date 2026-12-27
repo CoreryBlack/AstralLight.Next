@@ -6,13 +6,10 @@
 
 use std::time::Duration;
 
-use astral_types::PolicyDecision;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthorizationAdmissionOutcome {
     Admitted,
     RejectedPolicy,
-    RejectedSod,
     RejectedContext,
     RejectedMethodOrRoute,
 }
@@ -22,7 +19,6 @@ impl AuthorizationAdmissionOutcome {
         match self {
             Self::Admitted => "admitted",
             Self::RejectedPolicy => "rejected_policy",
-            Self::RejectedSod => "rejected_sod",
             Self::RejectedContext => "rejected_context",
             Self::RejectedMethodOrRoute => "rejected_method_or_route",
         }
@@ -34,7 +30,6 @@ pub(crate) enum AuthorizationDecisionOutcome {
     Allow,
     Deny,
     Pending,
-    Error,
 }
 
 impl AuthorizationDecisionOutcome {
@@ -43,31 +38,7 @@ impl AuthorizationDecisionOutcome {
             Self::Allow => "allow",
             Self::Deny => "deny",
             Self::Pending => "pending",
-            Self::Error => "error",
         }
-    }
-}
-
-pub(crate) fn classify_policy_decision(decision: &PolicyDecision) -> AuthorizationDecisionOutcome {
-    if decision.allowed {
-        return AuthorizationDecisionOutcome::Allow;
-    }
-    match decision.reason.as_str() {
-        "AUTHORIZATION_PENDING" => AuthorizationDecisionOutcome::Pending,
-        "DEPENDENCY_UNAVAILABLE" | "RULE_SET_UNAVAILABLE" | "CIRCUIT_BREAKER_OPEN" => {
-            AuthorizationDecisionOutcome::Error
-        }
-        "AUTHN_REQUIRED"
-        | "CARD_REQUIRED"
-        | "CARD_DISABLED"
-        | "RESOURCE_REQUIRED"
-        | "ACTION_REQUIRED"
-        | "DEFAULT_DENY"
-        | "RULE_SET_DENY"
-        | "REALTIME_DENY"
-        | "ORG_AUTHORITY_DISABLED"
-        | "GLOBAL_ADMIN_REQUIRED" => AuthorizationDecisionOutcome::Deny,
-        _ => AuthorizationDecisionOutcome::Error,
     }
 }
 
@@ -91,37 +62,6 @@ pub(crate) fn record_authorization_request(
     .increment(1);
     metrics::histogram!(
         "astral_authz_request_duration_seconds",
-        "outcome" => label
-    )
-    .record(elapsed.as_secs_f64());
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SodCheckOutcome {
-    Clear,
-    Conflict,
-    Unavailable,
-}
-
-impl SodCheckOutcome {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Clear => "clear",
-            Self::Conflict => "conflict",
-            Self::Unavailable => "unavailable",
-        }
-    }
-}
-
-pub(crate) fn record_sod_check(outcome: SodCheckOutcome, elapsed: Duration) {
-    let label = outcome.label();
-    metrics::counter!(
-        "astral_authz_sod_checks_total",
-        "outcome" => label
-    )
-    .increment(1);
-    metrics::histogram!(
-        "astral_authz_sod_check_duration_seconds",
         "outcome" => label
     )
     .record(elapsed.as_secs_f64());
@@ -263,16 +203,90 @@ pub(crate) fn record_sync_publish(outcome: SyncPublishMetricOutcome, elapsed: Du
     .record(elapsed.as_secs_f64());
 }
 
+/// memory—v1: Governed-commit phase timing. Every phase is a closed
+/// vocabulary label; the histogram is recorded once per phase per commit and
+/// the total covers the full request lifetime the commit owner observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryV1CommitPhase {
+    /// Value-level binding validation before any side effect.
+    Binding,
+    /// Root writer preparation, including acquisition of its write guard.
+    Prepare,
+    /// Wait before acquiring the journal mutex (not the root writer guard).
+    JournalLockWait,
+    /// Time holding the journal mutex, including failed commits.
+    JournalLockHeld,
+    /// Journal payload encode, frame write, file and directory fsync.
+    JournalIo,
+    /// Wait for the local durable receipt after preparing the journal frame.
+    JournalDurability,
+    /// Root CAS: candidate construction, digest, atomic publication.
+    RootCas,
+    /// Session-coordinated disable path (revocations inside the writer lock).
+    SessionDisable,
+    /// The whole commit call the owner observed.
+    Total,
+}
+
+impl MemoryV1CommitPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Binding => "binding",
+            Self::Prepare => "prepare",
+            Self::JournalLockWait => "journal_lock_wait",
+            Self::JournalLockHeld => "journal_lock_held",
+            Self::JournalIo => "journal_io",
+            Self::JournalDurability => "journal_durability",
+            Self::RootCas => "root_cas",
+            Self::SessionDisable => "session_disable",
+            Self::Total => "total",
+        }
+    }
+}
+
+pub fn record_memory_v1_commit_phase(phase: MemoryV1CommitPhase, elapsed: Duration) {
+    metrics::histogram!(
+        "astral_memory_v1_commit_phase_seconds",
+        "phase" => phase.label()
+    )
+    .record(elapsed.as_secs_f64());
+}
+
+/// memory—v1: DENY proof chain phase timing. The two independent proofs and
+/// the journal append that backs them are recorded separately from commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryV1DenyPhase {
+    /// Journal record encode, frame write, file and directory fsync.
+    JournalIo,
+    /// The whole deny proof call the owner observed.
+    Total,
+}
+
+impl MemoryV1DenyPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::JournalIo => "journal_io",
+            Self::Total => "total",
+        }
+    }
+}
+
+pub fn record_memory_v1_deny_phase(phase: MemoryV1DenyPhase, elapsed: Duration) {
+    metrics::histogram!(
+        "astral_memory_v1_deny_phase_seconds",
+        "phase" => phase.label()
+    )
+    .record(elapsed.as_secs_f64());
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_policy_decision, record_authorization_decision, record_authorization_request,
-        record_projector_event, record_projector_phase, record_segment_digest_hint_cache,
-        record_sod_check, record_sync_publish, AuthorizationAdmissionOutcome,
-        AuthorizationDecisionOutcome, ProjectorEventOutcome, ProjectorPhase,
-        SegmentDigestHintCacheOutcome, SodCheckOutcome, SyncPublishMetricOutcome,
+        record_authorization_decision, record_authorization_request, record_projector_event,
+        record_projector_phase, record_segment_digest_hint_cache, record_sync_publish,
+        AuthorizationAdmissionOutcome, AuthorizationDecisionOutcome, ProjectorEventOutcome,
+        ProjectorPhase, SegmentDigestHintCacheOutcome, SyncPublishMetricOutcome,
     };
-    use astral_types::PolicyDecision;
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
     use std::sync::{Once, OnceLock};
 
@@ -291,72 +305,12 @@ mod tests {
             .clone()
     }
 
-    fn decision(allowed: bool, reason: &str) -> PolicyDecision {
-        PolicyDecision {
-            allowed,
-            reason: reason.to_owned(),
-            matched_rule: None,
-            audit_required: false,
-            evaluation_path: Vec::new(),
-            matched_rule_id: None,
-            condition_results: None,
-            snapshot_version: None,
-            org_provenance: None,
-        }
-    }
-
-    #[test]
-    fn decision_outcomes_use_only_the_closed_metric_vocabulary() {
-        assert_eq!(
-            classify_policy_decision(&decision(true, "PUBLISHED_EVIDENCE_ALLOW")),
-            AuthorizationDecisionOutcome::Allow
-        );
-        for reason in [
-            "AUTHN_REQUIRED",
-            "CARD_REQUIRED",
-            "CARD_DISABLED",
-            "RESOURCE_REQUIRED",
-            "ACTION_REQUIRED",
-            "DEFAULT_DENY",
-            "RULE_SET_DENY",
-            "REALTIME_DENY",
-            "ORG_AUTHORITY_DISABLED",
-            "GLOBAL_ADMIN_REQUIRED",
-        ] {
-            assert_eq!(
-                classify_policy_decision(&decision(false, reason)),
-                AuthorizationDecisionOutcome::Deny,
-                "{reason} must remain a bounded deny outcome"
-            );
-        }
-        assert_eq!(
-            classify_policy_decision(&decision(false, "AUTHORIZATION_PENDING")),
-            AuthorizationDecisionOutcome::Pending
-        );
-        for reason in [
-            "DEPENDENCY_UNAVAILABLE",
-            "RULE_SET_UNAVAILABLE",
-            "CIRCUIT_BREAKER_OPEN",
-            "unexpected dynamic failure",
-        ] {
-            assert_eq!(
-                classify_policy_decision(&decision(false, reason)),
-                AuthorizationDecisionOutcome::Error,
-                "{reason} must remain a bounded error outcome"
-            );
-        }
-    }
-
     #[test]
     fn recorders_expose_only_expected_metric_names_and_labels() {
         let handle = shared_handle();
         record_authorization_decision(AuthorizationDecisionOutcome::Pending);
         record_authorization_request(
             AuthorizationAdmissionOutcome::RejectedPolicy,
-            std::time::Duration::from_millis(2),
-        );
-        record_sod_check(
-            SodCheckOutcome::Unavailable,
             std::time::Duration::from_millis(2),
         );
         record_projector_event(ProjectorEventOutcome::Published);
@@ -374,8 +328,6 @@ mod tests {
         assert!(body.contains("outcome=\"pending\""));
         assert!(body.contains("astral_authz_admissions_total"));
         assert!(body.contains("outcome=\"rejected_policy\""));
-        assert!(body.contains("astral_authz_sod_checks_total"));
-        assert!(body.contains("outcome=\"unavailable\""));
         assert!(body.contains("astral_authz_projector_events_total"));
         assert!(body.contains("outcome=\"published\""));
         assert!(body.contains("astral_authz_projector_phase_duration_seconds"));
@@ -411,28 +363,18 @@ mod tests {
             AuthorizationDecisionOutcome::Allow,
             AuthorizationDecisionOutcome::Deny,
             AuthorizationDecisionOutcome::Pending,
-            AuthorizationDecisionOutcome::Error,
         ];
         assert_closed_vocabulary(&decisions.map(AuthorizationDecisionOutcome::label));
-        assert_eq!(decisions.len(), 4);
+        assert_eq!(decisions.len(), 3);
 
         let admission = [
             AuthorizationAdmissionOutcome::Admitted,
             AuthorizationAdmissionOutcome::RejectedPolicy,
-            AuthorizationAdmissionOutcome::RejectedSod,
             AuthorizationAdmissionOutcome::RejectedContext,
             AuthorizationAdmissionOutcome::RejectedMethodOrRoute,
         ];
         assert_closed_vocabulary(&admission.map(AuthorizationAdmissionOutcome::label));
-        assert_eq!(admission.len(), 5);
-
-        let sod = [
-            SodCheckOutcome::Clear,
-            SodCheckOutcome::Conflict,
-            SodCheckOutcome::Unavailable,
-        ];
-        assert_closed_vocabulary(&sod.map(SodCheckOutcome::label));
-        assert_eq!(sod.len(), 3);
+        assert_eq!(admission.len(), 4);
 
         let projector = [
             ProjectorEventOutcome::Claimed,

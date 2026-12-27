@@ -6,15 +6,13 @@
 
 use std::time::{Duration, Instant};
 
-use astral_db::{
-    unified_sdk_business_operation::{
-        UnifiedSdkBusinessOperation, UnifiedSdkBusinessOperationObservation,
-        UnifiedSdkBusinessOperationStore, UnifiedSdkBusinessPostconditionReader,
-        UnifiedSdkOriginalBusinessOperation, UnifiedSdkRecoveryTicketIntent,
-        UnifiedSdkRecoveryTicketReceipt,
-    },
-    unified_session_candidate::lock_access_session_candidate,
+use astral_db::unified_sdk_business_operation::{
+    UnifiedSdkBusinessOperation, UnifiedSdkBusinessOperationObservation,
+    UnifiedSdkBusinessOperationStore, UnifiedSdkBusinessPostconditionReader,
+    UnifiedSdkOriginalBusinessOperation, UnifiedSdkRecoveryTicketIntent,
+    UnifiedSdkRecoveryTicketReceipt,
 };
+use astral_db::unified_sdk_mapping::SdkActor;
 use astral_sdk_contracts::UnifiedWriteContext;
 use policy_engine::UnifiedPolicyDecision;
 use sqlx::Connection;
@@ -87,7 +85,7 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
     ) -> Result<Self, UnifiedSdkWriteAttemptError> {
         if input.timeout.is_zero()
             || input.timeout > Duration::from_secs(30)
-            || input.ledger.writer_fingerprint() != input.authority.database.fingerprint()
+            || input.ledger.writer_fingerprint() != input.authority.sdk_database().fingerprint()
             || input.postcondition_reader.app_id() != input.context.app_id
         {
             return Err(UnifiedSdkWriteAttemptError::Invalid);
@@ -165,7 +163,7 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
         self.commit_dispatched
     }
 
-    /// True only for an observed unresolved source barrier. A timeout,
+    /// True only for an observed unresolved execution scope. A timeout,
     /// storage failure or ordinary policy denial never supplies this proof.
     pub fn held_for_pending_barrier(&self) -> bool {
         self.pending_barrier
@@ -296,7 +294,11 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             .verify_local_write(write, context, self.body, self.metadata)
             .map_err(|_| Error::Unknown)?;
         let bound = write.request().bound();
-        let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
+        let mut connection = authority
+            .sdk_pool()
+            .acquire()
+            .await
+            .map_err(|_| Error::Unknown)?;
         connection.close_on_drop();
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *connection)
@@ -304,44 +306,20 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             .map_err(|_| Error::Unknown)?;
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
         let prepared = async {
-            // The broker may not yet have delivered PREPARE to this receiver.
-            // Never infer order from wall time. Hold before policy or staging.
-            if let Some(pin) = &authority.governance_fence_verifier {
-                let order = pin.lock_sdk_write_order(&mut tx).await;
-                if !matches!(order, Ok(true)) {
-                    self.pending_barrier = matches!(order, Ok(false));
-                    let reason = if order.is_err() {
-                        "unavailable"
-                    } else {
-                        "unresolved"
-                    };
-                    metrics::counter!("astral_sdk_write_order_hold_total", "reason" => reason)
-                        .increment(1);
-                    tracing::warn!(reason, "SDK write held before policy evaluation");
-                    return Err(Error::Unknown);
-                }
-            } else if authority.distributed_governance_required {
-                return Err(Error::Unknown);
-            }
+            // Acquire the actor before the ticket count's first consistent
+            // read. Under REPEATABLE READ a wait for an earlier governance
+            // commit must not leave us evaluating a pre-wait snapshot.
+            // Distributed actors come from the admitted in-memory root.
+            let mut actor = authority
+                .sdk_actor(&mut tx, bound.gateway())
+                .await
+                .map_err(|_| Error::Unknown)?;
             self.ledger
                 .lock_recovery_ticket_in_transaction(
-                    &mut tx,
+                    actor.transaction(),
                     &self.ticket_intent,
                     self.ticket_receipt.as_ref().ok_or(Error::Unknown)?,
                 )
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let mut session = lock_access_session_candidate(
-                &mut tx,
-                &authority.database,
-                bound.gateway(),
-                bound.gateway().context().issued_at_ms / 1_000,
-                self.timeout,
-            )
-            .await
-            .map_err(|_| Error::Unknown)?;
-            let mut actor = session
-                .lock_actor_policy_scope(&authority.database, self.timeout)
                 .await
                 .map_err(|_| Error::Unknown)?;
             let mut mappings = admission
@@ -371,7 +349,14 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             let mut staged = policy
                 .stage(self.business_writer, self.ledger)
                 .await
-                .map_err(|_| Error::Unknown)?;
+                .map_err(|error| {
+                    if matches!(error, UnifiedSdkLockedPolicyError::Blocked) {
+                        self.pending_barrier = true;
+                        metrics::counter!("astral_sdk_write_order_hold_total","reason"=>"scope")
+                            .increment(1);
+                    }
+                    Error::Unknown
+                })?;
             staged
                 .recheck_before_commit()
                 .await
@@ -396,14 +381,25 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             tx.rollback().await.map_err(|_| Error::Unknown)?;
             return Err(Error::Unknown);
         }
-        // Set both before sending COMMIT so cancellation cannot authorize a
-        // retry with an unknown result. The identity is process-local here.
+        let mut effect = super::sdk_effect::Commit::prepare(authority, &operation, &deadline)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if !deadline.is_current()
+            || write
+                .request()
+                .gateway_deadline()
+                .is_none_or(|d| Instant::now() >= d)
+        {
+            return Err(Error::Unknown);
+        }
+        if let Some(e) = effect.as_mut() {
+            e.dispatch().map_err(|_| Error::Unknown)?;
+        }
         self.commit_dispatched = true;
-        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
-            authority.local_request_fence.as_ref(),
-        );
-        pending_commit.arm();
         tx.commit().await.map_err(|_| Error::Unknown)?;
+        super::sdk_effect::confirm(authority, &self.original)
+            .await
+            .map_err(|_| Error::Unknown)?;
         drop(connection);
         if !deadline.is_current()
             || write
@@ -426,7 +422,7 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
         {
             return Err(Error::Unknown);
         }
-        pending_commit.resolved();
+
         self.response_deadline = Some(deadline);
         Ok(observed)
     }
@@ -442,9 +438,14 @@ impl<'a> UnifiedSdkWriteAttempt<'a> {
             return Err(Error::Unknown);
         }
         let operation = self.operation.as_ref().ok_or(Error::Unknown)?;
-        self.ledger
+        let result = self
+            .ledger
             .observe_with_postcondition(operation, self.postcondition_reader)
             .await
-            .map_err(|_| Error::Unknown)
+            .map_err(|_| Error::Unknown)?;
+        super::sdk_effect::confirm(self.authority, &self.original)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        Ok(result)
     }
 }

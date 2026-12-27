@@ -1,0 +1,22 @@
+aad221419_extraF_0.log:test snapshot::governance_version::two_node_ruleset_commit_reconciles_the_original_action_time ... ok
+aad221419_extraF_0.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 1.04s
+aad221419_extraF_1.log:test snapshot::governance_version::atomic_fenced_ruleset_commit_reconciles_exact_source_version ... ok
+aad221419_extraF_1.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.37s
+aad221419_extraF_10.log:test snapshot::sdk_policy::sdk_owned_transaction_lost_commit_reply_reconciles_without_replay ... ok
+aad221419_extraF_10.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 1.10s
+aad221419_extraF_2.log:test snapshot::governance_version::witnessed_fenced_commit_keeps_node_isolated_until_recovery ... ok
+aad221419_extraF_2.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.34s
+aad221419_extraF_3.log:test snapshot::governance_version::distributed_self_ruleset_preflight_preserves_strict_node_ack ... ok
+aad221419_extraF_3.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.34s
+aad221419_extraF_4.log:test snapshot::governance_version::witnessed_fenced_invalid_commit_isolates_without_source_write ... ok
+aad221419_extraF_4.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.22s
+aad221419_extraF_5.log:test snapshot::governance_version::witnessed_fenced_governance_stages_one_atomic_transaction ... ok
+aad221419_extraF_5.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.33s
+aad221419_extraF_6.log:test snapshot::governance_version::self_ruleset_governance_retains_owned_preflight_through_response ... ok
+aad221419_extraF_6.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.18s
+aad221419_extraF_7.log:test snapshot::governance_version::signed_version_change_denies_immediately_without_a_worker ... ok
+aad221419_extraF_7.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 31.65s
+aad221419_extraF_8.log:test snapshot::sdk_policy::case_2::case_2_authorized_control ... CASE2 {"action":"approve","app":"sdk_8932b1ae2c9c46dea858479909207da1","approved_eur_cents":175000,"body_sha256":"b27de01c8b2eb3ba85e720bc76c63875717f39f7c85846ed6d42f4baf61c00a0","business_audit":1,"case":"2","effect":"applied","generation":8,"initial":"Unknown","ledger":1,"operation":"op_f919fbb480744367b26c7bc0f4f6eed7","probe":"authorized_control_lost_commit_reply","recorded_at":1798354004,"request_digest":"8c891b7fb89f9968adee337a980f2efb4ee93424d423b49d22cfbfefdb0f05ba","retry_same_attempt":"AlreadyAttempted"}
+aad221419_extraF_8.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 1.06s
+aad221419_extraF_9.log:test snapshot::sdk_policy::case_3b_full::case_3b_full_g_payment_lost_reply ... CASE3B_FULL {"case":"G","experiment":"case-3b-full-2026-12-20","run":"aad221419_extraF_9","state":{"business_audits":1,"fence_isolated":false,"initial":"Unknown","ledger":1,"paid_cents":175000,"payments":1,"reconcile":"Reconciled","recorded_at":1798354006,"recovery_ticket":"persisted","replay":"AlreadyAttempted"},"variant":"payment_commit_success_response_lost"}
+aad221419_extraF_9.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.57s

@@ -101,19 +101,19 @@ async fn card_options_enforce_subject_scope_audit_and_credential_recheck() {
         .unwrap();
     let mut tx = f.pool.begin().await.unwrap();
     for (tenant, state) in [(second_tenant, "ACTIVE"), (disabled_tenant, "DISABLED")] {
-        sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,?)")
+        sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,?)")
             .bind(tenant.as_bytes().as_slice())
             .bind(state)
             .execute(&mut *tx)
             .await
             .unwrap();
     }
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(other_user.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(other_identity.as_bytes().as_slice()).bind(other_user.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_credential (credential_id,user_id,login_name,password_hash,credential_state,generation,mfa_required) VALUES (?,?,?,?,'ACTIVE',1,0)")
         .bind(other_credential.as_bytes().as_slice()).bind(other_user.as_bytes().as_slice())
@@ -129,7 +129,7 @@ async fn card_options_enforce_subject_scope_audit_and_credential_recheck() {
         } else {
             second_tenant
         };
-        sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+        sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
             .bind(card.as_bytes().as_slice()).bind(f.identity.user_id.as_bytes().as_slice())
             .bind(tenant.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
         expected.push(UnifiedCardOption {
@@ -179,7 +179,7 @@ async fn card_options_enforce_subject_scope_audit_and_credential_recheck() {
             None,
         ),
     ] {
-        sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation,valid_from,valid_until) VALUES (?,?,?,?,1,?,?)")
+        sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation,valid_from,valid_until) VALUES (?,?,?,?,1,?,?)")
             .bind(card.as_bytes().as_slice()).bind(user.as_bytes().as_slice())
             .bind(tenant.as_bytes().as_slice()).bind(state).bind(from).bind(until)
             .execute(&mut *tx).await.unwrap();
@@ -373,12 +373,12 @@ async fn card_options_enforce_subject_scope_audit_and_credential_recheck() {
     let revoked_card = expected[0].user_card_id;
     assert_post_commit_recheck(
         &f,
-        "unified_auth_user_card",
-        "UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?",
+        "memory_user_card",
+        "UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?",
         revoked_card,
     )
     .await;
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='ACTIVE' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='ACTIVE' WHERE user_card_id=?")
         .bind(revoked_card.as_bytes().as_slice())
         .execute(&f.pool)
         .await

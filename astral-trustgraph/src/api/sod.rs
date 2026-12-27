@@ -418,6 +418,14 @@ async fn validate_grant(
         conflict_permission: None,
     })))
 }
+/// 授权校验结果
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantValidationResult {
+    pub allowed: bool,
+    pub conflict_policy: Option<String>,
+    pub conflict_permission: Option<String>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -456,13 +464,4 @@ mod tests {
             assert!(validate_sod_policy(&dynamic_policy(script)).is_err());
         }
     }
-}
-
-/// 授权校验结果
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GrantValidationResult {
-    pub allowed: bool,
-    pub conflict_policy: Option<String>,
-    pub conflict_permission: Option<String>,
 }

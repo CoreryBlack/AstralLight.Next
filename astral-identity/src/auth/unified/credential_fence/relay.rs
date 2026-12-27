@@ -42,7 +42,7 @@ pub(super) async fn preflight(
         match choose(pool, authority, b"startup-preflight", true).await? {
             Work::None => Ok(()),
             // Startup recovery cannot claim or send a pending event.
-            Work::Recovered | Work::Send(_) => Err(FenceError::Unknown),
+            Work::Wait | Work::Recovered | Work::Send(_) => Err(FenceError::Unknown),
         }
     }).await.unwrap_or(Err(FenceError::Unknown))
 }
@@ -55,6 +55,7 @@ struct Attempt {
 }
 enum Work {
     None,
+    Wait,
     Recovered,
     Send(Attempt),
 }
@@ -115,8 +116,18 @@ async fn choose(
         }
     };
     let Some(candidate) = candidate else {
+        // A future-due or already claimed item still needs bounded
+        // recovery. Only an empty durable backlog may park indefinitely.
+        let pending = if startup_expired_sending_only {
+            false
+        } else {
+            let found: i64 = sqlx::query_scalar(
+                "SELECT CAST(EXISTS(SELECT 1 FROM unified_auth_credential_fence_outbox WHERE delivery_state IN ('PENDING','LEASED','SENDING')) AS SIGNED)")
+                .fetch_one(&mut *tx).await.map_err(|_| FenceError::Unknown)?;
+            found != 0
+        };
         tx.rollback().await.map_err(|_| FenceError::Unknown)?;
-        return Ok(Work::None);
+        return Ok(if pending { Work::Wait } else { Work::None });
     };
     let row = sqlx::query("SELECT message_id,delivery_state,lease_generation,attempt_count,lease_owner,lease_token,lease_until,available_at FROM unified_auth_credential_fence_outbox WHERE message_id=? FOR UPDATE SKIP LOCKED")
         .bind(candidate).fetch_optional(&mut *tx).await.map_err(|_| FenceError::Unknown)?;
@@ -125,7 +136,7 @@ async fn choose(
         return if startup_expired_sending_only {
             Err(FenceError::Unknown)
         } else {
-            Ok(Work::None)
+            Ok(Work::Wait)
         };
     };
     let at = now(&mut tx).await?;
@@ -195,7 +206,7 @@ async fn choose(
             && until.is_some_and(|value| value > at))
     {
         tx.rollback().await.map_err(|_| FenceError::Unknown)?;
-        return Ok(Work::None);
+        return Ok(Work::Wait);
     }
     verify_source(&mut tx, authority, message, None).await?;
     if state == b"PENDING" {
@@ -341,6 +352,7 @@ pub(super) async fn run(
     authority: UnifiedDatabaseAuthority,
     publisher: Arc<LapinCredentialFencePublisher>,
     owner: Vec<u8>,
+    work: Arc<tokio::sync::Notify>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     loop {
@@ -357,7 +369,12 @@ pub(super) async fn run(
             let selected = choose(&pool, &authority, &owner, false).await;
             metrics::histogram!("astral_unified_credential_fence_phase_seconds", "phase" => "claim_or_recover").record(phase.elapsed().as_secs_f64());
             match selected? {
-                Work::None | Work::Recovered => Ok(()),
+                Work::None => Ok(false),
+                Work::Wait => Ok(true),
+                Work::Recovered => {
+                    work.notify_one();
+                    Ok(true)
+                }
                 Work::Send(attempt) => {
                     let phase = Instant::now();
                     let prepared = begin_send(&pool, &authority, &attempt).await;
@@ -378,7 +395,9 @@ pub(super) async fn run(
                     let phase = Instant::now();
                     let settled = settle(&pool, &authority, &attempt, &wire, outcome).await;
                     metrics::histogram!("astral_unified_credential_fence_phase_seconds", "phase" => "settle").record(phase.elapsed().as_secs_f64());
-                    settled
+                    settled?;
+                    work.notify_one();
+                    Ok(true)
                 }
             }
         })
@@ -389,9 +408,16 @@ pub(super) async fn run(
         let label = if tick.is_ok() { "ok" } else { "stopped" };
         metrics::counter!("astral_unified_credential_fence_relay_tick_total", "outcome" => label)
             .increment(1);
-        if let Err(error) = tick {
-            return Err(format!("credential fence relay stopped: {error}"));
+        let outstanding =
+            tick.map_err(|error| format!("credential fence relay stopped: {error}"))?;
+        loop {
+            tokio::select! {
+                changed = stop.changed() => if changed.is_err() || *stop.borrow() { return Ok(()); },
+                _ = work.notified() => break,
+                _ = tokio::time::sleep(POLL) => {
+                    if outstanding || !publisher.channel_connected() { break; }
+                }
+            }
         }
-        tokio::select! { changed = stop.changed() => { if changed.is_err() || *stop.borrow() { return Ok(()); } }, _ = tokio::time::sleep(POLL) => {} }
     }
 }

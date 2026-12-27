@@ -42,8 +42,7 @@ use axum::{
 use sqlx::mysql::MySqlPoolOptions;
 
 use crate::auth::unified::{
-    IssuedUnifiedSession, RevokedSessionSet, SessionBarrierAuthorityPins, UnifiedLoginError,
-    UnifiedLoginService,
+    IssuedUnifiedSession, SessionBarrierAuthorityPins, UnifiedLoginError, UnifiedLoginService,
 };
 
 pub struct UnifiedLoginHttp {
@@ -110,7 +109,9 @@ impl UnifiedLoginHttp {
         if credential_revocation {
             router = router.merge(self.credential_revocation_router());
         }
-        router
+        // A lost host scope is an admission failure, never a request for
+        // the standalone transaction fixtures.
+        router.route_layer(axum::middleware::from_fn(require_issuer))
     }
 
     /// Isolated fixture assembly; the ordinary router remains closed.
@@ -118,6 +119,13 @@ impl UnifiedLoginHttp {
     pub fn credential_revocation_router_for_test(self: Arc<Self>) -> Router {
         self.credential_revocation_router()
     }
+}
+
+async fn require_issuer(request: Request, next: axum::middleware::Next) -> Response {
+    if astral_generation::request_control().is_none() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    }
+    next.run(request).await
 }
 
 async fn reconcile_issue(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) -> Response {
@@ -243,11 +251,12 @@ async fn login(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) -> 
     };
     match state
         .service
-        .issue(
+        .issue_with_factor(
             login.operation_id,
             &login.login_name,
             login.password,
             login.user_card_id,
+            login.factor_code,
         )
         .await
     {
@@ -265,27 +274,24 @@ async fn logout(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) ->
         Ok(request) => request,
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
-    let context =
-        match SessionFenceContext::new(state.region_id.clone(), request.operation_id.to_string()) {
-            Ok(context) => context,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        };
-    let Some(authority) = state
+    if state
         .session_barrier
         .as_ref()
-        .and_then(|pins| pins.serving_authority())
-    else {
+        .and_then(SessionBarrierAuthorityPins::serving_authority)
+        .is_none()
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-    };
+    }
     let result = state
         .service
-        .fenced_logout_session(
-            authority,
+        .apply_session_change(
             request.operation_id,
             &request.refresh_token,
-            &context,
+            astral_generation::Change::Session,
+            None,
         )
-        .await;
+        .await
+        .and_then(|session| session.map_or(Ok(()), |_| Err(UnifiedLoginError::Unknown)));
     match result {
         Ok(()) => {
             let mut response = Json(serde_json::json!({"revoked": true})).into_response();
@@ -334,27 +340,24 @@ async fn revoke_credential(
         Ok(request) => request,
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
-    let context =
-        match SessionFenceContext::new(state.region_id.clone(), request.operation_id.to_string()) {
-            Ok(context) => context,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        };
-    let Some(authority) = state
+    if state
         .session_barrier
         .as_ref()
-        .and_then(|pins| pins.serving_authority())
-    else {
+        .and_then(SessionBarrierAuthorityPins::serving_authority)
+        .is_none()
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-    };
+    }
     let result = state
         .service
-        .fenced_revoke_credential(
-            authority,
+        .apply_session_change(
             request.operation_id,
             &request.refresh_token,
-            &context,
+            astral_generation::Change::Credential,
+            None,
         )
-        .await;
+        .await
+        .and_then(|session| session.map_or(Ok(()), |_| Err(UnifiedLoginError::Unknown)));
     match result {
         Ok(()) => {
             let mut response = Json(serde_json::json!({"revoked": true})).into_response();
@@ -398,29 +401,24 @@ async fn switch(State(state): State<Arc<UnifiedLoginHttp>>, request: Request) ->
         Ok(request) => request,
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
-    let context =
-        match SessionFenceContext::new(state.region_id.clone(), request.operation_id.to_string()) {
-            Ok(context) => context,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        };
-    let Some(authority) = state
+    if state
         .session_barrier
         .as_ref()
-        .and_then(|pins| pins.serving_authority())
-    else {
+        .and_then(SessionBarrierAuthorityPins::serving_authority)
+        .is_none()
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-    };
+    }
     let fenced = state
         .service
-        .fenced_switch_session(
-            authority,
+        .apply_session_change(
             request.operation_id,
             &request.refresh_token,
-            request.target_user_card_id,
-            request.target_tenant_id,
-            &context,
+            astral_generation::Change::Rotation,
+            Some((request.target_user_card_id, request.target_tenant_id)),
         )
-        .await;
+        .await
+        .and_then(|session| session.ok_or(UnifiedLoginError::Unknown));
     match fenced {
         Ok(session) => session_response(session),
         Err(error) => login_error(error),
@@ -439,6 +437,7 @@ fn session_response(session: IssuedUnifiedSession) -> Response {
         "tenantId": session.identity.tenant_id,
     }))
     .into_response();
+    response.extensions_mut().insert(session.local_notice());
     no_store(&mut response);
     response
 }
@@ -529,6 +528,7 @@ fn login_error(value: UnifiedLoginError) -> Response {
 }
 
 fn error(status: StatusCode, code: &'static str) -> Response {
+    tracing::debug!(target:"astral::generation_phase", %status, code,"issuer request rejected");
     let mut response = (status, Json(serde_json::json!({"error": code}))).into_response();
     no_store(&mut response);
     response
@@ -547,7 +547,6 @@ pub(crate) struct UnifiedLoginRuntime {
     pub(crate) router: Router,
     pub(crate) pool: sqlx::MySqlPool,
     pub(crate) authority: UnifiedDatabaseAuthority,
-    pub(crate) revoked: Arc<RevokedSessionSet>,
     pub(crate) session_barrier: SessionBarrierAuthorityPins,
 }
 
@@ -579,34 +578,43 @@ pub(crate) async fn from_env(
     let pool = MySqlPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&database_url)
-        .await
+        .connect_lazy(&database_url)
         .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
-    authority
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| anyhow::anyhow!("unified database authority mismatch"))?;
-    tx.rollback()
-        .await
-        .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
-    astral_db::unified_credential_fence_schema::verify_credential_fence_schema(
-        &pool,
-        &authority,
-        Duration::from_secs(25),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("unified credential fence schema unavailable"))?;
-    astral_db::unified_identity_security_schema::verify_identity_security_schema(
-        &pool,
-        &authority,
-        Duration::from_secs(25),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("unified Identity security schema unavailable"))?;
+    if std::env::var("ASTRAL_GENERATION_GENESIS").as_deref() != Ok("false") {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
+        authority
+            .verify_in_tx(&mut tx)
+            .await
+            .map_err(|_| anyhow::anyhow!("unified database authority mismatch"))?;
+        tx.rollback()
+            .await
+            .map_err(|_| anyhow::anyhow!("unified database unavailable"))?;
+        // Both inspections own a read-only transaction and verify the pinned
+        // database. Neither result on its own permits login startup.
+        tokio::try_join!(
+            async {
+                astral_db::unified_credential_fence_schema::verify_credential_fence_schema(
+                    &pool,
+                    &authority,
+                    Duration::from_secs(25),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("unified credential fence schema unavailable"))
+            },
+            async {
+                astral_db::unified_identity_security_schema::verify_identity_security_schema(
+                    &pool,
+                    &authority,
+                    Duration::from_secs(25),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("unified Identity security schema unavailable"))
+            },
+        )?;
+    }
     let session_barrier = crate::auth::unified::session_barrier_authority::from_env(&authority)
         .map_err(|error| anyhow::anyhow!("session barrier authority unavailable: {error}"))?;
     let service = Arc::new(UnifiedLoginService::new(
@@ -616,7 +624,6 @@ pub(crate) async fn from_env(
         &config.jwt.refresh,
         Duration::from_secs(25),
     )?);
-    let revoked = service.revoked_sessions();
     let owner = Arc::new(UnifiedLoginHttp::new_inner(
         service.clone(),
         secret.into_bytes(),
@@ -629,7 +636,6 @@ pub(crate) async fn from_env(
         router,
         pool,
         authority,
-        revoked,
         session_barrier,
     }))
 }

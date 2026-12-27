@@ -173,7 +173,13 @@ pub(super) async fn serve() {
                         assert_eq!(count, 1);
                         json!({"decision":"deny","reason":format!("{reason:?}"),"audit_id":audit_id,"evaluated":true})
                     }
-                    UnifiedPolicyDecision::Pending { reason, .. } => {
+                    UnifiedPolicyDecision::WithheldDeny { cause, intent } => {
+                        panic!(
+                            "denial lacks delivery proof for {} ({cause:?})",
+                            intent.audit_id
+                        )
+                    }
+                    UnifiedPolicyDecision::Pending { reason } => {
                         panic!("unexpected policy result: {reason:?}")
                     }
                 }

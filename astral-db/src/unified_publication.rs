@@ -18,6 +18,7 @@ mod dynamic_card;
 mod dynamic_rule_set;
 mod publisher;
 mod read;
+pub(crate) use read::{current_heads, verify_current_scope};
 
 pub use dynamic_card::{
     reconcile_dynamic_card_creation, reconcile_dynamic_card_creation_in_transaction,
@@ -30,6 +31,7 @@ pub use dynamic_rule_set::{
     resolve_dynamic_rule_set_bootstrap, resolve_dynamic_rule_set_bootstrap_in_transaction,
     stage_dynamic_rule_set_creation, verify_dynamic_rule_set_bootstrap,
     DynamicRuleSetBootstrapError, DynamicRuleSetBootstrapMaterial, DynamicRuleSetCreationReceipt,
+    InitialRuleSet,
 };
 pub(crate) use publisher::stage_scope_bootstrap_in_tx;
 pub use publisher::{
@@ -160,6 +162,12 @@ impl CurrentAtomicScopeProof {
 
     pub fn batch_count(&self) -> usize {
         usize::from(self.admission.is_some())
+    }
+
+    pub(crate) fn ledger_header(
+        &self,
+    ) -> Option<&crate::unified_governance_ledger::BatchLedgerHeader> {
+        self.admission.as_ref().map(|a| &a.header)
     }
 
     pub fn batch_id(&self) -> Option<AuthorizationId> {

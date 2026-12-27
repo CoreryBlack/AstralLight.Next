@@ -1,0 +1,7 @@
+{"run": "end_2", "tables": 52}
+{"run": "finish_0", "ledger": 1}
+{"run": "finish_1", "ledger": 1}
+{"run": "finish_2", "ledger": 0}
+{"run": "finish_3", "batch": "28C41E852D53481F99B6AB1299DBF5C9", "state": "PUBLISHED", "ledger": 1}
+{"run": "follow_0", "ledger": 0}
+{"run": "follow_1", "ledger": 0}

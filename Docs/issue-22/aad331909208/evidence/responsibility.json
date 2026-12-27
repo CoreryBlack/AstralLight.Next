@@ -1,0 +1,102 @@
+[
+  {
+    "closure": {
+      "as_of": null,
+      "evidence": null,
+      "required": "Binding, object revision and scoped business ledger",
+      "status": "NOT_ESTABLISHED"
+    },
+    "organization": {
+      "affects_technical_conformance_verdict": false,
+      "as_of": null,
+      "assignees": null,
+      "closure_and_residual": "Procurement risk owner",
+      "corrective_owner": "Receiver operator",
+      "decision": null,
+      "decision_authority": "Purchase policy owner",
+      "proposal_only": true,
+      "verification": "Audit reviewer"
+    },
+    "technical": {
+      "case": "2",
+      "evidence_as_of": "original probe only",
+      "scope": "Purchasing receiver / item 7",
+      "source": "b6c115aa5b98e34ca9a4011dcf8ce954260e497f679d6130efd418c4b2266d1a"
+    }
+  },
+  {
+    "closure": {
+      "as_of": null,
+      "evidence": null,
+      "required": "External current high-water anchor and restart evidence",
+      "status": "NOT_ESTABLISHED"
+    },
+    "organization": {
+      "affects_technical_conformance_verdict": false,
+      "as_of": null,
+      "assignees": null,
+      "closure_and_residual": "Identity risk owner",
+      "corrective_owner": "Recovery operator",
+      "decision": null,
+      "decision_authority": "Issuing authority",
+      "proposal_only": true,
+      "verification": "Independent witness reviewer"
+    },
+    "technical": {
+      "case": "3a",
+      "evidence_as_of": "original probe only",
+      "scope": "Verifier / status namespace",
+      "source": "2cc96c3c330dc0cc8e17a31e483715b3c08d457d03ee7e2c0346e30b2e0aa507"
+    }
+  },
+  {
+    "closure": {
+      "as_of": null,
+      "evidence": null,
+      "required": "Bound operation and restriction sequence plus scoped readback",
+      "status": "NOT_ESTABLISHED"
+    },
+    "organization": {
+      "affects_technical_conformance_verdict": false,
+      "as_of": null,
+      "assignees": null,
+      "closure_and_residual": "Settlement risk owner",
+      "corrective_owner": "Reconciliation operator",
+      "decision": null,
+      "decision_authority": "Payment control authority",
+      "proposal_only": true,
+      "verification": "Independent ledger reviewer"
+    },
+    "technical": {
+      "case": "3b",
+      "evidence_as_of": "original probe only",
+      "scope": "Payment and governance transaction",
+      "source": "fec6e4a9ec783049db5130e0330d3a07914f5e356154881d789c431db22e782f"
+    }
+  },
+  {
+    "closure": {
+      "as_of": null,
+      "evidence": null,
+      "required": "Same batch and digest, durable outcome and reconciliation receipt",
+      "status": "NOT_ESTABLISHED"
+    },
+    "organization": {
+      "affects_technical_conformance_verdict": false,
+      "as_of": null,
+      "assignees": null,
+      "closure_and_residual": "Governance risk owner",
+      "corrective_owner": "Reconciliation operator",
+      "decision": null,
+      "decision_authority": "Governance owner",
+      "proposal_only": true,
+      "verification": "Independent change reviewer"
+    },
+    "technical": {
+      "case": "G",
+      "evidence_as_of": "original probe only",
+      "scope": "Unknown governance result",
+      "source": "3b03c28fd0ac925779031b02dade0e9f199dd2f8eb7349db52cfaa69bc99042b"
+    }
+  }
+]

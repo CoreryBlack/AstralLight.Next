@@ -4,18 +4,15 @@
 //! receiving authority must independently re-read current session, card and
 //! authorization facts before it returns a successful business response.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
+use astral_common::middleware::monitor_routes;
 use astral_common::{
     config::JwtTokenProfile,
     unified_gateway::{
-        encode_unified_gateway_headers, parse_unified_rule_set_collection_path,
-        parse_unified_rule_set_detail_path, parse_unified_user_card_detail_path,
-        unified_gateway_body_digest, UnifiedAccessVerifier, UnifiedGatewayContext,
-        UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_DETAIL_ROUTE,
+        parse_unified_rule_set_collection_path, parse_unified_rule_set_detail_path,
+        parse_unified_user_card_detail_path, unified_gateway_body_digest, UnifiedAccessVerifier,
+        UnifiedGatewayContext, UNIFIED_RULE_SET_CREATION_PATH, UNIFIED_RULE_SET_DETAIL_ROUTE,
         UNIFIED_USER_CARD_DETAIL_ROUTE,
     },
 };
@@ -39,21 +36,20 @@ const MAX_RULE_SET_RESPONSE_BYTES: usize = 512 * 1024;
 #[error("invalid unified self-read Gateway configuration")]
 pub struct UnifiedSelfReadConfigurationError;
 
-/// The verifier, upstream address and signing key are supplied by deployment,
+/// The verifier, authority and signing key are supplied by deployment,
 /// not chosen by the HTTP caller. No general request signing API is exposed.
 pub struct UnifiedSelfReadGateway {
     verifier: UnifiedAccessVerifier,
     gateway_secret: Vec<u8>,
     path: String,
-    upstream: reqwest::Url,
-    client: reqwest::Client,
+    authority: crate::GatewayTarget,
 }
 
 impl UnifiedSelfReadGateway {
     pub fn new(
         profile: &JwtTokenProfile,
         gateway_secret: Vec<u8>,
-        upstream_base: &str,
+        authority: impl Into<crate::GatewayTarget>,
         path: String,
     ) -> Result<Self, UnifiedSelfReadConfigurationError> {
         if !(32..=1024).contains(&gateway_secret.len())
@@ -69,46 +65,60 @@ impl UnifiedSelfReadGateway {
         {
             return Err(UnifiedSelfReadConfigurationError);
         }
-        let mut upstream =
-            reqwest::Url::parse(upstream_base).map_err(|_| UnifiedSelfReadConfigurationError)?;
-        if !matches!(upstream.scheme(), "http" | "https")
-            || upstream.host().is_none()
-            || (upstream.scheme() == "http"
-                && !upstream
-                    .host_str()
-                    .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-                    .is_some_and(|ip| ip.is_loopback()))
-            || !upstream.username().is_empty()
-            || upstream.password().is_some()
-            || upstream.path() != "/"
-            || upstream.query().is_some()
-            || upstream.fragment().is_some()
-        {
-            return Err(UnifiedSelfReadConfigurationError);
-        }
-        upstream.set_path(&path);
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(35))
-            .build()
-            .map_err(|_| UnifiedSelfReadConfigurationError)?;
         Ok(Self {
             verifier: UnifiedAccessVerifier::new(profile)
                 .map_err(|_| UnifiedSelfReadConfigurationError)?,
             gateway_secret,
             path,
-            upstream,
-            client,
+            authority: authority.into(),
         })
+    }
+
+    pub(super) fn security_router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route(
+                "/api/v1/auth/mfa/status",
+                axum::routing::get(forward_security),
+            )
+            .route(
+                "/api/v1/auth/mfa/verify",
+                axum::routing::post(forward_security),
+            )
+            .route(
+                "/api/v1/auth/mfa/enable",
+                axum::routing::post(forward_security),
+            )
+            .route(
+                "/api/v1/auth/mfa/disable",
+                axum::routing::post(forward_security),
+            )
+            .route(
+                "/api/v1/auth/mfa/recovery-codes",
+                axum::routing::post(forward_security),
+            )
+            .with_state(self)
+    }
+
+    /// Exercise the same in-process dispatch as run_hosted in isolated tests.
+    #[cfg(feature = "test-support")]
+    pub fn hosted_read_fixture(self: Arc<Self>) -> Router {
+        astral_common::unified_runtime::scoped_requests(crate::hosted::on_clock(
+            self.router(),
+            Arc::new(crate::hosted::fixture_time),
+        ))
     }
 
     /// Route the configured self-context and canonical protected detail reads.
     pub fn router(self: Arc<Self>) -> Router {
         let path = self.path.clone();
-        Router::new()
+        let mut router = Router::new();
+        for route in monitor_routes::ROUTES {
+            router = router.route(
+                &format!("{}{}", monitor_routes::PREFIX, route.path),
+                axum::routing::on(route.operation.filter(), forward_monitor),
+            );
+        }
+        router
             .route(&path, get(forward_self_read))
             .route(
                 UNIFIED_RULE_SET_CREATION_PATH,
@@ -118,6 +128,77 @@ impl UnifiedSelfReadGateway {
             .route(UNIFIED_USER_CARD_DETAIL_ROUTE, get(forward_user_card_read))
             .with_state(self)
     }
+}
+
+async fn forward_security(
+    State(gateway): State<Arc<UnifiedSelfReadGateway>>,
+    request: Request,
+) -> Response {
+    if request.uri().query().is_some()
+        || !matches!(
+            (request.method().as_str(), request.uri().path()),
+            ("GET", "/api/v1/auth/mfa/status")
+                | ("POST", "/api/v1/auth/mfa/verify")
+                | ("POST", "/api/v1/auth/mfa/enable")
+                | ("POST", "/api/v1/auth/mfa/disable")
+                | ("POST", "/api/v1/auth/mfa/recovery-codes")
+        )
+    {
+        return status(StatusCode::BAD_REQUEST);
+    }
+    let write = request.method() == axum::http::Method::POST;
+    forward_protected(gateway, request, write).await
+}
+
+async fn forward_monitor(
+    State(gateway): State<Arc<UnifiedSelfReadGateway>>,
+    request: Request,
+) -> Response {
+    let Some(route) = monitor_routes::operation(request.uri().path(), request.method().as_str())
+    else {
+        return status(StatusCode::BAD_REQUEST);
+    };
+    forward_protected(gateway, request, route.operation.method() != "GET").await
+}
+
+async fn forward_protected(
+    gateway: Arc<UnifiedSelfReadGateway>,
+    request: Request,
+    write: bool,
+) -> Response {
+    let path = request.uri().path_and_query().unwrap().as_str().to_owned();
+    let operation_id = if write {
+        if request.uri().query().is_some() {
+            return status(StatusCode::BAD_REQUEST);
+        }
+        let mut ids = request.headers().get_all("x-operation-id").iter();
+        let Some(id) = ids
+            .next()
+            .and_then(|v| v.to_str().ok()?.parse::<AuthorizationId>().ok())
+            .filter(|id| id.as_bytes() != &[0; 16] && ids.next().is_none())
+        else {
+            return status(StatusCode::BAD_REQUEST);
+        };
+        Some(id)
+    } else {
+        None
+    };
+    let mut response = forward_bound(
+        gateway,
+        request,
+        path,
+        monitor_routes::MAX_RESPONSE,
+        true,
+        operation_id,
+    )
+    .await;
+    if let Some(id) = operation_id {
+        response.headers_mut().insert(
+            "x-operation-id",
+            id.to_string().parse().expect("canonical UUID"),
+        );
+    }
+    response
 }
 
 async fn forward_self_read(
@@ -135,6 +216,10 @@ async fn forward_rule_set_read(
     let Some(path) = request.uri().path_and_query().map(|value| value.as_str()) else {
         return status(StatusCode::BAD_REQUEST);
     };
+    if astral_common::unified_gateway::parse_rule_set_review(path).is_some() {
+        let path = path.to_owned();
+        return forward_read(gateway, request, path, 4 * 1024 * 1024, false).await;
+    }
     if parse_unified_rule_set_detail_path(path).is_none() {
         return status(StatusCode::BAD_REQUEST);
     }
@@ -177,13 +262,42 @@ async fn forward_read(
     max_response_bytes: usize,
     require_audit_id: bool,
 ) -> Response {
+    forward_bound(
+        gateway,
+        request,
+        path,
+        max_response_bytes,
+        require_audit_id,
+        None,
+    )
+    .await
+}
+
+async fn forward_bound(
+    gateway: Arc<UnifiedSelfReadGateway>,
+    request: Request,
+    path: String,
+    max_response_bytes: usize,
+    require_audit_id: bool,
+    operation_id: Option<AuthorizationId>,
+) -> Response {
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "gateway_request", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let (parts, body) = request.into_parts();
-    if parts.method != axum::http::Method::GET
+    if (operation_id.is_none() && parts.method != axum::http::Method::GET)
         || parts.uri.path_and_query().map(|value| value.as_str()) != Some(path.as_str())
-        || !matches!(tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 1)).await, Ok(Ok(body)) if body.is_empty())
     {
         return status(StatusCode::BAD_REQUEST);
     }
+    let limit = if operation_id.is_some() {
+        monitor_routes::MAX_BODY
+    } else {
+        1
+    };
+    let body = match tokio::time::timeout(Duration::from_secs(10), to_bytes(body, limit)).await {
+        Ok(Ok(body)) if operation_id.is_some() || body.is_empty() => body,
+        _ => return status(StatusCode::BAD_REQUEST),
+    };
     let mut values = parts.headers.get_all(AUTHORIZATION).iter();
     let Some(Ok(value)) = values.next().map(|value| value.to_str()) else {
         return status(StatusCode::UNAUTHORIZED);
@@ -197,16 +311,16 @@ async fn forward_read(
     else {
         return status(StatusCode::UNAUTHORIZED);
     };
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "jwt", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let verified = match gateway.verifier.verify(token) {
         Ok(verified) => verified,
         Err(_) => return status(StatusCode::UNAUTHORIZED),
     };
-    let now_ms: i64 = match SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|value| value.as_millis().try_into().ok())
-    {
-        Some(now) => now,
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "claims", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+    let now_ms: i64 = match crate::hosted::request_time() {
+        Some(time) => time.issued,
         None => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
     let claims = verified.claims();
@@ -220,45 +334,45 @@ async fn forward_read(
         family_id: claims.family_id,
         token_expires_at: token.token_expires_at,
         token_digest: token.token_digest,
-        audience: "trustgraph".into(),
-        method: "GET".into(),
+        audience: if path.starts_with("/api/v1/auth/mfa/") {
+            "identity"
+        } else {
+            "trustgraph"
+        }
+        .into(),
+        method: parts.method.to_string(),
         path_and_query: path.clone(),
-        body_digest: unified_gateway_body_digest(b""),
-        operation_id: None,
+        body_digest: unified_gateway_body_digest(&body),
+        operation_id,
         issued_at_ms: now_ms,
     };
-    let headers = match encode_unified_gateway_headers(&gateway.gateway_secret, &context) {
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "gateway_sign", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
+    let headers = match gateway.authority.signed(&gateway.gateway_secret, context) {
         Ok(headers) => headers,
         Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
     };
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "upstream_url", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let uri = match path.parse::<axum::http::Uri>() {
         Ok(uri) => uri,
         Err(_) => return status(StatusCode::BAD_REQUEST),
     };
-    let mut upstream_url = gateway.upstream.clone();
-    upstream_url.set_path(uri.path());
-    upstream_url.set_query(uri.query());
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "to_authority", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let mut upstream = match gateway
-        .client
-        .get(upstream_url)
-        .headers(headers)
-        .send()
+        .authority
+        .send(parts.method, uri, headers, body)
         .await
     {
         Ok(response) => response,
-        Err(error) => {
-            tracing::error!(
-                is_timeout = error.is_timeout(),
-                is_connect = error.is_connect(),
-                is_body = error.is_body(),
-                is_request = error.is_request(),
-                is_decode = error.is_decode(),
-                error = %error.without_url(),
-                "unified self-read upstream request failed"
-            );
+        Err(()) => {
+            tracing::error!("unified self-read authority unavailable");
             return status(StatusCode::SERVICE_UNAVAILABLE);
         }
     };
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "gateway_headers", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let upstream_status = upstream.status();
     if matches!(
         upstream_status,
@@ -294,6 +408,17 @@ async fn forward_read(
         }
         return response;
     }
+    if (path.starts_with(monitor_routes::PREFIX) || path.starts_with("/api/v1/auth/mfa/"))
+        && matches!(
+            upstream_status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::NOT_FOUND
+                | StatusCode::CONFLICT
+                | StatusCode::UNPROCESSABLE_ENTITY
+        )
+    {
+        return status(upstream_status);
+    }
     if upstream_status != StatusCode::OK
         || upstream
             .content_length()
@@ -320,6 +445,8 @@ async fn forward_read(
     }
     // Never forward a partial body. A known, bounded length avoids repeated
     // copies for large rule-set details. Single-frame responses stay shared.
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "upstream_body", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let expected = upstream.content_length().map(|n| n as usize);
     let mut first = None;
     let mut body = Vec::new();
@@ -344,6 +471,8 @@ async fn forward_read(
             _ => return status(StatusCode::SERVICE_UNAVAILABLE),
         }
     }
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "gateway_response", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     let bytes = first.unwrap_or_else(|| body.into());
     if expected.is_some_and(|n| n != bytes.len()) {
         return status(StatusCode::SERVICE_UNAVAILABLE);
@@ -361,6 +490,8 @@ async fn forward_read(
             .headers_mut()
             .insert("x-authorization-audit-id", audit_id);
     }
+    #[cfg(feature = "test-support")]
+    tracing::event!(name: "to_client", target: "astral::read_phase", tracing::Level::TRACE, boundary=true);
     response
 }
 

@@ -4617,26 +4617,17 @@ async fn org_scope_managed_tenant_flag_off_never_falls_back_to_legacy() {
         .tenant_id(Some(GATE_FLAG_OFF_TENANT))
         .action("read".into())
         .build();
-    let disabled = policy_engine::RuleRepository::load_org_authorization(
-        &astral_db::SqlxRuleRepository::new(pool.clone()),
-        &ctx,
-    )
-    .await
-    .expect("flag-off gate read");
-    assert!(matches!(
-        disabled,
-        policy_engine::OrgAuthorityRead::Disabled
-    ));
+    let disabled = astral_db::load_org_authorization(&pool, false, &ctx)
+        .await
+        .expect("flag-off gate read");
+    assert!(matches!(disabled, astral_db::OrgAuthorityRead::Disabled));
 
-    let enabled = policy_engine::RuleRepository::load_org_authorization(
-        &astral_db::SqlxRuleRepository::new(pool.clone()).with_org_scope_enabled(true),
-        &ctx,
-    )
-    .await
-    .expect("flag-on gate read");
+    let enabled = astral_db::load_org_authorization(&pool, true, &ctx)
+        .await
+        .expect("flag-on gate read");
     assert!(matches!(
         enabled,
-        policy_engine::OrgAuthorityRead::Pending { .. }
+        astral_db::OrgAuthorityRead::Pending { .. }
     ));
     cleanup_tenant_set(&pool, &[GATE_FLAG_OFF_TENANT]).await;
     drop(repo);

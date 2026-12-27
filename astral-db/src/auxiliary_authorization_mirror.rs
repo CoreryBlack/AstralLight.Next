@@ -1,16 +1,13 @@
 //! 单机辅助授权读面镜像 — org 准入证据与 GlobalAdmin 事实（default-off）。
 //!
-//! 目标：单机组合进程（`astral-single-node`，hub 已安装且健康）在
-//! `PolicyEngine.evaluate()` 正常命中路径上，把两个"同端口两次读取"的辅助
-//! 授权端口从逐请求 DB 往返改为进程内镜像命中：
+//! 仅保留组织和平台管理的辅助事实，统一引擎不从本镜像取得放行决定。
 //!
-//! - **org 准入证据**：`RuleRepository::load_org_authorization`
-//!   （engine.rs 五态门 + `org_admission.rs` ALLOW 前复读，同端口两次）。
+//! - **org 准入证据**：组织诊断读取。
 //!   事实面 = org_scope gate/node/publication/membership + 物理卡绑定，
 //!   全部由既有严格 reader（`probe_org_scope_gate` +
 //!   `load_admission_evidence_in_pool`）装配，本模块**不构造**任何事实。
-//! - **GlobalAdmin 事实**：`RuleRepository::is_active_global_admin`
-//!   （Global 控制面 ownership 门 + ALLOW 前复读，同端口两次）。事实面 =
+//! - **GlobalAdmin 事实**：`crate::is_active_global_admin`
+//!   事实面 =
 //!   `identity_global_admin` ACTIVE 行计数，复用 [`crate::is_active_global_admin`]
 //!   严格读取；绝不复用 TrustGraph 管理展示缓存。
 //!
@@ -69,7 +66,7 @@
 //!    由 `OrgAuthorityTx` 覆盖；TrustGraph source 事务、astral-identity 卡
 //!    写路径与 org 写路径均先取 generic writer 栅栏（hub 已装则栅栏必须
 //!    可得，取不到即拒绝写入，绝不静默 no-op）；
-//! 3. `org_scope_enabled` 冻结值与宿主进程 `SqlxRuleRepository` 相同来源，
+//! 3. `org_scope_enabled` 冻结值与宿主进程组织诊断配置 相同来源，
 //!    避免 Disabled/Ready 判定 split-brain。
 
 use std::collections::HashMap;
@@ -77,9 +74,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::OrgAuthorityRead;
 use astral_types::org_scope::{OrgAdmissionEvidence, OrgAdmissionResult};
 use astral_types::{PolicyContext, PolicyError};
-use policy_engine::org_admission::OrgAuthorityRead;
 use sqlx::MySqlPool;
 
 use crate::memory_projection_hub::{AuxiliaryReadGate, AuxiliaryReadToken, MemoryProjectionHub};
@@ -91,7 +88,7 @@ static GLOBAL_AUXILIARY_MIRROR: OnceLock<AuxiliaryAuthorizationMirror> = OnceLoc
 
 /// 安装进程级辅助授权镜像（单机组合进程启动期调用一次；重复安装返回 false）。
 ///
-/// `org_scope_enabled` 必须与宿主进程 `SqlxRuleRepository::with_org_scope_enabled`
+/// `org_scope_enabled` 必须与宿主进程组织诊断配置
 /// 同源冻结；镜像据此复现 `Disabled` 五态，绝不越过启动期旗标放行受管租户。
 pub fn install_auxiliary_authorization_mirror(pool: MySqlPool, org_scope_enabled: bool) -> bool {
     let mirror = AuxiliaryAuthorizationMirror::new(pool, org_scope_enabled);
@@ -391,7 +388,7 @@ impl AuxiliaryAuthorizationMirror {
             ctx.identity_card_id,
             ctx.card_id,
         ) else {
-            // 与 SqlxRuleRepository 同码：身份不完整是确定性业务 pending，
+            // 与组织诊断读取同码：身份不完整是确定性业务 pending，
             // 无需任何 IO。
             return Some(OrgAuthorityRead::Pending {
                 code: "org_scope.pending.context_missing".to_owned(),

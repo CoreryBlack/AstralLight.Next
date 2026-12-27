@@ -75,7 +75,7 @@ async fn check_bootstrap(
 ) -> Result<(), Error> {
     let scope = anchor.scope();
     let row = sqlx::query(
-        "SELECT initial_commitment, initial_source_generation, LEFT(artifact_hash,33) AS artifact_hash, \
+        "SELECT initial_commitment, initial_source_generation, LEFT(artifact_hash,33) AS initial_artifact, \
          LEFT(approval_digest,33) AS approval_digest, LEFT(evidence_reference,256) AS evidence_reference, created_at \
          FROM unified_auth_publication_bootstrap WHERE bootstrap_id=? AND tenant_id=? AND event_kind=? AND aggregate_id=?",
     )
@@ -85,10 +85,17 @@ async fn check_bootstrap(
     .bind(scope.aggregate_id.as_bytes().as_slice())
     .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?
     .ok_or(Error::Incomplete)?;
+    validate_bootstrap(&row, anchor)
+}
+
+fn validate_bootstrap(row: &MySqlRow, anchor: &PublicationBootstrapAnchor) -> Result<(), Error> {
     let generation: u64 = row
         .try_get("initial_source_generation")
         .map_err(|_| Error::Unknown)?;
-    let artifact: [u8; 32] = bytes(row.try_get("artifact_hash").map_err(|_| Error::Unknown)?)?;
+    let artifact: [u8; 32] = bytes(
+        row.try_get("initial_artifact")
+            .map_err(|_| Error::Unknown)?,
+    )?;
     let approval: [u8; 32] = bytes(row.try_get("approval_digest").map_err(|_| Error::Unknown)?)?;
     let reference: Vec<u8> = row
         .try_get("evidence_reference")
@@ -231,25 +238,92 @@ pub(super) async fn read_current_scope_in_tx(
     anchor: &PublicationBootstrapAnchor,
     budget: PublicationReadBudget,
 ) -> Result<CurrentAtomicScopeProof, Error> {
-    let scope = anchor.scope();
-    check_bootstrap(tx, anchor).await?;
-    let head_row = sqlx::query(
-        "SELECT publication_revision,source_generation,LEFT(artifact_hash,33) AS artifact_hash, \
-         LEFT(commitment_hash,33) AS commitment_hash FROM unified_auth_atomic_scope_head \
-         WHERE tenant_id=? AND event_kind=? AND aggregate_id=?",
-    )
-    .bind(scope.tenant_id.as_bytes().as_slice())
-    .bind(kind_text(scope.kind))
-    .bind(scope.aggregate_id.as_bytes().as_slice())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|_| Error::Unknown)?
-    .ok_or(Error::Missing)?;
-    let head = boundary(&head_row, scope)?;
-    let initial = anchor.boundary();
-    let now = crate::unified_authority::database_time(tx)
+    let mut heads = current_heads(tx, std::slice::from_ref(anchor), None).await?;
+    let (head, now) = heads.pop().ok_or(Error::Missing)?;
+    verify_current_scope(tx, anchor, budget, head, now).await
+}
+
+/// Bootstrap ids are unique and the join follows the complete scope key.
+/// Match by id instead of relying on the server's row order.
+pub(crate) async fn current_heads(
+    tx: &mut Tx<'_>,
+    anchors: &[PublicationBootstrapAnchor],
+    writer_start: Option<i64>,
+) -> Result<Vec<(PublicationBoundary, i64)>, Error> {
+    if anchors.is_empty() || anchors.len() > 64 {
+        return Err(Error::InvalidRequest);
+    }
+    let mut query = sqlx::QueryBuilder::<MySql>::new(
+        "SELECT b.bootstrap_id,b.tenant_id,b.aggregate_id,CAST(b.event_kind AS CHAR) AS event_kind,
+        b.initial_commitment,b.initial_source_generation,LEFT(b.artifact_hash,33) AS initial_artifact,
+        LEFT(b.approval_digest,33) AS approval_digest,LEFT(b.evidence_reference,256) AS evidence_reference,b.created_at,
+        h.publication_revision,h.source_generation,LEFT(h.artifact_hash,33) AS artifact_hash,LEFT(h.commitment_hash,33) AS commitment_hash
+        FROM unified_auth_publication_bootstrap b JOIN unified_auth_atomic_scope_head h
+        USING(tenant_id,event_kind,aggregate_id) WHERE b.bootstrap_id IN ("
+    );
+    let mut params = query.separated(",");
+    for anchor in anchors {
+        params.push_bind(anchor.bootstrap_id().as_bytes().to_vec());
+    }
+    query.push(")");
+    let rows = query
+        .build()
+        .fetch_all(&mut **tx)
         .await
         .map_err(|_| Error::Unknown)?;
+    if rows.len() != anchors.len() {
+        return Err(Error::Incomplete);
+    }
+    let mut by_id = std::collections::BTreeMap::new();
+    for row in rows {
+        let key = id(row.try_get("bootstrap_id").map_err(|_| Error::Unknown)?)?;
+        if by_id.insert(key, row).is_some() {
+            return Err(Error::Conflict);
+        }
+    }
+    // A writer observation before reading the heads is conservative for
+    // their created_at / recorded_at upper bounds. Candidate clocks never qualify.
+    let now = match writer_start {
+        Some(now) => now,
+        None => crate::unified_authority::database_time(tx)
+            .await
+            .map_err(|_| Error::Unknown)?,
+    };
+    anchors
+        .iter()
+        .map(|anchor| {
+            let row = by_id
+                .remove(&anchor.bootstrap_id())
+                .ok_or(Error::Conflict)?;
+            let scope = anchor.scope();
+            if id(row.try_get("tenant_id").map_err(|_| Error::Unknown)?)? != scope.tenant_id
+                || id(row.try_get("aggregate_id").map_err(|_| Error::Unknown)?)?
+                    != scope.aggregate_id
+                || row
+                    .try_get::<String, _>("event_kind")
+                    .map_err(|_| Error::Unknown)?
+                    != kind_text(scope.kind)
+            {
+                return Err(Error::Conflict);
+            }
+            validate_bootstrap(&row, anchor)?;
+            Ok((boundary(&row, scope)?, now))
+        })
+        .collect()
+}
+
+pub(crate) async fn verify_current_scope(
+    tx: &mut Tx<'_>,
+    anchor: &PublicationBootstrapAnchor,
+    budget: PublicationReadBudget,
+    head: PublicationBoundary,
+    now: i64,
+) -> Result<CurrentAtomicScopeProof, Error> {
+    let scope = anchor.scope();
+    let initial = anchor.boundary();
+    if head.scope != scope {
+        return Err(Error::Conflict);
+    }
     if now < anchor.created_at() || head.publication_revision < initial.publication_revision {
         return Err(Error::Conflict);
     }

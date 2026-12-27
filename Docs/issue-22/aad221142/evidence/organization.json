@@ -1,0 +1,1273 @@
+{
+  "mapping": [
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "1",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "42d3d1afab5e1bbbb4c491d646e27d3838d2a353b663503ea3f137c8f1bdf31d",
+        "evidence": {
+          "action": "notify-holders",
+          "action_receipt": "synthetic-1",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-1",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "9dd5aa6783f775e2cb51e596ceac7b50e06ecd86f4d5c53c55e40b3d9d9c397f",
+        "historical_residual": "No bound across unobserved holders",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "No bound across unobserved holders",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "notify-holders",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "1",
+        "decided": 3,
+        "decision": "order-revocation",
+        "decision_card": 30,
+        "exception_owner": "issuer risk",
+        "finding_sha256": "9dd5aa6783f775e2cb51e596ceac7b50e06ecd86f4d5c53c55e40b3d9d9c397f",
+        "rationale": "No bound across unobserved holders",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "issuer-to-holder",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "order-revocation",
+          "notify-holders",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "1",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "mandate issuer",
+        "notification team",
+        "recipient assurance",
+        "issuer risk",
+        "revocation board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "1",
+        "operation": "exercise-1",
+        "residual": "No bound across unobserved holders",
+        "scope": "issuer-to-holder",
+        "sha256": "601f8c44c7717eb2d86d76d80c8512d631e9b2879713f8451cd1a277a74727d7",
+        "source": "evidence/composite.json",
+        "technical_finding": "A staged write was blocked by an installed cut. No downstream grant bound measured.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "2",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "0cf0789437aafe014274316526d29406fd4af86d50c33446d8a60fee7841e2e9",
+        "evidence": {
+          "action": "check-receiver",
+          "action_receipt": "synthetic-2",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-2",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "f20df6c87ec608bf164a17963cb5dfc3314773cbde711b59ca5cc1e6db610c21",
+        "historical_residual": "One receiver and one object only",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "One receiver and one object only",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "check-receiver",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "2",
+        "decided": 3,
+        "decision": "freeze-purchase",
+        "decision_card": 30,
+        "exception_owner": "procurement risk",
+        "finding_sha256": "f20df6c87ec608bf164a17963cb5dfc3314773cbde711b59ca5cc1e6db610c21",
+        "rationale": "One receiver and one object only",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "receiving merchant / item 7",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "freeze-purchase",
+          "check-receiver",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "2",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "purchase controller",
+        "ledger operations",
+        "merchant audit",
+        "procurement risk",
+        "procurement director"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "2",
+        "operation": "exercise-2",
+        "residual": "One receiver and one object only",
+        "scope": "receiving merchant / item 7",
+        "sha256": "fcc42dd869bd4dc6bb18a4875046fa0d23eea32df6985c7f755aa90051eb0262",
+        "source": "evidence/case2.jsonl",
+        "technical_finding": "Source-only approval denied. The authorized control has its own binding.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "3",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "5035433706e99dac18b7002a15a20b9f6791fdaa003daa7836f9f39dfab4f3b2",
+        "evidence": {
+          "action": "refresh-status",
+          "action_receipt": "synthetic-3",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-3",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "ae9f9c44e3b4a3e08f7167bb90c8cb59fb335882741da7fd36d88c1f41689c42",
+        "historical_residual": "No universal freshness age inferred",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "No universal freshness age inferred",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "refresh-status",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "3",
+        "decided": 3,
+        "decision": "suspend-reliance",
+        "decision_card": 30,
+        "exception_owner": "reliance risk",
+        "finding_sha256": "ae9f9c44e3b4a3e08f7167bb90c8cb59fb335882741da7fd36d88c1f41689c42",
+        "rationale": "No universal freshness age inferred",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "one relying node",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "suspend-reliance",
+          "refresh-status",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "3",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "reliance officer",
+        "status operations",
+        "independent monitor",
+        "reliance risk",
+        "availability board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "3",
+        "operation": "exercise-3",
+        "residual": "No universal freshness age inferred",
+        "scope": "one relying node",
+        "sha256": "47ccf6f5881d308f55c9af5f355cb951f1b75cbe96502e3784717cc4f34379d6",
+        "source": "raw/aad221142_live_2.log",
+        "technical_finding": "96 qualified reads during partition. Other relying nodes and maximum age unmeasured.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "3a",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "b373f89560d30c4f8e4a28c7fdb812ed817ed904ce2a01a60aeb23acf1f3d4f7",
+        "evidence": {
+          "action": "compare-witness",
+          "action_receipt": "synthetic-3a",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-3a",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "3feb462794058db02be957143cce9c1def0bec3e58725ec653dddd1866f13873",
+        "historical_residual": "Joint rollbacks can erase both observations",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "Joint rollbacks can erase both observations",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "compare-witness",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "3a",
+        "decided": 3,
+        "decision": "quarantine-restore",
+        "decision_card": 30,
+        "exception_owner": "data integrity lead",
+        "finding_sha256": "3feb462794058db02be957143cce9c1def0bec3e58725ec653dddd1866f13873",
+        "rationale": "Joint rollbacks can erase both observations",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "tested status namespace",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "quarantine-restore",
+          "compare-witness",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "3a",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "recovery controller",
+        "restore team",
+        "witness auditor",
+        "data integrity lead",
+        "recovery board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "3a",
+        "operation": "exercise-3a",
+        "residual": "Joint rollbacks can erase both observations",
+        "scope": "tested status namespace",
+        "sha256": "76fc7038485e96aa98062d8d4aa7dc1e41aeeaab218a72076e65f8a1151c10d4",
+        "source": "evidence/rollback.jsonl",
+        "technical_finding": "Joint restore accepted V1. Latest status cannot be proven from these stores alone.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "3b",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "0df6b2fc3e9cd5ab2922580c1b9690543a3641fa24403cd4d91e338e5b09669b",
+        "evidence": {
+          "action": "reconcile-attempt",
+          "action_receipt": "synthetic-3b",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-3b",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "63cdebccbf6ec6fac53fa0bc86c3c584fa7cca601bb9a3615c702875c50190f7",
+        "historical_residual": "No retrospective order from a hold or its timestamp",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "No retrospective order from a hold or its timestamp",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "reconcile-attempt",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "3b",
+        "decided": 3,
+        "decision": "maintain-hold",
+        "decision_card": 30,
+        "exception_owner": "operational risk",
+        "finding_sha256": "63cdebccbf6ec6fac53fa0bc86c3c584fa7cca601bb9a3615c702875c50190f7",
+        "rationale": "No retrospective order from a hold or its timestamp",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "one unresolved operation",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "maintain-hold",
+          "reconcile-attempt",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "3b",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "incident commander",
+        "reconciliation team",
+        "target-side reviewer",
+        "operational risk",
+        "incident board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "3b",
+        "operation": "exercise-3b",
+        "residual": "No retrospective order from a hold or its timestamp",
+        "scope": "one unresolved operation",
+        "sha256": "25b36eada46f9a5410a8ff87c1ebd06c443eeaaaeacf2bc24f3d25ac89658f8e",
+        "source": "evidence/ordering.jsonl",
+        "technical_finding": "NOT_EVALUABLE for a missing causal reference. SQL-only PREPARING did not stop payment.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "4",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "6f097399b64d1c1ef2300e0f949266d26f1402f9be9c06fd4c254323c6ef572f",
+        "evidence": {
+          "action": "escalate",
+          "action_receipt": "synthetic-4",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-4",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "2943870ffe1f1e1eb9427ef8f8836a944e4c9e38013e8f54e59c2d42f96a2aca",
+        "historical_residual": "An unreachable approver gives no authority",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "An unreachable approver gives no authority",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "escalate",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "4",
+        "decided": 3,
+        "decision": "approve-exception",
+        "decision_card": 30,
+        "exception_owner": "continuity officer",
+        "finding_sha256": "2943870ffe1f1e1eb9427ef8f8836a944e4c9e38013e8f54e59c2d42f96a2aca",
+        "rationale": "An unreachable approver gives no authority",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "exception path",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "approve-exception",
+          "escalate",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "4",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "authorised alternate",
+        "escalation desk",
+        "mandate reviewer",
+        "continuity officer",
+        "approval board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "4",
+        "operation": "exercise-4",
+        "residual": "An unreachable approver gives no authority",
+        "scope": "exception path",
+        "sha256": "48efed1fee53334739baafda7b0243ac71d19ea8e0dd9e015896805ffe5f3ade",
+        "source": "logs/mandates4.log",
+        "technical_finding": "No decision maker after withdrawal. Escalation remains available.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "5",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "affaa124eafe8c6892d19d60974ac9645f443f9e2a0f3c849cd7041d06a3517e",
+        "evidence": {
+          "action": "review-hop",
+          "action_receipt": "synthetic-5",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-5",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "ee22d5ebbb4963d694ac0d6b3a92ef5e1f4808dd050de2a8a5b819a725bd1bec",
+        "historical_residual": "No live cross-issuer delegation",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "No live cross-issuer delegation",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "review-hop",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "5",
+        "decided": 3,
+        "decision": "approve-subdelegation",
+        "decision_card": 30,
+        "exception_owner": "delegation risk",
+        "finding_sha256": "ee22d5ebbb4963d694ac0d6b3a92ef5e1f4808dd050de2a8a5b819a725bd1bec",
+        "rationale": "No live cross-issuer delegation",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "subdelegation boundary",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "approve-subdelegation",
+          "review-hop",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "5",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "subdelegation reviewer",
+        "chain reviewer",
+        "independent scope auditor",
+        "delegation risk",
+        "mandate board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "5",
+        "operation": "exercise-5",
+        "residual": "No live cross-issuer delegation",
+        "scope": "subdelegation boundary",
+        "sha256": "d7ce522b4149c3fbcdc9473385b4cbaf7b363246fd4ade74d6a028eb60c487e9",
+        "source": "evidence/models.json",
+        "technical_finding": "Simulated attenuated chain only.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "5a",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "4fe4bfb2b383b13e35826459b6b972f7a5194a983d09027125621506f816b101",
+        "evidence": {
+          "action": "check-allocations",
+          "action_receipt": "synthetic-5a",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-5a",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "bd6d3ddf9bb72cad51a4cdaa0adb9f872a474a519dff29b24c8d4ad07ce49a6e",
+        "historical_residual": "Independent allocations outside the domain remain unbounded",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "Independent allocations outside the domain remain unbounded",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "check-allocations",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "5a",
+        "decided": 3,
+        "decision": "allocate-share",
+        "decision_card": 30,
+        "exception_owner": "budget risk",
+        "finding_sha256": "bd6d3ddf9bb72cad51a4cdaa0adb9f872a474a519dff29b24c8d4ad07ce49a6e",
+        "rationale": "Independent allocations outside the domain remain unbounded",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "allocation domain",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "allocate-share",
+          "check-allocations",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "5a",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "allocation manager",
+        "local quota team",
+        "independent allocator audit",
+        "budget risk",
+        "budget board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "5a",
+        "operation": "exercise-5a",
+        "residual": "Independent allocations outside the domain remain unbounded",
+        "scope": "allocation domain",
+        "sha256": "d7ce522b4149c3fbcdc9473385b4cbaf7b363246fd4ade74d6a028eb60c487e9",
+        "source": "evidence/models.json",
+        "technical_finding": "Synthetic fixed quota consumed. Adjacent quota not transferable.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "5b",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "97f0d9b306173b7d7ea7536249fb2a6b8977bdb6d83eb57cc6c6a4178e1a73a5",
+        "evidence": {
+          "action": "reconcile-budget",
+          "action_receipt": "synthetic-5b",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-5b",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "b9de08456efc3257dd674f885974f4b71ffcbbc35e998256e85976f07bcd992f",
+        "historical_residual": "Owner sees draws and must be reachable",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "Owner sees draws and must be reachable",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "reconcile-budget",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "5b",
+        "decided": 3,
+        "decision": "authorize-reservation",
+        "decision_card": 30,
+        "exception_owner": "funding risk",
+        "finding_sha256": "b9de08456efc3257dd674f885974f4b71ffcbbc35e998256e85976f07bcd992f",
+        "rationale": "Owner sees draws and must be reachable",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "shared budget namespace",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "authorize-reservation",
+          "reconcile-budget",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "5b",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "reservation owner",
+        "reservation desk",
+        "settlement auditor",
+        "funding risk",
+        "settlement board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "5b",
+        "operation": "exercise-5b",
+        "residual": "Owner sees draws and must be reachable",
+        "scope": "shared budget namespace",
+        "sha256": "d7ce522b4149c3fbcdc9473385b4cbaf7b363246fd4ade74d6a028eb60c487e9",
+        "source": "evidence/models.json",
+        "technical_finding": "Four simulated concurrent reservations succeeded out of twelve.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "6",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "01c2320a25f12cc16a45e9311f36408a1ede8293ec6c48264c868b95f94c21b1",
+        "evidence": {
+          "action": "check-expiry",
+          "action_receipt": "synthetic-6",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-6",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "1c4501f5481a1d70dbb1b0bf24d3a84acc1a37f3cc80350ba2e2d9c2b6dbbce1",
+        "historical_residual": "A live credential alone cannot renew an expired grant",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "A live credential alone cannot renew an expired grant",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "check-expiry",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "6",
+        "decided": 3,
+        "decision": "withdraw-grant",
+        "decision_card": 30,
+        "exception_owner": "access risk",
+        "finding_sha256": "1c4501f5481a1d70dbb1b0bf24d3a84acc1a37f3cc80350ba2e2d9c2b6dbbce1",
+        "rationale": "A live credential alone cannot renew an expired grant",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "one credential and binding",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "withdraw-grant",
+          "check-expiry",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "6",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "grant controller",
+        "expiry monitor",
+        "card auditor",
+        "access risk",
+        "access board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "6",
+        "operation": "exercise-6",
+        "residual": "A live credential alone cannot renew an expired grant",
+        "scope": "one credential and binding",
+        "sha256": "48efed1fee53334739baafda7b0243ac71d19ea8e0dd9e015896805ffe5f3ade",
+        "source": "logs/mandates4.log",
+        "technical_finding": "Valid login, expired binding, no authority.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "7",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "c66ec7c5e6ce3879d98df2664aa15637469d8f56b997b3d5072eb015d58977d5",
+        "evidence": {
+          "action": "minimize-report",
+          "action_receipt": "synthetic-7",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-7",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "bcd1e0c8cdd713699ca2d5fb2fa40db89efe54b8c21220afd701b14e0f23f300",
+        "historical_residual": "Metadata may remain linkable",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "Metadata may remain linkable",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "minimize-report",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "7",
+        "decided": 3,
+        "decision": "authorize-disclosure",
+        "decision_card": 30,
+        "exception_owner": "privacy risk",
+        "finding_sha256": "bcd1e0c8cdd713699ca2d5fb2fa40db89efe54b8c21220afd701b14e0f23f300",
+        "rationale": "Metadata may remain linkable",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "external evidence reader",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "authorize-disclosure",
+          "minimize-report",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "7",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "privacy authority",
+        "redaction team",
+        "disclosure auditor",
+        "privacy risk",
+        "privacy board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "7",
+        "operation": "exercise-7",
+        "residual": "Metadata may remain linkable",
+        "scope": "external evidence reader",
+        "sha256": "d7ce522b4149c3fbcdc9473385b4cbaf7b363246fd4ade74d6a028eb60c487e9",
+        "source": "evidence/models.json",
+        "technical_finding": "Only a minimized model view examined.",
+        "unresolved_scope": "only named component"
+      }
+    },
+    {
+      "closure": {
+        "allow_retry": false,
+        "as_of": 7,
+        "case": "8",
+        "closure_card": 34,
+        "decided": 8,
+        "decision_sha256": "20693db8395c3225fb227bd349db36900f6c6b957fceb790ce6d581e13c423af",
+        "evidence": {
+          "action": "record-remedy",
+          "action_receipt": "synthetic-8",
+          "discovered": 6,
+          "implemented_by": 31,
+          "operation": "exercise-8",
+          "performed": 5,
+          "verified": true
+        },
+        "finding_sha256": "0281e799c3a5786b50689dde990524ec41555b901bcdfee44135094dc2189235",
+        "historical_residual": "An earlier action survives the dispute",
+        "risk_acceptance": {
+          "card": 33,
+          "rationale": "An earlier action survives the dispute",
+          "review_due": "exercise checkpoint 10"
+        },
+        "status": "REVIEW_CLOSED_WITH_RESIDUAL",
+        "verifier_card": 32
+      },
+      "disposition": {
+        "action": "record-remedy",
+        "action_card": 31,
+        "allow_retry": false,
+        "as_of": 2,
+        "case": "8",
+        "decided": 3,
+        "decision": "hear-contest",
+        "decision_card": 30,
+        "exception_owner": "appeals risk",
+        "finding_sha256": "0281e799c3a5786b50689dde990524ec41555b901bcdfee44135094dc2189235",
+        "rationale": "An earlier action survives the dispute",
+        "review_due": "exercise checkpoint 10",
+        "risk_card": 33,
+        "scope": "contested decision",
+        "tenant": 10
+      },
+      "mandates": {
+        "actions": [
+          "hear-contest",
+          "record-remedy",
+          "verify-correction",
+          "accept-residual",
+          "close-incident"
+        ],
+        "allow": 5,
+        "board_card": 36,
+        "cards": [
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        "case": "8",
+        "deny": 79,
+        "expired_card": 35,
+        "other_tenant": 11,
+        "tenant": 10
+      },
+      "proposed_functions": [
+        "appeals authority",
+        "remedy team",
+        "review auditor",
+        "appeals risk",
+        "appeals board"
+      ],
+      "rejected_also": [
+        "rewrite_technical",
+        "relinked_wrong_decider",
+        "retroactive_override"
+      ],
+      "rejected_changes": [
+        "/as_of",
+        "/verifier_card",
+        "/closure_card",
+        "/decision_sha256",
+        "/finding_sha256",
+        "/allow_retry",
+        "/historical_residual",
+        "/evidence/operation",
+        "/evidence/action_receipt",
+        "/evidence/verified",
+        "/risk_acceptance/card",
+        "/evidence/discovered"
+      ],
+      "technical": {
+        "as_of": 1,
+        "case": "8",
+        "operation": "exercise-8",
+        "residual": "An earlier action survives the dispute",
+        "scope": "contested decision",
+        "sha256": "d7ce522b4149c3fbcdc9473385b4cbaf7b363246fd4ade74d6a028eb60c487e9",
+        "source": "evidence/models.json",
+        "technical_finding": "Exercise retains past actions. Model reissue requires a new grant.",
+        "unresolved_scope": "only named component"
+      }
+    }
+  ],
+  "order": [
+    "decision",
+    "execution",
+    "independent verification",
+    "risk acceptance",
+    "closure"
+  ],
+  "synthetic": true,
+  "times": "exercise steps, not wall clock"
+}

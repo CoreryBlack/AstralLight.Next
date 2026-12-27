@@ -1,0 +1,43 @@
+{
+  "history": "history/",
+  "manifest_sha256": "34d19d708598bb6b632bb65bafcd9ed81e7bb7096d018efad67d54e1e5e01ceb",
+  "records": [
+    {
+      "claim": "Accepted reassignment",
+      "id": "P0-1",
+      "path": "records/P0-1.json",
+      "sha256": "4e50e0b2558f564fbe41a081859cbe6f07fd9c6f70239d2e092b50a9e7cb95c5"
+    },
+    {
+      "claim": "Interrupted receiver transaction",
+      "id": "P0-2",
+      "path": "records/P0-2.json",
+      "sha256": "2be8cce6b8bd603d8cc7804d91478852c65415ba2b18fd1cbce1235da6e4a2e8"
+    },
+    {
+      "claim": "Independent participants",
+      "id": "P0-3",
+      "path": "records/P0-3.json",
+      "sha256": "6d95d39923af1a9ffeb12eea16caf69e6eef196e7fe351b77d7f70ffe02b7ffb"
+    },
+    {
+      "claim": "Late evidence and second review",
+      "id": "P1-1",
+      "path": "records/P1-1.json",
+      "sha256": "4a787fcdf8354e023affb1c07df8df2756e4539fbd9b9fcfd80a920c9eef53ab"
+    },
+    {
+      "claim": "Independent issuance",
+      "id": "P1-2",
+      "path": "records/P1-2.json",
+      "sha256": "9eec47c94eae5b627224409143405ee498b56bf6b604507e42859cd6a7b99bd7"
+    },
+    {
+      "claim": "Notification and effectiveness",
+      "id": "P1-3",
+      "path": "records/P1-3.json",
+      "sha256": "3a89e6cf453e7bb4c99245b959efaf75e714df8d63c4e8a10ed696b1c2904956"
+    }
+  ],
+  "schema": "aaif-aad-case-record/0.3.1"
+}

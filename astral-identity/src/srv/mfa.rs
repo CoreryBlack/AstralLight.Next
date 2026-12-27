@@ -84,7 +84,7 @@ fn current_user_id(headers: &HeaderMap) -> Result<i64, AppError> {
 }
 
 /// 生成恢复码（明文 + JSON 数组 SHA-256 哈希）
-fn generate_recovery_codes() -> (Vec<String>, String) {
+pub(crate) fn generate_recovery_codes() -> (Vec<String>, String) {
     let plain_codes: Vec<String> = {
         let mut rng = rand::thread_rng();
         (0..RECOVERY_CODE_COUNT)
@@ -199,7 +199,7 @@ fn decrypt_totp_secret(enc: &[u8]) -> Result<Vec<u8>, AppError> {
         .map_err(|e| AstralError::Internal(format!("AES-GCM decrypt failed: {e}")).into())
 }
 
-fn prepare_totp_secret() -> Result<(String, Vec<u8>), AppError> {
+pub(crate) fn prepare_totp_secret() -> Result<(String, Vec<u8>), AppError> {
     let secret_bytes: [u8; 20] = {
         let mut rng = rand::thread_rng();
         std::array::from_fn(|_| rng.gen::<u8>())
@@ -343,7 +343,7 @@ pub(crate) enum LoginFactorOutcome {
     NotEnabled,
 }
 
-fn encrypted_totp_counter(
+pub(crate) fn encrypted_totp_counter(
     enc: &[u8],
     code: &str,
     last_counter: Option<i64>,

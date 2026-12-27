@@ -1,0 +1,22 @@
+[package]
+name = "policy-compiler-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+
+# cargo test -p policy-compiler-tests --test compiler-kernel
+# Compile the actual module as a test crate without linking the rest of the
+# engine. Keep the ordinary workspace run on policy-engine's full unit suite.
+[[test]]
+name = "compiler-kernel"
+path = "../src/authorization_compiler.rs"
+test = false
+bench = false
+
+[dev-dependencies]
+astral-types = { path = "../../astral-types" }
+im.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -32,7 +32,7 @@ const MAX_SCOPES: usize = 64;
 pub enum FenceProtocolError {
     #[error("fence identity, generation, digest, or membership is invalid")]
     Invalid,
-    #[error("duplicate node identity or verification key")]
+    #[error("duplicate node identity, failure domain or verification key")]
     DuplicateMember,
     #[error("scope or membership exceeds the bounded protocol size")]
     Capacity,
@@ -150,28 +150,58 @@ impl FenceScopes {
     }
 }
 
-/// Pinned logical node identity and its independently provisioned signing key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One vote per declared failure domain. Placement itself must be verified by
+/// the deployer. A signed pin cannot establish physical independence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "MemberPin")]
 pub struct FenceMember {
     node_id: AuthorizationId,
+    failure_domain: AuthorizationId,
     verification_key: [u8; 32],
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MemberPin {
+    node_id: AuthorizationId,
+    failure_domain: AuthorizationId,
+    verification_key: String,
+}
+
+impl TryFrom<MemberPin> for FenceMember {
+    type Error = FenceProtocolError;
+
+    fn try_from(pin: MemberPin) -> Result<Self, Self::Error> {
+        let mut key = [0; 32];
+        if pin.verification_key.bytes().any(|b| b.is_ascii_uppercase())
+            || hex::decode_to_slice(pin.verification_key, &mut key).is_err()
+        {
+            return Err(FenceProtocolError::Invalid);
+        }
+        Self::new(pin.node_id, pin.failure_domain, key)
+    }
 }
 
 impl FenceMember {
     pub fn new(
         node_id: AuthorizationId,
+        failure_domain: AuthorizationId,
         verification_key: [u8; 32],
     ) -> Result<Self, FenceProtocolError> {
-        if !nonzero(node_id) || verification_key == [0; 32] {
+        if !nonzero(node_id) || !nonzero(failure_domain) || verification_key == [0; 32] {
             return Err(FenceProtocolError::Invalid);
         }
         Ok(Self {
             node_id,
+            failure_domain,
             verification_key,
         })
     }
     pub fn node_id(&self) -> AuthorizationId {
         self.node_id
+    }
+    pub fn failure_domain(&self) -> AuthorizationId {
+        self.failure_domain
     }
     pub fn verification_key(&self) -> &[u8; 32] {
         &self.verification_key
@@ -201,12 +231,16 @@ impl FenceMembership {
         }
         let mut ordered = Vec::new();
         let mut identities = BTreeSet::new();
+        let mut domains = BTreeSet::new();
         let mut keys = BTreeSet::new();
         for member in members {
             if ordered.len() >= MAX_MEMBERS {
                 return Err(FenceProtocolError::Capacity);
             }
-            if !identities.insert(member.node_id) || !keys.insert(member.verification_key) {
+            if !identities.insert(member.node_id)
+                || !domains.insert(member.failure_domain)
+                || !keys.insert(member.verification_key)
+            {
                 return Err(FenceProtocolError::DuplicateMember);
             }
             ordered.push(member);
@@ -216,13 +250,14 @@ impl FenceMembership {
         }
         ordered.sort_unstable_by_key(|member| member.node_id);
         let mut hash = Sha256::new();
-        hash.update(b"astrallight/unified-fence-membership/1\0");
+        hash.update(b"astrallight/unified-fence-membership/2\0");
         hash.update(cluster_id.as_bytes());
         hash.update(database_fingerprint);
         hash.update(generation.get().to_be_bytes());
         hash.update((ordered.len() as u32).to_be_bytes());
         for member in &ordered {
             hash.update(member.node_id.as_bytes());
+            hash.update(member.failure_domain.as_bytes());
             hash.update(member.verification_key);
         }
         Ok(Self {

@@ -136,9 +136,10 @@ pub async fn lock_fence_membership_in_transaction<'a, 'db>(
         return Err(FenceMembershipCaptureError::Invalid);
     }
     let started = Instant::now();
-    let captured = tokio::time::timeout(timeout, capture(transaction, authority, membership))
-        .await
-        .unwrap_or(Err(FenceMembershipCaptureError::Unknown));
+    let captured =
+        tokio::time::timeout(timeout, capture(transaction, authority, membership, false))
+            .await
+            .unwrap_or(Err(FenceMembershipCaptureError::Unknown));
     metrics::histogram!("astral_unified_governance_fence_membership_lock_seconds")
         .record(started.elapsed().as_secs_f64());
     metrics::counter!("astral_unified_governance_fence_membership_lock_total", "outcome" => if captured.is_ok() { "captured" } else { "unavailable" }).increment(1);
@@ -152,19 +153,68 @@ pub async fn lock_fence_membership_in_transaction<'a, 'db>(
     })
 }
 
+macro_rules! members {
+    ($suffix:literal) => { concat!("SELECT c.database_fingerprint,c.membership_generation AS cluster_generation,c.membership_digest,
+         c.member_count,c.barrier_count,c.revision,m.node_id,m.verification_key,m.incarnation_id,
+         m.node_generation,m.membership_generation,CAST(m.node_state AS CHAR) AS node_state,m.reconciled_digest
+         FROM unified_auth_gf_cluster c STRAIGHT_JOIN unified_auth_gf_member m ON m.cluster_id=c.cluster_id
+         WHERE c.cluster_id=? AND UUID_TO_BIN(@@server_uuid)=? AND BINARY DATABASE()=?
+         AND @@GLOBAL.read_only=0 AND @@GLOBAL.super_read_only=0 ORDER BY m.node_id LIMIT ?", $suffix) };
+}
+
+// Notice consumption and post-commit rereads never mint an exclusive
+// membership token. All cluster writers still require the exclusive lock.
+pub(crate) async fn share_session_membership(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    membership: &FenceMembership,
+) -> Result<(NonZeroU64, Vec<LockedFenceNode>), FenceMembershipCaptureError> {
+    use FenceMembershipCaptureError as Error;
+    if membership.database_fingerprint() != &authority.fingerprint() {
+        return Err(Error::Invalid);
+    }
+    let (revision, _, nodes) = capture(tx, authority, membership, true).await?;
+    Ok((revision, nodes))
+}
+
 async fn capture(
     tx: &mut Transaction<'_, MySql>,
     authority: &UnifiedDatabaseAuthority,
     membership: &FenceMembership,
+    shared: bool,
 ) -> Result<(NonZeroU64, u32, Vec<LockedFenceNode>), FenceMembershipCaptureError> {
     use FenceMembershipCaptureError as Error;
-    authority
-        .verify_in_tx(tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    let row = sqlx::query("SELECT database_fingerprint,membership_generation,membership_digest,member_count,barrier_count,revision FROM unified_auth_gf_cluster WHERE cluster_id=? FOR UPDATE")
-        .bind(membership.cluster_id().as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?
-        .ok_or(Error::Conflict)?;
+    // A single cluster primary key precedes the ordered member range.
+    // Retain the +1 sentinel and compare every node to the pinned membership.
+    let rows = sqlx::query(if shared {
+        members!(" FOR SHARE")
+    } else {
+        members!(" FOR UPDATE")
+    })
+    .bind(membership.cluster_id().as_bytes().as_slice())
+    .bind(authority.server_id().as_bytes().as_slice())
+    .bind(authority.database_name().as_bytes())
+    .bind((membership.members().len() + 1) as u64)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| Error::Unknown)?;
+    let Some(_) = rows.first() else {
+        authority
+            .verify_in_tx(tx)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        return Err(Error::Conflict);
+    };
+    validate_rows(authority, membership, rows)
+}
+
+fn validate_rows(
+    authority: &UnifiedDatabaseAuthority,
+    membership: &FenceMembership,
+    rows: Vec<sqlx::mysql::MySqlRow>,
+) -> Result<(NonZeroU64, u32, Vec<LockedFenceNode>), FenceMembershipCaptureError> {
+    use FenceMembershipCaptureError as Error;
+    let row = rows.first().ok_or(Error::Conflict)?;
     let fingerprint = digest(
         row.try_get("database_fingerprint")
             .map_err(|_| Error::Unknown)?,
@@ -174,7 +224,7 @@ async fn capture(
             .map_err(|_| Error::Unknown)?,
     )?;
     let generation: u64 = row
-        .try_get("membership_generation")
+        .try_get("cluster_generation")
         .map_err(|_| Error::Unknown)?;
     let count: u16 = row.try_get("member_count").map_err(|_| Error::Unknown)?;
     let active_barriers: u32 = row.try_get("barrier_count").map_err(|_| Error::Unknown)?;
@@ -189,9 +239,6 @@ async fn capture(
         return Err(Error::Conflict);
     }
     let cluster_revision = NonZeroU64::new(revision).ok_or(Error::Conflict)?;
-    let rows = sqlx::query("SELECT node_id,verification_key,incarnation_id,node_generation,membership_generation,CAST(node_state AS CHAR) AS node_state,reconciled_digest FROM unified_auth_gf_member WHERE cluster_id=? ORDER BY node_id LIMIT ? FOR UPDATE")
-        .bind(membership.cluster_id().as_bytes().as_slice()).bind((membership.members().len() + 1) as u64)
-        .fetch_all(&mut **tx).await.map_err(|_| Error::Unknown)?;
     if rows.len() != membership.members().len() {
         return Err(Error::Conflict);
     }

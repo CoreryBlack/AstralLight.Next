@@ -139,7 +139,15 @@ pub async fn capture_unified_sdk_mappings_in_transaction(
     if subject_user != identity.user_id || subject_card != identity.identity_card_id {
         return Err(Error::Conflict);
     }
-    let actor_identity = rows::identity(tx, subject_user, subject_card).await?;
+    let replica = verifier
+        .replica
+        .as_ref()
+        .map(|f| f(input.envelope.gateway()).ok_or(Error::Incomplete))
+        .transpose()?;
+    let actor_identity = match &replica {
+        Some(r) => rows::IdentityObservation::from_replica(r, subject_user, subject_card)?,
+        None => rows::identity(tx, subject_user, subject_card).await?,
+    };
     if !actor_identity.active_at(started_at) {
         return Err(Error::Incomplete);
     }
@@ -155,9 +163,15 @@ pub async fn capture_unified_sdk_mappings_in_transaction(
         SdkMappingValue::Tenant { tenant_id, .. } => *tenant_id,
         _ => return Err(Error::Conflict),
     };
-    let relation = tenant_relation(tx, identity.tenant_id, target_tenant)
-        .await
-        .map_err(relation_error)?;
+    let relation = match &replica {
+        Some(r) => r
+            .root()
+            .tenant_relation(identity.tenant_id, target_tenant)
+            .map_err(|_| Error::Incomplete)?,
+        None => tenant_relation(tx, identity.tenant_id, target_tenant)
+            .await
+            .map_err(relation_error)?,
+    };
     let (owner, owner_identity) = if let Some(external_owner) = &request.facts.owner {
         let owner = rows::subject(
             tx,
@@ -179,7 +193,10 @@ pub async fn capture_unified_sdk_mappings_in_transaction(
         };
         // Ownership remains attributable even if that user's login is disabled;
         // only the requesting actor needs an active identity for this capture.
-        let source_identity = rows::identity(tx, user_id, card_id).await?;
+        let source_identity = match &replica {
+            Some(r) => rows::IdentityObservation::from_replica(r, user_id, card_id)?,
+            None => rows::identity(tx, user_id, card_id).await?,
+        };
         (Some(owner), Some(source_identity))
     } else {
         (None, None)

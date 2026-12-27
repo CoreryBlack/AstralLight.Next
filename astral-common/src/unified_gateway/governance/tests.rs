@@ -33,7 +33,7 @@ fn bind_body() -> Value {
                 },
                 "confirmation": {
                     "confirmationId": id(34), "observedVersion": "v1",
-                    "scope": "card:31", "confirmedAt": "100"
+                    "scope": "card:31"
                 }
             }
         }]
@@ -44,6 +44,22 @@ fn verified(
     body: &[u8],
     method: &str,
     operation: Option<AuthorizationId>,
+) -> VerifiedUnifiedGatewayContext {
+    verified_at(
+        body,
+        method,
+        operation,
+        crate::unified_gateway::UNIFIED_GOVERNANCE_BATCH_PATH,
+        100_000,
+    )
+}
+
+fn verified_at(
+    body: &[u8],
+    method: &str,
+    operation: Option<AuthorizationId>,
+    path: &str,
+    issued_at_ms: i64,
 ) -> VerifiedUnifiedGatewayContext {
     let context = UnifiedGatewayContext {
         identity: CandidateIdentity {
@@ -61,10 +77,10 @@ fn verified(
         token_digest: [8; 32],
         audience: "trustgraph".into(),
         method: method.into(),
-        path_and_query: "/main/api/v1/governance/batches".into(),
+        path_and_query: path.into(),
         body_digest: unified_gateway_body_digest(body),
         operation_id: operation,
-        issued_at_ms: 100_000,
+        issued_at_ms,
     };
     let signature = sign_unified_gateway_context(&[42; 32], &context).unwrap();
     let actual = ObservedGatewayRequest {
@@ -79,7 +95,7 @@ fn verified(
         context.clone(),
         &signature,
         &actual,
-        100_000,
+        issued_at_ms,
         30_000,
         MAX_UNIFIED_GOVERNANCE_BODY_BYTES,
     )
@@ -97,7 +113,17 @@ fn bind(body: &Value) -> Result<BoundUnifiedGovernanceRequest, UnifiedGovernance
 
 fn target(requirement: &GovernanceRequirement) -> UnifiedTargetCandidate {
     match requirement.target() {
-        GovernanceTarget::Binding {
+        GovernanceTarget::Confirmation {
+            tenant_id,
+            confirmation_id: binding_id,
+            beneficiary_user_id,
+        }
+        | GovernanceTarget::UserCard {
+            tenant_id,
+            user_card_id: binding_id,
+            beneficiary_user_id,
+        }
+        | GovernanceTarget::Binding {
             tenant_id,
             binding_id,
             beneficiary_user_id,
@@ -302,7 +328,7 @@ fn validates_binding_confirmation_and_atomic_batch_constraints() {
     invalid["changes"][0]["action"]["confirmation"]["confirmedAt"] = json!("01");
     assert!(matches!(
         bind(&invalid),
-        Err(UnifiedGovernanceRequestError::InvalidBatch)
+        Err(UnifiedGovernanceRequestError::InvalidBody)
     ));
     invalid = bind_body();
     invalid["changes"][0]["expectedRuleSet"]["currentHash"] = json!("FF".repeat(32));
@@ -333,14 +359,24 @@ fn rule_set_content_hash_and_unbinding_before_image_are_bound() {
     body["changes"][0]["expectedBindingSet"] = Value::Null;
     body["changes"][0]["action"] = json!({
         "kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": id(30), "version": "v2",
-        "content": content, "timestamp": "100", "hash": hex::encode(hash),
-        "confirmation": {"confirmationId": id(35), "affectedScope": "tenant:4", "confirmedAt": "100"}
+        "content": content,
+        "confirmation": {"confirmationId": id(35), "affectedScope": "tenant:4"}
     });
     let bound = bind(&body).unwrap();
     assert!(matches!(
         bound.batch().changes()[0].draft().action,
         GovernanceAction::ReplaceRuleSetVersion { .. }
     ));
+    let GovernanceAction::ReplaceRuleSetVersion {
+        version,
+        confirmation,
+        ..
+    } = &bound.batch().changes()[0].draft().action
+    else {
+        unreachable!()
+    };
+    assert_eq!(version.hash(), &hash);
+    assert_eq!(confirmation.confirmed_at, b"100");
     let plan = bound.requirements();
     assert_eq!(
         plan.requirements()[0].permission().action(),
@@ -368,22 +404,23 @@ fn rule_set_content_hash_and_unbinding_before_image_are_bound() {
     ));
     body["changes"][0]["action"]["content"] =
         json!(r#"{"rules":[{"ruleId":"d","resource":"invoice","action":"read","effect":"DENY"}]}"#);
-    assert!(matches!(
-        bind(&body),
-        Err(UnifiedGovernanceRequestError::InvalidBatch)
-    ));
-
+    assert_ne!(
+        bind(&body).unwrap().batch().digest(),
+        bound.batch().digest()
+    );
+    body["changes"][0]["action"]["timestamp"] = json!("100");
+    assert!(bind(&body).is_err());
     body = bind_body();
     let before = body["changes"][0]["action"]["binding"].clone();
     body["changes"][0]["action"] = json!({
         "kind": "UNBIND_RULE_SET", "beneficiaryUserId": id(32), "bindingBefore": before,
-        "confirmationSetDigest": "02".repeat(32), "affectedScope": "card:31", "removedAt": 100
+        "confirmationSetDigest": "02".repeat(32), "affectedScope": "card:31"
     });
     assert!(bind(&body).is_ok());
     body["changes"][0]["action"]["removedAt"] = json!(0);
     assert!(matches!(
         bind(&body),
-        Err(UnifiedGovernanceRequestError::InvalidBatch)
+        Err(UnifiedGovernanceRequestError::InvalidBody)
     ));
 }
 
@@ -412,4 +449,179 @@ fn rejects_empty_oversized_and_unknown_or_duplicate_json_fields() {
         bind_unified_governance_request(&verified(&duplicate, "POST", Some(id(20))), &duplicate),
         Err(UnifiedGovernanceRequestError::InvalidBody)
     ));
+}
+
+#[test]
+fn distributed_actions_bind_their_exact_permissions_and_objects() {
+    let mut body = bind_body();
+    let action = &mut body["changes"][0]["action"];
+    action["kind"] = json!("CONFIRM_BINDING");
+    action["confirmationSetDigest"] = json!("01".repeat(32));
+    let mut second = body["changes"][0].clone();
+    second["operationId"] = json!(id(41));
+    second["messageId"] = json!(id(42));
+    second["action"]["binding"]["bindingId"] = json!(id(43));
+    second["action"]["binding"]["userCardId"] = json!(id(44));
+    second["action"]["confirmation"]["confirmationId"] = json!(id(45));
+    second["expectedBindingSet"]["userCardId"] = json!(id(44));
+    body["changes"].as_array_mut().unwrap().push(second);
+    let bound = bind(&body).unwrap();
+    let plan = bound.requirements();
+    assert_eq!(plan.requirements().len(), 2);
+    for r in plan.requirements() {
+        assert_eq!(r.permission().action(), "confirm");
+        bound.authorization_request_for(r, target(r)).unwrap();
+    }
+    body["changes"][1]["action"]["binding"]["bindingId"] = json!(id(33));
+    assert!(bind(&body).is_err());
+
+    for (kind, permission) in [
+        ("REVOKE_CONFIRMATION", "revoke-confirmation"),
+        ("RETIRE_RULE_SET", "retire"),
+        ("SET_USER_CARD_STATE", "enable"),
+        ("SET_USER_CARD_STATE", "disable"),
+    ] {
+        let mut body = bind_body();
+        let item = &mut body["changes"][0];
+        item["action"] = match kind {
+            "RETIRE_RULE_SET" => {
+                item["expectedBindingSet"] = Value::Null;
+                json!({"kind":kind})
+            }
+            "REVOKE_CONFIRMATION" => {
+                json!({"kind":kind,"bindingBefore":item["action"]["binding"],"confirmationId":id(34),"beneficiaryUserId":id(32),"confirmationSetDigest":"02".repeat(32)})
+            }
+            _ => {
+                let head = item["expectedRuleSet"].take();
+                json!({"kind":kind,"userCardId":id(31),"beneficiaryUserId":id(32),"enable":permission=="enable","ruleSets":[head]})
+            }
+        };
+        let bound = bind(&body).unwrap();
+        let plan = bound.requirements();
+        assert_eq!(plan.requirements().len(), 1);
+        let r = &plan.requirements()[0];
+        assert_eq!(r.permission().action(), permission);
+        bound.authorization_request_for(r, target(r)).unwrap();
+        if permission == "revoke-confirmation" {
+            assert!(
+                matches!(r.target(),GovernanceTarget::Confirmation{confirmation_id,..} if confirmation_id==id(34))
+            );
+        }
+    }
+}
+
+#[test]
+fn same_batch_binding_requires_the_exact_prior_publication() {
+    let mut body = bind_body();
+    let mut second = body["changes"][0].clone();
+    second["operationId"] = json!(id(23));
+    second["messageId"] = json!(id(24));
+    second["expectedRuleSet"]["currentVersion"] = json!("v2");
+    second["expectedRuleSet"]["generation"] = json!(2);
+    second["expectedRuleSet"]["currentHash"] = json!("PREVIOUS_PUBLICATION");
+    second["action"]["confirmation"]["observedVersion"] = json!("v2");
+    body["changes"] = json!([second]);
+    assert!(bind(&body).is_err());
+    let mut first = bind_body()["changes"][0].clone();
+    first["expectedBindingSet"] = Value::Null;
+    first["action"] = json!({"kind":"REPLACE_RULE_SET_VERSION","ruleSetId":id(30),"version":"v2","content":r#"{"rules":[]}"#,"confirmation":{"confirmationId":id(35),"affectedScope":"tenant:4"}});
+    body["changes"] = json!([first, second]);
+    let bound = bind(&body).unwrap();
+    assert_eq!(
+        bound.batch().changes()[1]
+            .draft()
+            .expected_rule_set
+            .as_ref()
+            .unwrap()
+            .current_hash,
+        rule_set_version_digest(b"v2", br#"{"rules":[]}"#, b"100")
+    );
+    body["changes"][1]["expectedRuleSet"]["generation"] = json!(3);
+    assert!(bind(&body).is_err());
+    body["changes"][1]["expectedRuleSet"]["generation"] = json!(2);
+    body["changes"][1]["expectedRuleSet"]["currentVersion"] = json!("wrong");
+    assert!(bind(&body).is_err());
+}
+
+#[test]
+fn reconciliation_reconstructs_the_original_batch_time_only_on_the_receipt_route() {
+    let raw = bytes(&bind_body());
+    let submit = verified(&raw, "POST", Some(id(20)));
+    let batch = bind_unified_governance_request(&submit, &raw).unwrap();
+    assert!(bind_governance_receipt(&submit, &raw, 99).is_err());
+    let later = verified_at(
+        &raw,
+        "POST",
+        Some(id(20)),
+        crate::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH,
+        110_000,
+    );
+    assert_ne!(
+        bind_unified_governance_request(&later, &raw)
+            .unwrap()
+            .batch(),
+        batch.batch()
+    );
+    assert_eq!(
+        bind_governance_receipt(&later, &raw, 100).unwrap().batch(),
+        batch.batch()
+    );
+    assert!(bind_governance_receipt(&later, &raw, 0).is_err());
+}
+
+#[test]
+fn whole_set_receipt_requires_the_actual_signed_target_and_cannot_rebind_a_write() {
+    let mut body = bind_body();
+    body["changes"][0]["expectedBindingSet"] = Value::Null;
+    body["changes"][0]["action"] = json!({
+        "kind":"REPLACE_RULE_SET_VERSION","ruleSetId":id(30),"version":"v2",
+        "content":r#"{"rules":[]}"#,"confirmation":{"confirmationId":id(35),"affectedScope":"tenant:4"}
+    });
+    let raw = bytes(&body);
+    let bound = bind(&body).unwrap();
+    let target = |key: u8, tenant: u8| UnifiedTargetCandidate::TenantObject {
+        object_key: id(key).as_bytes().to_vec(),
+        tenant: id(tenant),
+        relation: TenantRelation::Unknown,
+        revision: NonZeroU64::MIN,
+        valid_until: None,
+    };
+    let plain =
+        prepare_unified_authorization_request(bound.gateway(), "rule_set", "read", target(30, 4))
+            .unwrap();
+    assert!(!plain.is_whole_edit_receipt_read());
+    assert!(bound
+        .receipt_read(target(30, 4))
+        .unwrap()
+        .is_whole_edit_receipt_read());
+    assert!(bound.receipt_read(target(30, 5)).is_err());
+    assert!(bound.receipt_read(target(31, 4)).is_err());
+    assert!(bind(&bind_body())
+        .unwrap()
+        .receipt_read(target(30, 4))
+        .is_err());
+    assert!(bound
+        .original_edit_receipt(&raw, 100, bound.batch().digest())
+        .is_some());
+    assert!(bound
+        .original_edit_receipt(&raw, 101, bound.batch().digest())
+        .is_none());
+    assert!(bound
+        .original_edit_receipt(&bytes(&bind_body()), 100, bound.batch().digest())
+        .is_none());
+    let later = verified_at(
+        &raw,
+        "POST",
+        Some(id(20)),
+        crate::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH,
+        105_000,
+    );
+    let reconstructed = bind_governance_receipt(&later, &raw, 100).unwrap();
+    assert!(reconstructed
+        .receipt_read(target(30, 4))
+        .unwrap()
+        .is_whole_edit_receipt_read());
+    assert!(reconstructed
+        .original_edit_receipt(&raw, 100, bound.batch().digest())
+        .is_some());
 }

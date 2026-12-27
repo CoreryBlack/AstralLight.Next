@@ -1,0 +1,21 @@
+{
+  "caller_observed": "Unknown",
+  "cutoff": 100,
+  "decision": "HOLD",
+  "decision_tick": 101,
+  "due": 105,
+  "effect": "UNKNOWN",
+  "incident": "op_262067d6130248859c78f3d5de6d216e",
+  "missing": [
+    "receiver",
+    "witness",
+    "reconciliation"
+  ],
+  "owner": "designated reviewer",
+  "receipt": null,
+  "replay": false,
+  "scope": [
+    "caller only"
+  ],
+  "time_domain": "synthetic logical ticks"
+}

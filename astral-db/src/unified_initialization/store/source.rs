@@ -1,7 +1,7 @@
 //! Initial source rows; all writes share the caller's bootstrap transaction.
 
 use astral_types::unified_authorization::{
-    canonical_rule_set_version_bytes, rule_set_version_digest, OwnerScope, TenantScope,
+    canonical_rule_set_version_bytes, rule_set_version_digest,
 };
 use sqlx::{MySql, QueryBuilder, Transaction};
 
@@ -15,15 +15,13 @@ pub(super) async fn insert(
     plan: &UnifiedInitialPlan,
 ) -> Result<(), Error> {
     let spec = &plan.spec;
-    sqlx::query(
-        "INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE'),(?,'ACTIVE')",
-    )
-    .bind(spec.admin_user_id.as_bytes().as_slice())
-    .bind(spec.confirmer_user_id.as_bytes().as_slice())
-    .execute(&mut **tx)
-    .await
-    .map_err(|_| Error::Unknown)?;
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE'),(?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE'),(?,'ACTIVE')")
+        .bind(spec.admin_user_id.as_bytes().as_slice())
+        .bind(spec.confirmer_user_id.as_bytes().as_slice())
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE'),(?,?,1,'ACTIVE')")
         .bind(spec.admin_identity_card_id.as_bytes().as_slice()).bind(spec.admin_user_id.as_bytes().as_slice())
         .bind(spec.confirmer_identity_card_id.as_bytes().as_slice()).bind(spec.confirmer_user_id.as_bytes().as_slice())
         .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
@@ -31,9 +29,9 @@ pub(super) async fn insert(
         .bind(spec.credential_id.as_bytes().as_slice()).bind(spec.admin_user_id.as_bytes().as_slice())
         .bind(spec.login_name.as_bytes()).bind(spec.password_hash.as_bytes())
         .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,NULL,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,parent_tenant_id,tenant_state) VALUES (?,NULL,'ACTIVE')")
         .bind(spec.tenant_id.as_bytes().as_slice()).execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(spec.admin_user_card_id.as_bytes().as_slice()).bind(spec.admin_user_id.as_bytes().as_slice())
         .bind(spec.tenant_id.as_bytes().as_slice()).execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
     sqlx::query("INSERT INTO unified_auth_tenant_tree_head (singleton_id,generation) VALUES (1,1)")
@@ -83,23 +81,23 @@ pub(super) async fn insert(
     let timestamp = spec.confirmed_at.to_string();
     let hash_input = canonical_rule_set_version_bytes(version, content, timestamp.as_bytes());
     let hash = rule_set_version_digest(version, content, timestamp.as_bytes());
-    sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(spec.rule_set_id.as_bytes().as_slice()).bind(spec.tenant_id.as_bytes().as_slice()).bind(version)
         .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    sqlx::query("INSERT INTO unified_auth_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO memory_rule_set_version (rule_set_id,version_bytes,content_bytes,timestamp_bytes,hash_input_bytes,hash_bytes) VALUES (?,?,?,?,?,?)")
         .bind(spec.rule_set_id.as_bytes().as_slice()).bind(version).bind(content).bind(timestamp.as_bytes())
         .bind(hash_input).bind(hash.as_slice()).execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    sqlx::query("INSERT INTO unified_auth_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE',?,?)")
+    sqlx::query("INSERT INTO memory_card_rule_set_binding (binding_id,user_card_id,rule_set_id,binding_layer,owner_scope,tenant_scope) VALUES (?,?,?,'BASE',?,?)")
         .bind(spec.binding_id.as_bytes().as_slice()).bind(spec.admin_user_card_id.as_bytes().as_slice()).bind(spec.rule_set_id.as_bytes().as_slice())
-        .bind(match spec.binding_owner_scope { OwnerScope::SelfUser => "self", OwnerScope::AllUsers => "all" })
-        .bind(match spec.binding_tenant_scope { TenantScope::SelfTenant => "self", TenantScope::SelfAndDescendants => "self+descendants" })
+        .bind(crate::unified_governance_write::owner_scope(spec.binding_owner_scope))
+        .bind(crate::unified_governance_write::tenant_scope(spec.binding_tenant_scope))
         .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    sqlx::query("INSERT INTO unified_auth_binding_confirmation (confirmation_id,binding_id,rule_set_id,observed_version,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO memory_binding_confirmation (confirmation_id,binding_id,rule_set_id,version_bytes,confirmer_user_id,scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?,?)")
         .bind(spec.binding_confirmation_id.as_bytes().as_slice()).bind(spec.binding_id.as_bytes().as_slice()).bind(spec.rule_set_id.as_bytes().as_slice())
         .bind(version).bind(spec.confirmer_user_id.as_bytes().as_slice()).bind(binding_scope(spec))
         .bind(spec.operation_id.as_bytes().as_slice()).bind(timestamp.as_bytes())
         .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-    sqlx::query("INSERT INTO unified_auth_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO memory_rule_set_change_confirmation (confirmation_id,rule_set_id,version_bytes,confirmer_user_id,affected_scope_bytes,operation_id,confirmed_at_bytes) VALUES (?,?,?,?,?,?,?)")
         .bind(spec.change_confirmation_id.as_bytes().as_slice()).bind(spec.rule_set_id.as_bytes().as_slice()).bind(version)
         .bind(spec.confirmer_user_id.as_bytes().as_slice()).bind(change_scope(spec))
         .bind(spec.operation_id.as_bytes().as_slice()).bind(timestamp.as_bytes())

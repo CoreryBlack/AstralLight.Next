@@ -65,6 +65,7 @@ pub struct IndependentRollbackWitness {
     root: VerifyingKey,
     roots: RootKeySchedule,
     timeout: Duration,
+    reservation_budget: Duration,
 }
 
 /// Initial provision is explicitly signed; a database row alone is not a pin.
@@ -122,8 +123,27 @@ fn checkpoint(
 }
 
 impl IndependentRollbackWitness {
+    pub(crate) async fn archive(
+        &self,
+        row: &crate::generation_archive::WitnessRow<'_>,
+    ) -> Result<(), crate::generation_archive::ArchiveError> {
+        row.commit(&self.pool, &self.witness).await
+    }
+    /// Only configured at startup on the private governance writer.
+    /// Observation I/O remains bounded by the ordinary witness timeout.
+    pub(crate) fn configure_writer_budget(&mut self, budget: Duration) -> Result<(), WitnessError> {
+        if budget.is_zero() || budget > Duration::from_secs(30) {
+            return Err(WitnessError::Conflict);
+        }
+        self.reservation_budget = budget;
+        Ok(())
+    }
+
     pub(crate) fn read_pool(&self) -> (MySqlPool, UnifiedDatabaseAuthority) {
         let pool = sqlx::mysql::MySqlPoolOptions::new()
+            // The first SQL exchange already fails closed on a stale connection.
+            // COM_PING cannot establish authority or predict a later disconnect.
+            .test_before_acquire(false)
             .max_connections(2)
             .acquire_timeout(self.timeout)
             .connect_lazy_with((*self.pool.connect_options()).clone());
@@ -175,6 +195,7 @@ impl IndependentRollbackWitness {
             root,
             roots,
             timeout,
+            reservation_budget: timeout,
         })
     }
 
@@ -227,22 +248,23 @@ impl IndependentRollbackWitness {
         }).await.unwrap_or(Err(WitnessError::Unknown))
     }
 
-    async fn head_in_tx(
+    async fn lock_head(
         &self,
         tx: &mut Transaction<'_, MySql>,
-        lock: bool,
     ) -> Result<WitnessHeadObservation, WitnessError> {
-        let sql = if lock {
-            "SELECT generation,source_commitment,keyset_commitment,root_schedule_commitment,committed_operation,pending_operation FROM unified_witness_head WHERE source_authority=? FOR UPDATE"
-        } else {
-            "SELECT generation,source_commitment,keyset_commitment,root_schedule_commitment,committed_operation,pending_operation FROM unified_witness_head WHERE source_authority=?"
-        };
-        let row = sqlx::query(sql)
+        let row = sqlx::query("SELECT generation,source_commitment,keyset_commitment,root_schedule_commitment,committed_operation,pending_operation FROM unified_witness_head WHERE source_authority=? FOR UPDATE")
             .bind(self.source.as_slice())
             .fetch_optional(&mut **tx)
             .await
             .map_err(|_| WitnessError::Unknown)?
             .ok_or(WitnessError::Unknown)?;
+        self.decode_head(&row)
+    }
+
+    fn decode_head(
+        &self,
+        row: &sqlx::mysql::MySqlRow,
+    ) -> Result<WitnessHeadObservation, WitnessError> {
         let value = checkpoint(
             row.try_get("generation")
                 .map_err(|_| WitnessError::Unknown)?,
@@ -283,17 +305,7 @@ impl IndependentRollbackWitness {
             // No session settings or mutations. A completed rollback returns
             // the connection to the pool; SQLx rolls back on cancellation.
             let mut tx = self.pool.begin().await.map_err(|_| WitnessError::Unknown)?;
-            self.witness
-                .verify_in_tx(&mut tx)
-                .await
-                .map_err(|_| WitnessError::Unknown)?;
-            let head = self.head_in_tx(&mut tx, false).await?;
-            let keys = self
-                .read_keyset_in_tx(&mut tx, &head.checkpoint.keyset_commitment)
-                .await?;
-            if !keys.active_at(head.checkpoint.generation) {
-                return Err(WitnessError::Unknown);
-            }
+            let (head, _) = self.current_inventory(&mut tx).await?;
             self.witness
                 .verify_in_tx(&mut tx)
                 .await
@@ -321,11 +333,10 @@ impl IndependentRollbackWitness {
             return Err(WitnessError::Conflict);
         }
         tokio::time::timeout(self.timeout, async {
-            let mut conn = self.pool.acquire().await.map_err(|_| WitnessError::Unknown)?;
-            conn.close_on_drop();
+            let mut conn = crate::UnifiedConnection::acquire(&self.pool).await.map_err(|_| WitnessError::Unknown)?;
             let mut tx = conn.begin().await.map_err(|_| WitnessError::Unknown)?;
             self.witness.verify_in_tx(&mut tx).await.map_err(|_| WitnessError::Unknown)?;
-            let head = self.head_in_tx(&mut tx, true).await?;
+            let head = self.lock_head(&mut tx).await?;
             if head.checkpoint != *value.previous()
                 || head.root_schedule_commitment != previous_root_pin
                 || head.pending_operation.is_some()
@@ -352,7 +363,9 @@ impl IndependentRollbackWitness {
                 .execute(&mut *tx).await.map_err(|_| WitnessError::Unknown)?;
             if changed.rows_affected() != 1 { return Err(WitnessError::Conflict); }
             self.witness.verify_in_tx(&mut tx).await.map_err(|_| WitnessError::Unknown)?;
-            tx.commit().await.map_err(|_| WitnessError::Unknown)
+            tx.commit().await.map_err(|_| WitnessError::Unknown)?;
+            conn.release();
+            Ok(())
         }).await.unwrap_or(Err(WitnessError::Unknown))
     }
 
@@ -370,11 +383,10 @@ impl IndependentRollbackWitness {
             .verify_completion(&signed.transition, completion)?;
         let value = &signed.transition;
         tokio::time::timeout(self.timeout, async {
-            let mut conn = self.pool.acquire().await.map_err(|_| WitnessError::Unknown)?;
-            conn.close_on_drop();
+            let mut conn = crate::UnifiedConnection::acquire(&self.pool).await.map_err(|_| WitnessError::Unknown)?;
             let mut tx = conn.begin().await.map_err(|_| WitnessError::Unknown)?;
             self.witness.verify_in_tx(&mut tx).await.map_err(|_| WitnessError::Unknown)?;
-            let head = self.head_in_tx(&mut tx, true).await?;
+            let head = self.lock_head(&mut tx).await?;
             if head.checkpoint != *value.previous()
                 || head.root_schedule_commitment != previous_root_pin
                 || head.pending_operation != Some(value.operation_id())
@@ -402,7 +414,9 @@ impl IndependentRollbackWitness {
                 .execute(&mut *tx).await.map_err(|_| WitnessError::Unknown)?;
             if changed.rows_affected() != 1 { return Err(WitnessError::Conflict); }
             self.witness.verify_in_tx(&mut tx).await.map_err(|_| WitnessError::Unknown)?;
-            tx.commit().await.map_err(|_| WitnessError::Unknown)
+            tx.commit().await.map_err(|_| WitnessError::Unknown)?;
+            conn.release();
+            Ok(())
         }).await.unwrap_or(Err(WitnessError::Unknown))
     }
 

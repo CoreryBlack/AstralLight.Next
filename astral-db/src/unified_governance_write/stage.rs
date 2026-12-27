@@ -3,15 +3,11 @@
 use std::time::Duration;
 
 use astral_common::unified_gateway::BoundUnifiedGovernanceRequest;
-use astral_types::unified_authorization::{
-    AuthorizationId, GovernanceAction, SignedGovernanceAdmission,
-};
+use astral_types::unified_authorization::{AuthorizationId, SignedGovernanceAdmission};
 
 use super::{AuthorizedGovernanceWrite, GovernanceWriteError, UncommittedGovernanceWrite};
 use crate::{
-    unified_candidate::{
-        lock_governance_binding_candidates, GovernanceBindingLockError, LockedGovernanceScope,
-    },
+    unified_candidate::{lock_batch_rows, GovernanceBindingLockError, LockedGovernanceScope},
     unified_governance_admission::{GovernanceAdmissionError, UnifiedGovernanceAdmissionVerifier},
     UnifiedDatabaseAuthority,
 };
@@ -62,44 +58,15 @@ pub async fn stage_verified_governance(
         let confirmation_ids: Vec<Option<AuthorizationId>> = batch
             .changes()
             .iter()
-            .map(|change| match &change.draft().action {
-                GovernanceAction::BindRuleSet { confirmation, .. } => {
-                    Some(confirmation.confirmation_id)
-                }
-                GovernanceAction::ReplaceRuleSetVersion { confirmation, .. } => {
-                    Some(confirmation.confirmation_id)
-                }
-                GovernanceAction::UnbindRuleSet { .. } => None,
-            })
+            .map(|change| change.draft().action.inserted_confirmation_id())
             .collect();
-        let mut cards = lock_governance_binding_candidates(
-            scope.transaction(),
-            authority,
-            batch,
-            material.observed_at,
-            timeout,
-        )
-        .await
-        .map_err(lock_error)?;
-        let mut sets = cards
-            .lock_rule_sets(authority, batch, timeout)
-            .await
-            .map_err(lock_error)?;
-        let mut confirmations = sets
-            .lock_binding_confirmations(authority, batch, material.observed_at, timeout)
-            .await
-            .map_err(lock_error)?;
-        let mut impacts = confirmations
-            .lock_affected_bindings(authority, batch, timeout)
-            .await
-            .map_err(lock_error)?;
-        authority
-            .verify_in_tx(impacts.transaction())
-            .await
-            .map_err(|_| GovernanceWriteError::Unknown)?;
-        let recorded_at = crate::unified_authority::database_time(impacts.transaction())
-            .await
-            .map_err(|_| GovernanceWriteError::Unknown)?;
+        let (_, _, impacts) =
+            lock_batch_rows(scope.transaction(), authority, batch, material.observed_at)
+                .await
+                .map_err(lock_error)?;
+        // lock_batch_rows checks the writer and samples its clock after the
+        // final lock. Reuse that observation before the first source write.
+        let recorded_at = impacts.checked_at();
         if recorded_at < verified.checked_at()
             || recorded_at < material.issued_at
             || recorded_at >= material.valid_until
@@ -107,6 +74,7 @@ pub async fn stage_verified_governance(
             return Err(GovernanceWriteError::Conflict);
         }
         let staged = AuthorizedGovernanceWrite {
+            action_at: request.gateway().context().issued_at_ms / 1000,
             guard: impacts,
             batch,
             admission_digest: material.decisions_digest,
@@ -118,9 +86,6 @@ pub async fn stage_verified_governance(
         }
         .apply()
         .await?;
-        drop(confirmations);
-        drop(sets);
-        drop(cards);
         let final_at = scope
             .database_time(authority, timeout)
             .await

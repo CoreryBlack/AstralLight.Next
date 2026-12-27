@@ -227,7 +227,7 @@ impl UnifiedLoginService {
                 tx.rollback().await.map_err(|_| Error::Unknown)?;
                 return Err(Error::Unknown);
             }
-            let committed = tx.commit().await;
+            let committed = self.commit_rotation(tx).await;
             drop(connection);
             isolation.isolate_now()?;
             let current = options

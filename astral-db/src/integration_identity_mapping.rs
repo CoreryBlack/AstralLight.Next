@@ -1,4 +1,4 @@
-//! Default-off external subject → existing platform identity mapping storage.
+//! Offline fixtures for the historical permanent identity binding contract.
 //!
 //! The mapping is an identity lookup only: this module never creates platform
 //! users/cards, grants `user_card` authority, or merges by email. Callers own
@@ -93,11 +93,6 @@ const MAPPING_AUDIT_INSERT_SQL: &str = "INSERT INTO audit_log \
     VALUES (?, NULL, ?, 'integration_identity_mapping', 'SUCCESS', NULL, \
             'IDENTITY_INTEGRATION_MAPPING', ?, ?)";
 
-const INTEGRATION_ADMISSION_AUDIT_INSERT_SQL: &str = "INSERT INTO audit_log \
-    (user_id, card_id, action, resource, decision, reason, event_type, request_id, \
-     tenant_id, domain_id, detail, created_at) \
-    VALUES (?, ?, ?, ?, ?, ?, 'INTEGRATION_ADMISSION', ?, ?, ?, ?, UTC_TIMESTAMP())";
-
 const OPERATION_DOMAIN: &[u8] = b"astral.integration-identity-mapping.v1\0";
 const KEY_DIGEST_DOMAIN: &[u8] = b"astral.integration-identity-key.v1\0";
 
@@ -187,23 +182,6 @@ pub struct IntegrationIdentityMapping {
     pub identity_card_id: i64,
     pub status: IntegrationIdentityMappingStatus,
     pub revision: u64,
-}
-
-/// Platform admission audit record, distinct from business-operation commit audit.
-/// The detail field should contain trace identifiers and content digests only; do
-/// not include credentials, tokens, or unredacted integration secrets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IntegrationAdmissionAudit {
-    pub user_id: i64,
-    pub card_id: i64,
-    pub tenant_id: i64,
-    pub domain_id: i64,
-    pub resource: String,
-    pub action: String,
-    pub decision: String,
-    pub reason: String,
-    pub request_id: String,
-    pub detail: String,
 }
 
 /// Create one permanent external identity binding to an existing active user/card.
@@ -499,31 +477,6 @@ struct MappingAudit<'a> {
     user_id: i64,
     identity_card_id: i64,
     request_digest: &'a [u8; 32],
-}
-
-/// Append an assessed or refused platform decision to the shared audit table.
-/// This is audit-only: it does not acquire the source-writer guard and does not
-/// imply a business source mutation or business-operation commit.
-pub async fn record_integration_admission_audit(
-    pool: &MySqlPool,
-    audit: IntegrationAdmissionAudit,
-) -> Result<(), IntegrationIdentityMappingError> {
-    validate_admission_audit(&audit)?;
-    sqlx::query(INTEGRATION_ADMISSION_AUDIT_INSERT_SQL)
-        .bind(audit.user_id)
-        .bind(audit.card_id)
-        .bind(&audit.action)
-        .bind(&audit.resource)
-        .bind(&audit.decision)
-        .bind(&audit.reason)
-        .bind(&audit.request_id)
-        .bind(audit.tenant_id)
-        .bind(audit.domain_id)
-        .bind(&audit.detail)
-        .execute(pool)
-        .await
-        .map_err(|error| db_error("record integration admission audit", error))?;
-    Ok(())
 }
 
 /// Read an active mapping only when its platform user and identity card are
@@ -876,69 +829,6 @@ fn validate_positive_id(
         return Err(IntegrationIdentityMappingError::InvalidInput {
             field,
             reason: "must be positive",
-        });
-    }
-    Ok(())
-}
-
-fn validate_admission_audit(
-    audit: &IntegrationAdmissionAudit,
-) -> Result<(), IntegrationIdentityMappingError> {
-    for (value, field) in [
-        (audit.user_id, "user_id"),
-        (audit.card_id, "card_id"),
-        (audit.tenant_id, "tenant_id"),
-        (audit.domain_id, "domain_id"),
-    ] {
-        validate_positive_id(value, field)?;
-    }
-    validate_component("resource", &audit.resource, 256)?;
-    validate_component("action", &audit.action, 64)?;
-    validate_component("reason", &audit.reason, 256)?;
-    validate_operation_id(&audit.request_id).map_err(|_| {
-        IntegrationIdentityMappingError::InvalidInput {
-            field: "request_id",
-            reason: "must be a non-empty <=64 byte stable id",
-        }
-    })?;
-    if !matches!(audit.decision.as_str(), "ALLOW" | "DENY" | "PENDING") {
-        return Err(IntegrationIdentityMappingError::InvalidInput {
-            field: "decision",
-            reason: "must be ALLOW, DENY, or PENDING",
-        });
-    }
-    if audit.detail.len() > astral_common::service::AUDIT_DETAIL_MAX_BYTES {
-        return Err(IntegrationIdentityMappingError::InvalidInput {
-            field: "detail",
-            reason: "exceeds the shared audit detail byte limit",
-        });
-    }
-    let value: serde_json::Value = serde_json::from_str(&audit.detail).map_err(|_| {
-        IntegrationIdentityMappingError::InvalidInput {
-            field: "detail",
-            reason: "must be a bounded JSON object",
-        }
-    })?;
-    let Some(fields) = value.as_object() else {
-        return Err(IntegrationIdentityMappingError::InvalidInput {
-            field: "detail",
-            reason: "must be a JSON object",
-        });
-    };
-    const ALLOWED: &[&str] = &[
-        "appId",
-        "requestDigest",
-        "mappingRevision",
-        "factsDigest",
-        "operationId",
-        "decisionDigest",
-        "phase",
-        "scope",
-    ];
-    if fields.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
-        return Err(IntegrationIdentityMappingError::InvalidInput {
-            field: "detail",
-            reason: "unknown audit detail field",
         });
     }
     Ok(())

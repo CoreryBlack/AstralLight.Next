@@ -5,7 +5,7 @@
 //! or that the node may serve; those remain protocol and owner responsibilities.
 
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, MySqlPool};
+use sqlx::MySqlPool;
 use std::time::{Duration, Instant};
 
 use astral_types::unified_authorization::{SessionFenceKind, SessionFenceScopeKind};
@@ -104,7 +104,9 @@ pub(super) fn validate_session_plan(
         .ok_or(Unknown)?;
     let revoked = matches!(
         plan.kind(),
-        SessionFenceKind::Logout | SessionFenceKind::CredentialRevoke
+        SessionFenceKind::Logout
+            | SessionFenceKind::CredentialRevoke
+            | SessionFenceKind::UserFactorChange
     );
     let state = if revoked { 2 } else { 1 };
     // Match the canonical rows emitted by session_capture. Expiry is checked
@@ -126,13 +128,20 @@ pub(super) fn validate_session_plan(
     let credential = id(&session[82..98])?;
     let previous = generation(&session[98..106])?;
     let (credential_state, current) = match plan.kind() {
-        SessionFenceKind::CredentialRevoke => {
+        SessionFenceKind::CredentialRevoke | SessionFenceKind::UserFactorChange => {
             if *plan.credential_id().ok_or(Unknown)?.as_bytes() != credential
                 || plan.previous_credential_generation().ok_or(Unknown)?.get() != previous
             {
                 return Err(Unknown);
             }
-            (2, plan.credential_generation().ok_or(Unknown)?.get())
+            (
+                if plan.kind() == SessionFenceKind::UserFactorChange {
+                    1
+                } else {
+                    2
+                },
+                plan.credential_generation().ok_or(Unknown)?.get(),
+            )
         }
         _ => (1, previous),
     };
@@ -181,7 +190,10 @@ pub(super) fn validate_session_plan(
             }
         }
     }
-    if plan.kind() == SessionFenceKind::CredentialRevoke {
+    if matches!(
+        plan.kind(),
+        SessionFenceKind::CredentialRevoke | SessionFenceKind::UserFactorChange
+    ) {
         let expected_scopes: std::collections::BTreeSet<_> =
             plan.affected_families().iter().copied().collect();
         let actual_scopes: std::collections::BTreeSet<_> = plan
@@ -221,22 +233,13 @@ pub async fn capture_session_plan_content(
         .checked_add(timeout.min(limits.ttl))
         .ok_or(Error::Invalid)?;
     let result = tokio::time::timeout(timeout, async {
-        let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
+        let mut connection = crate::UnifiedConnection::acquire(pool)
             .await
             .map_err(|_| Error::Unknown)?;
-        let mut tx = connection
-            .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            .await
-            .map_err(|_| Error::Unknown)?;
+        let mut tx = connection.snapshot().await.map_err(|_| Error::Unknown)?;
         let observed = async {
-            authority
-                .verify_in_tx(&mut tx)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let observed_at = crate::unified_authority::database_time(&mut tx)
+            let observed_at = authority
+                .verified_time(&mut tx)
                 .await
                 .map_err(|_| Error::Unknown)?;
             if observed_at <= 0 {
@@ -263,11 +266,8 @@ pub async fn capture_session_plan_content(
                     _ => Error::Unknown,
                 })?;
             validate_session_plan(&image, plan).map_err(|_| Error::Unknown)?;
-            authority
-                .verify_in_tx(&mut tx)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            if crate::unified_authority::database_time(&mut tx)
+            if authority
+                .verified_time(&mut tx)
                 .await
                 .map_err(|_| Error::Unknown)?
                 < observed_at
@@ -287,7 +287,7 @@ pub async fn capture_session_plan_content(
         }
         .await;
         tx.rollback().await.map_err(|_| Error::Unknown)?;
-        drop(connection);
+        connection.release();
         observed
     })
     .await

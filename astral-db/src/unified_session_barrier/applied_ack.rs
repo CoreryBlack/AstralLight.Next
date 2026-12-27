@@ -10,7 +10,7 @@ use astral_types::unified_authorization::{
     AuthorizationId, FenceMembership, SessionFenceAckPhase, SignedSessionFenceAck,
     SignedSessionFencePlan,
 };
-use sqlx::{Connection, MySql, MySqlPool, Row};
+use sqlx::{MySql, MySqlPool, Row};
 
 use crate::{
     unified_governance_fence::{
@@ -394,8 +394,9 @@ pub async fn stage_session_applied_ack(
     timeout: Duration,
 ) -> Result<UncommittedSessionAppliedAck, SessionAppliedAckError> {
     use SessionAppliedAckError as Error;
-    let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = crate::UnifiedConnection::acquire(pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     let observed = async {
         let pinned = lock_fence_membership_in_transaction(&mut tx, authority, proof.membership, timeout)
@@ -454,6 +455,7 @@ pub async fn stage_session_applied_ack(
     match observed {
         Ok(staged) => {
             tx.commit().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             Ok(staged)
         }
         Err(error) => {
@@ -471,8 +473,9 @@ pub async fn reconcile_session_applied_ack(
     timeout: Duration,
 ) -> Result<SessionAppliedAckReceipt, SessionAppliedAckError> {
     use SessionAppliedAckError as Error;
-    let mut connection = pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = crate::UnifiedConnection::acquire(pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     let observed = async {
         let pinned = lock_fence_membership_in_transaction(&mut tx, authority, proof.membership, timeout)
@@ -529,6 +532,6 @@ pub async fn reconcile_session_applied_ack(
     }
     .await;
     tx.rollback().await.map_err(|_| Error::Unknown)?;
-    drop(connection);
+    connection.release();
     observed
 }

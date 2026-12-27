@@ -42,7 +42,7 @@ pub(crate) async fn capture_publication_source_in_tx(
         PublicationScopeKind::CardBindings => {
             let row = sqlx::query(
                 "SELECT LEFT(c.user_id,17) AS user_id, LEFT(i.identity_card_id,17) AS identity_card_id \
-                 FROM unified_auth_user_card c JOIN unified_auth_identity_card i ON i.user_id=c.user_id \
+                 FROM memory_user_card c JOIN memory_identity_card i ON i.user_id=c.user_id \
                  WHERE c.user_card_id=? AND c.tenant_id=?",
             )
             .bind(scope.aggregate_id.as_bytes().as_slice())

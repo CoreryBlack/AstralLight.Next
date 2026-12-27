@@ -1,4 +1,7 @@
-//! Case 3b R1–R5 corrected production-architecture fixture (test-only).
+//! Historical Case 3b SQL and RabbitMQ controls. The distributed HTTP cases
+//! exercise admitted generation books in unified_initialization/sdk_faults.rs.
+#[path = "case_3b_publication_recovery.rs"]
+mod publication_recovery;
 use super::*;
 use astral_common::unified_gateway::{
     encode_unified_gateway_headers, unified_gateway_body_digest, ObservedGatewayRequest,
@@ -27,6 +30,7 @@ use astral_mq::{
     },
     unified_session_fence::SessionFenceContext,
 };
+use publication_recovery::{recover_applied, restart, REDELIVERY};
 
 use astral_sdk_contracts::UnifiedWriteContext;
 use astral_trustgraph::service::{
@@ -36,9 +40,8 @@ use astral_trustgraph::service::{
         UnifiedSdkWriteAttemptError, UnifiedSdkWriteAttemptInput, WitnessedFencedCommitOptions,
     },
     unified_governance_fence_node::{
-        FullSessionWorkerConfig, GovernanceFenceLeaseWorker, GovernanceFenceNode,
-        GovernanceFenceNodeConfig, GovernanceFenceNodeOwnership, GovernanceFenceNodeWorker,
-        NodeSubscriptionObservation,
+        FullSessionWorkerConfig, GovernanceFenceNode, GovernanceFenceNodeConfig,
+        GovernanceFenceNodeOwnership, GovernanceFenceNodeWorker, NodeSubscriptionObservation,
     },
     unified_target_owner::{
         UnifiedSdkLocalBusinessWriter, UnifiedSdkLocalStageError, UnifiedSdkLocalWrite,
@@ -207,7 +210,7 @@ struct GovBatch {
 
 async fn build_pay_deny_batch(pool: &MySqlPool, h: &Harness) -> GovBatch {
     let (rid, hash, content): (Vec<u8>, Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT rule_set_id,hash_bytes,content_bytes FROM unified_auth_rule_set_version WHERE version_bytes='v1'",
+        "SELECT rule_set_id,hash_bytes,content_bytes FROM memory_rule_set_version WHERE version_bytes='v1'",
     )
     .fetch_one(pool)
     .await
@@ -223,19 +226,14 @@ async fn build_pay_deny_batch(pool: &MySqlPool, h: &Harness) -> GovBatch {
     }
     assert!(found, "pay rule must exist");
     let content = updated.to_string();
-    let v2 = rule_set_version_digest(b"v2", content.as_bytes(), b"200");
     let batch = id();
-    let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(pool)
-        .await
-        .unwrap();
     let body = serde_json::to_vec(&json!({
         "schemaVersion":1,"batchId":batch,"targetTenantId":h.context.identity.tenant_id,
         "changes":[{"operationId":id(),"messageId":id(),
         "expectedRuleSet":{"ruleSetId":rule,"generation":1,"currentVersion":"v1","currentHash":hex::encode(&hash)},
         "expectedBindingSet":null,
-        "action":{"kind":"REPLACE_RULE_SET_VERSION","ruleSetId":rule,"version":"v2","content":content,"timestamp":"200","hash":hex::encode(v2),
-        "confirmation":{"confirmationId":id(),"affectedScope":"tenant","confirmedAt":now.to_string()}}}]
+        "action":{"kind":"REPLACE_RULE_SET_VERSION","ruleSetId":rule,"version":"v2","content":content,
+        "confirmation":{"confirmationId":id(),"affectedScope":"tenant"}}}]
     }))
     .unwrap();
     GovBatch {
@@ -245,14 +243,14 @@ async fn build_pay_deny_batch(pool: &MySqlPool, h: &Harness) -> GovBatch {
     }
 }
 
-fn bind_governance(
+async fn bind_governance(
     service: &UnifiedBootstrapSelfAuthority,
     base: &UnifiedGatewayContext,
     secret: &[u8],
     batch: &GovBatch,
-    reconcile: bool,
+    submission: Option<&TrustedUnifiedGovernanceRequest>,
 ) -> (axum::http::HeaderMap, TrustedUnifiedGovernanceRequest) {
-    let path = if reconcile {
+    let path = if submission.is_some() {
         UNIFIED_GOVERNANCE_RECONCILE_PATH
     } else {
         UNIFIED_GOVERNANCE_BATCH_PATH
@@ -271,9 +269,12 @@ fn bind_governance(
         body: &batch.body,
         operation_id: Some(batch.batch),
     };
-    let trusted = if reconcile {
+    let trusted = if let Some(original) = submission {
         service
             .bind_governance_reconcile(&headers, &observed)
+            .await
+            .unwrap()
+            .with_fixture_submission(original)
             .unwrap()
     } else {
         service.bind_governance(&headers, &observed).unwrap()
@@ -386,7 +387,7 @@ async fn batch_metrics(
     .unwrap()
     .map(|value: String| value.to_lowercase());
     let version: String = sqlx::query_scalar(
-        "SELECT CAST(current_version AS CHAR) FROM unified_auth_rule_set WHERE rule_set_id=?",
+        "SELECT CAST(current_version_bytes AS CHAR) FROM memory_rule_set WHERE rule_set_id=?",
     )
     .bind(rule.as_bytes().as_slice())
     .fetch_one(pool)
@@ -433,8 +434,6 @@ const NODE_SIGNER_SEED: [u8; 32] = [51; 32];
 const NODE_IDENTITY_SEED: [u8; 32] = [52; 32];
 const WITNESS_ROOT_SEED: [u8; 32] = [74; 32];
 const LEASE_VALID_FOR: Duration = Duration::from_secs(4);
-const LEASE_TIMEOUT: Duration = Duration::from_secs(3);
-const LEASE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseMode {
@@ -560,10 +559,9 @@ fn label_string(key: &metrics::Key) -> String {
         .join(",")
 }
 fn tracked_metric(name: &str) -> bool {
-    name.starts_with("astral_local_service_lease")
+    name.starts_with("astral_unified_recovery_window_install")
         || name == "astral_local_verified_recovery_release_total"
-        || name == "astral_unified_node_lease_worker_live"
-        || name == "astral_unified_governance_completed_redelivery_total"
+        || name == REDELIVERY
         || name == "astral_unified_governance_published_delivery_total"
         || name == "astral_unified_governance_publication_failed_total"
 }
@@ -828,7 +826,7 @@ async fn fresh_isolated_cluster(pool: &MySqlPool) -> (FenceMembership, Authoriza
         id(),
         db.fingerprint(),
         NonZeroU64::MIN,
-        [FenceMember::new(node_id, signer.verifying_key().to_bytes()).unwrap()],
+        [FenceMember::new(node_id, node_id, signer.verifying_key().to_bytes()).unwrap()],
     )
     .unwrap();
     let mut tx = pool.begin().await.unwrap();
@@ -1035,14 +1033,10 @@ struct NodeRuntime {
     _identity: NodeIdentity,
     worker: Option<GovernanceFenceNodeWorker>,
     ownership: Option<Arc<GovernanceFenceNodeOwnership>>,
-    lease_worker: Option<GovernanceFenceLeaseWorker>,
     _session: SessionFenceVerifier,
 }
 impl NodeRuntime {
     async fn shutdown(mut self) {
-        if let Some(lease_worker) = self.lease_worker.take() {
-            let _ = lease_worker.shutdown().await;
-        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.shutdown().await;
         }
@@ -1139,11 +1133,7 @@ async fn start_owned_recovered_node(
         Duration::from_secs(5),
     )
     .await;
-    let ownership = Arc::new(
-        GovernanceFenceNodeOwnership::acquire(&node, Duration::from_secs(10))
-            .await
-            .unwrap(),
-    );
+    let ownership = Arc::new(GovernanceFenceNodeOwnership::isolated_fixture(&node).unwrap());
     lease_trace("recovery", start, json!({"event": "ownership_acquired"}));
     governance.observer().check().await.unwrap();
     let _ = wait_node_subscription(
@@ -1256,10 +1246,9 @@ async fn start_owned_recovered_node(
             .await
             .unwrap();
         verified
-            .install_owned_candidate_service_lease(&ownership_observation, LEASE_VALID_FOR)
+            .install_owned_recovery_window(&ownership_observation, LEASE_VALID_FOR)
             .unwrap();
         let completion = verified.prepare_recovery_completion(&observed).unwrap();
-        drop(verified);
         drop(locked);
         tx.rollback().await.unwrap();
         completion
@@ -1269,8 +1258,7 @@ async fn start_owned_recovered_node(
         .persist_member_transition(&completion, Duration::from_secs(30))
         .await
         .unwrap();
-    let epoch = node
-        .release_recovered_fences(&observed, &completion)
+    node.release_recovered_fences(&observed, &completion)
         .unwrap();
     let mut finished_completed = Vec::new();
     for (plan, request_digest, published) in &recovered_plans {
@@ -1317,38 +1305,17 @@ async fn start_owned_recovered_node(
         consuming,
         "subscription did not become Consuming after recovery"
     );
-    let renew_start = Instant::now();
-    node.renew_owned_mixed_candidate_service_lease(
-        &ownership,
-        &session,
-        &epoch,
-        LEASE_VALID_FOR,
-        LEASE_TIMEOUT,
-    )
-    .await
-    .unwrap();
+    // This fixture controls the local horizon. The separate three-process
+    // suite verifies the replicated owner and the live clock.
+    if matches!(lease_mode, LeaseMode::Continuous) {
+        let end = Instant::now() + Duration::from_secs(600);
+        fence.bind_generation(Arc::new(move || Some(end))).unwrap();
+    }
     lease_trace(
         "recovery",
         start,
-        json!({"event": "initial_owned_lease_renewal", "elapsed_ms": renew_start.elapsed().as_millis(),
-            "lease": sample_lease(&fence, start)}),
+        json!({"event":"qualification","view":sample_lease(&fence,start)}),
     );
-    let lease_worker = match lease_mode {
-        LeaseMode::Continuous => Some(
-            GovernanceFenceLeaseWorker::start_owned(
-                Arc::clone(&node),
-                Arc::clone(&ownership),
-                &session,
-                &worker,
-                LEASE_VALID_FOR,
-                LEASE_TIMEOUT,
-                LEASE_INTERVAL,
-            )
-            .await
-            .unwrap(),
-        ),
-        LeaseMode::OneShot => None,
-    };
     let report = RecoveryReport {
         member_before,
         member_after_ensure,
@@ -1368,7 +1335,6 @@ async fn start_owned_recovered_node(
             _identity: identity,
             worker: Some(worker),
             ownership: Some(ownership),
-            lease_worker,
             _session: session,
         },
         report,
@@ -1396,7 +1362,7 @@ async fn setup_base_env(pool: &MySqlPool) -> BaseEnv {
     let governance_pub = governance_key(config.signing_seed);
     let max_bindings = config.limits.max_bindings;
     let witness = setup_witness_rollback(pool, &authority(), governance_pub, max_bindings).await;
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(128, 128).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(128, 128).unwrap());
     let ctx = build_service(
         pool,
         clone_config(&config),
@@ -1520,10 +1486,6 @@ async fn run_production_case(
         "subscription",
         start,
     );
-    let lease_monitor = runtime
-        .lease_worker
-        .as_ref()
-        .map(|w| spawn_watch_monitor(w.observation(), "lease_worker", start));
     lease_trace(
         "runtime",
         start,
@@ -1551,8 +1513,9 @@ async fn run_production_case(
         &env.h.context,
         &env.h.secret,
         &batch,
-        false,
-    );
+        None,
+    )
+    .await;
     let plan = FencePlan::prepare(trusted.request().batch(), env.membership.clone()).unwrap();
     let context = SessionFenceContext::new("case3b-r1r5".into(), batch.batch.to_string()).unwrap();
     let publisher =
@@ -1763,6 +1726,13 @@ async fn run_production_case(
         applied_wait,
     )
     .await;
+    let (runtime, replacement) = if applied.is_some() && matches!(lease_mode, LeaseMode::Continuous)
+    {
+        let (node, service) = recover_applied(&env, &pool, runtime, &plan, &metrics_trace).await;
+        (node, Some(service))
+    } else {
+        (runtime, None)
+    };
     let observed_op_status = runtime
         .fence
         .operation_status(plan.batch_id(), *plan.batch_digest())
@@ -1810,11 +1780,11 @@ async fn run_production_case(
 
     let mut post_release_dispatched: Option<bool> = None;
     let post_payment = if applied.is_some() {
+        let ctx = replacement.as_ref().expect("post-release authority");
         match case_mode {
             CaseMode::B => {
                 let write = env.h.admit_body(PAY).await;
-                let probe = env
-                    .ctx
+                let probe = ctx
                     .service
                     .probe_sdk_write(&env.h.admission, &write)
                     .await
@@ -1829,7 +1799,7 @@ async fn run_production_case(
                 label
             }
             _ => {
-                let pay = run_payment(&env.ctx.service, &env.h, &pool).await;
+                let pay = run_payment(&ctx.service, &env.h, &pool).await;
                 assert_eq!(pay.outcome, "MatchingDeny");
                 assert!(!pay.dispatched);
                 post_release_dispatched = Some(pay.dispatched);
@@ -1909,9 +1879,6 @@ async fn run_production_case(
     });
     println!("CASE3B_R1R5 {}", result);
 
-    if let Some(monitor) = lease_monitor {
-        monitor.abort();
-    }
     sub_monitor.abort();
     runtime.shutdown().await;
 }
@@ -2226,10 +2193,6 @@ async fn case_3b_r2_external_witness_formal_recovery() {
         "subscription",
         start,
     );
-    let lease_monitor = runtime
-        .lease_worker
-        .as_ref()
-        .map(|w| spawn_watch_monitor(w.observation(), "lease_worker", start));
 
     let batch = build_pay_deny_batch(&pool, &env.h).await;
     let (_headers, trusted) = bind_governance(
@@ -2237,8 +2200,9 @@ async fn case_3b_r2_external_witness_formal_recovery() {
         &env.h.context,
         &env.h.secret,
         &batch,
-        false,
-    );
+        None,
+    )
+    .await;
     let plan = FencePlan::prepare(trusted.request().batch(), env.membership.clone()).unwrap();
     let context = SessionFenceContext::new("case3b-r2".into(), batch.batch.to_string()).unwrap();
     let publisher =
@@ -2396,38 +2360,15 @@ async fn case_3b_r2_external_witness_formal_recovery() {
     assert_eq!(completed_witness_gen, 2);
 
     sub_monitor.abort();
-    if let Some(monitor) = lease_monitor {
-        monitor.abort();
-    }
     runtime.shutdown().await;
 
-    let new_fence = Arc::new(LocalRequestFence::new_with_required_service_lease(128, 128).unwrap());
-    let new_ctx = new_context(&env, &pool, new_fence.clone());
-    let pinned_generation = next_recovery_generation(&pool, &env.membership, env.node_id).await;
-    let second_incarnation = id();
-    let (runtime2, recovery) = start_owned_recovered_node(RecoveryNodeConfig {
-        pool: &pool,
-        ctx: &new_ctx,
-        governance: &env.witness.governance,
-        membership: &env.membership,
-        node_id: env.node_id,
-        incarnation: second_incarnation,
-        generation: pinned_generation,
-        governance_pub: env.governance_pub,
-        fence: new_fence.clone(),
-        lease_mode: LeaseMode::Continuous,
-        start,
-    })
-    .await;
+    let (runtime2, new_ctx, recovery, pinned_generation, second_incarnation) =
+        restart(&env, &pool, start).await;
     let sub_monitor2 = spawn_watch_monitor(
         runtime2.worker.as_ref().unwrap().observation(),
         "subscription",
         start,
     );
-    let lease_monitor2 = runtime2
-        .lease_worker
-        .as_ref()
-        .map(|w| spawn_watch_monitor(w.observation(), "lease_worker", start));
     let recovery_claims = recovery_claim_rows(&pool, batch.batch).await;
     let recovery_sets = recovery_set_count(&pool, env.node_id).await;
     let participant_after_recovery = participant_snapshot(&pool, batch.batch, env.node_id).await;
@@ -2567,9 +2508,6 @@ async fn case_3b_r2_external_witness_formal_recovery() {
     });
     println!("CASE3B_R1R5 {}", result);
 
-    if let Some(monitor) = lease_monitor2 {
-        monitor.abort();
-    }
     sub_monitor2.abort();
     runtime2.shutdown().await;
 }
@@ -2609,10 +2547,6 @@ async fn case_3b_r5_redelivery_recovery_probe() {
         "subscription",
         start,
     );
-    let lease_monitor = runtime
-        .lease_worker
-        .as_ref()
-        .map(|w| spawn_watch_monitor(w.observation(), "lease_worker", start));
 
     let batch = build_pay_deny_batch(&pool, &env.h).await;
     let (_headers, trusted) = bind_governance(
@@ -2620,8 +2554,9 @@ async fn case_3b_r5_redelivery_recovery_probe() {
         &env.h.context,
         &env.h.secret,
         &batch,
-        false,
-    );
+        None,
+    )
+    .await;
     let plan = FencePlan::prepare(trusted.request().batch(), env.membership.clone()).unwrap();
     let context = SessionFenceContext::new("case3b-r5".into(), batch.batch.to_string()).unwrap();
     let publisher =
@@ -2733,6 +2668,18 @@ async fn case_3b_r5_redelivery_recovery_probe() {
     )
     .await
     .expect("first production publication did not reach APPLIED");
+    sub_monitor.abort();
+    let (runtime, replacement) = recover_applied(&env, &pool, runtime, &plan, &metrics_trace).await;
+    let sub_monitor = spawn_watch_monitor(
+        runtime.worker.as_ref().unwrap().observation(),
+        "subscription",
+        start,
+    );
+    let prior_settlements = metric_event_count(&metrics_trace.events, REDELIVERY);
+    let publisher =
+        LapinGovernanceFencePublisher::new(runtime.connection.create_channel().await.unwrap())
+            .await
+            .unwrap();
     let operation_status_before_redelivery = wait_operation_status(
         &runtime.fence,
         plan.batch_id(),
@@ -2770,8 +2717,8 @@ async fn case_3b_r5_redelivery_recovery_probe() {
     let redelivery_1_confirmed = outcome == GovernanceFencePublishOutcome::Confirmed;
     let redelivery_1_consumed = wait_metric_count(
         &metrics_trace.events,
-        "astral_unified_governance_completed_redelivery_total",
-        1,
+        REDELIVERY,
+        prior_settlements + 1,
         Duration::from_secs(8),
     )
     .await;
@@ -2785,7 +2732,7 @@ async fn case_3b_r5_redelivery_recovery_probe() {
             "confirmed": redelivery_1_confirmed,
             "consumed": redelivery_1_consumed,
             "elapsed_ms": publish_started.elapsed().as_millis(),
-            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, "astral_unified_governance_completed_redelivery_total"),
+            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, REDELIVERY),
             "participant": participant_json(&participant_snapshot(&pool, batch.batch, env.node_id).await),
             "lease": sample_lease(&runtime.fence, start)}),
     );
@@ -2793,14 +2740,14 @@ async fn case_3b_r5_redelivery_recovery_probe() {
     assert!(redelivery_1_consumed);
 
     let (_reconcile_headers, reconcile_trusted) = bind_governance(
-        &env.ctx.service,
+        &replacement.service,
         &env.h.context,
         &env.h.secret,
         &batch,
-        true,
-    );
-    let reconcile_result = env
-        .ctx
+        Some(&trusted),
+    )
+    .await;
+    let reconcile_result = replacement
         .service
         .reconcile_governance(&reconcile_trusted)
         .await;
@@ -2831,38 +2778,15 @@ async fn case_3b_r5_redelivery_recovery_probe() {
     assert!(source_matches_before_recovery);
 
     sub_monitor.abort();
-    if let Some(monitor) = lease_monitor {
-        monitor.abort();
-    }
     runtime.shutdown().await;
 
-    let new_fence = Arc::new(LocalRequestFence::new_with_required_service_lease(128, 128).unwrap());
-    let new_ctx = new_context(&env, &pool, new_fence.clone());
-    let pinned_generation = next_recovery_generation(&pool, &env.membership, env.node_id).await;
-    let second_incarnation = id();
-    let (runtime2, recovery) = start_owned_recovered_node(RecoveryNodeConfig {
-        pool: &pool,
-        ctx: &new_ctx,
-        governance: &env.witness.governance,
-        membership: &env.membership,
-        node_id: env.node_id,
-        incarnation: second_incarnation,
-        generation: pinned_generation,
-        governance_pub: env.governance_pub,
-        fence: new_fence.clone(),
-        lease_mode: LeaseMode::Continuous,
-        start,
-    })
-    .await;
+    let (runtime2, new_ctx, recovery, pinned_generation, second_incarnation) =
+        restart(&env, &pool, start).await;
     let sub_monitor2 = spawn_watch_monitor(
         runtime2.worker.as_ref().unwrap().observation(),
         "subscription",
         start,
     );
-    let lease_monitor2 = runtime2
-        .lease_worker
-        .as_ref()
-        .map(|w| spawn_watch_monitor(w.observation(), "lease_worker", start));
     let operation_status_after_recovery = runtime2
         .fence
         .operation_status(plan.batch_id(), *plan.batch_digest())
@@ -2902,8 +2826,8 @@ async fn case_3b_r5_redelivery_recovery_probe() {
     let redelivery_2_confirmed = outcome2 == GovernanceFencePublishOutcome::Confirmed;
     let redelivery_2_consumed = wait_metric_count(
         &metrics_trace.events,
-        "astral_unified_governance_completed_redelivery_total",
-        2,
+        REDELIVERY,
+        prior_settlements + 2,
         Duration::from_secs(8),
     )
     .await;
@@ -2921,7 +2845,7 @@ async fn case_3b_r5_redelivery_recovery_probe() {
             "confirmed": redelivery_2_confirmed,
             "consumed": redelivery_2_consumed,
             "elapsed_ms": redelivery_2_started.elapsed().as_millis(),
-            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, "astral_unified_governance_completed_redelivery_total"),
+            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, REDELIVERY),
             "worker_state": worker_state_after_redelivery2,
             "fence_isolated": runtime2.fence.is_isolated().ok(),
             "lease": sample_lease(&runtime2.fence, start)}),
@@ -3007,15 +2931,12 @@ async fn case_3b_r5_redelivery_recovery_probe() {
         "trace_stages": stages,
         "completed_redelivery_count": metric_event_count(
             &metrics_trace.events,
-            "astral_unified_governance_completed_redelivery_total",
+            REDELIVERY,
         ),
         "lease_events": lease_events,
     });
     println!("CASE3B_R1R5 {}", result);
 
-    if let Some(monitor) = lease_monitor2 {
-        monitor.abort();
-    }
     sub_monitor2.abort();
     runtime2.shutdown().await;
 
@@ -3077,10 +2998,6 @@ async fn case_3b_r5_unacked_requeue_recovery() {
         "subscription",
         start,
     );
-    let lease_monitor = runtime
-        .lease_worker
-        .as_ref()
-        .map(|w| spawn_watch_monitor(w.observation(), "lease_worker", start));
 
     let batch = build_pay_deny_batch(&pool, &env.h).await;
     let (_headers, trusted) = bind_governance(
@@ -3088,8 +3005,9 @@ async fn case_3b_r5_unacked_requeue_recovery() {
         &env.h.context,
         &env.h.secret,
         &batch,
-        false,
-    );
+        None,
+    )
+    .await;
     let plan = FencePlan::prepare(trusted.request().batch(), env.membership.clone()).unwrap();
     let context =
         SessionFenceContext::new("case3b-r5-unacked".into(), batch.batch.to_string()).unwrap();
@@ -3167,6 +3085,19 @@ async fn case_3b_r5_unacked_requeue_recovery() {
     )
     .await
     .expect("initial publication did not reach APPLIED");
+    sub_monitor.abort();
+    let (runtime, _replacement) =
+        recover_applied(&env, &pool, runtime, &plan, &metrics_trace).await;
+    let sub_monitor = spawn_watch_monitor(
+        runtime.worker.as_ref().unwrap().observation(),
+        "subscription",
+        start,
+    );
+    let prior_settlements = metric_event_count(&metrics_trace.events, REDELIVERY);
+    let publisher =
+        LapinGovernanceFencePublisher::new(runtime.connection.create_channel().await.unwrap())
+            .await
+            .unwrap();
     let operation_status_before_requeue = wait_operation_status(
         &runtime.fence,
         plan.batch_id(),
@@ -3253,11 +3184,7 @@ async fn case_3b_r5_unacked_requeue_recovery() {
     let requeue_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < requeue_deadline {
         let ready = fence_queue_ready(&inspect_channel, &queue_name).await;
-        if ready >= 1
-            && metric_event_count(
-                &metrics_trace.events,
-                "astral_unified_governance_completed_redelivery_total",
-            ) == 0
+        if ready >= 1 && metric_event_count(&metrics_trace.events, REDELIVERY) == prior_settlements
         {
             ready_restored = true;
             break;
@@ -3268,11 +3195,7 @@ async fn case_3b_r5_unacked_requeue_recovery() {
         let receiver = runtime.worker.as_ref().unwrap().observation();
         format!("{:?}", *receiver.borrow())
     };
-    let lease_worker_state_after_requeue = runtime
-        .lease_worker
-        .as_ref()
-        .map(|w| format!("{:?}", *w.observation().borrow()))
-        .unwrap_or_else(|| "None".to_string());
+    let qualification_after_requeue = sample_lease(&runtime.fence, start);
     let fence_isolated_after_requeue = runtime.fence.is_isolated().ok();
     let ready_after_requeue = fence_queue_ready(&inspect_channel, &queue_name).await;
     lease_trace(
@@ -3291,9 +3214,9 @@ async fn case_3b_r5_unacked_requeue_recovery() {
             "killed_at_ms": killed_at_ms,
             "ready_after_requeue": ready_after_requeue,
             "ready_restored": ready_restored,
-            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, "astral_unified_governance_completed_redelivery_total"),
+            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, REDELIVERY),
             "worker_state": worker_state_after_requeue,
-            "lease_worker_state": lease_worker_state_after_requeue,
+            "qualification": qualification_after_requeue,
             "fence_isolated": fence_isolated_after_requeue,
             "lease": sample_lease(&runtime.fence, start)}),
     );
@@ -3302,52 +3225,26 @@ async fn case_3b_r5_unacked_requeue_recovery() {
     assert!(blocked_worker_connection.is_some());
     assert!(ready_restored);
     assert_eq!(
-        metric_event_count(
-            &metrics_trace.events,
-            "astral_unified_governance_completed_redelivery_total"
-        ),
-        0
+        metric_event_count(&metrics_trace.events, REDELIVERY),
+        prior_settlements
     );
 
     sub_monitor.abort();
-    if let Some(monitor) = lease_monitor {
-        monitor.abort();
-    }
     drop(inspect_channel);
     drop(admin_conn);
     runtime.shutdown().await;
 
-    let new_fence = Arc::new(LocalRequestFence::new_with_required_service_lease(128, 128).unwrap());
-    let new_ctx = new_context(&env, &pool, new_fence.clone());
-    let pinned_generation = next_recovery_generation(&pool, &env.membership, env.node_id).await;
-    let second_incarnation = id();
-    let (runtime2, recovery) = start_owned_recovered_node(RecoveryNodeConfig {
-        pool: &pool,
-        ctx: &new_ctx,
-        governance: &env.witness.governance,
-        membership: &env.membership,
-        node_id: env.node_id,
-        incarnation: second_incarnation,
-        generation: pinned_generation,
-        governance_pub: env.governance_pub,
-        fence: new_fence.clone(),
-        lease_mode: LeaseMode::Continuous,
-        start,
-    })
-    .await;
+    let (runtime2, new_ctx, recovery, pinned_generation, second_incarnation) =
+        restart(&env, &pool, start).await;
     let sub_monitor2 = spawn_watch_monitor(
         runtime2.worker.as_ref().unwrap().observation(),
         "subscription",
         start,
     );
-    let lease_monitor2 = runtime2
-        .lease_worker
-        .as_ref()
-        .map(|w| spawn_watch_monitor(w.observation(), "lease_worker", start));
     let redelivery_consumed_after_recovery = wait_metric_count(
         &metrics_trace.events,
-        "astral_unified_governance_completed_redelivery_total",
-        1,
+        REDELIVERY,
+        prior_settlements + 1,
         Duration::from_secs(10),
     )
     .await;
@@ -3366,8 +3263,9 @@ async fn case_3b_r5_unacked_requeue_recovery() {
         &env.h.context,
         &env.h.secret,
         &batch,
-        true,
-    );
+        Some(&trusted),
+    )
+    .await;
     let reconcile_ok = new_ctx
         .service
         .reconcile_governance(&reconcile_trusted)
@@ -3392,7 +3290,7 @@ async fn case_3b_r5_unacked_requeue_recovery() {
             "recovery_set_count": recovery_sets,
             "recovery_claims": recovery_claims,
             "redelivery_consumed_after_recovery": redelivery_consumed_after_recovery,
-            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, "astral_unified_governance_completed_redelivery_total"),
+            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, REDELIVERY),
             "queue_ready_after_recovery": ready_after_recovery,
             "reconcile_ok": reconcile_ok,
             "require_confirmed": require_confirmed,
@@ -3449,7 +3347,7 @@ async fn case_3b_r5_unacked_requeue_recovery() {
             "ready_after_requeue": ready_after_requeue,
             "ready_restored": ready_restored,
             "worker_state": worker_state_after_requeue,
-            "lease_worker_state": lease_worker_state_after_requeue,
+            "qualification": qualification_after_requeue,
             "fence_isolated": fence_isolated_after_requeue,
             "completed_redelivery_metric": 0,
         },
@@ -3462,7 +3360,7 @@ async fn case_3b_r5_unacked_requeue_recovery() {
             "recovery_claims": recovery_claims,
             "finished_completed": recovery.finished_completed,
             "redelivery_consumed_after_recovery": redelivery_consumed_after_recovery,
-            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, "astral_unified_governance_completed_redelivery_total"),
+            "completed_redelivery_metric": metric_event_total(&metrics_trace.events, REDELIVERY),
             "queue_ready_after_recovery": ready_after_recovery,
         },
         "reconcile": {
@@ -3489,15 +3387,12 @@ async fn case_3b_r5_unacked_requeue_recovery() {
         "trace_stages": stages,
         "completed_redelivery_count": metric_event_count(
             &metrics_trace.events,
-            "astral_unified_governance_completed_redelivery_total",
+            REDELIVERY,
         ),
         "lease_events": lease_events,
     });
     println!("CASE3B_R1R5 {}", result);
 
-    if let Some(monitor) = lease_monitor2 {
-        monitor.abort();
-    }
     sub_monitor2.abort();
     drop(inspect_channel2);
     runtime2.shutdown().await;

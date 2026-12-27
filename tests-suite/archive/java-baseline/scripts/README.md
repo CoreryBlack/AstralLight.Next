@@ -42,7 +42,7 @@ bash run_benchmark_full.sh
 
 ### 2.1 跨系统对比基准一键脚本（comparison-5x-run.sh）
 
-自包含版：自动启动 MySQL/Redis/OPA 容器、等待健康、导入 schema（如空）、
+归档脚本要求已有隔离的历史测试库。脚本启动 MySQL/Redis/OPA 容器、等待健康、
 采集硬件快照，然后运行 N 次对比基准（默认 5×，fresh state 独立重复），
 每次运行后复制结果目录、汇总 `summary.csv`，并合并 LaTeX 表格。
 
@@ -71,8 +71,7 @@ bash Docs/实验/基准测试/scripts/comparison-5x-run.sh --dry-run       # 仅
 
 **远端部署版**：`remote-comparison-5x-run.sh` 为适配 `AstralLight-benchmark/` 工作区
 （脚本置于 `AstralLight-benchmark/scripts/`）的版本，`REPO_DIR` 推导已调整；
-连同 `docker-compose-benchmark.yml`、`full_schema_v4.sql`、`import-schema.sh` 一起
-拷贝到远端 `scripts/` 目录即可一键运行。
+旧建库文件和导入入口已删除。统一授权新库不适用于这些 Java 历史基准。
 
 > ⚠️ 新开关依赖 BenchmarkRunner 已支持 `-Dbenchmark.rq2.only` / `-Dbenchmark.appendix.only`，
 > 请使用本仓库最新代码构建的 jar。

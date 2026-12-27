@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use astral_db::OrgAuthorityRead;
 use astral_types::{
-    BindingLayer, CanonicalGrant, DomainScopeRequirement, Effect, GrantEffect, GrantId,
-    GrantProvenance, GrantRevision, GrantSourceKind, GrantState, PolicyContext, PolicyDecision,
-    PolicyError, PublicationSeal, PublishedAggregateManifestSummary, PublishedCardAuthorization,
-    PublishedCardAuthorizationGate, PublishedCardEvidenceScope, PublishedEvidenceGateStatus,
-    TenantScope, ValidityWindow, VerifiedPublishedGrantRecord, AUTHORIZATION_COMPILER_VERSION,
+    BindingLayer, CanonicalGrant, GrantEffect, GrantId, GrantProvenance, GrantRevision,
+    GrantSourceKind, GrantState, PolicyContext, PolicyDecision, PolicyError, PublicationSeal,
+    PublishedAggregateManifestSummary, PublishedCardAuthorization, PublishedCardAuthorizationGate,
+    PublishedCardEvidenceScope, PublishedEvidenceGateStatus, TenantScope, ValidityWindow,
+    VerifiedPublishedGrantRecord, AUTHORIZATION_COMPILER_VERSION,
 };
-use policy_engine::{OrgAuthorityRead, RuleRepository};
 
 #[derive(Clone, Copy)]
 enum ReadMode {
@@ -179,8 +179,7 @@ impl PublishedRepo {
     }
 }
 
-#[async_trait::async_trait]
-impl RuleRepository for PublishedRepo {
+impl PublishedRepo {
     async fn load_published_card_authorization(
         &self,
         scope: &PublishedCardEvidenceScope,
@@ -213,10 +212,6 @@ impl RuleRepository for PublishedRepo {
 
     async fn check_card_active(&self, _ctx: &PolicyContext) -> Result<bool, PolicyError> {
         Ok(self.state.card_active.load(Ordering::SeqCst))
-    }
-
-    async fn is_active_global_admin(&self, _user_id: i64) -> Result<bool, PolicyError> {
-        Ok(false)
     }
 
     async fn load_org_authorization(
@@ -337,18 +332,6 @@ pub fn ready_evidence(
     evidence
 }
 
-pub fn assert_allow(decision: &PolicyDecision) {
-    assert!(decision.allowed, "expected ALLOW, got {}", decision.reason);
-    assert_eq!(decision.reason, "PUBLISHED_EVIDENCE_ALLOW");
-    let step = decision
-        .evaluation_path
-        .iter()
-        .rev()
-        .find(|step| step.phase == "PUBLISHED_EVIDENCE" && step.result == Effect::Allow)
-        .expect("published ALLOW step must exist");
-    assert_eq!(step.source.as_deref(), Some("RULE_SET_BASE"));
-}
-
 pub fn assert_deny(decision: &PolicyDecision, reason: &str) {
     assert!(!decision.allowed, "expected DENY, got {}", decision.reason);
     assert_eq!(decision.reason, reason);
@@ -377,18 +360,31 @@ pub fn strict_context(
         .build()
 }
 
-pub fn strict_scope(
-    tenant_id: i64,
-    card_id: i64,
-    user_id: i64,
-    domain_id: Option<i64>,
-) -> PublishedCardEvidenceScope {
-    PublishedCardEvidenceScope {
-        tenant_id,
-        card_id,
-        user_filter: Some(user_id),
-        domain: domain_id
-            .map(DomainScopeRequirement::ExactlySome)
-            .unwrap_or(DomainScopeRequirement::Unconstrained),
-    }
+#[tokio::test]
+async fn published_fixture_distinguishes_ready_from_missing() {
+    let repo = PublishedRepo::ready_empty_without_scope_recording(1, 2);
+    let ctx = strict_context(3, 2, 1, None, "audit:4", "read");
+    assert!(repo.check_card_active(&ctx).await.unwrap());
+    assert!(matches!(
+        repo.load_org_authorization(&ctx).await,
+        Ok(OrgAuthorityRead::Unmanaged)
+    ));
+    let mut scope = PublishedCardEvidenceScope {
+        tenant_id: 1,
+        card_id: 2,
+        user_filter: Some(3),
+        domain: astral_types::DomainScopeRequirement::Unconstrained,
+    };
+    assert!(repo
+        .load_published_card_authorization(&scope)
+        .await
+        .unwrap()
+        .is_some());
+    scope.tenant_id = 4;
+    assert!(repo
+        .load_published_card_authorization(&scope)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(repo.published_reads(), 2);
 }

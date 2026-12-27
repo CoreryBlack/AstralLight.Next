@@ -115,11 +115,11 @@ impl<'db> LockedAuthenticatedActorPolicyScope<'_, 'db> {
                 if digest != context.body_digest { return Err(Error::Conflict); }
             }
             let user: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT user_id FROM unified_auth_user WHERE user_id=? FOR UPDATE",
+                "SELECT user_id FROM memory_user WHERE user_id=? FOR UPDATE",
             ).bind(target.user_id.as_bytes().as_slice()).fetch_optional(&mut **tx)
                 .await.map_err(|_| Error::Unknown)?;
             let identity: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT user_id FROM unified_auth_identity_card WHERE identity_card_id=? FOR UPDATE",
+                "SELECT user_id FROM memory_identity_card WHERE identity_card_id=? FOR UPDATE",
             ).bind(target.identity_card_id.as_bytes().as_slice()).fetch_optional(&mut **tx)
                 .await.map_err(|_| Error::Unknown)?;
             let credential: Option<Vec<u8>> = sqlx::query_scalar(

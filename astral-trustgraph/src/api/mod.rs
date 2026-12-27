@@ -5,7 +5,7 @@ use sqlx::MySqlPool;
 
 use astral_common::error::AppError;
 use astral_db::{
-    cached_load_published_card_grant_evidence, sod_load_card_tenant, AuthorizationEvidenceError,
+    load_published_card_grant_evidence, sod_load_card_tenant, AuthorizationEvidenceError,
 };
 use astral_types::{
     get_alias_sources, parse_resource_key, AstralError, CanonicalGrant, DomainScopeRequirement,
@@ -47,10 +47,7 @@ pub(crate) async fn require_platform_admin(
 // ===== 诊断端点共享：卡级已发布证据读取 + 统一 ALLOW-only 匹配器 =====
 //
 // simulation（what-if 仿真）使用同一数据源与匹配语义，避免实现漂移：
-// - 数据源：Rust-owned published card evidence（读取经
-//   `astral_db::cached_load_published_card_grant_evidence`：进程内 evidence
-//   缓存 + 指针对牌，miss/漂移回源严格 reader——后者在单个短事务内 FOR
-//   UPDATE 锁定当前指针并整链校验）；不存在 legacy 快照 / raw source 回退；
+// 保留业务的诊断读取只使用锁定的已发布证据，失败时拒绝。
 // - 匹配器：`policy_engine` 内部同名私有 fn（engine.rs
 //   `match_published_effective_grant`，未导出）的 trustgraph 镜像；复用
 //   astral-types 导出的 `parse_resource_key` / `get_alias_sources`，
@@ -88,13 +85,13 @@ fn published_evidence_error_code(error: &AuthorizationEvidenceError) -> &'static
 /// - 卡级 lens：`user_filter: None` + `DomainScopeRequirement::Unconstrained`
 ///   （先例：astral-db `permission_query::load_card_permission_summaries` 与
 ///   `sod_check::check_sod_conflict`）；请求侧 user/domain 边界由匹配器施加；
-/// - 读取经进程内 evidence 缓存 + 指针对牌（miss/漂移回源严格 reader）；
+/// - 读取锁定的已发布证据；
 ///   Ready 证据再过一次合同校验（纵深防御，对齐 SoD/卡摘要读路径）；形状
 ///   矛盾 → corrupt 观测。
 pub(crate) async fn load_diagnostic_card_evidence(
     db: &MySqlPool,
     card_id: i64,
-) -> Result<std::sync::Arc<PublishedCardAuthorization>, PublishedEvidenceUnavailable> {
+) -> Result<PublishedCardAuthorization, PublishedEvidenceUnavailable> {
     let tenant_id = match sod_load_card_tenant(db, card_id).await {
         Ok(tenant_id) => tenant_id,
         Err(error) => {
@@ -116,7 +113,7 @@ pub(crate) async fn load_diagnostic_card_evidence(
         user_filter: None,
         domain: DomainScopeRequirement::Unconstrained,
     };
-    let evidence = match cached_load_published_card_grant_evidence(db, &scope).await {
+    let evidence = match load_published_card_grant_evidence(db, &scope).await {
         Ok(evidence) => evidence,
         Err(error) => {
             tracing::warn!(
@@ -225,9 +222,7 @@ pub mod cross_org_grants;
 pub mod delegation;
 pub mod departments;
 pub mod inheritance;
-pub(crate) mod integrations;
 pub mod org_authorities;
-pub mod permission_check;
 pub mod personal_permissions;
 pub mod platform_packages;
 pub mod rule_sets;
@@ -602,3 +597,7 @@ mod evidence_matcher_tests {
         .is_some());
     }
 }
+
+pub mod governance_routes;
+
+pub mod memory_v1_permission;

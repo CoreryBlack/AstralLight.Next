@@ -106,9 +106,13 @@ pub(super) async fn lock_refresh_candidate(
     tx: &mut Transaction<'_, MySql>,
     refresh: &VerifiedUnifiedRefresh,
     observed_at: i64,
-) -> Result<RefreshSessionCandidate, SessionCandidateError> {
+) -> Result<(RefreshSessionCandidate, AuthorizationId, NonZeroU64), SessionCandidateError> {
     let capture = load_rows(tx, expected_refresh(refresh)?, true).await?;
-    capture.candidate(observed_at)
+    let source = capture.candidate(observed_at)?;
+    // load_rows locked this session and candidate checked the credential's
+    // owner, generation and state. Keep those exact fields together.
+    let session = capture.session.ok_or(SessionCandidateError::Missing)?;
+    Ok((source, session.credential_id, session.credential_generation))
 }
 
 async fn capture_inner(

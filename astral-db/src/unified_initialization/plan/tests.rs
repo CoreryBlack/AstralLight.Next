@@ -32,9 +32,9 @@ fn spec() -> UnifiedInitialSpec {
         confirmed_at: 100, evidence_reference: "isolated-review".into(),
         resources: vec![
             UnifiedInitialResource { resource: "user_profile".into(), actions: vec!["read".into()] },
-            UnifiedInitialResource { resource: "binding".into(), actions: vec!["create".into(), "confirm".into(), "remove".into(), "create-overlay-only".into()] },
-            UnifiedInitialResource { resource: "rule_set".into(), actions: vec!["version-publish".into(), "confirm-change".into(), "create".into(), "read".into()] },
-            UnifiedInitialResource { resource: "user_card".into(), actions: vec!["create".into(), "read".into()] },
+            UnifiedInitialResource { resource: "binding".into(), actions: vec!["create".into(), "confirm".into(), "remove".into(), "revoke-confirmation".into(),"create-overlay-only".into()] },
+            UnifiedInitialResource { resource: "rule_set".into(), actions: vec!["version-publish".into(), "retire".into(),"confirm-change".into(), "create".into(), "read".into()] },
+            UnifiedInitialResource { resource: "user_card".into(), actions: vec!["create".into(), "read".into(),"enable".into(),"disable".into()] },
         ],
     }
 }

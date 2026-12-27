@@ -169,13 +169,15 @@ pub fn plan_governance_impact_sequence(
     let full_sets: BTreeSet<_> = batch
         .changes()
         .iter()
-        .filter_map(|change| {
+        .filter(|change| {
             matches!(
-                &change.draft().action,
+                change.draft().action,
                 GovernanceAction::ReplaceRuleSetVersion { .. }
+                    | GovernanceAction::RetireRuleSet
+                    | GovernanceAction::SetUserCardState { .. }
             )
-            .then_some(change.draft().expected_rule_set.rule_set_id)
         })
+        .flat_map(|change| change.draft().rule_sets().iter().map(|h| h.rule_set_id))
         .collect();
     let mut sets = BTreeMap::new();
     let mut seen_bindings = BTreeSet::new();
@@ -221,75 +223,132 @@ pub fn plan_governance_impact_sequence(
     let mut steps = Vec::with_capacity(batch.changes().len());
     for change in batch.changes() {
         let draft = change.draft();
-        let set_id = draft.expected_rule_set.rule_set_id;
-        let bindings = sets
-            .get_mut(&set_id)
-            .ok_or(ImpactSequenceError::Incomplete)?;
-        used.insert(set_id);
-        let (kind, affected) = match &draft.action {
-            GovernanceAction::BindRuleSet {
-                beneficiary_user_id,
-                binding,
-                ..
-            } => {
-                let row = AffectedBindingCandidate {
-                    binding_id: binding.binding_id,
-                    rule_set_id: set_id,
-                    user_card_id: binding.user_card_id,
-                    beneficiary_user_id: *beneficiary_user_id,
-                    tenant_id: draft.target_tenant_id,
-                    owner_scope: binding.owner_scope,
-                    tenant_scope: binding.tenant_scope,
-                    validity: ValidityWindow::normalize_optional(binding.validity),
-                };
-                if !valid(row)
-                    || !seen_bindings.insert(row.binding_id)
-                    || bindings
-                        .values()
-                        .any(|existing| existing.user_card_id == row.user_card_id)
-                {
-                    return Err(ImpactSequenceError::Conflict);
-                }
-                total = total
-                    .checked_add(1)
-                    .ok_or(ImpactSequenceError::BudgetExceeded)?;
-                if total > MAX_CONSUMERS {
-                    return Err(ImpactSequenceError::BudgetExceeded);
-                }
-                bindings.insert(row.binding_id, row);
-                (GovernanceImpactKind::BindingGrant, vec![row])
+        let (kind, affected) = if let GovernanceAction::SetUserCardState {
+            user_card_id,
+            beneficiary_user_id,
+            enable,
+            rule_sets,
+        } = &draft.action
+        {
+            let mut rows = Vec::new();
+            for h in rule_sets {
+                used.insert(h.rule_set_id);
+                let row = sets
+                    .get(&h.rule_set_id)
+                    .and_then(|bs| {
+                        bs.values().find(|b| {
+                            b.user_card_id == *user_card_id
+                                && b.beneficiary_user_id == *beneficiary_user_id
+                        })
+                    })
+                    .ok_or(ImpactSequenceError::Incomplete)?;
+                rows.push(*row);
             }
-            GovernanceAction::UnbindRuleSet {
-                beneficiary_user_id,
-                binding_before,
-                ..
-            } => {
-                let expected = AffectedBindingCandidate {
-                    binding_id: binding_before.binding_id,
-                    rule_set_id: set_id,
-                    user_card_id: binding_before.user_card_id,
-                    beneficiary_user_id: *beneficiary_user_id,
-                    tenant_id: draft.target_tenant_id,
-                    owner_scope: binding_before.owner_scope,
-                    tenant_scope: binding_before.tenant_scope,
-                    validity: ValidityWindow::normalize_optional(binding_before.validity),
-                };
-                if bindings.remove(&expected.binding_id) != Some(expected) {
-                    return Err(ImpactSequenceError::Conflict);
+            (
+                if *enable {
+                    GovernanceImpactKind::BindingGrant
+                } else {
+                    GovernanceImpactKind::BindingRemoval
+                },
+                rows,
+            )
+        } else {
+            let set_id = draft
+                .expected_rule_set
+                .as_ref()
+                .ok_or(ImpactSequenceError::Incomplete)?
+                .rule_set_id;
+            let bindings = sets
+                .get_mut(&set_id)
+                .ok_or(ImpactSequenceError::Incomplete)?;
+            used.insert(set_id);
+            match &draft.action {
+                GovernanceAction::SetUserCardState { .. } => unreachable!(),
+                GovernanceAction::BindRuleSet {
+                    beneficiary_user_id,
+                    binding,
+                    ..
+                } => {
+                    let row = AffectedBindingCandidate {
+                        binding_id: binding.binding_id,
+                        rule_set_id: set_id,
+                        user_card_id: binding.user_card_id,
+                        beneficiary_user_id: *beneficiary_user_id,
+                        tenant_id: draft.target_tenant_id,
+                        owner_scope: binding.owner_scope,
+                        tenant_scope: binding.tenant_scope,
+                        validity: ValidityWindow::normalize_optional(binding.validity),
+                    };
+                    if !valid(row)
+                        || !seen_bindings.insert(row.binding_id)
+                        || bindings
+                            .values()
+                            .any(|existing| existing.user_card_id == row.user_card_id)
+                    {
+                        return Err(ImpactSequenceError::Conflict);
+                    }
+                    total = total
+                        .checked_add(1)
+                        .ok_or(ImpactSequenceError::BudgetExceeded)?;
+                    if total > MAX_CONSUMERS {
+                        return Err(ImpactSequenceError::BudgetExceeded);
+                    }
+                    bindings.insert(row.binding_id, row);
+                    (GovernanceImpactKind::BindingGrant, vec![row])
                 }
-                (GovernanceImpactKind::BindingRemoval, vec![expected])
-            }
-            GovernanceAction::ReplaceRuleSetVersion { .. } => {
-                impact_count = impact_count
-                    .checked_add(bindings.len())
-                    .ok_or(ImpactSequenceError::BudgetExceeded)?;
-                if impact_count > MAX_IMPACT_ROWS {
-                    return Err(ImpactSequenceError::BudgetExceeded);
+                GovernanceAction::ConfirmBinding {
+                    binding: binding_before,
+                    beneficiary_user_id,
+                    ..
                 }
-                (
-                    GovernanceImpactKind::SharedVersionChange,
-                    bindings.values().copied().collect(),
-                )
+                | GovernanceAction::RevokeConfirmation {
+                    binding_before,
+                    beneficiary_user_id,
+                    ..
+                }
+                | GovernanceAction::UnbindRuleSet {
+                    beneficiary_user_id,
+                    binding_before,
+                    ..
+                } => {
+                    let expected = AffectedBindingCandidate {
+                        binding_id: binding_before.binding_id,
+                        rule_set_id: set_id,
+                        user_card_id: binding_before.user_card_id,
+                        beneficiary_user_id: *beneficiary_user_id,
+                        tenant_id: draft.target_tenant_id,
+                        owner_scope: binding_before.owner_scope,
+                        tenant_scope: binding_before.tenant_scope,
+                        validity: ValidityWindow::normalize_optional(binding_before.validity),
+                    };
+                    if bindings.get(&expected.binding_id).copied() != Some(expected) {
+                        return Err(ImpactSequenceError::Conflict);
+                    }
+                    if matches!(draft.action, GovernanceAction::UnbindRuleSet { .. }) {
+                        bindings.remove(&expected.binding_id);
+                    }
+                    (
+                        if matches!(draft.action, GovernanceAction::ConfirmBinding { .. }) {
+                            GovernanceImpactKind::BindingGrant
+                        } else {
+                            GovernanceImpactKind::BindingRemoval
+                        },
+                        vec![expected],
+                    )
+                }
+                GovernanceAction::RetireRuleSet
+                | GovernanceAction::ReplaceRuleSetVersion { .. } => {
+                    impact_count = impact_count
+                        .checked_add(bindings.len())
+                        .ok_or(ImpactSequenceError::BudgetExceeded)?;
+                    if impact_count > MAX_IMPACT_ROWS {
+                        return Err(ImpactSequenceError::BudgetExceeded);
+                    }
+                    (
+                        GovernanceImpactKind::SharedVersionChange,
+                        bindings.values().copied().collect(),
+                    )
+                }
             }
         };
         if kind != GovernanceImpactKind::SharedVersionChange {

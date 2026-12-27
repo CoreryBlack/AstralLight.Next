@@ -124,8 +124,7 @@ pub async fn stage_session_fenced_ack(
     let evidence = ack.material.evidence_digest;
     tokio::time::timeout(timeout, async {
         let tx = snapshot.transaction();
-        authority.verify_in_tx(tx).await.map_err(|_| Error::Unknown)?;
-        let now = crate::unified_authority::database_time(tx).await.map_err(|_| Error::Unknown)?;
+        let now = authority.verified_time(tx).await.map_err(|_| Error::Unknown)?;
         let participant = sqlx::query("SELECT CAST(participant_state AS CHAR) AS participant_state,row_generation,updated_at FROM unified_auth_sf_participant WHERE cluster_id=? AND operation_id=? AND node_id=? FOR UPDATE")
             .bind(cluster_id.as_bytes().as_slice()).bind(operation_id.as_bytes().as_slice())
             .bind(node_id.as_bytes().as_slice()).fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?

@@ -4,24 +4,17 @@ use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
-use policy_engine::PolicyEngine;
+use axum::Router;
 
 use astral_common::audit::{AuditDbWriter, AuditEntry};
 use astral_common::config::{AppConfig, JwtValidationRole};
-use astral_common::contract::ApiResponse;
 use astral_common::error::global_exception_handler;
 use astral_common::middleware::gateway_signature::gateway_signature_middleware;
 use astral_common::tracing::init_tracing;
-use astral_db::connect_and_validate_schema;
-use astral_monitor::{
-    alerts, collector, dashboard, endpoints, notifications, repository::SqlxMonitorRepository,
-    service::MonitorService, AppState,
-};
 
-mod middleware;
+use astral_monitor::{
+    collector, endpoints, repository::SqlxMonitorRepository, service::MonitorService, AppState,
+};
 
 struct MonitorAuditDbWriter {
     pool: sqlx::MySqlPool,
@@ -36,57 +29,12 @@ impl AuditDbWriter for MonitorAuditDbWriter {
     }
 }
 
-#[derive(Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SystemInfo {
-    os: &'static str,
-    arch: &'static str,
-    version: &'static str,
-    uptime_seconds: u64,
-}
-
-async fn metrics_summary(
-    State(state): State<AppState>,
-) -> Result<Json<ApiResponse<serde_json::Value>>, astral_common::error::AppError> {
-    Ok(Json(ApiResponse::success(
-        state.monitor_service.recent_metrics_summary().await?,
-    )))
-}
-
-async fn system_info() -> Json<ApiResponse<SystemInfo>> {
-    Json(ApiResponse::success(SystemInfo {
-        os: std::env::consts::OS,
-        arch: std::env::consts::ARCH,
-        version: env!("CARGO_PKG_VERSION"),
-        uptime_seconds: 0,
-    }))
-}
-
-async fn dashboard_summary(
-    State(state): State<AppState>,
-) -> Result<Json<ApiResponse<serde_json::Value>>, astral_common::error::AppError> {
-    Ok(Json(ApiResponse::success(
-        state.monitor_service.dashboard_summary().await?,
-    )))
-}
-
-fn validate_startup_mode(unified_distributed: bool) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !unified_distributed,
-        "Monitor routes have not migrated to unified distributed authorization"
-    );
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    validate_startup_mode(astral_common::unified_runtime::unified_distributed_runtime_enabled()?)?;
+    astral_common::unified_runtime::require_unified_runtime()?;
     init_tracing();
 
-    astral_common::middleware::permission_check_shared::validate_path_map(
-        middleware::MONITOR_PATH_MAP,
-        "monitor",
-    )?;
+    astral_common::middleware::monitor_routes::validate()?;
 
     // Prometheus 指标暴露：默认 loopback 抓取端口；
     // METRICS_LISTEN_ADDR 覆盖，置空显式禁用。观测失败不影响主服务。
@@ -107,8 +55,9 @@ async fn main() -> anyhow::Result<()> {
         "application",
         JwtValidationRole::Gateway,
     )?);
-    let db = connect_and_validate_schema(&config.database_url).await?;
-    let engine = Arc::new(PolicyEngine::new());
+    let url = std::env::var("ASTRAL_UNIFIED_DATABASE_URL")?;
+    let db = sqlx::MySqlPool::connect(&url).await?;
+    astral_db::validate_monitor_schema_contract(&db).await?;
     astral_common::audit::register_audit_db_writer(Arc::new(MonitorAuditDbWriter {
         pool: db.clone(),
     }));
@@ -119,12 +68,11 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         config,
         db,
-        engine,
         monitor_service,
     };
 
     // 启动定时采集（系统/服务指标、告警评估、每日清理）；持有所有权直到有界停机。
-    let mut collector = collector::spawn_collector(state.clone());
+    let mut collector = collector::spawn_collector(state.clone())?;
 
     let app = build_router(state.clone());
 
@@ -207,35 +155,24 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn build_router(state: AppState) -> Router {
-    let api_routes = Router::new()
-        .merge(alerts::alert_routes())
-        .merge(notifications::notification_routes())
-        .merge(dashboard::dashboard_routes())
-        .route("/metrics", get(metrics_summary))
-        .route("/system-info", get(system_info))
-        .route("/dashboard", get(dashboard_summary))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            middleware::monitor_permission_middleware,
-        ));
-
     let direct_health_routes = Router::new()
         .nest("/api", endpoints::frontend_health_routes())
         .nest("/actuator", endpoints::actuator_health_routes());
 
     let protected_monitor_routes = Router::new()
         .nest("/actuator", endpoints::monitor_routes())
-        .nest("/api/v1/monitor", api_routes)
-        .layer(axum::middleware::from_fn_with_state(
+        .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             gateway_signature_middleware,
         ));
 
     direct_health_routes
-        .merge(protected_monitor_routes)
+        .with_state(state.clone())
+        .merge(astral_common::unified_runtime::scoped_requests(
+            protected_monitor_routes.with_state(state),
+        ))
         .layer(axum::middleware::from_fn(global_exception_handler))
         .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state)
 }
 
 #[cfg(test)]
@@ -245,10 +182,15 @@ mod router_tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    #[test]
-    fn legacy_monitor_cannot_start_as_unified_distributed_runtime() {
-        assert!(validate_startup_mode(false).is_ok());
-        assert!(validate_startup_mode(true).is_err());
+    #[tokio::test]
+    async fn collector_has_no_business_authority() {
+        for route in astral_common::middleware::monitor_routes::ROUTES {
+            let path = format!("/api/v1/monitor{}", route.path.replace("{id}", "7"));
+            assert_eq!(
+                response_for(build_router(test_state()), route.operation.method(), &path).await,
+                StatusCode::NOT_FOUND
+            );
+        }
     }
 
     fn test_state() -> AppState {
@@ -263,7 +205,6 @@ mod router_tests {
                 ..Default::default()
             }),
             db: db.clone(),
-            engine: Arc::new(PolicyEngine::new()),
             monitor_service: Arc::new(MonitorService::new(Arc::new(SqlxMonitorRepository::new(
                 db,
             )))),
@@ -297,7 +238,6 @@ mod router_tests {
     #[tokio::test]
     async fn protected_monitor_routes_require_gateway_signature() {
         for path in [
-            "/api/v1/monitor/system-info",
             "/actuator/health/detailed",
             "/actuator/metrics",
             "/actuator/status",

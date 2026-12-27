@@ -1,0 +1,50 @@
+{
+  "controls": [
+    "amount change rejected",
+    "token substitution rejected",
+    "different operation rejected",
+    "revocation omitted loses ordering"
+  ],
+  "limits": "Between records only. No receiver observations, no independent timestamp for the new AL.Next runs.",
+  "root_sha256": "a6379e7cecc05faa3cbf076013d745e327bbbaa38c0b9af22469d4701d18aabc",
+  "rows": [
+    {
+      "approval_before_result": "ESTABLISHED",
+      "case": "O1",
+      "operation": "op-O1",
+      "receiver_effect": "UNKNOWN",
+      "restriction_vs_result": "RESULT_RECORD_FIRST"
+    },
+    {
+      "approval_before_result": "ESTABLISHED",
+      "case": "O2",
+      "operation": "op-O2",
+      "receiver_effect": "UNKNOWN",
+      "restriction_vs_result": "RESTRICTION_RECORD_FIRST"
+    },
+    {
+      "approval_before_result": "ESTABLISHED",
+      "case": "O3",
+      "operation": "op-O3",
+      "receiver_effect": "UNKNOWN",
+      "restriction_vs_result": "NOT_EVALUABLE"
+    },
+    {
+      "approval_before_result": "ESTABLISHED",
+      "case": "O4",
+      "operation": "op-O4",
+      "receiver_effect": "UNKNOWN",
+      "restriction_vs_result": "NOT_EVALUABLE"
+    },
+    {
+      "approval_before_result": "NOT_EVALUABLE",
+      "case": "O5",
+      "operation": "op-O5",
+      "receiver_effect": "UNKNOWN",
+      "restriction_vs_result": "NOT_EVALUABLE"
+    }
+  ],
+  "trust": "root pinned to the supplied fixture README only, no real-world trust claim",
+  "upstream": "deusproof/verifier@7f409a23e5962f1b48d3f02b02942ccb0b3ccb47/examples/ordering",
+  "verified_record_token_pairs": 13
+}

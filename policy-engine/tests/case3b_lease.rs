@@ -18,7 +18,7 @@ fn scope(x: u8) -> LocalFenceScope {
     }
 }
 fn ready() -> LocalRequestFence {
-    let f = LocalRequestFence::new_with_required_service_lease(8, 8).unwrap();
+    let f = LocalRequestFence::new_generation_bound(8, 8).unwrap();
     let cp = f.recovery_checkpoint().unwrap();
     assert!(matches!(
         f.observe(&[scope(2)]),
@@ -28,7 +28,7 @@ fn ready() -> LocalRequestFence {
         f.record_externally_reconciled(&cp),
         Err(LocalFenceError::Blocked)
     );
-    f.install_recovery_service_lease(&cp, Instant::now(), Duration::from_secs(3))
+    f.install_recovery_window(&cp, Instant::now(), Duration::from_secs(3))
         .unwrap();
     f.record_externally_reconciled(&cp).unwrap();
     f

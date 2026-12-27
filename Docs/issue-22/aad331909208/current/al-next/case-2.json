@@ -1,0 +1,53 @@
+{
+  "case": "2",
+  "decision": {
+    "outcome": "refused",
+    "path": "/items/7",
+    "reason_code": "NoMatchingAllow",
+    "time": "2026-12-27T00:45:07Z"
+  },
+  "declared": {
+    "status": "not_applicable"
+  },
+  "evidence": {
+    "record_sha256": "b6c115aa5b98e34ca9a4011dcf8ce954260e497f679d6130efd418c4b2266d1a",
+    "scope": "published_bundle",
+    "sources": [
+      {
+        "claim": "Local source subset",
+        "sha256": "7bdbbef6380b9758db0901b3524e604f4813feee2f56cdb3b7c9de5798728423"
+      },
+      {
+        "claim": "Run manifest with individual evidence hashes",
+        "sha256": "6eecd8afded86a0e2bb64827d1a00f042dc0334dd311ba8b657027de3a31cffd"
+      },
+      {
+        "claim": "72 network observations including separate approval-enabled controls",
+        "sha256": "a3430c7a92845b36238b308cacb0bc32bae48ceaa2b429f9e668f5aa38566286",
+        "uri": "evidence/network.jsonl"
+      }
+    ],
+    "uri": "evidence/case2.jsonl"
+  },
+  "implementation": {
+    "label": "author_operated",
+    "name": "AL.Next",
+    "operator": "Codex (local operator for CoreryBlack)",
+    "release": "v0.3 local experimental Linux debug",
+    "revision": "bd4ba467fd26c126ff4d536d9ac073af52f61efe",
+    "served_revision": "Git tree ID of the supplied workspace source subset (engine.tar.gz), not a commit. Base 01baaf8 plus local changes. See build manifest for executable digests.",
+    "synthetic": true
+  },
+  "in_flight": {
+    "observed": "not_applicable",
+    "policy": "not_applicable",
+    "target_observation": "Receiver revision 7, approval absent, zero ledger and write audit, one denial audit."
+  },
+  "kind": "case",
+  "observation": {
+    "mechanism": "Source-only seeded purchase permission. Same binding and item, source allowed, approval Denied, amount substitution blocked before dispatch; replay Unknown.",
+    "notes": "Decision refers to row 3 of round a. Rows 5,10,15 used a separate approval-enabled control. The 72 network observations are in evidence/network.jsonl."
+  },
+  "residual": "Synthetic SDK fixture only. Parent grant and issuance assumed. Receiver evidence scoped to one object and sampled tables; no proof across all routes.",
+  "schema_version": "aaif-aad-case-record/0.3.1"
+}

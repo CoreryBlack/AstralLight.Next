@@ -13,6 +13,7 @@ astral-types = { path = "../astral-types" }
 astral-common = { path = "../astral-common" }
 astral-db = { path = "../astral-db" }
 ed25519-dalek = { workspace = true }
+tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 astral-mq = { path = "../astral-mq" }
 policy-engine = { path = "../policy-engine" }
@@ -31,7 +32,6 @@ axum = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 time = { workspace = true }
 hmac = { workspace = true }
-moka = { workspace = true }
 lapin = { workspace = true }
 jsonwebtoken = { workspace = true }
 futures-util = "0.3"
@@ -39,6 +39,11 @@ reqwest = { workspace = true }
 metrics = { workspace = true }
 
 [dev-dependencies]
+astral-trustgraph = { path = "../astral-trustgraph", features = ["test-support"] }
+astral-generation = { path = "../astral-generation", features = ["test-support"] }
+hyper = "1"
+astral-single-node = { path = "../astral-single-node" }
+astral-authorization-root = { path = "../astral-authorization-root" }
 policy-engine = { path = "../policy-engine", features = ["test-support"] }
 astral-sdk = { path = "../astral-sdk" }
 astral-gateway = { path = "../astral-gateway" }
@@ -55,6 +60,10 @@ credential-fence-test-support = ["astral-identity/test-support", "astral-gateway
 sdk-mapping-test-support = ["astral-trustgraph/test-support", "astral-gateway/test-support"]
 
 # Cargo 不会自动发现 series/<系列>/ 下的测试文件,全部目标显式登记。
+[[test]]
+name = "memory_v1_request_chain_candidate"
+path = "series/E1/memory_v1_request_chain_candidate.rs"
+
 [[test]]
 name = "db_integration"
 path = "series/CORE/db_integration.rs"
@@ -94,6 +103,7 @@ path = "series/E4/premise_hub_invalidation.rs"
 [[test]]
 name = "premise_identity_mapping"
 path = "series/E4/premise_identity_mapping.rs"
+required-features = ["astral-db/test-support"]
 
 [[test]]
 name = "premise_single_writer_lease"
@@ -106,6 +116,7 @@ path = "series/E4/quarantine_integration.rs"
 [[test]]
 name = "integration_identity_mapping"
 path = "series/M5/integration_identity_mapping.rs"
+required-features = ["astral-db/test-support"]
 
 [[test]]
 name = "audit_tenant_tests"
@@ -154,10 +165,6 @@ path = "series/RQ3/authorization_projection_integration.rs"
 [[test]]
 name = "native_projection_lifecycle"
 path = "series/RQ3/native_projection_lifecycle.rs"
-
-[[test]]
-name = "projection_owned_http"
-path = "series/RQ3/projection_owned_http.rs"
 
 [[test]]
 name = "projection_owned_integration"

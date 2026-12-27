@@ -1,7 +1,7 @@
 //! Node-side installation, drain and durable acknowledgement of a session fence.
 //!
-//! This component is not yet attached to a broker worker or production
-//! startup. It never authorizes a source write or releases an installed fence.
+//! The delivery owner records the signed admission after FENCED readback.
+//! This never authorizes a source write or releases an installed fence.
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -27,7 +27,7 @@ use policy_engine::unified_request_fence::{
     LocalFenceBegin, LocalFenceError, LocalSessionDrainEvidence, LocalSessionFencePlan,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, Row};
+use sqlx::Row;
 
 use super::{validate_timeout, GovernanceFenceNode, GovernanceFenceNodeError};
 
@@ -35,6 +35,7 @@ use super::{validate_timeout, GovernanceFenceNode, GovernanceFenceNodeError};
 /// persistence and reconciliation. Dropping this value does not release the
 /// local scope fence or count as a durable acknowledgement.
 pub struct PreparedNodeSessionFence {
+    binding: [u8; 32],
     owner: Arc<()>,
     plan: SignedSessionFencePlan,
     local: LocalSessionFencePlan,
@@ -57,7 +58,7 @@ impl GovernanceFenceNode {
     /// Check the exact durable PREPARE and pinned membership, install its
     /// local scopes while rows remain locked, then wait for drain only after
     /// rolling the database transaction back. Caller must keep node ownership
-    /// and service lease live and handle cancellation/transport settlement.
+    /// and current admission and handle cancellation/transport settlement.
     pub async fn prepare_session_message(
         &self,
         verifier: &SessionFenceVerifier,
@@ -83,28 +84,25 @@ impl GovernanceFenceNode {
                 || payload.membership_generation != self.membership.generation().get()
                 || payload.membership_digest != *self.membership.digest()
             { return Err(Error::Invalid); }
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
+            let mut connection = astral_db::UnifiedConnection::acquire(&self.pool).await.map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
+            let notice_read = astral_generation::Phase::start("session_notice", payload.operation_id);
             let observed = async {
-                let mut combined = lock_combined_recovery_fences(&mut tx, &self.database, &self.membership,
-                    &self.verifier, &self.governance, verifier, timeout).await.map_err(|_| Error::Unknown)?;
-                let node = combined.sessions().state().membership().nodes().iter()
-                    .find(|node| node.node_id() == self.node).ok_or(Error::Unknown)?;
-                if node.state() != FenceNodeState::Ready || node.incarnation_id() != Some(self.incarnation)
-                    || node.generation() != self.runtime_generation().get() { return Err(Error::Unknown); }
-                let current_revision = combined.sessions().state().membership().cluster_revision();
-                let item = combined.sessions().plans().iter()
-                    .find(|item| item.signed_plan().material.operation_id() == payload.operation_id)
-                    .ok_or(Error::Unknown)?;
+                // Read-only observation. Acknowledgement still takes fresh
+                // exclusive locks and verifies the durable history.
+                let (item, current_revision, node) = astral_db::unified_session_barrier::lock_session_notice(
+                    &mut tx, &self.database, &self.membership, verifier, payload.operation_id, self.node,
+                ).await.map_err(|_|Error::Unknown)?;
+                if node.state()!=FenceNodeState::Ready||node.incarnation_id()!=Some(self.incarnation)
+                    ||node.generation()!=self.runtime_generation().get(){return Err(Error::Unknown)}
                 if !matches!(item.phase(), ActiveSessionBarrierPhase::Preparing | ActiveSessionBarrierPhase::Fenced)
                     || item.cluster_revision().get() != payload.cluster_revision
                     || item.signed_plan().material.digest().map_err(|_| Error::Unknown)? != payload.plan_digest
                 { return Err(Error::Unknown); }
                 let plan = item.signed_plan().clone();
-                let row = sqlx::query("SELECT o.message_id,LEFT(o.wire_bytes,8193) AS wire_bytes,o.wire_sha256,CAST(o.notice_kind AS CHAR) AS notice_kind,CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_revision,p.fenced_evidence,p.fenced_signature FROM unified_auth_sf_outbox o JOIN unified_auth_sf_participant p ON p.operation_id=o.operation_id AND p.node_id=? WHERE o.operation_id=? AND o.transition_generation=1 FOR UPDATE")
+                let row = sqlx::query("SELECT o.message_id,LEFT(o.wire_bytes,8193) AS wire_bytes,o.wire_sha256,CAST(o.notice_kind AS CHAR) AS notice_kind,CAST(p.participant_state AS CHAR) AS participant_state,p.incarnation_id,p.node_generation,p.fenced_revision,p.fenced_evidence,p.fenced_signature FROM unified_auth_sf_outbox o JOIN unified_auth_sf_participant p ON p.operation_id=o.operation_id AND p.node_id=? WHERE o.operation_id=? AND o.transition_generation=1 FOR SHARE")
                     .bind(self.node.as_bytes().as_slice()).bind(payload.operation_id.as_bytes().as_slice())
-                    .fetch_optional(&mut **combined.transaction()).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
+                    .fetch_optional(&mut *tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
                 let stored_id: Vec<u8> = row.try_get("message_id").map_err(|_| Error::Unknown)?;
                 let wire: Vec<u8> = row.try_get("wire_bytes").map_err(|_| Error::Unknown)?;
                 let digest: Vec<u8> = row.try_get("wire_sha256").map_err(|_| Error::Unknown)?;
@@ -136,11 +134,14 @@ impl GovernanceFenceNode {
                     Ok(LocalFenceBegin::Opened(_) | LocalFenceBegin::AlreadyOpen) => {},
                     Err(_) => { let _ = self.fence.isolate(); return Err(Error::Unknown); }
                 }
-                Ok::<_, Error>((plan, local, current_revision, recorded))
+                Ok::<_, Error>((plan, local, current_revision, recorded, item.signed_admission().clone()))
             }.await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
-            drop(connection);
-            let (plan, local, current_revision, recorded) = observed?;
+            connection.release();
+            let (plan, local, current_revision, recorded, admission) = observed?;
+            notice_read.finish();
+            let binding = astral_generation::Lifecycle::signed(&plan, &admission, &local)
+                .map_err(|_| Error::Unknown)?.evidence;
             let evidence = loop {
                 match self.fence.drain_active_session_plan(&local) {
                     Ok(evidence) => break evidence,
@@ -171,8 +172,8 @@ impl GovernanceFenceNode {
                 cluster_revision: signed.material.cluster_revision, node_id: self.node,
                 incarnation_id: self.incarnation, node_generation: self.runtime_generation(), phase: SessionFenceAckPhase::Fenced,
             }).map_err(|_| Error::Unknown)?;
-            self.fence.recheck_session_drain_evidence(&evidence, &local).map_err(|_| Error::Unknown)?;
-            Ok(PreparedNodeSessionFence { owner: Arc::clone(&self.owner), plan, local, signed, evidence,
+            self.fence.confirm_session_delivery_drain(&evidence, &local).map_err(|_| Error::Unknown)?;
+            Ok(PreparedNodeSessionFence { owner: Arc::clone(&self.owner), plan, local, signed, evidence, binding,
                 already_recorded, write_started: AtomicBool::new(false) })
         }).await.unwrap_or(Err(Error::Unknown))
     }
@@ -198,9 +199,12 @@ impl GovernanceFenceNode {
         }
         tokio::time::timeout(timeout, async {
             if !prepared.already_recorded {
-                let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-                connection.close_on_drop();
+                let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
+                    .await
+                    .map_err(|_| Error::Unknown)?;
                 let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
+                let write =
+                    astral_generation::Phase::start("session_ack_write", prepared.operation_id());
                 let combined = lock_combined_recovery_fences(
                     &mut tx,
                     &self.database,
@@ -223,7 +227,8 @@ impl GovernanceFenceNode {
                 .map_err(|_| Error::Unknown)?;
                 self.check_session_prepared(prepared, verifier)?;
                 tx.commit().await.map_err(|_| Error::Unknown)?;
-                drop(connection);
+                connection.release();
+                write.finish();
             }
             self.reconcile_session_ack(prepared, verifier, timeout)
                 .await
@@ -232,6 +237,9 @@ impl GovernanceFenceNode {
         .unwrap_or(Err(Error::Unknown))
     }
 
+    /// The last verified read is the common handoff for the broker consumer,
+    /// the in-process owner and recovery of an uncertain commit. The local
+    /// binding does not release the drain or count as a cluster decision.
     pub async fn reconcile_session_ack(
         &self,
         prepared: &PreparedNodeSessionFence,
@@ -241,6 +249,8 @@ impl GovernanceFenceNode {
         use GovernanceFenceNodeError as Error;
         validate_timeout(timeout)?;
         self.check_session_prepared(prepared, verifier)?;
+        let proof =
+            astral_generation::Phase::start("session_ack_readback", prepared.operation_id());
         let receipt = reconcile_session_fenced_ack(
             &self.pool,
             &self.database,
@@ -261,6 +271,10 @@ impl GovernanceFenceNode {
             return Err(Error::Unknown);
         }
         self.check_session_prepared(prepared, verifier)?;
+        self.fence
+            .record_prepared(&prepared.evidence, prepared.binding)
+            .map_err(|_| Error::Unknown)?;
+        proof.finish();
         Ok(receipt)
     }
 
@@ -290,7 +304,7 @@ impl GovernanceFenceNode {
             )
             .map_err(|_| Error::Unknown)?;
         self.fence
-            .recheck_session_drain_evidence(&prepared.evidence, &prepared.local)
+            .confirm_session_delivery_drain(&prepared.evidence, &prepared.local)
             .map_err(|_| Error::Unknown)
     }
 }

@@ -20,11 +20,9 @@ use super::VerifiedUnifiedGatewayContext;
 
 mod sdk;
 pub use sdk::{
-    bind_verified_unified_sdk_request, prepare_unified_sdk_authorization_request,
-    verify_unified_sdk_envelope, verify_unified_sdk_read_execution,
-    verify_unified_sdk_write_envelope, verify_unified_sdk_write_execution, UnifiedSdkEnvelopeInput,
-    UnifiedSdkMappedTarget, UnifiedSdkRequestInput, VerifiedUnifiedSdkEnvelope,
-    VerifiedUnifiedSdkWriteEnvelope, VerifiedUnifiedSdkWriteExecution,
+    bind_verified_unified_sdk_request, verify_unified_sdk_read_execution,
+    verify_unified_sdk_write_execution, UnifiedSdkEnvelopeInput, UnifiedSdkMappedTarget,
+    VerifiedUnifiedSdkEnvelope, VerifiedUnifiedSdkWriteEnvelope, VerifiedUnifiedSdkWriteExecution,
 };
 
 const MAX_OBJECT_KEY: usize = 255;
@@ -243,8 +241,7 @@ pub fn prepare_unified_authorization_request(
     })
 }
 
-/// Only this fixed owner-only POST inspects a historical outcome without
-/// performing a business mutation. All other POSTs remain Mutation requests.
+/// The SDK outcome POST inspects a historical result without executing it.
 /// The target must be proved by the caller's locked authoritative owner.
 pub fn prepare_unified_sdk_recovery_request(
     gateway: &VerifiedUnifiedGatewayContext,
@@ -269,6 +266,16 @@ pub fn prepare_unified_sdk_recovery_request(
 }
 
 impl BoundUnifiedRequest {
+    pub(super) fn into_edit_receipt_read(mut self) -> Self {
+        self.digest = Sha256::new()
+            .chain_update(b"astral/whole-edit/receipt/2\0")
+            .chain_update(self.digest)
+            .finalize()
+            .into();
+        self.kind = UnifiedRequestKind::Read;
+        self
+    }
+
     /// Governance uses a second domain-separated digest that also commits to
     /// the exact batch item. Only the sibling governance binder can install it.
     pub(super) fn bind_governance_action(mut self, digest: [u8; 32]) -> Self {
@@ -285,6 +292,22 @@ impl BoundUnifiedRequest {
     /// This is derived from the authenticated route, not a request hint.
     pub fn kind(&self) -> UnifiedRequestKind {
         self.kind
+    }
+
+    /// The only operation-bearing POST that this replica may interpret as a
+    /// read. The governance binder has already domain-separated its digest.
+    pub fn is_whole_edit_receipt_read(&self) -> bool {
+        let gateway = self.gateway.context();
+        self.kind == UnifiedRequestKind::Read
+            && self.resource == "rule_set"
+            && self.action == "read"
+            && gateway.method == "POST"
+            && gateway.operation_id.is_some()
+            && matches!(
+                gateway.path_and_query.as_str(),
+                super::UNIFIED_GOVERNANCE_BATCH_PATH | super::UNIFIED_GOVERNANCE_RECONCILE_PATH
+            )
+            && matches!(&self.target,UnifiedTargetCandidate::TenantObject{tenant,object_key,..} if *tenant==self.identity.tenant_id && object_key.len()==16)
     }
 
     pub fn requires_fresh_target_observation(&self) -> bool {

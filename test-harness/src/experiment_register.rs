@@ -216,35 +216,35 @@ pub const E2_CONTROLS: [E2Control; 5] = [
     E2Control {
         premise: "pending_probe",
         crate_name: "astral-db",
-        rust_test: "evidence_cache::tests::e2_pending_probe_omission_accepts_stale_candidate_while_full_contract_reloads",
+        rust_test: "evidence_cache_experiment::tests::e2_pending_probe_omission_accepts_stale_candidate_while_full_contract_reloads",
         hazard: "source narrowing unpublished while old evidence is accepted",
         expected_finding: "counterexample_found",
     },
     E2Control {
         premise: "post_recheck",
         crate_name: "astral-db",
-        rust_test: "evidence_cache::tests::e2_post_recheck_omission_accepts_interleaving_while_full_contract_reloads",
+        rust_test: "evidence_cache_experiment::tests::e2_post_recheck_omission_accepts_interleaving_while_full_contract_reloads",
         hazard: "publication interleaving accepted across the two observations",
         expected_finding: "counterexample_found",
     },
     E2Control {
         premise: "final_reload",
         crate_name: "policy-engine",
-        rust_test: "engine::tests::e2_final_reload_omission_accepts_removed_candidate_while_full_contract_reloads",
+        rust_test: "engine::unified::tests::e2_final_reload_omission_accepts_removed_candidate_while_full_contract_reloads",
         hazard: "pre-observation fallback admits the removed candidate",
         expected_finding: "counterexample_found",
     },
     E2Control {
         premise: "exact_identity",
         crate_name: "policy-engine",
-        rust_test: "engine::tests::test_strict_successor_revision_cannot_replace_original_candidate",
+        rust_test: "engine::unified::tests::test_strict_successor_revision_cannot_replace_original_candidate",
         hazard: "successor revision replaces the original candidate",
         expected_finding: "counterexample_found",
     },
     E2Control {
         premise: "generation_revoke_fence",
         crate_name: "astral-db",
-        rust_test: "evidence_cache::tests::e2_generation_revoke_fence_omission_accepts_stale_candidate",
+        rust_test: "evidence_cache_experiment::tests::e2_generation_revoke_fence_omission_accepts_stale_candidate",
         hazard: "stale generation or pointer rollback accepted",
         expected_finding: "counterexample_found",
     },
@@ -546,8 +546,10 @@ mod tests {
             assert_eq!(control.premise, expected);
             assert!(["astral-db", "policy-engine"].contains(&control.crate_name));
             assert!(
-                control.rust_test.starts_with("evidence_cache::tests::")
-                    || control.rust_test.starts_with("engine::tests::")
+                control
+                    .rust_test
+                    .starts_with("evidence_cache_experiment::tests::")
+                    || control.rust_test.starts_with("engine::unified::tests::")
             );
             assert!(!control.hazard.is_empty());
             assert_eq!(control.expected_finding, "counterexample_found");
@@ -581,11 +583,11 @@ mod tests {
         let rust_sources = [
             (
                 "astral-db",
-                include_str!("../../astral-db/src/evidence_cache.rs"),
+                include_str!("../../astral-db/src/evidence_cache_experiment.rs"),
             ),
             (
                 "policy-engine",
-                include_str!("../../policy-engine/src/engine/tests.rs"),
+                include_str!("../../policy-engine/src/engine/unified/tests.rs"),
             ),
         ];
         for control in E2_CONTROLS {

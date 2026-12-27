@@ -647,16 +647,10 @@ fn global_access_requirement(
 ) -> Option<GlobalAccessRequirement> {
     use GlobalAccessRequirement::{ActiveGlobalAdmin, PolicyEvidence};
 
-    // Integration identity administration is platform control-plane work; its
-    // handlers add mapping CAS and mutation audit after the strict engine gate.
-    if resource == "authorization"
-        && matches!(
-            (path, method),
-            ("/integrations/identity-mappings", "POST")
-                | ("/integrations/identity-mappings/status", "PUT")
-        )
+    if astral_common::middleware::protected_routes::mfa(path, method)
+        .is_some_and(|route| route.resource == resource && method == route.operation.method())
     {
-        return Some(ActiveGlobalAdmin);
+        return Some(PolicyEvidence);
     }
 
     // Self-service/static utilities have no tenant-owned target. Their handlers
@@ -669,11 +663,6 @@ fn global_access_requirement(
             | ("permission_rule", "/permission-rules/validate", "POST")
             | ("identity_users", "/cards", "GET")
             | ("identity_users", "/cards", "POST")
-            | ("identity_users", "/mfa/status", "GET")
-            | ("identity_users", "/mfa/enable", "POST")
-            | ("identity_users", "/mfa/disable", "POST")
-            | ("identity_users", "/mfa/verify", "POST")
-            | ("identity_users", "/mfa/recovery-codes", "POST")
             | ("permission_request", "/permission-requests/mine", "GET")
             | ("platform_tenant", "/tenants/mine", "GET")
             | ("platform_tenant", "/tenants/types", "GET")
@@ -685,12 +674,24 @@ fn global_access_requirement(
         return Some(PolicyEvidence);
     }
 
+    if resource == "authorization"
+        && matches!(
+            (path, method),
+            ("/global-admins" | "/global-admins/summary", "GET" | "HEAD")
+                | (
+                    "/global-admins/grant" | "/global-admins/enable" | "/global-admins/disable",
+                    "POST"
+                )
+        )
+    {
+        return Some(ActiveGlobalAdmin);
+    }
+
     if matches!(
         resource,
         "domain_resource_type"
             | "permission_action"
             | "platform_package"
-            | "authorization"
             | "permission_inheritance"
             | "admin_group"
             | "cross_org_grant"
@@ -717,35 +718,10 @@ fn global_access_requirement(
     }
 
     if resource == "monitor"
-        && (matches!(
-            path,
-            "/stats"
-                | "/stats/reset"
-                | "/stats/projector"
-                | "/alerts"
-                | "/alert-rules"
-                | "/alert-history"
-                | "/rules"
-                | "/latency"
-                | "/resources"
-                | "/trend"
-                | "/services"
-                | "/metrics"
-                | "/activities"
-                | "/activity-logs"
-                | "/audit-logs"
-                | "/system-info"
-                | "/dashboard"
-        ) || path.starts_with("/alerts/")
-            || path.starts_with("/alert-rules/")
-            || path.starts_with("/alert-history/")
-            || path.starts_with("/metrics/"))
-    {
-        return Some(ActiveGlobalAdmin);
-    }
-
-    if resource == "notification"
-        && (path == "/notifications" || path.starts_with("/notifications/") || path == "/channels")
+        && matches!(
+            (path, method),
+            ("/stats" | "/stats/projector", "GET" | "HEAD") | ("/stats/reset", "POST")
+        )
     {
         return Some(ActiveGlobalAdmin);
     }
@@ -756,26 +732,18 @@ fn global_access_requirement(
         // tenant-owned target row, so a fresh GlobalAdmin proof and strict
         // published policy evidence are both required.
         ("identity_users", "/users", "GET")
-            | ("identity_users", "/users", "POST")
             | ("identity_users", "/admin/stats", "GET")
             | ("identity_users", "/admin/audit-log", "GET")
             | ("organization", "/orgs", "GET")
             | ("organization", "/orgs", "POST")
             | ("platform_tenant", "/tenants", "GET")
             | ("platform_tenant", "/tenants", "POST")
-            // Monitor reads and mutations are platform operations; this summary
-            // has no tenant/user filter in its handler.
-            | ("monitor", "/alerts-summary", "GET")
     ) {
         return Some(ActiveGlobalAdmin);
     }
 
     match (resource, path, method) {
-        // Rule-set collection and template catalog handlers are platform control
-        // plane. Object paths remain resolver-backed tenant/domain targets.
-        ("permission_rule", "/rule-sets", "GET")
-        | ("permission_rule", "/rule-sets", "POST")
-        | ("permission_rule", "/rule-sets/templates", "GET")
+        ("permission_rule", "/rule-sets/templates", "GET")
         // Whole-request and pending-request queues are platform views. The
         // caller-filtered /mine read has its own PolicyEvidence contract above.
         | ("permission_request", "/permission-requests", "GET")
@@ -1582,17 +1550,30 @@ mod tests {
     #[test]
     fn global_route_access_contracts_are_exact() {
         for (path, method) in [
-            ("/integrations/identity-mappings", "POST"),
-            ("/integrations/identity-mappings/status", "PUT"),
+            ("/global-admins", "GET"),
+            ("/global-admins/summary", "GET"),
+            ("/global-admins/grant", "POST"),
+            ("/global-admins/enable", "POST"),
+            ("/global-admins/disable", "POST"),
         ] {
             assert_eq!(
                 global_access_requirement("authorization", path, method, None),
                 Some(GlobalAccessRequirement::ActiveGlobalAdmin)
             );
         }
+
+        for (path, method) in [
+            ("/integrations/identity-mappings", "POST"),
+            ("/integrations/identity-mappings/status", "PUT"),
+        ] {
+            assert_eq!(
+                global_access_requirement("authorization", path, method, None),
+                None
+            );
+        }
         assert_eq!(
             global_access_requirement("permission_rule", "/rule-sets", "GET", None),
-            Some(GlobalAccessRequirement::ActiveGlobalAdmin)
+            None
         );
         assert_eq!(
             global_access_requirement(
@@ -1630,7 +1611,7 @@ mod tests {
         );
         assert_eq!(
             global_access_requirement("identity_users", "/users", "POST", None),
-            Some(GlobalAccessRequirement::ActiveGlobalAdmin)
+            None
         );
         assert_eq!(
             global_access_requirement("identity_users", "/admin/stats", "GET", None),
@@ -1642,7 +1623,7 @@ mod tests {
         );
         assert_eq!(
             global_access_requirement("monitor", "/alerts-summary", "GET", None),
-            Some(GlobalAccessRequirement::ActiveGlobalAdmin)
+            None
         );
         assert_eq!(
             global_access_requirement(
@@ -1891,13 +1872,10 @@ mod tests {
                 lookup: TargetLookupKind::User,
             }
         );
-        assert_eq!(
-            route_ownership_contract("monitor", "/alert-rules/7", "DELETE", None),
-            RouteOwnershipContract::Global {
-                target_id: None,
-                access_requirement: GlobalAccessRequirement::ActiveGlobalAdmin,
-            }
-        );
+        assert!(matches!(
+            route_ownership_contract("monitor", "/alerts/7", "DELETE", None),
+            RouteOwnershipContract::Unresolved { .. }
+        ));
         assert_eq!(
             route_ownership_contract("platform_dept", "/departments/7", "PUT", None),
             RouteOwnershipContract::Unresolved {
@@ -1942,6 +1920,12 @@ mod tests {
     #[test]
     fn retired_monitor_routes_have_no_global_ownership_contract() {
         for path in [
+            "/alert-rules",
+            "/alert-rules/7",
+            "/alert-rules/7/toggle",
+            "/alerts/rules",
+            "/rules",
+            "/audit-logs",
             "/consistency/check",
             "/consistency/check/stats",
             "/consistency/check/violations",
@@ -2079,40 +2063,6 @@ mod tests {
         routes
     }
 
-    fn path_map_entries<'a>(source: &'a str, anchor: &str) -> Vec<(&'a str, &'a str)> {
-        let section = source
-            .split(anchor)
-            .nth(1)
-            .expect("path map anchor must exist")
-            .split("];")
-            .next()
-            .expect("path map must close");
-        section
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let rest = line.strip_prefix("(\"")?;
-                let (path, resource) = rest.split_once("\", \"")?;
-                let resource = resource.trim_end_matches(',').trim_end();
-                let resource = resource.strip_suffix(')')?;
-                let resource = resource.strip_suffix('"')?;
-                Some((path, resource))
-            })
-            .collect()
-    }
-
-    fn mapped_resource<'a>(entries: &[(&'a str, &'a str)], path: &str) -> Option<&'a str> {
-        entries
-            .iter()
-            .find(|(prefix, _)| {
-                path == *prefix
-                    || path
-                        .strip_prefix(prefix)
-                        .is_some_and(|remaining| remaining.starts_with('/'))
-            })
-            .map(|(_, resource)| *resource)
-    }
-
     fn concrete_path(declared_path: &str) -> String {
         let mut concrete = String::with_capacity(declared_path.len());
         let mut remaining = declared_path;
@@ -2129,365 +2079,118 @@ mod tests {
         concrete
     }
 
-    fn is_identity_skip_route(path: &str) -> bool {
-        [
-            "/sessions",
-            "/register",
-            "/password/forgot",
-            "/password/reset",
-            "/verification/send",
-            "/verification/verify",
-            "/internal/sessions",
-            "/me",
-            "/providers",
-        ]
-        .iter()
-        .any(|prefix| {
-            path == *prefix
-                || path
-                    .strip_prefix(prefix)
-                    .is_some_and(|remaining| remaining.starts_with('/'))
-        })
-    }
-
-    fn is_identity_pre_resolver_deny(path: &str, method: &str) -> bool {
-        matches!(
-            (path, method),
-            ("/profile", "GET") | ("/profile", "PUT") | ("/change-password", "POST")
-        )
-    }
-
-    fn intentionally_pre_resolver_route(service: &str, path: &str, method: &str) -> bool {
-        service == "identity" && is_identity_pre_resolver_deny(path, method)
-    }
-
-    fn intentionally_fail_closed(
-        service: &str,
-        resource: &str,
-        path: &str,
-        method: &str,
-        code: &str,
-    ) -> bool {
-        matches!(
-            (service, resource, path, method, code),
+    #[test]
+    fn all_mfa_and_governance_methods_match_the_shared_operation_inventory() {
+        use astral_common::middleware::{
+            permission_check_shared::resolve_permission_action, protected_routes,
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (source, inventory) in [
             (
-                "trustgraph",
-                "permission_request",
-                "/permission-requests",
-                "POST",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "platform_tenant",
-                "/tenants/invitations/{code}",
-                "GET",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "platform_tenant",
-                "/tenants/invitations/{code}/use",
-                "POST",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "platform_dept",
-                "/departments",
-                "GET",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "platform_dept",
-                "/departments",
-                "POST",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "platform_dept",
-                "/departments/{id}",
-                "PUT",
-                "resource_ownership.department_tenant_contract_unmapped"
-            ) | (
-                "trustgraph",
-                "platform_dept",
-                "/departments/{id}",
-                "DELETE",
-                "resource_ownership.department_tenant_contract_unmapped"
-            ) | (
-                "trustgraph",
-                "audit",
-                "/hit-stats/by-card",
-                "GET",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "domain",
-                "/user-cards",
-                "GET",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "domain",
-                "/user-cards",
-                "POST",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "domain",
-                "/user-levels",
-                "GET",
-                "resource_ownership.target_missing"
-            ) | (
-                "trustgraph",
-                "domain",
-                "/user-gradings",
-                "GET",
-                "resource_ownership.target_missing"
-            )
-        )
-    }
-
-    fn assert_service_route_contracts(
-        service: &str,
-        route_sources: &[&str],
-        path_map_source: &str,
-        path_map_anchor: &str,
-    ) -> usize {
-        let map = path_map_entries(path_map_source, path_map_anchor);
-        assert!(!map.is_empty(), "{service} path map must not be empty");
-        let mut count = 0usize;
-        for source in route_sources {
-            for route in literal_route_methods(source) {
-                count += 1;
-                if service == "identity" && is_identity_skip_route(&route.path) {
-                    continue;
-                }
-                let Some(resource) = mapped_resource(&map, &route.path) else {
-                    assert!(
-                        intentionally_pre_resolver_route(service, &route.path, route.method),
-                        "protected route lacks a path-map entry or named pre-resolver denial: {service}:{}:{}",
-                        route.method,
-                        route.path,
-                    );
-                    continue;
-                };
-                let concrete_path = concrete_path(&route.path);
-                if service == "trustgraph"
-                    && route.path == "/operations/{task_id}"
-                    && route.method == "GET"
-                {
-                    let poll = include_str!("../../astral-trustgraph/src/api/permission_check.rs");
-                    assert!(poll.contains("load_operation_scope("));
-                    assert!(poll.contains("operation_poll_scope_matches("));
-                    assert!(poll.contains("authorization_target_card_id"));
-                    continue;
-                }
-                match route_ownership_contract(resource, &concrete_path, route.method, None) {
-                    RouteOwnershipContract::Unresolved { code } => assert!(
-                        intentionally_fail_closed(
-                            service,
-                            resource,
-                            &route.path,
-                            route.method,
-                            code,
-                        ),
-                        "protected route has an unreviewed fail-closed resolver outcome: {service}:{}:{} resource={resource} code={code}",
-                        route.method,
-                        route.path,
-                    ),
-                    RouteOwnershipContract::ActorUnit
-                    | RouteOwnershipContract::OrgMembership { .. }
-                    | RouteOwnershipContract::TenantTarget { .. }
-                    | RouteOwnershipContract::Global { .. } => {}
-                }
-            }
-        }
-        count
-    }
-
-    #[test]
-    fn reviewed_trustgraph_routes_have_registered_resolved_actions() {
-        let permission_map = include_str!("../../astral-trustgraph/src/api/permission_check.rs");
-        let map = path_map_entries(permission_map, "pub const TRUSTGRAPH_PATH_RESOURCE_MAP:");
-        let route_sources = [
-            include_str!("../../astral-trustgraph/src/api/global_admin.rs"),
-            include_str!("../../astral-trustgraph/src/api/inheritance.rs"),
-            include_str!("../../astral-trustgraph/src/api/resource_types.rs"),
-            include_str!("../../astral-trustgraph/src/api/stats.rs"),
-            include_str!("../../astral-trustgraph/src/api/sod.rs"),
-        ];
-        let registry = astral_types::ResourceRegistry::global();
-        let mut routes_checked = 0usize;
-        for source in route_sources {
-            for route in literal_route_methods(source) {
-                let resource = mapped_resource(&map, &route.path).unwrap_or_else(|| {
-                    panic!("reviewed route has no permission resource: {}", route.path)
-                });
-                let action =
-                    astral_common::middleware::permission_check_shared::resolve_permission_action(
-                        resource,
-                        &route.path,
-                        route.method,
-                    )
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "reviewed route action missing: {} {}",
-                            route.method, route.path
-                        )
-                    });
-                registry.validate(resource, action).unwrap_or_else(|error| {
-                    panic!(
-                        "{} {} maps to unavailable {resource}:{action}: {error}",
-                        route.method, route.path
-                    )
-                });
-                routes_checked += 1;
-            }
-        }
-        assert!(
-            routes_checked >= 30,
-            "target route inventory unexpectedly incomplete"
-        );
-    }
-
-    #[test]
-    fn every_protected_router_route_has_a_named_ownership_contract() {
-        let identity_middleware = include_str!("../../astral-identity/src/middleware.rs");
-        let identity_count = assert_service_route_contracts(
-            "identity",
-            &[
-                include_str!("../../astral-identity/src/api.rs"),
-                include_str!("../../astral-identity/src/srv/users.rs"),
-                include_str!("../../astral-identity/src/srv/cards.rs"),
-                include_str!("../../astral-identity/src/srv/session.rs"),
-                include_str!("../../astral-identity/src/srv/password.rs"),
-                include_str!("../../astral-identity/src/srv/admin.rs"),
-                include_str!("../../astral-identity/src/srv/verification.rs"),
                 include_str!("../../astral-identity/src/srv/mfa.rs"),
-                include_str!("../../astral-identity/src/srv/orgs.rs"),
-                include_str!("../../astral-identity/src/srv/me.rs"),
-            ],
-            identity_middleware,
-            "pub const IDENTITY_PATH_MAP:",
-        );
-        assert!(
-            identity_count >= 45,
-            "identity route scan unexpectedly incomplete"
-        );
-
-        let trustgraph_middleware =
-            include_str!("../../astral-trustgraph/src/api/permission_check.rs");
-        let trustgraph_count = assert_service_route_contracts(
-            "trustgraph",
-            &[
+                protected_routes::MFA,
+            ),
+            (
                 include_str!("../../astral-trustgraph/src/api/approval.rs"),
-                include_str!("../../astral-trustgraph/src/api/audit.rs"),
-                include_str!("../../astral-trustgraph/src/api/audit_replay.rs"),
-                include_str!("../../astral-trustgraph/src/api/card_templates.rs"),
-                include_str!("../../astral-trustgraph/src/api/cross_org_grants.rs"),
+                protected_routes::GOVERNANCE,
+            ),
+            (
                 include_str!("../../astral-trustgraph/src/api/delegation.rs"),
-                include_str!("../../astral-trustgraph/src/api/departments.rs"),
-                include_str!("../../astral-trustgraph/src/api/domains.rs"),
-                include_str!("../../astral-trustgraph/src/api/global_admin.rs"),
-                include_str!("../../astral-trustgraph/src/api/inheritance.rs"),
-                include_str!("../../astral-trustgraph/src/api/level_templates.rs"),
+                protected_routes::GOVERNANCE,
+            ),
+            (
                 include_str!("../../astral-trustgraph/src/api/org_authorities.rs"),
-                include_str!("../../astral-trustgraph/src/api/permission_actions.rs"),
-                include_str!("../../astral-trustgraph/src/api/personal_permissions.rs"),
-                include_str!("../../astral-trustgraph/src/api/platform_packages.rs"),
-                include_str!("../../astral-trustgraph/src/api/resource_types.rs"),
-                include_str!("../../astral-trustgraph/src/api/rule_sets.rs"),
-                include_str!("../../astral-trustgraph/src/api/rules.rs"),
-                include_str!("../../astral-trustgraph/src/api/simulation.rs"),
-                include_str!("../../astral-trustgraph/src/api/sod.rs"),
-                include_str!("../../astral-trustgraph/src/api/stats.rs"),
-                include_str!("../../astral-trustgraph/src/api/templates.rs"),
-                include_str!("../../astral-trustgraph/src/api/tenants.rs"),
-                include_str!("../../astral-trustgraph/src/api/user_cards.rs"),
-                include_str!("../../astral-trustgraph/src/api/user_gradings.rs"),
-                include_str!("../../astral-trustgraph/src/api/user_levels.rs"),
-            ],
-            trustgraph_middleware,
-            "pub const TRUSTGRAPH_PATH_RESOURCE_MAP:",
-        );
-        assert!(
-            trustgraph_count >= 150,
-            "trustgraph route scan unexpectedly incomplete"
-        );
-
-        let monitor_middleware = include_str!("../../astral-monitor/src/middleware.rs");
-        let monitor_main = include_str!("../../astral-monitor/src/main.rs");
-        let monitor_api_routes = monitor_main
-            .split("let api_routes =")
-            .nth(1)
-            .expect("monitor API router must exist")
-            .split(".layer(")
-            .next()
-            .expect("monitor API router must retain permission layer");
-        let monitor_count = assert_service_route_contracts(
-            "monitor",
-            &[
-                include_str!("../../astral-monitor/src/alerts.rs"),
-                include_str!("../../astral-monitor/src/notifications.rs"),
-                include_str!("../../astral-monitor/src/dashboard.rs"),
-                monitor_api_routes,
-            ],
-            monitor_middleware,
-            "pub const MONITOR_PATH_MAP:",
-        );
+                protected_routes::GOVERNANCE,
+            ),
+        ] {
+            protected_routes::validate(inventory).unwrap();
+            for method in literal_route_methods(source) {
+                let contract = inventory
+                    .iter()
+                    .find(|r| r.path == method.path && r.operation.method() == method.method)
+                    .unwrap_or_else(|| panic!("missing {} {}", method.method, method.path));
+                let path = concrete_path(contract.path);
+                assert_eq!(
+                    resolve_permission_action(contract.resource, &path, method.method),
+                    Some(contract.operation.action()),
+                    "{path}"
+                );
+                assert!(seen.insert((method.method, contract.path)));
+            }
+        }
         assert_eq!(
-            monitor_count, 33,
-            "reviewed monitor inventory: 18 alert, 5 notification, 7 dashboard and 3 root methods"
+            seen.len(),
+            protected_routes::MFA.len() + protected_routes::GOVERNANCE.len()
         );
-
-        assert_eq!(
-            route_ownership_contract("monitor", "/internal/test-control/worker-id", "GET", None,),
-            RouteOwnershipContract::Global {
-                target_id: None,
-                access_requirement: GlobalAccessRequirement::PolicyEvidence,
-            },
-            "the default-off test-control route has a separate explicit contract"
-        );
+        assert_eq!(seen.len(), 42);
     }
 
     #[test]
     fn every_http_middleware_resolves_target_ownership_before_evaluation() {
-        let middleware_sources = [
-            (
-                "identity",
-                include_str!("../../astral-identity/src/middleware.rs"),
-            ),
-            (
-                "trustgraph",
-                include_str!("../../astral-trustgraph/src/api/permission_check.rs"),
-            ),
-            (
-                "monitor",
-                include_str!("../../astral-monitor/src/middleware.rs"),
-            ),
-        ];
-        for (service, source) in middleware_sources {
-            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
-            assert!(
-                production.contains("physical_policy_context("),
-                "{service} HTTP middleware must start from verified physical actor facts"
-            );
-            let ownership_entry = "resolve_resource_ownership(";
-            assert!(
-                production.contains(ownership_entry),
-                "{service} HTTP middleware must resolve server-side target ownership"
-            );
-            assert!(
-                production.contains("resolution.apply_to(&mut ctx)"),
-                "{service} HTTP middleware must apply the resolver result before evaluation"
-            );
-            assert!(
-                production.contains(".evaluate(&ctx"),
-                "{service} HTTP middleware must send the resolved context to PolicyEngine"
-            );
-            assert!(
-                !production.contains("PolicyContext::builder("),
-                "{service} production HTTP middleware must not bypass the resolver with a hand-built context"
-            );
+        let monitor = include_str!(
+            "../../astral-trustgraph/src/service/unified_bootstrap_authority/monitor.rs"
+        );
+        let verified = monitor
+            .find("let gateway = verify_unified_gateway_headers_local(")
+            .unwrap();
+        let bound = monitor.find("let bound = bind(&gateway, route)").unwrap();
+        let locked = monitor.find(".monitor_policy_repository(").unwrap();
+        let evaluate = monitor.find("engine.evaluate(&probe").unwrap();
+        let execute = monitor.find(".oneshot(inner)").unwrap();
+        assert!(verified < bound && bound < locked && locked < evaluate && evaluate < execute);
+        fn ordered(mut source: &str, checks: &[&str]) {
+            for check in checks {
+                source = source
+                    .split_once(check)
+                    .unwrap_or_else(|| panic!("missing or out of order: {check}"))
+                    .1;
+            }
+        }
+        for (source,verify) in [
+            (include_str!("../../astral-identity/src/unified_identity_authority/creation.rs"),".bind_gateway(headers, actual)"),
+            (include_str!("../../astral-trustgraph/src/service/unified_bootstrap_authority/rule_set_creation.rs"),"let gateway = verify_unified_gateway_headers("),
+            (include_str!("../../astral-trustgraph/src/service/unified_bootstrap_authority/card_issuance.rs"),"let gateway = verify_unified_gateway_headers(")
+        ] {
+            ordered(source, &[verify, "let actions =", ".create(Creation {"]);
+            assert!(!source.contains("SqlxRuleRepository"));
+            assert!(!source.contains("lock_access_session_candidate("));
+        }
+        let creation=include_str!("../../astral-trustgraph/src/service/unified_bootstrap_authority/replica_reads/creation.rs");
+        ordered(
+            creation,
+            &[
+                "stage.reads.acquire(gateway)",
+                "ctx.identity.tenant_id",
+                "match &change",
+                "RelationChange::Principal",
+                "M::RuleSetCreate",
+                "M::UserCardCreate",
+                ".identity_generation(owner",
+                "Target::Object",
+                r#"Some("create")"#,
+                r#"actions[1].0 != "confirm-change""#,
+                "prepare_unified_authorization_request(gateway, resource, action, target.clone())",
+                ".nominate(",
+                ".relation_delta(",
+                "read.validate_delta(",
+                ".decide_mutation(",
+                ".await_visible(",
+            ],
+        );
+        let memory=include_str!("../../astral-trustgraph/src/service/unified_bootstrap_authority/replica_reads/nomination.rs");
+        ordered(
+            memory,
+            &[
+                "request.target() != requests[0].target()",
+                "UnifiedMutationPlan::new(requests)",
+                "engine.evaluate(&plan, &repo)",
+                "Arc::ptr_eq(&session, &read.session)",
+                "UnifiedMutationCandidate::all_current_at(",
+                "fence.stamp_current(",
+            ],
+        );
+        for source in [creation, memory] {
+            assert!(!source.contains("SqlxRuleRepository"));
         }
     }
 

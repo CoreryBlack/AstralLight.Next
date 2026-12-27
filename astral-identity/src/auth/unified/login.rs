@@ -33,8 +33,18 @@ use super::{
 mod card_options;
 #[path = "login/credential_revocation.rs"]
 mod credential_revocation;
+#[path = "login/factor.rs"]
+mod factor;
+#[path = "login/factor_change.rs"]
+mod factor_change;
+pub(crate) use factor::verify_self_factor;
+pub(crate) use factor_change::FactorChange;
+#[path = "login/generation.rs"]
+mod generation;
 #[path = "login/invalidation_proof.rs"]
 mod invalidation_proof;
+#[path = "login/live.rs"]
+mod live;
 #[path = "login/refresh.rs"]
 mod refresh;
 #[path = "login/revocation.rs"]
@@ -113,12 +123,31 @@ pub enum UnifiedLoginError {
 /// Returned only after the exact committed session and credential are reread.
 /// Token bytes are sensitive and must not be logged or persisted by callers.
 pub struct IssuedUnifiedSession {
+    issuance: Option<policy_engine::unified_request_fence::LocalFenceObservation>,
     pub identity: CandidateIdentity,
     access: PreparedUnifiedAccess,
     refresh: PreparedUnifiedRefresh,
 }
 
 impl IssuedUnifiedSession {
+    pub(crate) fn local_notice(&self) -> astral_common::unified_gateway::LocalSessionNotice {
+        let c = &self.access.claims;
+        astral_common::unified_gateway::LocalSessionNotice(
+            self.identity,
+            policy_engine::unified_rules::CandidateTokenSession {
+                binding: CandidateSessionBinding {
+                    session_id: c.session_id,
+                    token_id: c.token_id,
+                    family_id: c.family_id,
+                    generation: c.session_version,
+                    epoch: c.session_epoch,
+                },
+                token_expires_at: c.exp as i64,
+                token_digest: digest(self.access_token()),
+            },
+            self.issuance.clone(),
+        )
+    }
     pub fn access_token(&self) -> &str {
         &self.access.token
     }
@@ -139,6 +168,10 @@ impl IssuedUnifiedSession {
 /// against the pinned writer and prevent unauthorized DDL changes. Construction
 /// alone does not perform the asynchronous schema verification.
 pub struct UnifiedLoginService {
+    issued: arc_swap::ArcSwap<live::Local>,
+    relay_ready: Arc<tokio::sync::Notify>,
+    rotation_work: Arc<tokio::sync::Notify>,
+    credential_work: Arc<tokio::sync::Notify>,
     instance_id: AuthorizationId,
     pool: MySqlPool,
     authority: UnifiedDatabaseAuthority,
@@ -150,6 +183,70 @@ pub struct UnifiedLoginService {
     timeout: Duration,
     revoked: Arc<crate::auth::unified::fence_consumer::RevokedSessionSet>,
     rollback_witness_pin: Option<([u8; 32], [u8; 32])>,
+}
+
+/// A cancellation during COMMIT must still wake the owner. The signal
+/// conveys no outcome: the worker independently verifies each durable row.
+struct CommitWake<'a>(Option<&'a tokio::sync::Notify>);
+
+impl<'a> CommitWake<'a> {
+    fn new(signal: &'a tokio::sync::Notify) -> Self {
+        Self(Some(signal))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CommitWake<'_> {
+    fn drop(&mut self) {
+        if let Some(signal) = self.0 {
+            signal.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_commit_wakes_relay_but_replicated_notification_replaces_it() {
+    use futures_util::FutureExt;
+    let signal = tokio::sync::Notify::new();
+    CommitWake::new(&signal).disarm();
+    assert_eq!(signal.notified().now_or_never(), None);
+    drop(CommitWake::new(&signal));
+    assert_eq!(signal.notified().now_or_never(), Some(()));
+    assert_eq!(signal.notified().now_or_never(), None);
+}
+
+impl UnifiedLoginService {
+    pub(crate) fn rotation_work(&self) -> Arc<tokio::sync::Notify> {
+        self.rotation_work.clone()
+    }
+
+    pub(super) fn credential_relay(
+        &self,
+    ) -> (
+        MySqlPool,
+        UnifiedDatabaseAuthority,
+        Arc<tokio::sync::Notify>,
+    ) {
+        (
+            self.pool.clone(),
+            self.authority.clone(),
+            self.credential_work.clone(),
+        )
+    }
+
+    async fn commit_rotation(&self, tx: sqlx::Transaction<'_, sqlx::MySql>) -> sqlx::Result<()> {
+        let _wake = CommitWake::new(&self.rotation_work);
+        tx.commit().await
+    }
+
+    async fn commit_credential(&self, tx: sqlx::Transaction<'_, sqlx::MySql>) -> sqlx::Result<()> {
+        let _wake = CommitWake::new(&self.credential_work);
+        tx.commit().await
+    }
 }
 
 struct Credential {
@@ -210,14 +307,17 @@ fn operation_error(error: SessionOperationError) -> UnifiedLoginError {
 }
 
 async fn database_time(tx: &mut Transaction<'_, MySql>) -> Result<i64, UnifiedLoginError> {
-    sqlx::query("SET timestamp=DEFAULT")
-        .execute(&mut **tx)
+    // Consume both results before trusting the sample. Never carry a pooled
+    // session's timestamp override into issuance, expiry or readback checks.
+    use sqlx::Executor;
+    let rows = tx
+        .fetch_all("SET timestamp=DEFAULT; SELECT CAST(UNIX_TIMESTAMP() AS SIGNED) AS writer_time")
         .await
         .map_err(unknown)?;
-    let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(unknown)?;
+    let [row] = rows.as_slice() else {
+        return Err(UnifiedLoginError::Unknown);
+    };
+    let now: i64 = row.try_get("writer_time").map_err(unknown)?;
     let local = i64::try_from(jsonwebtoken::get_current_timestamp()).map_err(unknown)?;
     if now <= 0 || now.abs_diff(local) > 30 {
         return Err(UnifiedLoginError::Unknown);
@@ -252,9 +352,9 @@ async fn check_authenticated_credential(
     locking: bool,
 ) -> Result<(), UnifiedLoginError> {
     let sql = if locking {
-        "SELECT LEFT(user_id,17) AS user_id, LEFT(login_name,256) AS login_name, LEFT(password_hash,1025) AS password_hash, LEFT(credential_state,17) AS credential_state, generation, mfa_required FROM unified_auth_credential WHERE credential_id=? FOR UPDATE"
+        "SELECT LEFT(user_id,17) AS user_id, LEFT(login_name,256) AS login_name, LEFT(password_hash,1025) AS password_hash, LEFT(credential_state,17) AS credential_state, generation, IF(mfa_required=1 OR EXISTS(SELECT 1 FROM unified_auth_user_mfa m WHERE m.user_id=k.user_id),1,0) AS mfa_required FROM unified_auth_credential k WHERE credential_id=? FOR UPDATE"
     } else {
-        "SELECT LEFT(user_id,17) AS user_id, LEFT(login_name,256) AS login_name, LEFT(password_hash,1025) AS password_hash, LEFT(credential_state,17) AS credential_state, generation, mfa_required FROM unified_auth_credential WHERE credential_id=?"
+        "SELECT LEFT(user_id,17) AS user_id, LEFT(login_name,256) AS login_name, LEFT(password_hash,1025) AS password_hash, LEFT(credential_state,17) AS credential_state, generation, IF(mfa_required=1 OR EXISTS(SELECT 1 FROM unified_auth_user_mfa m WHERE m.user_id=k.user_id),1,0) AS mfa_required FROM unified_auth_credential k WHERE credential_id=?"
     };
     let row = sqlx::query(sql)
         .bind(credential.id.as_bytes().as_slice())
@@ -265,13 +365,13 @@ async fn check_authenticated_credential(
     let hash: Vec<u8> = row.try_get("password_hash").map_err(unknown)?;
     let login: Vec<u8> = row.try_get("login_name").map_err(unknown)?;
     let state: Vec<u8> = row.try_get("credential_state").map_err(unknown)?;
-    let mfa: i8 = row.try_get("mfa_required").map_err(unknown)?;
+    let mfa: i64 = row.try_get("mfa_required").map_err(unknown)?;
     if decode_id(row.try_get("user_id").map_err(unknown)?)? != credential.user
         || decode_generation(row.try_get("generation").map_err(unknown)?)? != credential.generation
         || login != credential.login
         || !constant_time_eq(&hash, credential.hash.as_bytes())
         || state != b"ACTIVE"
-        || mfa != 0
+        || mfa != i64::from(credential.mfa_required)
     {
         return Err(UnifiedLoginError::InvalidCredentials);
     }
@@ -298,8 +398,14 @@ impl UnifiedLoginService {
         {
             return Err(UnifiedLoginError::InvalidInput);
         }
+        if astral_generation::request_control().is_some() {
+            return self
+                .live_issue(operation, login_name.as_bytes(), password, user_card, true)
+                .await;
+        }
         let started = Instant::now();
         let result = tokio::time::timeout(self.timeout, async {
+            let start = generation::Issuance::start()?;
             let credential = self.authenticate(login_name.as_bytes(), password).await?;
             let mut connection = self.pool.acquire().await.map_err(unknown)?;
             connection.close_on_drop();
@@ -354,6 +460,7 @@ impl UnifiedLoginService {
                 return Err(UnifiedLoginError::Unknown);
             }
             Ok(IssuedUnifiedSession {
+                issuance: start.map(|s| s.register(&issue)).transpose()?,
                 identity: issue.identity,
                 access,
                 refresh,
@@ -395,7 +502,11 @@ impl UnifiedLoginService {
         let dummy_hash =
             crate::auth::hash_password(&Uuid::new_v4().to_string()).map_err(unknown)?;
         Ok(Self {
+            issued: Default::default(),
             instance_id: id(),
+            relay_ready: Default::default(),
+            rotation_work: Default::default(),
+            credential_work: Default::default(),
             pool,
             authority,
             access,
@@ -443,6 +554,18 @@ impl UnifiedLoginService {
         password: String,
         user_card: AuthorizationId,
     ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
+        self.issue_with_factor(operation, login_name, password, user_card, None)
+            .await
+    }
+
+    pub async fn issue_with_factor(
+        &self,
+        operation: AuthorizationId,
+        login_name: &str,
+        password: String,
+        user_card: AuthorizationId,
+        factor: Option<String>,
+    ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
         if operation.as_bytes() == &[0; 16]
             || user_card.as_bytes() == &[0; 16]
             || login_name.is_empty()
@@ -457,7 +580,7 @@ impl UnifiedLoginService {
         let started = Instant::now();
         let result = tokio::time::timeout(
             self.timeout,
-            self.issue_inner(operation, login_name, password, user_card),
+            self.issue_inner(operation, login_name, password, user_card, factor),
         )
         .await
         .unwrap_or(Err(UnifiedLoginError::Unknown));
@@ -482,11 +605,43 @@ impl UnifiedLoginService {
         login: Vec<u8>,
         password: String,
         user_card: AuthorizationId,
+        factor: Option<String>,
     ) -> Result<IssuedUnifiedSession, UnifiedLoginError> {
-        let credential = self.authenticate(&login, password).await?;
+        if astral_generation::request_control().is_some() {
+            if factor.is_some() {
+                return Err(UnifiedLoginError::MfaRequired);
+            }
+            return self
+                .live_issue(operation, &login, password, user_card, false)
+                .await;
+        }
+        let start = generation::Issuance::start()?;
+        let credential = self.authenticate_password(&login, password).await?;
+        if credential.mfa_required && factor.is_none() {
+            return Err(UnifiedLoginError::MfaRequired);
+        }
+        if !credential.mfa_required && factor.is_some() {
+            return Err(UnifiedLoginError::InvalidInput);
+        }
         let mut connection = self.pool.acquire().await.map_err(unknown)?;
         connection.close_on_drop();
         let mut tx = connection.begin().await.map_err(unknown)?;
+        let proof = if let Some(code) = factor {
+            self.authority
+                .verify_in_tx(&mut tx)
+                .await
+                .map_err(unknown)?;
+            lock_authenticated_credential(&mut tx, &credential).await?;
+            match factor::verify(&mut tx, operation, &credential, &code).await? {
+                Some(proof) => Some(proof),
+                None => {
+                    tx.commit().await.map_err(unknown)?;
+                    return Err(UnifiedLoginError::InvalidCredentials);
+                }
+            }
+        } else {
+            None
+        };
         let staged = self.stage(&mut tx, operation, &credential, user_card).await;
         let (issue, access, refresh) = match staged {
             Ok(result) => result,
@@ -495,10 +650,17 @@ impl UnifiedLoginService {
                 return Err(error);
             }
         };
+        if let Some(proof) = proof {
+            proof
+                .record(&mut tx, operation, &credential, Some(issue.family))
+                .await?;
+        }
+        let issuance = start.map(|s| s.register(&issue)).transpose()?;
         tx.commit().await.map_err(unknown)?;
         drop(connection);
         self.verify_issue(&issue, &credential).await?;
         Ok(IssuedUnifiedSession {
+            issuance,
             identity: issue.identity,
             access,
             refresh,
@@ -510,7 +672,22 @@ impl UnifiedLoginService {
         login: &[u8],
         password: String,
     ) -> Result<Credential, UnifiedLoginError> {
-        let credential = self.read_credential(login).await?;
+        let credential = self.authenticate_password(login, password).await?;
+        if credential.mfa_required {
+            return Err(UnifiedLoginError::MfaRequired);
+        }
+        Ok(credential)
+    }
+    async fn authenticate_password(
+        &self,
+        login: &[u8],
+        password: String,
+    ) -> Result<Credential, UnifiedLoginError> {
+        let credential = if astral_generation::request_control().is_some() {
+            live::lookup(login)?
+        } else {
+            self.read_credential(login).await?
+        };
         let usable_hash = credential
             .as_ref()
             .is_some_and(|value| bounded_argon2id_password_hash(&value.hash));
@@ -533,9 +710,6 @@ impl UnifiedLoginService {
         else {
             return Err(UnifiedLoginError::InvalidCredentials);
         };
-        if credential.mfa_required {
-            return Err(UnifiedLoginError::MfaRequired);
-        }
         Ok(credential)
     }
 
@@ -547,7 +721,7 @@ impl UnifiedLoginService {
             .verify_in_tx(&mut tx)
             .await
             .map_err(unknown)?;
-        let row = sqlx::query("SELECT LEFT(credential_id,17) AS credential_id, LEFT(user_id,17) AS user_id, LEFT(password_hash,1025) AS password_hash, LEFT(credential_state,17) AS credential_state, generation, mfa_required FROM unified_auth_credential WHERE login_name=?")
+        let row = sqlx::query("SELECT LEFT(credential_id,17) AS credential_id, LEFT(user_id,17) AS user_id, LEFT(password_hash,1025) AS password_hash, LEFT(credential_state,17) AS credential_state, generation, IF(mfa_required=1 OR EXISTS(SELECT 1 FROM unified_auth_user_mfa m WHERE m.user_id=k.user_id),1,0) AS mfa_required FROM unified_auth_credential k WHERE login_name=?")
             .bind(login).fetch_optional(&mut *tx).await.map_err(unknown)?;
         self.authority
             .verify_in_tx(&mut tx)
@@ -556,7 +730,7 @@ impl UnifiedLoginService {
         tx.rollback().await.map_err(unknown)?;
         row.map(|row| {
             let state: Vec<u8> = row.try_get("credential_state").map_err(unknown)?;
-            let mfa: i8 = row.try_get("mfa_required").map_err(unknown)?;
+            let mfa: i64 = row.try_get("mfa_required").map_err(unknown)?;
             if !matches!(state.as_slice(), b"ACTIVE" | b"DISABLED" | b"REVOKED")
                 || !matches!(mfa, 0 | 1)
             {
@@ -610,7 +784,7 @@ impl UnifiedLoginService {
             return Err(UnifiedLoginError::Unknown);
         }
         let now = database_time(tx).await?;
-        let row = sqlx::query("SELECT LEFT(i.identity_card_id,17) AS identity_card_id, LEFT(c.tenant_id,17) AS tenant_id, i.valid_until AS identity_until, c.valid_until AS card_until FROM unified_auth_user u JOIN unified_auth_identity_card i ON i.user_id=u.user_id JOIN unified_auth_user_card c ON c.user_id=u.user_id JOIN unified_auth_tenant t ON t.tenant_id=c.tenant_id WHERE u.user_id=? AND c.user_card_id=? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND c.card_state='ACTIVE' AND t.tenant_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?) FOR UPDATE")
+        let row = sqlx::query("SELECT LEFT(i.identity_card_id,17) AS identity_card_id, LEFT(c.tenant_id,17) AS tenant_id, i.valid_until AS identity_until, c.valid_until AS card_until FROM memory_user u JOIN memory_identity_card i ON i.user_id=u.user_id JOIN memory_user_card c ON c.user_id=u.user_id JOIN memory_tenant t ON t.tenant_id=c.tenant_id WHERE u.user_id=? AND c.user_card_id=? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND c.status='ACTIVE' AND t.tenant_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?) FOR UPDATE")
             .bind(credential.user.as_bytes().as_slice()).bind(card.as_bytes().as_slice())
             .bind(now).bind(now).bind(now).bind(now).fetch_optional(&mut **tx).await.map_err(unknown)?
             .ok_or(UnifiedLoginError::InvalidCredentials)?;
@@ -783,9 +957,19 @@ impl UnifiedLoginService {
         issue: &Issue,
         now: i64,
     ) -> Result<bool, UnifiedLoginError> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_session s JOIN unified_auth_user u ON u.user_id=s.user_id JOIN unified_auth_identity_card i ON i.identity_card_id=s.identity_card_id AND i.user_id=s.user_id JOIN unified_auth_user_card c ON c.user_card_id=s.user_card_id AND c.user_id=s.user_id AND c.tenant_id=s.tenant_id JOIN unified_auth_tenant t ON t.tenant_id=s.tenant_id JOIN unified_auth_credential k ON k.credential_id=s.credential_id AND k.user_id=s.user_id JOIN unified_auth_session_family f ON f.family_id=s.family_id AND f.user_id=s.user_id JOIN unified_auth_access_token a ON a.session_id=s.session_id AND a.family_id=s.family_id JOIN unified_auth_refresh_token r ON r.session_id=s.session_id AND r.family_id=s.family_id WHERE s.session_id=? AND s.user_id=? AND s.identity_card_id=? AND s.user_card_id=? AND s.tenant_id=? AND s.family_id=? AND s.credential_id=? AND s.credential_generation=? AND s.session_version=1 AND s.session_epoch=1 AND s.session_state='ACTIVE' AND s.expires_at>? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) AND c.card_state='ACTIVE' AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?) AND t.tenant_state='ACTIVE' AND k.credential_state='ACTIVE' AND k.mfa_required=0 AND k.generation=? AND f.family_state='ACTIVE' AND f.generation=1 AND f.expires_at=s.expires_at AND f.expires_at>? AND a.token_id=? AND a.token_state='ACTIVE' AND a.generation=1 AND a.token_digest=? AND a.expires_at=? AND a.expires_at>? AND r.token_id=? AND r.token_state='ACTIVE' AND r.generation=1 AND r.token_digest=? AND r.expires_at=? AND r.expires_at>?")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_session s JOIN memory_user u ON u.user_id=s.user_id JOIN memory_identity_card i ON i.identity_card_id=s.identity_card_id AND i.user_id=s.user_id JOIN memory_user_card c ON c.user_card_id=s.user_card_id AND c.user_id=s.user_id AND c.tenant_id=s.tenant_id JOIN memory_tenant t ON t.tenant_id=s.tenant_id JOIN unified_auth_credential k ON k.credential_id=s.credential_id AND k.user_id=s.user_id JOIN unified_auth_session_family f ON f.family_id=s.family_id AND f.user_id=s.user_id JOIN unified_auth_access_token a ON a.session_id=s.session_id AND a.family_id=s.family_id JOIN unified_auth_refresh_token r ON r.session_id=s.session_id AND r.family_id=s.family_id WHERE s.session_id=? AND s.user_id=? AND s.identity_card_id=? AND s.user_card_id=? AND s.tenant_id=? AND s.family_id=? AND s.credential_id=? AND s.credential_generation=? AND s.session_version=1 AND s.session_epoch=1 AND s.session_state='ACTIVE' AND s.expires_at>? AND u.user_state='ACTIVE' AND i.identity_state='ACTIVE' AND (i.valid_from IS NULL OR i.valid_from<=?) AND (i.valid_until IS NULL OR i.valid_until>?) AND c.status='ACTIVE' AND (c.valid_from IS NULL OR c.valid_from<=?) AND (c.valid_until IS NULL OR c.valid_until>?) AND t.tenant_state='ACTIVE' AND k.credential_state='ACTIVE' AND k.generation=? AND f.family_state='ACTIVE' AND f.generation=1 AND f.expires_at=s.expires_at AND f.expires_at>? AND a.token_id=? AND a.token_state='ACTIVE' AND a.generation=1 AND a.token_digest=? AND a.expires_at=? AND a.expires_at>? AND r.token_id=? AND r.token_state='ACTIVE' AND r.generation=1 AND r.token_digest=? AND r.expires_at=? AND r.expires_at>?")
             .bind(issue.session.as_bytes().as_slice()).bind(issue.identity.user_id.as_bytes().as_slice()).bind(issue.identity.identity_card_id.as_bytes().as_slice()).bind(issue.identity.user_card_id.as_bytes().as_slice()).bind(issue.identity.tenant_id.as_bytes().as_slice()).bind(issue.family.as_bytes().as_slice()).bind(issue.credential.as_bytes().as_slice()).bind(issue.credential_generation.get()).bind(now).bind(now).bind(now).bind(now).bind(now).bind(issue.credential_generation.get()).bind(now).bind(issue.access_token.as_bytes().as_slice()).bind(issue.access_digest.as_slice()).bind(issue.access_expires).bind(now).bind(issue.refresh_token.as_bytes().as_slice()).bind(issue.refresh_digest.as_slice()).bind(issue.refresh_expires).bind(now).fetch_one(&mut **tx).await.map_err(unknown)?;
-        Ok(count == 1)
+        Ok(count == 1
+            && astral_db::unified_session_candidate::family_has_assurance(
+                tx,
+                issue.family,
+                issue.credential,
+                issue.identity.user_id,
+                issue.credential_generation,
+                false,
+            )
+            .await
+            .map_err(unknown)?)
     }
 
     async fn verify_issue(

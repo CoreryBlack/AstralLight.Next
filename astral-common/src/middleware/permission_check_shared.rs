@@ -7,7 +7,7 @@ use crate::token_contract::{PrincipalKind, PRINCIPAL_KIND_HEADER};
 use astral_types::ResourceRegistry;
 use astral_types::{AstralError, PolicyContext, ResourceOwnershipScope};
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 /// Heap-backed middleware response error.
@@ -153,15 +153,11 @@ pub fn resolve_permission_action(resource: &str, path: &str, method: &str) -> Op
     }
 
     if resource == "authorization"
-        && ((method == "POST"
-            && [
-                "/global-admins/grant",
-                "/global-admins/enable",
-                "/global-admins/disable",
-                "/integrations/identity-mappings",
-            ]
-            .contains(&path))
-            || (method == "PUT" && path == "/integrations/identity-mappings/status"))
+        && method == "POST"
+        && matches!(
+            path,
+            "/global-admins/grant" | "/global-admins/enable" | "/global-admins/disable"
+        )
     {
         return Some("update");
     }
@@ -173,20 +169,18 @@ pub fn resolve_permission_action(resource: &str, path: &str, method: &str) -> Op
         return Some("update");
     }
 
-    if resource == "monitor" {
-        if path == "/stats/reset" && method == "POST" {
-            return Some("reset");
-        }
-        if method == "POST" && path.starts_with("/alerts/") && path.ends_with("/toggle") {
-            return Some("update");
-        }
-    }
-    if resource == "notification"
-        && method == "POST"
-        && path.starts_with("/notifications/")
-        && path.ends_with("/test")
-    {
-        return Some("test");
+    if matches!(resource, "monitor" | "notification") {
+        return match (resource, path, method) {
+            ("monitor", "/stats/reset", "POST") => Some("reset"),
+            (
+                "monitor",
+                "/stats" | "/stats/projector" | "/internal/test-control/worker-id",
+                "GET" | "HEAD",
+            ) => Some("read"),
+            _ => super::monitor_routes::resolve(path, method)
+                .filter(|route| route.resource == resource)
+                .map(|route| route.operation.action()),
+        };
     }
 
     if resource == "permission_rule"
@@ -196,13 +190,15 @@ pub fn resolve_permission_action(resource: &str, path: &str, method: &str) -> Op
         return Some("read");
     }
 
-    if resource == "permission_request" && method == "POST" {
-        if path.ends_with("/approve") || path.ends_with("/reject") {
-            return Some("approve");
-        }
-        if path.ends_with("/cancel") {
-            return Some("update");
-        }
+    if super::protected_routes::is_governance_path(path) {
+        return super::protected_routes::governance(path, method)
+            .filter(|contract| contract.resource == resource)
+            .map(|contract| contract.operation.action());
+    }
+    if path_matches_prefix(path, "/mfa") {
+        return super::protected_routes::mfa(path, method)
+            .filter(|contract| contract.resource == resource)
+            .map(|contract| contract.operation.action());
     }
 
     if matches!(
@@ -323,6 +319,46 @@ pub fn validate_path_map(path_map: PathResourceMap, service_name: &str) -> Resul
     Ok(())
 }
 
+/// memory—v1: Marks a 503 that a permission guard answered as `AUTHORIZATION_PENDING`.
+///
+/// Such a refusal is a deliberate, healthy answer, so the gateway's circuit breaker must
+/// not count it as an outage. The mark is a response extension and is never serialized:
+/// an HTTP client or HTTP upstream cannot set it, and only in-process code that builds
+/// the response can attach it.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthorizationPendingRefusal;
+
+impl AuthorizationPendingRefusal {
+    /// Mark a response that a guard refused as pending.
+    pub fn attach(response: &mut Response) {
+        response.extensions_mut().insert(Self);
+    }
+
+    /// Whether the extensions of a response carry this mark.
+    pub fn is_attached(extensions: &Extensions) -> bool {
+        extensions.get::<Self>().is_some()
+    }
+}
+
+/// memory—v1: Marks a real DENY returned as 503 because durable audit or its
+/// authorization evidence cannot be proven. This is distinct from PENDING and
+/// does not prove persistence or change the authorization decision. The gateway
+/// uses this non-serialized response extension only for breaker classification.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthorizationAuditUnavailableRefusal;
+
+impl AuthorizationAuditUnavailableRefusal {
+    /// memory—v1: Mark the response for a real DENY with unavailable audit proof.
+    pub fn attach(response: &mut Response) {
+        response.extensions_mut().insert(Self);
+    }
+
+    /// memory—v1: Whether the extensions of a response carry this mark.
+    pub fn is_attached(extensions: &Extensions) -> bool {
+        extensions.get::<Self>().is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{request_target_id, resolve_permission_action, validate_path_map, PathResourceMap};
@@ -396,18 +432,6 @@ mod tests {
             ("authorization", "/global-admins/grant", "POST", "update"),
             ("authorization", "/global-admins/enable", "POST", "update"),
             ("authorization", "/global-admins/disable", "POST", "update"),
-            (
-                "authorization",
-                "/integrations/identity-mappings",
-                "POST",
-                "update",
-            ),
-            (
-                "authorization",
-                "/integrations/identity-mappings/status",
-                "PUT",
-                "update",
-            ),
             (
                 "permission_inheritance",
                 "/inheritance/config",

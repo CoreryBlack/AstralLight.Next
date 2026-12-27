@@ -48,12 +48,12 @@ fn prepared(operation: u8, revision: u64, action: GovernanceAction) -> PreparedG
         message_id: id(operation + 40),
         actor: actor(),
         target_tenant_id: id(4),
-        expected_rule_set: ExpectedRuleSet {
+        expected_rule_set: Some(ExpectedRuleSet {
             rule_set_id: id(10),
             generation: NonZeroU64::new(1).unwrap(),
             current_version: b"v1".to_vec(),
             current_hash: [7; 32],
-        },
+        }),
         expected_binding_set: Some(ExpectedBindingSet {
             user_card_id: id(9),
             generation: NonZeroU64::new(revision).unwrap(),
@@ -164,4 +164,41 @@ fn duplicate_confirmation_identity_across_bindings_is_rejected() {
         ),
         Err(ConfirmationSequenceError::Conflict)
     );
+}
+
+#[test]
+fn confirm_and_revoke_require_exact_history_and_never_remove_the_binding() {
+    let empty = binding_confirmation_set_digest(id(8), id(10), &[]).unwrap();
+    let current = confirmation(11);
+    let live =
+        binding_confirmation_set_digest(id(8), id(10), std::slice::from_ref(&current)).unwrap();
+    let confirm = prepared(
+        11,
+        1,
+        GovernanceAction::ConfirmBinding {
+            binding: binding(),
+            beneficiary_user_id: id(5),
+            confirmation: current.clone(),
+            confirmation_set_digest: empty,
+        },
+    );
+    let revoke = prepared(
+        12,
+        2,
+        GovernanceAction::RevokeConfirmation {
+            binding_before: binding(),
+            beneficiary_user_id: id(5),
+            confirmation_id: id(20),
+            confirmation_set_digest: live,
+            revoked_at: 101,
+        },
+    );
+    let batch = GovernanceBatch::prepare(id(30), vec![confirm, revoke]).unwrap();
+    let steps = plan_binding_confirmation_sequence(&batch, &[set(vec![])]).unwrap();
+    assert_eq!(steps[0].after_digest(), &live);
+    assert_eq!(steps[1].before_digest(), &live);
+    assert_ne!(steps[1].after_digest(), &empty);
+    assert_ne!(steps[1].after_digest(), &live);
+    assert!(plan_binding_confirmation_sequence(&batch, &[set(vec![current])]).is_err());
+    assert!(plan_binding_confirmation_sequence(&batch, &[]).is_err());
 }

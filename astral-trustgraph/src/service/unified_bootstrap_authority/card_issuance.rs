@@ -2,29 +2,20 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use astral_authorization_root::{memory_v1_db_rows::*, memory_v1_root::ManagementMutationV2};
 use astral_common::unified_gateway::{
-    prepare_unified_authorization_request, verify_unified_gateway_headers, ObservedGatewayRequest,
-    VerifiedUnifiedGatewayContext, UNIFIED_USER_CARD_ISSUANCE_PATH,
-    UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
+    verify_unified_gateway_headers, ObservedGatewayRequest, VerifiedUnifiedGatewayContext,
+    UNIFIED_USER_CARD_ISSUANCE_PATH, UNIFIED_USER_CARD_ISSUANCE_RECONCILE_PATH,
 };
-use astral_db::{
-    unified_candidate::GovernanceBindingLockError,
-    unified_publication::{
-        reconcile_dynamic_card_creation, reconcile_dynamic_card_creation_in_transaction,
-        stage_dynamic_card_creation, DynamicCardBootstrapError, DynamicCardBootstrapMaterial,
-    },
-    unified_session_candidate::{lock_access_session_candidate, SessionCandidateError},
+use astral_db::unified_rollback_request_guard::replica::{
+    AuthorityAccess, Creation, CreationError, RelationChange,
 };
-use astral_types::unified_authorization::{AuthorizationId, PublicationBootstrapAnchor};
+use astral_types::unified_authorization::AuthorizationId;
+
 use axum::http::HeaderMap;
-use ed25519_dalek::Signer;
-use policy_engine::{
-    UnifiedMutationProbe, UnifiedMutationProbeDecision, UnifiedMutationRecheck,
-    UnifiedMutationRecheckDecision, UnifiedPolicyDecision,
-};
+use policy_engine::UnifiedPolicyDecision;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
 
 use super::UnifiedBootstrapSelfAuthority;
 
@@ -63,38 +54,6 @@ pub(super) enum CardIssuanceError {
     Denied(Box<UnifiedPolicyDecision>, Instant),
     Conflict,
     Unknown,
-}
-
-fn session_error(error: SessionCandidateError) -> CardIssuanceError {
-    match error {
-        SessionCandidateError::InvalidBudget
-        | SessionCandidateError::Missing
-        | SessionCandidateError::Invalid
-        | SessionCandidateError::Inactive => CardIssuanceError::Conflict,
-        SessionCandidateError::Timeout
-        | SessionCandidateError::AuthorityUnavailable
-        | SessionCandidateError::Database(_) => CardIssuanceError::Unknown,
-    }
-}
-
-fn lock_error(error: GovernanceBindingLockError) -> CardIssuanceError {
-    match error {
-        GovernanceBindingLockError::InvalidRequest
-        | GovernanceBindingLockError::Conflict
-        | GovernanceBindingLockError::BudgetExceeded => CardIssuanceError::Conflict,
-        GovernanceBindingLockError::Unknown => CardIssuanceError::Unknown,
-    }
-}
-
-fn stage_error(error: DynamicCardBootstrapError) -> CardIssuanceError {
-    match error {
-        DynamicCardBootstrapError::Invalid | DynamicCardBootstrapError::Conflict => {
-            CardIssuanceError::Conflict
-        }
-        DynamicCardBootstrapError::Missing | DynamicCardBootstrapError::Unknown => {
-            CardIssuanceError::Unknown
-        }
-    }
 }
 
 fn audit_id(operation_id: AuthorizationId) -> AuthorizationId {
@@ -260,241 +219,50 @@ impl UnifiedBootstrapSelfAuthority {
         {
             return Err(CardIssuanceError::Conflict);
         }
-        let mut connection = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|_| CardIssuanceError::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| CardIssuanceError::Unknown)?;
-        let mut tx = connection
-            .begin()
-            .await
-            .map_err(|_| CardIssuanceError::Unknown)?;
-        let staged: Result<
-            (
-                PublicationBootstrapAnchor,
-                DynamicCardBootstrapMaterial,
-                bool,
-                Box<policy_engine::UnifiedMutationCandidate>,
-            ),
-            CardIssuanceError,
-        > = async {
-            let context = trusted.gateway.context();
-            let mut session = lock_access_session_candidate(
-                &mut tx,
-                &self.database,
-                &trusted.gateway,
-                context.issued_at_ms / 1_000,
-                self.limits.timeout,
-            )
-            .await
-            .map_err(session_error)?;
-            let mut actor = session
-                .lock_actor_policy_scope(&self.database, self.limits.timeout)
-                .await
-                .map_err(session_error)?;
-            let mut scope = actor
-                .lock_card_creation(
-                    &self.database,
-                    &trusted.gateway,
-                    trusted.command.beneficiary_user_id,
-                    trusted.command.user_card_id,
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(|error| {
-                    if reconcile_only {
-                        CardIssuanceError::Unknown
-                    } else {
-                        lock_error(error)
-                    }
-                })?;
-            let bound = prepare_unified_authorization_request(
-                &trusted.gateway,
-                "user_card",
-                "create",
-                scope.target(),
-            )
-            .map_err(|_| CardIssuanceError::Conflict)?;
-            let request = bound
-                .policy_request(audit_id(trusted.command.operation_id), self.limits.timeout)
-                .map_err(|_| CardIssuanceError::Unknown)?;
-            let engine = self
-                .policy_engine()
-                .map_err(|_| CardIssuanceError::Unknown)?;
-            let repository = self
-                .card_creation_policy_repository(&mut scope, &trusted.gateway, &bound)
-                .map_err(|_| CardIssuanceError::Unknown)?;
-            let probe =
-                UnifiedMutationProbe::new(&request).map_err(|_| CardIssuanceError::Unknown)?;
-            let candidate = match engine.evaluate(&probe, &repository).await {
-                UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
-                UnifiedMutationProbeDecision::Rejected(
-                    decision @ UnifiedPolicyDecision::Deny { .. },
-                ) => {
-                    return Err(CardIssuanceError::Denied(
-                        Box::new(decision),
-                        trusted.gateway_deadline,
-                    ));
-                }
-                UnifiedMutationProbeDecision::Rejected(_) => {
-                    return Err(CardIssuanceError::Unknown);
-                }
-            };
-            drop(repository);
-            let now = scope
-                .database_time(&self.database, self.limits.timeout)
-                .await
-                .map_err(lock_error)?;
-            if !candidate.matches_request_at(&request, now) {
-                return Err(CardIssuanceError::Conflict);
-            }
-            let valid_until = candidate
-                .valid_until()
-                .min(now.checked_add(120).ok_or(CardIssuanceError::Unknown)?);
-            if valid_until <= now {
-                return Err(CardIssuanceError::Conflict);
-            }
-            let existing = scope.existing();
-            if reconcile_only && !existing {
-                return Err(CardIssuanceError::Unknown);
-            }
-            let (anchor, material) = if existing {
-                let publication_scope = astral_types::unified_authorization::PublicationScope {
-                    tenant_id: context.identity.tenant_id,
-                    aggregate_id: trusted.command.user_card_id,
-                    kind: astral_types::unified_authorization::PublicationScopeKind::CardBindings,
-                };
-                let receipt = reconcile_dynamic_card_creation_in_transaction(
-                    scope.transaction(),
-                    &self.database,
-                    publication_scope,
-                    self.signer.verifying_key().to_bytes(),
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(|_| CardIssuanceError::Unknown)?;
-                let material = receipt.material();
-                if material.operation_id != trusted.command.operation_id
-                    || material.user_card_id != trusted.command.user_card_id
-                    || material.beneficiary_user_id != trusted.command.beneficiary_user_id
-                    || material.actor != context.identity
-                    || material.request_digest != context.body_digest
-                {
-                    return Err(CardIssuanceError::Conflict);
-                }
-                (receipt.anchor().clone(), material.clone())
-            } else {
-                let mut decisions = Sha256::new();
-                decisions.update(b"astrallight/unified-authorization/card-issuance-decision/1\0");
-                decisions.update(trusted.command.operation_id.as_bytes());
-                decisions.update(scope.scope_id().as_bytes());
-                decisions.update(request.request_digest());
-                decisions.update(candidate.evidence_digest());
-                decisions.update(candidate.observed_at().to_be_bytes());
-                decisions.update(candidate.valid_until().to_be_bytes());
-                let material = DynamicCardBootstrapMaterial {
-                    database_fingerprint: self.database.fingerprint(),
-                    operation_id: trusted.command.operation_id,
-                    tenant_id: context.identity.tenant_id,
-                    user_card_id: trusted.command.user_card_id,
-                    beneficiary_user_id: trusted.command.beneficiary_user_id,
-                    actor: context.identity,
-                    actor_session_id: context.session_id,
-                    scope_id: scope.scope_id(),
-                    request_digest: context.body_digest,
-                    decisions_digest: decisions.finalize().into(),
-                    issued_at: now,
-                    valid_until,
-                };
-                let message = material.signature_message().map_err(stage_error)?;
-                let signature = self.signer.sign(&message).to_bytes();
-                let anchor = stage_dynamic_card_creation(
-                    &mut scope,
-                    &self.database,
-                    &material,
-                    signature,
-                    self.signer.verifying_key().to_bytes(),
-                    self.limits.timeout,
-                )
-                .await
-                .map_err(stage_error)?;
-                (anchor, material)
-            };
-            let repository = self
-                .card_creation_policy_repository(&mut scope, &trusted.gateway, &bound)
-                .map_err(|_| CardIssuanceError::Unknown)?;
-            let recheck = UnifiedMutationRecheck::new(&request, &candidate)
-                .map_err(|_| CardIssuanceError::Unknown)?;
-            if engine.evaluate(&recheck, &repository).await
-                != UnifiedMutationRecheckDecision::Unchanged
-            {
-                return Err(CardIssuanceError::Unknown);
-            }
-            drop(repository);
-            let later = scope
-                .database_time(&self.database, self.limits.timeout)
-                .await
-                .map_err(lock_error)?;
-            if later < now || later >= valid_until || !candidate.matches_request_at(&request, later)
-            {
-                return Err(CardIssuanceError::Conflict);
-            }
-            Ok((anchor, material, existing, candidate))
-        }
-        .await;
-        let (anchor, material, existing, candidate) = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                return match tx.rollback().await {
-                    Ok(()) => Err(error),
-                    Err(_) => Err(CardIssuanceError::Unknown),
-                };
-            }
+        let context = trusted.gateway.context();
+        let command = &trusted.command;
+        let operation_id = command.operation_id;
+        let tenant_id = context.identity.tenant_id;
+        use CardIssuanceError as E;
+        let user_card_id = command.user_card_id;
+        let mutation = ManagementMutationV2::UserCardCreate {
+            row: UserCardRow {
+                user_card_id: *user_card_id.as_bytes(),
+                user_id: *command.beneficiary_user_id.as_bytes(),
+                tenant_id: *tenant_id.as_bytes(),
+                status: UserCardStatus::Active,
+            },
         };
-        if Instant::now() >= trusted.gateway_deadline || candidate.remaining().is_none() {
-            tx.rollback()
-                .await
-                .map_err(|_| CardIssuanceError::Unknown)?;
-            return Err(CardIssuanceError::Unknown);
-        }
-        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
-            self.local_request_fence.as_ref(),
-        );
-        if existing {
-            tx.rollback()
-                .await
-                .map_err(|_| CardIssuanceError::Unknown)?;
-        } else {
-            pending_commit.arm();
-            tx.commit().await.map_err(|_| CardIssuanceError::Unknown)?;
-        }
-        drop(connection);
-        let receipt = reconcile_dynamic_card_creation(
-            &self.pool,
-            &self.database,
-            anchor.scope(),
-            self.signer.verifying_key().to_bytes(),
-            self.limits.timeout,
-        )
-        .await
-        .map_err(|_| CardIssuanceError::Unknown)?;
-        if receipt.anchor() != &anchor || receipt.material() != &material {
-            return Err(CardIssuanceError::Unknown);
-        }
-        pending_commit.resolved();
+        let change = RelationChange::Object {
+            aggregate: user_card_id,
+            before: 0,
+            mutation: Box::new(mutation),
+        };
+        let actions = vec![("create", audit_id(operation_id))];
+        let candidates = self
+            .create(Creation {
+                gateway: &trusted.gateway,
+                operation: operation_id,
+                change,
+                actions,
+                deadline: trusted.gateway_deadline,
+                reconcile: reconcile_only,
+            })
+            .await
+            .map_err(|e| match e {
+                CreationError::Conflict => E::Conflict,
+                CreationError::Unknown => E::Unknown,
+                CreationError::Denied(d) => E::Denied(d, trusted.gateway_deadline),
+            })?;
+
         Ok((
             CardIssuanceReceipt {
-                operation_id: trusted.command.operation_id,
-                user_card_id: trusted.command.user_card_id,
-                tenant_id: trusted.gateway.context().identity.tenant_id,
+                operation_id,
+                tenant_id,
+                user_card_id,
                 initial_state: "UNBOUND",
             },
-            candidate,
+            Box::new(candidates.into_iter().next().ok_or(E::Unknown)?),
             trusted.gateway_deadline,
         ))
     }

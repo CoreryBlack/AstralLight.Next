@@ -21,8 +21,7 @@ use crate::api::require_platform_admin;
 use crate::repository::audit_log_repository::RuleSetMutationContext;
 use crate::repository::rule_set_repository::{CardRuleSetBindingView, RuleSetSummary};
 use crate::service::rule_set_write_service::{
-    AddEntryRequest, BindCardRequest, CreateRuleSetRequest, UpdateEntryRequest,
-    UpdateRuleSetRequest,
+    AddEntryRequest, BindCardRequest, UpdateEntryRequest, UpdateRuleSetRequest,
 };
 use crate::AppState;
 
@@ -142,14 +141,6 @@ impl From<RuleSetEntryDefinition> for RuleSetEntryDto {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateRuleSetRequestDto {
-    name: String,
-    source_type: String,
-    description: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateRuleSetRequestDto {
     name: String,
     description: Option<String>,
@@ -201,23 +192,7 @@ pub struct BindCardRequestDto {
 }
 
 pub fn rule_set_routes() -> Router<crate::AppState> {
-    build_rule_set_routes(true)
-}
-
-/// The unified authority owns collection GET/POST and detail GET on canonical paths.
-pub(crate) fn rule_set_routes_without_unified_methods() -> Router<crate::AppState> {
-    build_rule_set_routes(false)
-}
-
-fn build_rule_set_routes(legacy_methods: bool) -> Router<crate::AppState> {
-    let routes = if legacy_methods {
-        Router::new()
-            .route("/rule-sets", get(list_rule_sets).post(create_rule_set))
-            .route("/rule-sets/{id}", get(get_rule_set))
-    } else {
-        Router::new()
-    };
-    routes
+    Router::new()
         .route("/rule-sets/{id}", put(update_rule_set))
         .route("/rule-sets/{id}", delete(delete_rule_set))
         .route("/rule-sets/{id}/entries", get(list_entries))
@@ -235,79 +210,6 @@ fn build_rule_set_routes(legacy_methods: bool) -> Router<crate::AppState> {
             get(list_card_bindings),
         )
         .route("/rule-sets/templates", get(list_templates))
-}
-
-async fn list_rule_sets(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(page): Query<PaginationParams>,
-) -> Result<Json<ApiResponse<PageResponse<RuleSetDto>>>, AppError> {
-    require_platform_admin(&state, &headers).await?;
-    let total = state.rule_set_repository.count_rule_sets().await?;
-    let rows = state
-        .rule_set_repository
-        .list_rule_sets(page.effective_size(), page.offset())
-        .await?
-        .into_iter()
-        .map(RuleSetDto::from)
-        .collect();
-    Ok(Json(ApiResponse::success(PageResponse::new(
-        rows,
-        total,
-        page.page,
-        page.effective_size(),
-    ))))
-}
-
-async fn create_rule_set(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CreateRuleSetRequestDto>,
-) -> Result<Json<ApiResponse<RuleSetDto>>, AppError> {
-    require_platform_admin(&state, &headers).await?;
-    let context = mutation_context(&headers)?;
-    // keeps the existing code=name behavior and only accepts the established fields.
-    let new_id = state
-        .rule_set_write_service
-        .create_rule_set(
-            &CreateRuleSetRequest {
-                name: req.name,
-                source_type: req.source_type,
-                description: req.description,
-            },
-            &context,
-        )
-        .await?;
-    let dto = state
-        .rule_set_repository
-        .get_rule_set(new_id)
-        .await?
-        .map(RuleSetDto::from)
-        .ok_or_else(|| {
-            AppError(AstralError::Internal(
-                "created rule set could not be read back".into(),
-            ))
-        })?;
-    Ok(Json(ApiResponse::success(dto)))
-}
-
-async fn get_rule_set(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Result<Json<ApiResponse<RuleSetDto>>, AppError> {
-    require_platform_admin(&state, &headers).await?;
-    let dto = state
-        .rule_set_repository
-        .get_rule_set(id)
-        .await?
-        .map(RuleSetDto::from)
-        .ok_or_else(|| {
-            AppError(astral_types::AstralError::Internal(
-                "Rule set not found".into(),
-            ))
-        })?;
-    Ok(Json(ApiResponse::success(dto)))
 }
 
 async fn update_rule_set(
@@ -579,14 +481,6 @@ mod tests {
 
     #[test]
     fn canonical_rule_set_inputs_accept_source_type_and_reject_ref_type_alias() {
-        let create = serde_json::from_value::<CreateRuleSetRequestDto>(serde_json::json!({
-            "name": "rules",
-            "sourceType": "CUSTOM",
-            "description": null
-        }))
-        .expect("create must accept canonical sourceType");
-        assert_eq!(create.source_type, "CUSTOM");
-
         let update = serde_json::from_value::<UpdateRuleSetRequestDto>(serde_json::json!({
             "name": "rules",
             "description": null,
@@ -599,10 +493,6 @@ mod tests {
             serde_json::json!({"name":"rules","refType":"CUSTOM","description":null}),
             serde_json::json!({"name":"rules","description":null,"refType":"CUSTOM"}),
         ] {
-            assert!(
-                serde_json::from_value::<CreateRuleSetRequestDto>(request.clone()).is_err(),
-                "create must reject legacy refType input"
-            );
             assert!(
                 serde_json::from_value::<UpdateRuleSetRequestDto>(request).is_err(),
                 "update must reject legacy refType input"
@@ -659,17 +549,6 @@ mod tests {
             "createdAt",
             "updatedAt",
         ] {
-            let mut create = serde_json::json!({
-                "name":"rules",
-                "sourceType":"CUSTOM",
-                "description":null
-            });
-            create[field] = Value::Null;
-            assert!(
-                serde_json::from_value::<CreateRuleSetRequestDto>(create).is_err(),
-                "create {field}"
-            );
-
             let mut update = serde_json::json!({"name":"rules","description":null});
             update["sourceType"] = Value::String("CUSTOM".into());
             update[field] = Value::Null;

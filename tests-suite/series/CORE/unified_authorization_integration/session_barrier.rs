@@ -34,7 +34,7 @@ async fn active_session_snapshot_requires_exact_signed_scopes_and_count() {
     .unwrap();
     let node_key = SigningKey::from_bytes(&[41; 32]);
     let identity_key = SigningKey::from_bytes(&[42; 32]);
-    let node = FenceMember::new(id(), node_key.verifying_key().to_bytes()).unwrap();
+    let node = FenceMember::new(id(), id(), node_key.verifying_key().to_bytes()).unwrap();
     let membership =
         FenceMembership::prepare(id(), authority.fingerprint(), NonZeroU64::MIN, [node]).unwrap();
     let verifier = SessionFenceVerifier::new(
@@ -115,19 +115,19 @@ async fn active_session_snapshot_requires_exact_signed_scopes_and_count() {
     };
     let admission_wire = admission.encode(&plan.material).unwrap();
     let credential = id();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(plan.material.user_id().as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_identity_card (identity_card_id,user_id,generation,identity_state) VALUES (?,?,1,'ACTIVE')")
         .bind(plan.material.identity_card_id().as_bytes().as_slice()).bind(plan.material.user_id().as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(tenant.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(card.as_bytes().as_slice()).bind(plan.material.user_id().as_bytes().as_slice()).bind(tenant.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO unified_auth_credential (credential_id,user_id,login_name,password_hash,credential_state,generation,mfa_required) VALUES (?,?,?,?,'ACTIVE',1,0)")
         .bind(credential.as_bytes().as_slice()).bind(plan.material.user_id().as_bytes().as_slice())
@@ -598,17 +598,14 @@ async fn active_session_snapshot_requires_exact_signed_scopes_and_count() {
             "DELETE FROM unified_auth_credential WHERE credential_id=?",
             credential,
         ),
+        ("DELETE FROM memory_user_card WHERE user_card_id=?", card),
+        ("DELETE FROM memory_tenant WHERE tenant_id=?", tenant),
         (
-            "DELETE FROM unified_auth_user_card WHERE user_card_id=?",
-            card,
-        ),
-        ("DELETE FROM unified_auth_tenant WHERE tenant_id=?", tenant),
-        (
-            "DELETE FROM unified_auth_identity_card WHERE identity_card_id=?",
+            "DELETE FROM memory_identity_card WHERE identity_card_id=?",
             plan.material.identity_card_id(),
         ),
         (
-            "DELETE FROM unified_auth_user WHERE user_id=?",
+            "DELETE FROM memory_user WHERE user_id=?",
             plan.material.user_id(),
         ),
     ] {

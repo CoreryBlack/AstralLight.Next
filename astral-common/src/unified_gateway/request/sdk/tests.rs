@@ -1,4 +1,41 @@
 use super::*;
+/// Pins must be selected from deployment-owned registration, never from the
+/// request. `observation` must have been verified using the registered owner.
+struct FixtureInput<'a> {
+    pub gateway: &'a VerifiedUnifiedGatewayContext,
+    pub body: &'a [u8],
+    pub manifest: &'a ApplicationManifest,
+    pub app_key_id: &'a str,
+    pub app_key: &'a VerifyingKey,
+    pub observation: &'a VerifiedUnifiedTargetObservation,
+    pub mapping: UnifiedSdkMappedTarget,
+}
+
+/// Bind the signed business method and target into an ordinary request. It
+/// cannot mint an authority proof or establish the candidate mapping.
+fn bind_execution(
+    input: FixtureInput<'_>,
+) -> Result<BoundUnifiedRequest, UnifiedAuthorizationRequestError> {
+    let pins = UnifiedSdkEnvelopeInput {
+        gateway: input.gateway,
+        body: input.body,
+        manifest: input.manifest,
+        app_key_id: input.app_key_id,
+        app_key: input.app_key,
+    };
+    let envelope = match input.gateway.context().path_and_query.as_str() {
+        UNIFIED_SDK_READ_EXECUTION_PATH => verify_unified_sdk_read_execution(pins)?,
+        UNIFIED_SDK_WRITE_EXECUTION_PATH => {
+            verify_unified_sdk_write_execution(pins)?
+                .into_parts()
+                .0
+                .into_parts()
+                .0
+        }
+        _ => return Err(UnifiedAuthorizationRequestError::Invalid),
+    };
+    bind_verified_unified_sdk_request(&envelope, input.observation, input.mapping)
+}
 
 use astral_sdk_contracts::{
     ExternalSubject, ManifestRoute, ResourceResolver, SignedUnifiedTargetChallenge,
@@ -54,6 +91,11 @@ fn manifest(app_id: &str) -> ApplicationManifest {
 }
 
 fn gateway(body: &[u8], secret: &[u8; 32]) -> VerifiedUnifiedGatewayContext {
+    let path = if serde_json::from_slice::<UnifiedSdkWriteExecution>(body).is_ok() {
+        UNIFIED_SDK_WRITE_EXECUTION_PATH
+    } else {
+        UNIFIED_SDK_READ_EXECUTION_PATH
+    };
     let now = now_ms();
     let context = UnifiedGatewayContext {
         identity: CandidateIdentity {
@@ -71,7 +113,7 @@ fn gateway(body: &[u8], secret: &[u8; 32]) -> VerifiedUnifiedGatewayContext {
         token_digest: random(),
         audience: "trustgraph".into(),
         method: "POST".into(),
-        path_and_query: AUTHORIZATION_PATH.into(),
+        path_and_query: path.into(),
         body_digest: unified_gateway_body_digest(body),
         operation_id: None,
         issued_at_ms: now as i64,
@@ -79,7 +121,7 @@ fn gateway(body: &[u8], secret: &[u8; 32]) -> VerifiedUnifiedGatewayContext {
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: AUTHORIZATION_PATH,
+        path_and_query: path,
         body,
         operation_id: None,
     };
@@ -172,7 +214,20 @@ impl Fixture {
         };
         let observation = observation(&request);
         let request = SignedUnifiedAuthorizationRequest::sign(&key, request).unwrap();
-        let body = serde_json::to_vec_pretty(&request).unwrap();
+        let body = if method == "POST" {
+            let bundle = SignedUnifiedWriteBundle::sign(
+                &key,
+                UnifiedWriteIntent::from_actual(request.request.clone(), b"test", b"").unwrap(),
+            )
+            .unwrap();
+            serde_json::to_vec_pretty(&UnifiedSdkWriteExecution::new(bundle, b"test", b"").unwrap())
+                .unwrap()
+        } else {
+            serde_json::to_vec_pretty(
+                &SignedUnifiedSdkBusinessReadRequest::sign(&key, request.request.clone()).unwrap(),
+            )
+            .unwrap()
+        };
         let secret = random();
         let gateway = gateway(&body, &secret);
         Self {
@@ -187,8 +242,8 @@ impl Fixture {
         }
     }
 
-    fn input(&self) -> UnifiedSdkRequestInput<'_> {
-        UnifiedSdkRequestInput {
+    fn input(&self) -> FixtureInput<'_> {
+        FixtureInput {
             gateway: &self.gateway,
             body: &self.body,
             manifest: &self.manifest,
@@ -235,16 +290,25 @@ fn write_envelope_binds_the_full_gateway_body_to_mutation_candidate() {
     };
     let first = build(b"first");
     let second = build(b"other");
-    let first_bytes = serde_json::to_vec(&first).unwrap();
-    let second_bytes = serde_json::to_vec(&second).unwrap();
+    let first_execution =
+        UnifiedSdkWriteExecution::new(first.clone(), b"first", b"if-match:7").unwrap();
+    let first_bytes = serde_json::to_vec(&first_execution).unwrap();
+    let second_bytes = serde_json::to_vec(
+        &UnifiedSdkWriteExecution::new(second.clone(), b"other", b"if-match:7").unwrap(),
+    )
+    .unwrap();
     let first_gateway = gateway(&first_bytes, &fixture.secret);
     let second_gateway = gateway(&second_bytes, &fixture.secret);
     let verified =
-        verify_unified_sdk_write_envelope(fixture.envelope_input(&first_gateway, &first_bytes))
+        verify_unified_sdk_write_execution(fixture.envelope_input(&first_gateway, &first_bytes))
             .unwrap();
     let changed =
-        verify_unified_sdk_write_envelope(fixture.envelope_input(&second_gateway, &second_bytes))
+        verify_unified_sdk_write_execution(fixture.envelope_input(&second_gateway, &second_bytes))
             .unwrap();
+    let (verified, actual, meta) = verified.into_parts();
+    assert_eq!(actual, b"first");
+    assert_eq!(meta, b"if-match:7");
+    let (changed, _, _) = changed.into_parts();
     assert_eq!(verified.bundle(), &first);
     let first_bound = bind_verified_unified_sdk_request(
         verified.authorization_envelope(),
@@ -260,22 +324,23 @@ fn write_envelope_binds_the_full_gateway_body_to_mutation_candidate() {
     .unwrap();
     assert_eq!(first_bound.kind(), UnifiedRequestKind::Mutation);
     assert_ne!(first_bound.digest(), second_bound.digest());
-    assert!(verify_unified_sdk_write_envelope(
+    assert!(verify_unified_sdk_write_execution(
         fixture.envelope_input(&first_gateway, &second_bytes)
     )
     .is_err());
 
-    let mut altered = first.clone();
-    altered.write.intent.body_sha256 = second.write.intent.body_sha256;
+    let mut altered = first_execution;
+    altered.bundle.write.intent.body_sha256 = second.write.intent.body_sha256;
     let altered_bytes = serde_json::to_vec(&altered).unwrap();
     let altered_gateway = gateway(&altered_bytes, &fixture.secret);
-    assert!(verify_unified_sdk_write_envelope(
+    assert!(verify_unified_sdk_write_execution(
         fixture.envelope_input(&altered_gateway, &altered_bytes)
     )
     .is_err());
-    assert!(
-        verify_unified_sdk_envelope(fixture.envelope_input(&first_gateway, &first_bytes)).is_err()
-    );
+    assert!(verify_unified_sdk_read_execution(
+        fixture.envelope_input(&first_gateway, &first_bytes)
+    )
+    .is_err());
 }
 
 #[test]
@@ -286,7 +351,7 @@ fn business_method_not_transport_method_controls_request_kind() {
         ("POST", UnifiedRequestKind::Mutation),
     ] {
         let fixture = Fixture::new("sample_app", method);
-        let bound = prepare_unified_sdk_authorization_request(fixture.input()).unwrap();
+        let bound = bind_execution(fixture.input()).unwrap();
         assert_eq!(bound.kind(), expected);
         assert_eq!(
             bound
@@ -309,37 +374,38 @@ fn business_method_not_transport_method_controls_request_kind() {
 #[test]
 fn sdk_request_cannot_substitute_body_business_method_key_or_session() {
     let fixture = Fixture::new("sample_app", "GET");
-    let mut changed = fixture.request.clone();
-    changed.request.method = "HEAD".into();
+    let mut changed: SignedUnifiedSdkBusinessReadRequest =
+        serde_json::from_slice(&fixture.body).unwrap();
+    changed.authorization.request.method = "HEAD".into();
     let body = serde_json::to_vec(&changed).unwrap();
     let mut input = fixture.input();
     input.body = &body;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
     let changed_gateway = gateway(&body, &fixture.secret);
     let mut input = fixture.input();
     input.body = &body;
     input.gateway = &changed_gateway;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
 
     let mut input = fixture.input();
     input.app_key_id = "other_key";
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
     let wrong_public = SigningKey::from_bytes(&random()).verifying_key();
     let mut input = fixture.input();
     input.app_key = &wrong_public;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
 
     let mut changed = fixture.request.request.clone();
     changed.session_token_id = id(10).to_string();
     let body = serde_json::to_vec(
-        &SignedUnifiedAuthorizationRequest::sign(&fixture.key, changed).unwrap(),
+        &SignedUnifiedSdkBusinessReadRequest::sign(&fixture.key, changed).unwrap(),
     )
     .unwrap();
     let changed_gateway = gateway(&body, &fixture.secret);
     let mut input = fixture.input();
     input.body = &body;
     input.gateway = &changed_gateway;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
 }
 
 #[test]
@@ -349,38 +415,38 @@ fn rejects_manifest_target_mapping_and_cross_request_observation() {
     wrong_manifest.revision = "revision-2".into();
     let mut input = fixture.input();
     input.manifest = &wrong_manifest;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
 
     let mut input = fixture.input();
     input.mapping.owner = None;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
     let mut input = fixture.input();
     input.mapping.tenant = id(0);
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
     let mut input = fixture.input();
     input.mapping.subject_user = id(10);
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
     let mut input = fixture.input();
     input.mapping.subject_identity_card = id(10);
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
     let mut input = fixture.input();
     input.mapping.mapping_digest = [0; 32];
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
     let mut input = fixture.input();
     input.mapping.valid_until = (now_ms() / 1_000) as i64;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
 
     let mut changed = fixture.request.request.clone();
     changed.operation_id = "operation-2".into();
     let body = serde_json::to_vec(
-        &SignedUnifiedAuthorizationRequest::sign(&fixture.key, changed).unwrap(),
+        &SignedUnifiedSdkBusinessReadRequest::sign(&fixture.key, changed).unwrap(),
     )
     .unwrap();
     let changed_gateway = gateway(&body, &fixture.secret);
     let mut input = fixture.input();
     input.body = &body;
     input.gateway = &changed_gateway;
-    assert!(prepare_unified_sdk_authorization_request(input).is_err());
+    assert!(bind_execution(input).is_err());
 }
 
 #[test]
@@ -394,7 +460,7 @@ fn rejects_gateway_session_that_expired_after_initial_verification() {
     let actual = ObservedGatewayRequest {
         audience: "trustgraph",
         method: "POST",
-        path_and_query: AUTHORIZATION_PATH,
+        path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
         body: &fixture.body,
         operation_id: None,
     };
@@ -412,7 +478,7 @@ fn rejects_gateway_session_that_expired_after_initial_verification() {
     let mut input = fixture.input();
     input.gateway = &previously_verified;
     assert!(matches!(
-        prepare_unified_sdk_authorization_request(input),
+        bind_execution(input),
         Err(UnifiedAuthorizationRequestError::Expired)
     ));
 }
@@ -421,17 +487,17 @@ fn rejects_gateway_session_that_expired_after_initial_verification() {
 fn target_key_is_scoped_to_application_and_mapping_expiry_is_conservative() {
     let one = Fixture::new("sample_app", "GET");
     let two = Fixture::new("other_app", "GET");
-    let first = prepare_unified_sdk_authorization_request(one.input()).unwrap();
-    let second = prepare_unified_sdk_authorization_request(two.input()).unwrap();
+    let first = bind_execution(one.input()).unwrap();
+    let second = bind_execution(two.input()).unwrap();
     assert_ne!(first.target_dependency(), second.target_dependency());
 
     let mut input = one.input();
     let early_expiry = (now_ms() / 1_000 + 1) as i64;
     input.mapping.valid_until = early_expiry;
-    let limited = prepare_unified_sdk_authorization_request(input).unwrap();
+    let limited = bind_execution(input).unwrap();
     assert_eq!(limited.target_valid_until(), Some(early_expiry));
     let mut input = one.input();
     input.mapping.mapping_digest = [12; 32];
-    let next_generation = prepare_unified_sdk_authorization_request(input).unwrap();
+    let next_generation = bind_execution(input).unwrap();
     assert_ne!(first.digest(), next_generation.digest());
 }

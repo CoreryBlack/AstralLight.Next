@@ -1,6 +1,6 @@
 //! Idempotent storage primitive for a unified-model deny audit.
 //!
-//! This component is not wired to the formal authorization path. A successful
+//! The policy adapter binds the exact decision reason and evidence. A successful
 //! receipt proves only the exact audit insert/commit through the selected DB
 //! connection; it does not prove the DB is authoritative, the decision is
 //! valid, publication coverage or current identity/session state. A 403 must
@@ -12,8 +12,9 @@ use std::time::Duration;
 use astral_types::unified_authorization::{
     valid_resource_action_identifiers, AuthorizationId, CandidateIdentity,
 };
+use policy_engine::UnifiedDenyReason;
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, MySql, MySqlConnection, MySqlPool, Row, Transaction};
+use sqlx::{MySql, MySqlConnection, MySqlPool, Row, Transaction};
 
 use crate::UnifiedDatabaseAuthority;
 
@@ -23,12 +24,6 @@ pub use policy::{UnifiedPolicyAuditedRepository, UnifiedPolicyDenyAuditStore};
 const MAX_AUDIT_BYTES: usize = 1024;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DenyReason {
-    MatchingDeny,
-    NoMatchingAllow,
-}
-
 /// Input comes from the caller; this type is not an authenticated decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DenyAuditInput {
@@ -37,7 +32,7 @@ pub struct DenyAuditInput {
     pub session_id: AuthorizationId,
     pub resource: String,
     pub action: String,
-    pub reason: DenyReason,
+    pub reason: UnifiedDenyReason,
     pub target_digest: [u8; 32],
     pub dependencies_digest: [u8; 32],
     pub decided_at: i64,
@@ -130,8 +125,9 @@ impl DenyAuditIntent {
         append_field(
             &mut payload,
             &[match input.reason {
-                DenyReason::MatchingDeny => 1,
-                DenyReason::NoMatchingAllow => 2,
+                UnifiedDenyReason::MatchingDeny => 1,
+                UnifiedDenyReason::NoMatchingAllow => 2,
+                UnifiedDenyReason::ScopeDenied => 3,
             }],
         );
         append_field(&mut payload, &input.target_digest);
@@ -204,17 +200,11 @@ async fn reconcile_inner(
     intent: &DenyAuditIntent,
     authority: Option<&UnifiedDatabaseAuthority>,
 ) -> Result<DenyAuditReceipt, DenyAuditError> {
-    let mut connection = pool
-        .acquire()
+    let mut connection = crate::UnifiedConnection::acquire(pool)
         .await
         .map_err(|_| unknown(intent, "reconcile_acquire"))?;
-    connection.close_on_drop();
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *connection)
-        .await
-        .map_err(|_| unknown(intent, "reconcile_isolation"))?;
     let mut tx = connection
-        .begin()
+        .read_committed()
         .await
         .map_err(|_| unknown(intent, "reconcile_begin"))?;
     verify_authority(&mut tx, authority, intent, "reconcile_authority_before").await?;
@@ -223,6 +213,7 @@ async fn reconcile_inner(
     tx.commit()
         .await
         .map_err(|_| unknown(intent, "reconcile_commit"))?;
+    connection.release();
     Ok(receipt(intent))
 }
 
@@ -231,11 +222,9 @@ async fn persist_inner(
     intent: &DenyAuditIntent,
     authority: Option<&UnifiedDatabaseAuthority>,
 ) -> Result<DenyAuditReceipt, DenyAuditError> {
-    let mut connection = pool
-        .acquire()
+    let mut connection = crate::UnifiedConnection::acquire(pool)
         .await
         .map_err(|_| unknown(intent, "persist_acquire"))?;
-    connection.close_on_drop();
     let mut tx = connection
         .begin()
         .await
@@ -272,6 +261,7 @@ async fn persist_inner(
     tx.commit()
         .await
         .map_err(|_| unknown(intent, "persist_commit"))?;
+    connection.release();
     Ok(receipt(intent))
 }
 

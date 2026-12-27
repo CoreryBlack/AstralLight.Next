@@ -6,7 +6,7 @@
 //! cross-owner recheck must still be established before a formal decision.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     num::NonZeroU64,
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ use astral_types::unified_authorization::{
     RuleVersionRead,
 };
 use policy_engine::unified_rules::{CandidateTarget, TenantRelation};
-use sqlx::{Connection, MySql, MySqlPool, Transaction};
+use sqlx::{MySql, MySqlPool, Transaction};
 
 use crate::{
     unified_candidate::{
@@ -25,7 +25,7 @@ use crate::{
         CardCandidateCapture, CardProjectionCandidate,
     },
     unified_publication::{
-        read_current_atomic_scope_in_tx, CurrentAtomicScopeProof, PublicationReadAuthority,
+        current_heads, verify_current_scope, CurrentAtomicScopeProof, PublicationReadAuthority,
         PublicationReadBudget, PublicationReadError,
     },
     unified_session_candidate::{
@@ -42,7 +42,7 @@ mod policy_candidate;
 pub use evaluation::{
     compare_bound_candidate_evaluations, BoundCandidateError, BoundCandidateEvaluation,
 };
-pub use policy_candidate::UnifiedCandidatePolicyRepository;
+pub use policy_candidate::{validate_bound_policy_request, UnifiedCandidatePolicyRepository};
 
 const MAX_SCOPES: usize = 64;
 
@@ -114,6 +114,11 @@ struct BoundTenantRelation {
 }
 
 impl UnifiedSnapshotCandidate {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn into_locked_source(self) -> CardCandidateCapture {
+        self.source
+    }
+
     pub fn source(&self) -> &CardCandidateCapture {
         &self.source
     }
@@ -146,6 +151,10 @@ enum ObservationClock {
 }
 
 struct CaptureInput<'a> {
+    locked: Option<(
+        &'a mut crate::unified_policy_snapshot::LockedActorRows,
+        RuleVersionRead,
+    )>,
     authority: &'a PublicationReadAuthority,
     gateway: &'a VerifiedUnifiedGatewayContext,
     bound: Option<&'a BoundUnifiedRequest>,
@@ -295,12 +304,28 @@ pub async fn capture_bound_unified_snapshot_in_transaction(
     read: impl Into<policy_engine::UnifiedRuleReadPlan>,
     limits: UnifiedSnapshotLimits,
 ) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
+    capture_with_locked_rows(transaction, authority, request, anchors, read, limits, None).await
+}
+
+pub(crate) async fn capture_with_locked_rows(
+    transaction: &mut Transaction<'_, MySql>,
+    authority: &PublicationReadAuthority,
+    request: &BoundUnifiedRequest,
+    anchors: &[PublicationBootstrapAnchor],
+    read: impl Into<policy_engine::UnifiedRuleReadPlan>,
+    limits: UnifiedSnapshotLimits,
+    locked: Option<(
+        &mut crate::unified_policy_snapshot::LockedActorRows,
+        RuleVersionRead,
+    )>,
+) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
     limits.validate()?;
     if anchors.is_empty() || anchors.len() > limits.max_scopes {
         return Err(UnifiedSnapshotError::InvalidRequest);
     }
     let started = Instant::now();
     let input = CaptureInput {
+        locked,
         authority,
         gateway: request.gateway(),
         bound: Some(request),
@@ -373,24 +398,19 @@ async fn capture_inner(
     clock: ObservationClock,
     limits: UnifiedSnapshotLimits,
 ) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|_| UnifiedSnapshotError::Unknown)?;
-    connection.close_on_drop();
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        .execute(&mut *connection)
+    let mut connection = crate::UnifiedConnection::acquire(pool)
         .await
         .map_err(|_| UnifiedSnapshotError::Unknown)?;
     // Local monotonic ordering only: this is not trusted wall time or a DB fence.
     let capture_started_at = Instant::now();
     let mut tx = connection
-        .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+        .snapshot()
         .await
         .map_err(|_| UnifiedSnapshotError::Unknown)?;
     let snapshot = capture_in_transaction(
         &mut tx,
         CaptureInput {
+            locked: None,
             authority,
             gateway,
             bound,
@@ -404,6 +424,7 @@ async fn capture_inner(
     tx.commit()
         .await
         .map_err(|_| UnifiedSnapshotError::Unknown)?;
+    connection.release();
     Ok(snapshot)
 }
 
@@ -412,6 +433,7 @@ async fn capture_in_transaction(
     input: CaptureInput<'_>,
 ) -> Result<UnifiedSnapshotCandidate, UnifiedSnapshotError> {
     let CaptureInput {
+        mut locked,
         authority,
         gateway,
         bound,
@@ -420,39 +442,72 @@ async fn capture_in_transaction(
         limits,
         capture_started_at,
     } = input;
-    authority
-        .verify_in_tx(transaction)
-        .await
-        .map_err(|_| UnifiedSnapshotError::Unknown)?;
     let mut observed_at = match clock {
-        ObservationClock::Candidate(at) => at,
-        ObservationClock::Database(_) => crate::unified_authority::database_time(transaction)
+        ObservationClock::Candidate(at) => {
+            authority
+                .verify_in_tx(transaction)
+                .await
+                .map_err(|_| UnifiedSnapshotError::Unknown)?;
+            at
+        }
+        ObservationClock::Database(_) => authority
+            .verified_time(transaction)
             .await
             .map_err(|_| UnifiedSnapshotError::Unknown)?,
     };
     let identity = gateway.context().identity;
-    let session_capture =
-        capture_session_candidate_in_tx(transaction, identity, gateway.candidate_token_session())
+    // Only the read-only borrow of an authenticated, locked governance
+    // scope can supply rows. Rebuild the dependencies for this challenge.
+    let session_capture = match locked.as_mut().and_then(|(rows, _)| rows.session.take()) {
+        Some(session)
+            if session.identity == identity
+                && session.token == gateway.candidate_token_session() =>
+        {
+            session
+        }
+        Some(_) => return Err(UnifiedSnapshotError::Conflict),
+        None => Box::new(
+            capture_session_candidate_in_tx(
+                transaction,
+                identity,
+                gateway.candidate_token_session(),
+            )
             .await
-            .map_err(session_error)?;
+            .map_err(session_error)?,
+        ),
+    };
     let mut session = session_capture
         .dependency_candidate(observed_at)
         .map_err(session_error)?;
-    let mut source = capture_card_for_observation(
-        transaction,
-        identity,
-        // Each live binding needs its own rule-set scope. Stop oversized scans
-        // before loading thousands of rules that cannot fit the scope budget.
-        CaptureBudget::new(limits.max_bindings.min(limits.max_scopes), limits.timeout)
-            .map_err(source_error)?,
-        observed_at,
-        match &clock {
-            ObservationClock::Database(read) => read.clone(),
-            ObservationClock::Candidate(_) => RuleVersionRead::Full.into(),
-        },
-    )
-    .await
-    .map_err(source_error)?;
+    let mut source = if let Some(mut rows) = locked
+        .as_mut()
+        .and_then(|(rows, mode)| rows.slot(*mode).take())
+    {
+        if rows.requested != identity
+            || rows.observed_at > observed_at
+            || rows.bindings.len() > limits.max_bindings.min(limits.max_scopes)
+        {
+            return Err(UnifiedSnapshotError::Conflict);
+        }
+        rows.observed_at = observed_at;
+        *rows
+    } else {
+        capture_card_for_observation(
+            transaction,
+            identity,
+            // Each live binding needs its own rule-set scope. Stop oversized scans
+            // before loading thousands of rules that cannot fit the scope budget.
+            CaptureBudget::new(limits.max_bindings.min(limits.max_scopes), limits.timeout)
+                .map_err(source_error)?,
+            observed_at,
+            match &clock {
+                ObservationClock::Database(read) => read.clone(),
+                ObservationClock::Candidate(_) => RuleVersionRead::Full.into(),
+            },
+        )
+        .await
+        .map_err(source_error)?
+    };
     let tenant_relation = match bound {
         None => None,
         Some(request) => {
@@ -474,13 +529,22 @@ async fn capture_in_transaction(
                 None if matches!(target, CandidateTarget::TypeOnly) => None,
                 None => return Err(UnifiedSnapshotError::Incomplete),
                 Some(target_tenant) => {
-                    let observed = capture_tenant_relation_in_tx(
-                        transaction,
-                        identity.tenant_id,
-                        target_tenant,
-                    )
-                    .await
-                    .map_err(tenant_relation_error)?;
+                    let observed = match locked.as_mut().and_then(|(rows, _)| rows.relation.take())
+                    {
+                        Some(relation)
+                            if relation.actor_tenant() == identity.tenant_id
+                                && relation.target_tenant() == target_tenant =>
+                        {
+                            relation
+                        }
+                        _ => capture_tenant_relation_in_tx(
+                            transaction,
+                            identity.tenant_id,
+                            target_tenant,
+                        )
+                        .await
+                        .map_err(tenant_relation_error)?,
+                    };
                     if source.generations.tenant_tree != Some(observed.tree_generation()) {
                         return Err(UnifiedSnapshotError::Conflict);
                     }
@@ -535,20 +599,32 @@ async fn capture_in_transaction(
     if anchors.len() != expected.len() {
         return Err(UnifiedSnapshotError::Incomplete);
     }
-    let mut seen = BTreeSet::new();
+    // Match each requested anchor once before SQL IN coalesces duplicates.
+    // Keep request order for the head proofs returned by current_heads.
+    let ordered = anchors
+        .iter()
+        .map(|anchor| {
+            expected
+                .remove(&scope_key(anchor.scope()))
+                .ok_or(UnifiedSnapshotError::Conflict)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut remaining_revisions = limits.max_revisions;
     let mut remaining_events = limits.max_events;
     let mut remaining_batches = limits.max_batches;
     let mut remaining_items = limits.max_batch_items;
     let mut remaining_audit_bytes = crate::unified_publication::MAX_AUDIT_CHANGE_BYTES;
     let mut publications = Vec::with_capacity(anchors.len());
-    for anchor in anchors {
-        let key = scope_key(anchor.scope());
-        let (generation, artifact_hash) =
-            expected.get(&key).ok_or(UnifiedSnapshotError::Conflict)?;
-        if !seen.insert(key) {
-            return Err(UnifiedSnapshotError::Conflict);
-        }
+    let heads = current_heads(
+        transaction,
+        anchors,
+        matches!(clock, ObservationClock::Database(_)).then_some(observed_at),
+    )
+    .await
+    .map_err(publication_error)?;
+    for ((anchor, (head, now)), (generation, artifact_hash)) in
+        anchors.iter().zip(heads).zip(ordered)
+    {
         if remaining_revisions == 0 {
             return Err(UnifiedSnapshotError::BudgetExceeded);
         }
@@ -564,11 +640,11 @@ async fn capture_in_transaction(
         )
         .map_err(publication_error)?
         .limit_audit_change_bytes(remaining_audit_bytes);
-        let current = read_current_atomic_scope_in_tx(transaction, anchor, budget)
+        let current = verify_current_scope(transaction, anchor, budget, head, now)
             .await
             .map_err(publication_error)?;
-        if current.head().source_generation != *generation
-            || current.head().artifact_hash != *artifact_hash
+        if current.head().source_generation != generation
+            || current.head().artifact_hash != artifact_hash
         {
             return Err(UnifiedSnapshotError::Conflict);
         }
@@ -592,7 +668,8 @@ async fn capture_in_transaction(
     let mut database_time_read_started = None;
     if matches!(clock, ObservationClock::Database(_)) {
         let time_read_started = Instant::now();
-        let completed_at = crate::unified_authority::database_time(transaction)
+        let completed_at = authority
+            .verified_time(transaction)
             .await
             .map_err(|_| UnifiedSnapshotError::Unknown)?;
         database_time_read_started = Some(time_read_started);
@@ -621,11 +698,16 @@ async fn capture_in_transaction(
         }
         projection = current_projection;
         observed_at = completed_at;
+    } else {
+        authority
+            .verify_in_tx(transaction)
+            .await
+            .map_err(|_| UnifiedSnapshotError::Unknown)?;
     }
-    authority
-        .verify_in_tx(transaction)
-        .await
-        .map_err(|_| UnifiedSnapshotError::Unknown)?;
+    if let Some((rows, _)) = locked {
+        rows.session = Some(session_capture);
+        rows.relation = tenant_relation.as_ref().map(|bound| bound.observed.clone());
+    }
     Ok(UnifiedSnapshotCandidate {
         source,
         session,

@@ -6,8 +6,8 @@
 //! install every affected scope before acknowledging a fence, and release it
 //! only after the corresponding authoritative outcome has been reconciled.
 //!
-//! Reads use an immutable snapshot and do not acquire the writer mutex. Writes
-//! serialize publication of the complete batch. Scope generations are retained
+//! Readers and writers share one immutable snapshot. A CAS publishes the
+//! complete batch, recomputing only local changes on contention. Scope generations are retained
 //! after release to detect a fence that opened and closed during a request.
 //! Completed operation identities are retained as well: capacity exhaustion
 //! fails closed and must be handled by the external owner. A restarted process
@@ -17,7 +17,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -30,56 +30,39 @@ use astral_types::unified_authorization::{
 use im::OrdMap;
 use sha2::{Digest, Sha256};
 
+mod effects;
+pub use effects::EffectDrain;
+mod generation;
+pub use generation::{DeliveryPause, GenerationOwner};
 mod registration;
-pub use registration::PendingPublication;
+mod serving_view;
+pub use serving_view::ServingView;
+mod terminal;
+pub use registration::LocalDeliveryRegistration;
 use registration::{ActiveGroup, RegistrationGroup, RequestRegistration};
+pub use terminal::{TerminalGate, TerminalWrite};
 
 const MAX_ACTIVE_REQUESTS: usize = 65_536;
 const MAX_SNAPSHOT_RETRIES: usize = 128;
-/// Maximum time any local service deadline may extend from its observation.
-/// Distributed ownership handover must wait at least this interval after the
-/// previous owner's exclusion before a new incarnation can serve.
-pub const MAX_LOCAL_SERVICE_LEASE: Duration = Duration::from_secs(5);
-
-/// A renewal publishes all new barriers immediately. Until the publisher
-/// proves continuity *after* publication, readers may use only the preceding
-/// interval. Captured observations retain their own, immutable deadline.
-pub(crate) struct LeaseDeadline {
-    previous: Instant,
-    confirmed: OnceLock<Instant>,
-}
-
-impl LeaseDeadline {
-    pub(crate) fn initial(deadline: Instant) -> Self {
-        Self {
-            previous: deadline,
-            confirmed: OnceLock::from(deadline),
-        }
-    }
-
-    pub(crate) fn pending(previous: Instant) -> Self {
-        Self {
-            previous,
-            confirmed: OnceLock::new(),
-        }
-    }
-
-    pub(crate) fn confirmed(&self) -> Option<Instant> {
-        self.confirmed.get().copied()
-    }
-
-    pub(crate) fn current(&self) -> Instant {
-        self.confirmed().unwrap_or(self.previous)
-    }
-
-    pub(crate) fn confirm(&self, until: Instant) -> bool {
-        until > self.previous && Instant::now() < self.previous && self.confirmed.set(until).is_ok()
-    }
-}
+/// A single use cold-recovery observation cannot be installed late.
+/// It is discarded when the admitted generation binds its trusted clock.
+pub const MAX_RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 
 /// A scope identified by its tenant and owning authorization object.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum LocalFenceScope {
+    RuleSetDirectory {
+        tenant: AuthorizationId,
+    },
+    SdkApplication {
+        app: [u8; 32],
+    },
+    /// Unique user, identity card, credential or login reservation.
+    IdentityClaim {
+        key: [u8; 32],
+    },
     Tenant {
         tenant: AuthorizationId,
     },
@@ -110,9 +93,22 @@ pub enum LocalFenceScope {
 }
 
 impl LocalFenceScope {
+    pub fn identity_card_claim(identity: &[u8; 16]) -> Self {
+        Self::IdentityClaim {
+            key: Sha256::new()
+                .chain_update(b"astral/identity/reservation/v2\0")
+                .chain_update([1])
+                .chain_update(identity)
+                .finalize()
+                .into(),
+        }
+    }
     fn valid(self) -> bool {
         let nonzero = |id: AuthorizationId| id.as_bytes() != &[0; 16];
         match self {
+            Self::RuleSetDirectory { tenant } => nonzero(tenant),
+            Self::SdkApplication { app } => app != [0; 32],
+            Self::IdentityClaim { key } => key != [0; 32],
             Self::Tenant { tenant } => nonzero(tenant),
             Self::Card { tenant, card } => nonzero(tenant) && nonzero(card),
             Self::RuleSet { tenant, rule_set } => nonzero(tenant) && nonzero(rule_set),
@@ -125,10 +121,13 @@ impl LocalFenceScope {
 
     fn tenant(self) -> Option<AuthorizationId> {
         match self {
-            Self::Tenant { tenant } | Self::Card { tenant, .. } | Self::RuleSet { tenant, .. } => {
-                Some(tenant)
-            }
-            Self::GlobalRuleSet { .. }
+            Self::RuleSetDirectory { tenant }
+            | Self::Tenant { tenant }
+            | Self::Card { tenant, .. }
+            | Self::RuleSet { tenant, .. } => Some(tenant),
+            Self::IdentityClaim { .. }
+            | Self::SdkApplication { .. }
+            | Self::GlobalRuleSet { .. }
             | Self::Session { .. }
             | Self::SessionFamily { .. }
             | Self::PrincipalSessions { .. } => None,
@@ -142,16 +141,38 @@ struct Entry {
     operations: BTreeSet<AuthorizationId>,
 }
 
+#[derive(Clone, Copy)]
+struct GenerationHold {
+    installation: Option<[u8; 32]>,
+    digest: [u8; 32],
+    proposal: Option<[u8; 32]>,
+    // Local monotonic time only, never compared with another process.
+    cut: Instant,
+}
+
 #[derive(Clone, Default)]
 struct State {
+    effects: effects::Effects,
+    // Installed once. Its sole typed handle never pins a historical version.
+    view: Option<Arc<dyn std::any::Any + Send + Sync>>,
     isolated: bool,
+    // Odd while voting continues but a current control prefix is unknown.
+    // It must never invalidate the installed root or authenticate an old reader.
+    delivery_epoch: u64,
     node_generation: u64,
-    service_lease: Option<Arc<LeaseDeadline>>,
-    service_observed_at: Option<Instant>,
-    service_owner_generation: u64,
+    recovery_deadline: Option<Instant>,
+    qualification: Option<Arc<dyn Fn() -> Option<Instant> + Send + Sync>>,
+    holds: OrdMap<AuthorizationId, GenerationHold>,
+    // Coalesced hints only. One entry per held operation, removed by
+    // the generation consumer or by the operation's disposition.
+    changed_sources: im::OrdSet<AuthorizationId>,
+    prepared: OrdMap<AuthorizationId, (u64, [u8; 32])>,
+
+    owner_generation: u64,
     scopes: OrdMap<LocalFenceScope, Entry>,
     operations: OrdMap<AuthorizationId, Operation>,
     active_requests: OrdMap<u64, Arc<ActiveGroup>>,
+    by_scope: OrdMap<(LocalFenceScope, u64), Arc<ActiveGroup>>,
 }
 
 impl State {
@@ -165,7 +186,10 @@ impl State {
     }
 
     fn service_deadline(&self) -> Option<Instant> {
-        self.service_lease.as_ref().map(|lease| lease.current())
+        match &self.qualification {
+            Some(bound) => bound(),
+            None => self.recovery_deadline,
+        }
     }
 }
 
@@ -328,14 +352,22 @@ impl LocalSessionFencePlan {
 #[derive(Clone, Debug)]
 pub struct LocalFenceObservation {
     owner: Arc<()>,
+    delivery_epoch: u64,
     node_generation: u64,
     service_deadline: Option<Instant>,
     scopes: Arc<[(LocalFenceScope, u64)]>,
     registration: Arc<RequestRegistration>,
     owned_operation: Option<OwnedFenceStamp>,
+    // Only a dispute view can name a set of already drained restrictions.
+    // This field is never set on an ordinary read or mutation.
+    review: Option<Arc<BTreeSet<AuthorizationId>>>,
 }
 
 impl LocalFenceObservation {
+    /// The exact expanded read set, including negative and shared dependencies.
+    pub fn dependencies(&self) -> &[(LocalFenceScope, u64)] {
+        &self.scopes
+    }
     /// Deadline captured by this observation, not a readiness or lease proof.
     pub fn service_deadline(&self) -> Option<Instant> {
         self.service_deadline
@@ -353,9 +385,11 @@ impl PartialEq for LocalFenceObservation {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.owner, &other.owner)
             && self.node_generation == other.node_generation
+            && self.delivery_epoch == other.delivery_epoch
             && self.service_deadline == other.service_deadline
             && self.scopes == other.scopes
             && Arc::ptr_eq(&self.registration, &other.registration)
+            && self.review == other.review
             && self.owned_operation == other.owned_operation
     }
 }
@@ -406,14 +440,16 @@ impl LocalRecoveryDrainEvidence {
 
 /// Short-lived comparison baseline for the trusted publisher. The persistent
 /// map shares unchanged entries and is dropped as soon as installation ends.
-pub(crate) struct MemoryCheckpoint {
+pub struct MemoryCheckpoint {
+    snapshot_owner: Arc<()>,
+    delivery_epoch: u64,
     generation: u64,
     owner: u64,
     scopes: OrdMap<LocalFenceScope, Entry>,
     deadline: Instant,
 }
 
-pub(crate) struct MemoryStamp {
+pub struct MemoryStamp {
     group: Arc<RegistrationGroup>,
     requested: Box<[LocalFenceScope]>,
     generation: u64,
@@ -434,7 +470,7 @@ impl LocalRequestFence {
         governance: &[LocalGovernanceFencePlan],
         sessions: &[LocalSessionFencePlan],
     ) -> bool {
-        if !self.require_service_lease
+        if !self.require_generation
             || self.writer_unavailable()
             || governance.len().saturating_add(sessions.len()) > self.max_operations
         {
@@ -451,7 +487,7 @@ impl LocalRequestFence {
                 (current.digest == digest && current.scopes == scopes).then_some(current.state)
             };
         !state.isolated
-            && self.service_lease_is_current(&state)
+            && self.qualified(&state)
             && governance.iter().all(|plan| {
                 checked(plan.operation, plan.digest, &plan.scopes)
                     == Some(OperationState::Completed)
@@ -474,31 +510,97 @@ impl LocalRequestFence {
             && !self.writer_unavailable()
     }
 
-    pub(crate) fn memory_checkpoint(&self) -> Option<MemoryCheckpoint> {
-        let state = self.snapshot.load();
-        if !self.require_service_lease
+    pub fn memory_checkpoint(&self) -> Option<MemoryCheckpoint> {
+        self.checkpoint_in(&self.snapshot.load())
+    }
+
+    fn checkpoint_in(&self, state: &State) -> Option<MemoryCheckpoint> {
+        if !self.require_generation
             || self.writer_unavailable()
             || state.isolated
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(state)
         {
             return None;
         }
         Some(MemoryCheckpoint {
+            snapshot_owner: self.owner.clone(),
+            delivery_epoch: state.delivery_epoch,
             generation: state.node_generation,
-            owner: state.service_owner_generation,
+            owner: state.owner_generation,
             scopes: state.scopes.clone(),
             deadline: state.service_deadline()?,
         })
     }
 
-    pub(crate) fn seal_memory(
+    /// Re-enter an exact set of scopes after installing a durable image.
+    /// A checkpoint cannot grant service. Observe current admission.
+    pub fn observe_since(
+        &self,
+        checkpoint: &MemoryCheckpoint,
+        scopes: &[LocalFenceScope],
+    ) -> Option<LocalFenceObservation> {
+        self.observe_since_inner(checkpoint, scopes, false)
+    }
+
+    /// Observe an installed image without reserving delivery. A later
+    /// delivery must acquire its own registration and recheck the observation.
+    pub(crate) fn observe_since_pending(
+        &self,
+        checkpoint: &MemoryCheckpoint,
+        scopes: &[LocalFenceScope],
+    ) -> Option<LocalFenceObservation> {
+        self.observe_since_inner(checkpoint, scopes, true)
+    }
+
+    fn observe_since_inner(
+        &self,
+        checkpoint: &MemoryCheckpoint,
+        scopes: &[LocalFenceScope],
+        pending: bool,
+    ) -> Option<LocalFenceObservation> {
+        if !Arc::ptr_eq(&checkpoint.snapshot_owner, &self.owner) {
+            return None;
+        }
+        let observed = if pending {
+            self.observe_pending(scopes).ok()?
+        } else {
+            self.observe(scopes).ok()?
+        };
+        let current = self.snapshot.load();
+        if current.node_generation != checkpoint.generation
+            || current.owner_generation != checkpoint.owner
+            || (!pending
+                && (checkpoint.delivery_epoch != observed.delivery_epoch
+                    || Instant::now() >= checkpoint.deadline))
+        {
+            return None;
+        }
+        for (scope, generation) in observed.scopes.iter() {
+            let prior = checkpoint.scopes.get(scope);
+            if prior.is_some_and(|e| !e.operations.is_empty())
+                || prior.map_or(0, |e| e.generation) != *generation
+            {
+                return None;
+            }
+        }
+        self.recheck(&observed).ok()?;
+        Some(observed)
+    }
+
+    pub fn seal_memory(
         &self,
         checkpoint: MemoryCheckpoint,
         scopes: &[LocalFenceScope],
     ) -> Option<MemoryStamp> {
         // Reuse the canonical scope expansion, including tenant and global
         // rule-set dependencies. Never pin an active request for the slot TTL.
+        if !Arc::ptr_eq(&checkpoint.snapshot_owner, &self.owner) {
+            return None;
+        }
         let observed = self.observe(scopes).ok()?;
+        if observed.delivery_epoch != checkpoint.delivery_epoch {
+            return None;
+        }
         for (scope, generation) in observed.scopes.iter() {
             let prior = checkpoint.scopes.get(scope);
             if prior.is_some_and(|e| !e.operations.is_empty())
@@ -519,59 +621,73 @@ impl LocalRequestFence {
             .then_some(stamp)
     }
 
+    /// Only a negative check for an already issued, process-local token.
+    /// A different boot, seal, scope, or intervening Cut makes it stale.
+    /// The evaluating engine still registers the complete action read set.
+    pub fn stamp_current(&self, stamp: &MemoryStamp, scopes: &[LocalFenceScope]) -> bool {
+        stamp.group.belongs_to(&self.snapshot)
+            && stamp.requested.as_ref() == scopes
+            && self
+                .memory_service_deadline(stamp)
+                .is_some_and(|d| d > Instant::now())
+    }
+
     pub(crate) fn observe_memory(
         &self,
         stamp: &MemoryStamp,
         scopes: &[LocalFenceScope],
     ) -> Result<LocalFenceObservation, LocalFenceError> {
-        if !Arc::ptr_eq(&stamp.group.snapshot, &self.snapshot) || stamp.requested.as_ref() != scopes
-        {
+        if !stamp.group.belongs_to(&self.snapshot) || stamp.requested.as_ref() != scopes {
             return Err(LocalFenceError::Changed);
         }
         let registration = stamp.group.enter()?;
         std::sync::atomic::fence(Ordering::SeqCst);
-        let deadline = self
-            .memory_service_deadline(stamp)
+        let (deadline, delivery_epoch) = self
+            .memory_eligibility(stamp)
             .ok_or(LocalFenceError::Blocked)?;
         let observed = LocalFenceObservation {
             owner: self.owner.clone(),
             node_generation: stamp.generation,
+            delivery_epoch,
             service_deadline: Some(deadline),
             scopes: stamp.scopes.clone(),
             registration,
             owned_operation: None,
+            review: None,
         };
         self.recheck(&observed)?;
         Ok(observed)
     }
 
-    // A later service deadline is only a ceiling. The image owner must still
-    // prove the uninterrupted external lease before advancing its own limit.
     pub(crate) fn memory_service_deadline(&self, stamp: &MemoryStamp) -> Option<Instant> {
+        self.memory_eligibility(stamp).map(|(deadline, _)| deadline)
+    }
+    // Capture the time horizon and the delivery epoch from the same view.
+    fn memory_eligibility(&self, stamp: &MemoryStamp) -> Option<(Instant, u64)> {
         let state = self.snapshot.load();
         let deadline = state.service_deadline()?;
         (!self.writer_unavailable()
             && !state.isolated
-            && self.service_lease_is_current(&state)
+            && self.qualified(&state)
+            && state.delivery_epoch & 1 == 0
             && state.node_generation == stamp.generation
-            && state.service_owner_generation == stamp.owner
+            && state.owner_generation == stamp.owner
             && stamp.scopes.iter().all(|(scope, generation)| {
                 let entry = state.scopes.get(scope);
                 entry.is_none_or(|e| e.operations.is_empty())
                     && entry.map_or(0, |e| e.generation) == *generation
             })
             && !self.writer_unavailable())
-        .then_some(deadline)
+        .then_some((deadline, state.delivery_epoch))
     }
 }
 
-/// Process-local renewal identity. It is invalidated by isolation and is not
+/// Receipt of a single isolated recovery. It is invalidated by isolation and is not
 /// an external membership, content, broker or writer proof.
-pub struct LocalServiceLeaseEpoch {
+pub struct RecoveredGeneration {
     owner: Arc<()>,
     node_generation: u64,
     owner_generation: u64,
-    captured_at: Instant,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -687,16 +803,18 @@ pub enum LocalFenceError {
 /// One process-local fence registry. Its state must not be used to claim that
 /// remote nodes are fenced, or that a database mutation is durable.
 pub struct LocalRequestFence {
+    // One generation consumer. Notifications may coalesce: the exact
+    // operation state is always read back from the immutable view.
+    source_ready: tokio::sync::Notify,
+    terminal: Arc<TerminalGate>,
     owner: Arc<()>,
     boot_nonce: [u8; 16],
     snapshot: Arc<ArcSwap<State>>,
-    writer: Mutex<()>,
     writer_failed: AtomicBool,
     next_request_id: AtomicU64,
-    publication_changed: tokio::sync::watch::Sender<()>,
     max_scopes: usize,
     max_operations: usize,
-    require_service_lease: bool,
+    require_generation: bool,
 }
 
 impl LocalRequestFence {
@@ -707,52 +825,52 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Invalid);
         }
         Ok(Self {
+            source_ready: tokio::sync::Notify::new(),
+            terminal: Arc::default(),
             owner: Arc::new(()),
             boot_nonce: *uuid::Uuid::new_v4().as_bytes(),
             snapshot: Arc::new(ArcSwap::from_pointee(State {
                 isolated: true,
                 ..State::default()
             })),
-            writer: Mutex::new(()),
             writer_failed: AtomicBool::new(false),
             next_request_id: AtomicU64::new(1),
-            publication_changed: tokio::sync::watch::Sender::new(()),
             max_scopes,
             max_operations,
-            require_service_lease: false,
+            require_generation: false,
         })
     }
 
     /// Construct a deny-only fence whose service lifetime is also bounded by
     /// a short monotonic deadline. This alone does not issue a service permit:
     /// the caller must independently verify writer, membership and continuity.
-    pub fn new_with_required_service_lease(
+    pub fn new_generation_bound(
         max_scopes: usize,
         max_operations: usize,
     ) -> Result<Self, LocalFenceError> {
         let mut fence = Self::new(max_scopes, max_operations)?;
-        fence.require_service_lease = true;
+        fence.require_generation = true;
         Ok(fence)
     }
 
-    /// Whether this fence fails closed when its bounded service lease expires.
-    pub fn requires_service_lease(&self) -> bool {
-        self.require_service_lease
+    /// Whether delivery requires a current generation and trusted horizon.
+    pub fn requires_generation(&self) -> bool {
+        self.require_generation
     }
 
-    fn service_lease_is_current(&self, state: &State) -> bool {
-        !self.require_service_lease
+    fn qualified(&self, state: &State) -> bool {
+        !self.require_generation
             || state
                 .service_deadline()
                 .is_some_and(|deadline| Instant::now() < deadline)
     }
 
-    fn lease_deadline(
+    fn recovery_limit(
         observed_at: Instant,
         valid_for: Duration,
     ) -> Result<Instant, LocalFenceError> {
         let now = Instant::now();
-        if valid_for.is_zero() || valid_for > MAX_LOCAL_SERVICE_LEASE || observed_at > now {
+        if valid_for.is_zero() || valid_for > MAX_RECOVERY_WINDOW || observed_at > now {
             return Err(LocalFenceError::Invalid);
         }
         let deadline = observed_at
@@ -767,66 +885,38 @@ impl LocalRequestFence {
     /// Install a bounded candidate deadline against the exact isolated
     /// checkpoint. `observed_at` must precede the external proof acquisition;
     /// this method cannot validate that proof or clear isolation.
-    pub fn install_recovery_service_lease(
+    pub fn install_recovery_window(
         &self,
         checkpoint: &LocalRecoveryCheckpoint,
         observed_at: Instant,
         valid_for: Duration,
     ) -> Result<(), LocalFenceError> {
-        if !self.require_service_lease
+        if !self.require_generation
             || !Arc::ptr_eq(&self.owner, &checkpoint.owner)
             || observed_at < checkpoint.captured_at
         {
             return Err(LocalFenceError::Invalid);
         }
-        let deadline = Self::lease_deadline(observed_at, valid_for)?;
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        if !next.isolated || next.node_generation != checkpoint.node_generation {
-            return Err(LocalFenceError::Changed);
-        }
-        if Instant::now() >= deadline {
-            return Err(LocalFenceError::Blocked);
-        }
-        next.service_lease = Some(Arc::new(LeaseDeadline::initial(deadline)));
-        next.service_observed_at = Some(observed_at);
-        self.publish_writer_state(next)?;
-        metrics::counter!("astral_local_service_lease_install_total").increment(1);
-        Ok(())
-    }
+        let deadline = Self::recovery_limit(observed_at, valid_for)?;
+        self.transform(|next| {
+            if !next.isolated || next.node_generation != checkpoint.node_generation {
+                return Err(LocalFenceError::Changed);
+            }
+            if Instant::now() >= deadline {
+                return Err(LocalFenceError::Blocked);
+            }
+            next.recovery_deadline = Some(deadline);
 
-    /// Replace the process-local renewal owner, invalidating older handles.
-    /// External ownership and membership/continuity still need their own proof.
-    pub fn service_lease_epoch(&self) -> Result<LocalServiceLeaseEpoch, LocalFenceError> {
-        if !self.require_service_lease || self.writer_unavailable() {
-            return Err(LocalFenceError::Unavailable);
-        }
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        if next.isolated || !self.service_lease_is_current(&next) {
-            return Err(LocalFenceError::Blocked);
-        }
-        next.service_owner_generation = next
-            .service_owner_generation
-            .checked_add(1)
-            .ok_or(LocalFenceError::Capacity)?;
-        let result = LocalServiceLeaseEpoch {
-            owner: Arc::clone(&self.owner),
-            node_generation: next.node_generation,
-            owner_generation: next.service_owner_generation,
-            captured_at: Instant::now(),
-        };
-        self.publish_writer_state(next.clone())?;
-        if !self.service_lease_is_current(&next) || self.writer_unavailable() {
-            return Err(LocalFenceError::Unavailable);
-        }
-        Ok(result)
+            Ok(())
+        })?;
+        metrics::counter!("astral_local_recovery_window_installed_total").increment(1);
+        Ok(())
     }
 
     /// Local continuity check only; this does not establish membership,
     /// external ownership or a current database observation.
-    pub fn service_lease_epoch_is_current(&self, epoch: &LocalServiceLeaseEpoch) -> bool {
-        if !self.require_service_lease
+    pub fn recovery_is_current(&self, epoch: &RecoveredGeneration) -> bool {
+        if !self.require_generation
             || !Arc::ptr_eq(&self.owner, &epoch.owner)
             || self.writer_unavailable()
         {
@@ -835,269 +925,67 @@ impl LocalRequestFence {
         let state = self.snapshot.load();
         !state.isolated
             && state.node_generation == epoch.node_generation
-            && state.service_owner_generation == epoch.owner_generation
-            && self.service_lease_is_current(&state)
+            && state.owner_generation == epoch.owner_generation
+            && self.qualified(&state)
             && !self.writer_unavailable()
-    }
-
-    /// Extend a still-live deadline only while all supplied plans remain
-    /// installed under the same local writer lock. The caller must provide the
-    /// complete verified database set while retaining its authoritative lock;
-    /// this method cannot prove the supplied list or the deployment coverage.
-    pub fn renew_service_lease_for_plans(
-        &self,
-        epoch: &LocalServiceLeaseEpoch,
-        observed_at: Instant,
-        valid_for: Duration,
-        plans: &[&FencePlan],
-    ) -> Result<(), LocalFenceError> {
-        if !self.require_service_lease
-            || !Arc::ptr_eq(&self.owner, &epoch.owner)
-            || observed_at < epoch.captured_at
-            || plans.len() > self.max_operations
-        {
-            return Err(LocalFenceError::Invalid);
-        }
-        let mut seen = BTreeSet::new();
-        let mut expected = Vec::with_capacity(plans.len());
-        for plan in plans {
-            let local = LocalGovernanceFencePlan::from_fence_plan(plan)?;
-            if !seen.insert(local.operation) {
-                return Err(LocalFenceError::Invalid);
-            }
-            expected.push(local);
-        }
-        let deadline = Self::lease_deadline(observed_at, valid_for)?;
-        let _guard = self.lock_writer()?;
-        let next = (**self.snapshot.load()).clone();
-        if next.isolated || !self.service_lease_is_current(&next) {
-            return Err(LocalFenceError::Blocked);
-        }
-        if next.node_generation != epoch.node_generation
-            || next.service_owner_generation != epoch.owner_generation
-            || next
-                .service_observed_at
-                .is_none_or(|previous| observed_at <= previous)
-        {
-            return Err(LocalFenceError::Changed);
-        }
-        for plan in &expected {
-            let Some(current) = next.operations.get(&plan.operation) else {
-                return Err(LocalFenceError::Changed);
-            };
-            if current.state != OperationState::Active
-                || current.digest != plan.digest
-                || current.scopes != plan.scopes
-            {
-                return Err(LocalFenceError::Changed);
-            }
-        }
-        self.publish_service_renewal(next, observed_at, deadline)
-    }
-
-    /// Renew only after the caller supplies the complete authoritative set of
-    /// active governance and session plans. Missing local plans are installed
-    /// in the same snapshot as the renewed deadline, so a committed PREPARE
-    /// cannot cause whole-node isolation while its MQ notice is in flight.
-    /// Existing extra local plans remain fenced until separately reconciled.
-    /// The caller must retain database locks for the complete-set read; this
-    /// method cannot establish that external fact by itself.
-    pub fn renew_service_lease_for_mixed_plans(
-        &self,
-        epoch: &LocalServiceLeaseEpoch,
-        observed_at: Instant,
-        valid_for: Duration,
-        governance: &[&FencePlan],
-        sessions: &[&SessionFenceMaterial],
-        published: &BTreeSet<AuthorizationId>,
-    ) -> Result<(), LocalFenceError> {
-        if !self.require_service_lease
-            || !Arc::ptr_eq(&self.owner, &epoch.owner)
-            || observed_at < epoch.captured_at
-            || governance.len().saturating_add(sessions.len()) > self.max_operations
-        {
-            return Err(LocalFenceError::Invalid);
-        }
-
-        let mut seen = BTreeSet::new();
-        let mut expected = Vec::with_capacity(governance.len() + sessions.len());
-        for plan in governance {
-            let local = LocalGovernanceFencePlan::from_fence_plan(plan)?;
-            if !seen.insert(local.operation) {
-                return Err(LocalFenceError::Invalid);
-            }
-            expected.push((local.operation, local.digest, local.scopes));
-        }
-        for material in sessions {
-            let local = LocalSessionFencePlan::from_material(material)?;
-            if !seen.insert(local.operation) {
-                return Err(LocalFenceError::Invalid);
-            }
-            expected.push((local.operation, local.digest, local.scopes));
-        }
-
-        if !published.is_subset(&seen) {
-            return Err(LocalFenceError::Invalid);
-        }
-        let deadline = Self::lease_deadline(observed_at, valid_for)?;
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        if next.isolated || !self.service_lease_is_current(&next) {
-            return Err(LocalFenceError::Blocked);
-        }
-        if next.node_generation != epoch.node_generation
-            || next.service_owner_generation != epoch.owner_generation
-            || next
-                .service_observed_at
-                .is_none_or(|previous| observed_at <= previous)
-        {
-            return Err(LocalFenceError::Changed);
-        }
-
-        for (operation_id, digest, scopes) in &expected {
-            let attempt = match next.operations.get(operation_id) {
-                Some(current)
-                    if current.digest != *digest
-                        || current.scopes.as_slice() != scopes.as_slice() =>
-                {
-                    return Err(LocalFenceError::Conflict);
-                }
-                Some(current) if current.state == OperationState::Active => continue,
-                // A durable publication can outlive local reconciliation. Only
-                // the exact completed plan may stay released during renewal.
-                Some(current)
-                    if current.state == OperationState::Completed
-                        && published.contains(operation_id) =>
-                {
-                    continue;
-                }
-                Some(current) if current.state == OperationState::RolledBack => current
-                    .attempt
-                    .checked_add(1)
-                    .ok_or(LocalFenceError::Capacity)?,
-                Some(_) => return Err(LocalFenceError::Conflict),
-                None => {
-                    if next.operations.len() >= self.max_operations {
-                        return Err(LocalFenceError::Capacity);
-                    }
-                    1
-                }
-            };
-            let new_scopes = scopes
-                .iter()
-                .filter(|scope| !next.scopes.contains_key(scope))
-                .count();
-            if next.scopes.len().saturating_add(new_scopes) > self.max_scopes {
-                return Err(LocalFenceError::Capacity);
-            }
-            for scope in scopes {
-                let mut entry = next.scopes.get(scope).cloned().unwrap_or_default();
-                entry.generation = entry
-                    .generation
-                    .checked_add(1)
-                    .ok_or(LocalFenceError::Capacity)?;
-                entry.operations.insert(*operation_id);
-                next.scopes.insert(*scope, entry);
-            }
-            next.operations.insert(
-                *operation_id,
-                Operation {
-                    digest: *digest,
-                    scopes: scopes.to_vec(),
-                    state: OperationState::Active,
-                    attempt,
-                },
-            );
-        }
-
-        self.publish_service_renewal(next, observed_at, deadline)
-    }
-
-    // Both renewal paths hold the writer lock across the scope update,
-    // publication and continuity check. Concurrent registration CAS operations
-    // carry the same lease object into their snapshots.
-    fn publish_service_renewal(
-        &self,
-        mut next: State,
-        observed_at: Instant,
-        deadline: Instant,
-    ) -> Result<(), LocalFenceError> {
-        let old = next.service_deadline().ok_or(LocalFenceError::Blocked)?;
-        if deadline <= old || Instant::now() >= old {
-            return Err(LocalFenceError::Changed);
-        }
-        let lease = Arc::new(LeaseDeadline::pending(old));
-        next.service_lease = Some(lease.clone());
-        next.service_observed_at = Some(observed_at);
-        self.publish_writer_state(next)?;
-        if !lease.confirm(deadline) {
-            self.writer_failed.store(true, Ordering::Release);
-            metrics::counter!("astral_local_service_lease_late_renewal_total").increment(1);
-            return Err(LocalFenceError::Unavailable);
-        }
-        metrics::counter!("astral_local_service_lease_renew_total").increment(1);
-        Ok(())
-    }
-
-    /// Test fixture for renewal when the authoritative active set is empty.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn renew_service_lease(
-        &self,
-        epoch: &LocalServiceLeaseEpoch,
-        observed_at: Instant,
-        valid_for: Duration,
-    ) -> Result<(), LocalFenceError> {
-        self.renew_service_lease_for_plans(epoch, observed_at, valid_for, &[])
     }
 
     /// Convert an expired candidate deadline into local isolation.
     /// Readers already fail closed without waiting for this maintenance step.
-    pub fn isolate_if_service_lease_expired(&self) -> Result<bool, LocalFenceError> {
-        if !self.require_service_lease {
+    pub fn isolate_on_qualification_loss(&self) -> Result<bool, LocalFenceError> {
+        if !self.require_generation {
             return Ok(false);
         }
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        if next.isolated || self.service_lease_is_current(&next) {
+        let current = self.snapshot.load();
+        if current.isolated || self.qualified(&current) {
             return Ok(false);
         }
-        next.isolated = true;
-        next.service_lease = None;
-        next.service_observed_at = None;
-        let Some(generation) = next.node_generation.checked_add(1) else {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(LocalFenceError::Capacity);
-        };
-        next.node_generation = generation;
-        self.publish_writer_state(next).inspect_err(|_| {
-            self.writer_failed.store(true, Ordering::Release);
-        })?;
-        metrics::counter!("astral_local_service_lease_expired_total").increment(1);
+        drop(current);
+        let _cut = self.cut()?;
+        let expired = self
+            .transform(|next| {
+                if next.isolated || self.qualified(next) {
+                    return Ok(false);
+                }
+                next.isolated = true;
+                next.qualification = None;
+                next.recovery_deadline = None;
+
+                let Some(generation) = next.node_generation.checked_add(1) else {
+                    self.writer_failed.store(true, Ordering::Release);
+                    return Err(LocalFenceError::Capacity);
+                };
+                next.node_generation = generation;
+                Ok(true)
+            })
+            .inspect_err(|_| {
+                self.writer_failed.store(true, Ordering::Release);
+            })?;
+        if !expired {
+            return Ok(false);
+        }
+        metrics::counter!("astral_local_qualification_lost_total").increment(1);
         Ok(true)
     }
 
     /// Locally isolate the node, invalidating every outstanding observation.
     pub fn isolate(&self) -> Result<(), LocalFenceError> {
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        next.service_lease = None;
-        next.service_observed_at = None;
-        // Even an already-isolated node may have experienced a new failure.
-        let Some(generation) = next.node_generation.checked_add(1) else {
-            // Exhaustion must never leave an active node serving old state.
+        let _cut = self.cut()?;
+        self.transform(|next| {
+            next.qualification = None;
+            next.recovery_deadline = None;
+
+            // Even an already-isolated node may have experienced a new failure.
+            let Some(generation) = next.node_generation.checked_add(1) else {
+                return Err(LocalFenceError::Capacity);
+            };
+            next.node_generation = generation;
             next.isolated = true;
-            if self.publish_writer_state(next).is_err() {
-                self.writer_failed.store(true, Ordering::Release);
-            }
-            return Err(LocalFenceError::Capacity);
-        };
-        next.node_generation = generation;
-        next.isolated = true;
-        let result = self.publish_writer_state(next).inspect_err(|_| {
+            Ok(())
+        })
+        .inspect_err(|_| {
             self.writer_failed.store(true, Ordering::Release);
-        });
-        self.publication_changed.send_replace(());
-        result
+        })
     }
 
     /// Capture the local state before the external recovery owner starts.
@@ -1114,6 +1002,20 @@ impl LocalRequestFence {
             node_generation: state.node_generation,
             captured_at: Instant::now(),
         })
+    }
+
+    /// Observe continuity of one delivery on this particular fence. Isolation
+    /// and recovery both advance this value even if the node rejoins before
+    /// the next observation. It cannot grant access or stand in for a drain.
+    pub fn delivery_generation(&self) -> Result<u64, LocalFenceError> {
+        if self.writer_unavailable() {
+            return Err(LocalFenceError::Unavailable);
+        }
+        let state = self.snapshot.load();
+        if state.isolated || !self.qualified(&state) || self.writer_unavailable() {
+            return Err(LocalFenceError::Blocked);
+        }
+        Ok(state.node_generation)
     }
 
     /// Local state observation only; it is not service readiness or proof of
@@ -1159,7 +1061,7 @@ impl LocalRequestFence {
         if !state.isolated || state.node_generation != checkpoint.node_generation {
             return Err(LocalFenceError::Changed);
         }
-        let drained = state.active().next().is_none();
+        let drained = state.effects.pending.is_empty() && state.active().next().is_none();
         if !self.recovery_checkpoint_is_current(checkpoint) {
             return Err(LocalFenceError::Changed);
         }
@@ -1354,35 +1256,34 @@ impl LocalRequestFence {
         checkpoint: &LocalRecoveryCheckpoint,
         next_node_generation: u64,
         reconciled_digest: &[u8; 32],
-    ) -> Result<LocalServiceLeaseEpoch, LocalFenceError> {
+    ) -> Result<RecoveredGeneration, LocalFenceError> {
         if !Arc::ptr_eq(&self.owner, &checkpoint.owner)
             || *reconciled_digest == [0; 32]
             || next_node_generation != checkpoint.next_local_generation()?
         {
             return Err(LocalFenceError::Changed);
         }
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        if !next.isolated
-            || next.node_generation != checkpoint.node_generation
-            || next.active().next().is_some()
-            || !self.service_lease_is_current(&next)
-        {
-            return Err(LocalFenceError::Blocked);
-        }
-        next.node_generation = next_node_generation;
-        next.isolated = false;
-        next.service_owner_generation = next
-            .service_owner_generation
-            .checked_add(1)
-            .ok_or(LocalFenceError::Capacity)?;
-        let epoch = LocalServiceLeaseEpoch {
-            owner: Arc::clone(&self.owner),
-            node_generation: next.node_generation,
-            owner_generation: next.service_owner_generation,
-            captured_at: Instant::now(),
-        };
-        self.publish_writer_state(next)?;
+        let epoch = self.transform(|next| {
+            if !next.isolated
+                || next.node_generation != checkpoint.node_generation
+                || next.active().next().is_some()
+                || !self.qualified(next)
+            {
+                return Err(LocalFenceError::Blocked);
+            }
+            next.node_generation = next_node_generation;
+            next.isolated = false;
+            next.owner_generation = next
+                .owner_generation
+                .checked_add(1)
+                .ok_or(LocalFenceError::Capacity)?;
+            let epoch = RecoveredGeneration {
+                owner: Arc::clone(&self.owner),
+                node_generation: next.node_generation,
+                owner_generation: next.owner_generation,
+            };
+            Ok(epoch)
+        })?;
         metrics::counter!("astral_local_verified_recovery_release_total").increment(1);
         Ok(epoch)
     }
@@ -1398,20 +1299,20 @@ impl LocalRequestFence {
         if !Arc::ptr_eq(&self.owner, &checkpoint.owner) {
             return Err(LocalFenceError::Changed);
         }
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        if !next.isolated || next.node_generation != checkpoint.node_generation {
-            return Err(LocalFenceError::Changed);
-        }
-        if !self.service_lease_is_current(&next) {
-            return Err(LocalFenceError::Blocked);
-        }
-        next.node_generation = next
-            .node_generation
-            .checked_add(1)
-            .ok_or(LocalFenceError::Capacity)?;
-        next.isolated = false;
-        self.publish_writer_state(next)
+        self.transform(|next| {
+            if !next.isolated || next.node_generation != checkpoint.node_generation {
+                return Err(LocalFenceError::Changed);
+            }
+            if !self.qualified(next) {
+                return Err(LocalFenceError::Blocked);
+            }
+            next.node_generation = next
+                .node_generation
+                .checked_add(1)
+                .ok_or(LocalFenceError::Capacity)?;
+            next.isolated = false;
+            Ok(())
+        })
     }
 
     /// Atomically install a complete externally verified batch of pending
@@ -1441,73 +1342,74 @@ impl LocalRequestFence {
         {
             return Err(LocalFenceError::Invalid);
         }
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        if !next.isolated {
-            return Err(LocalFenceError::Conflict);
-        }
-        for plan in &plans {
-            if plan.operation.as_bytes() == &[0; 16]
-                || plan.digest == [0; 32]
-                || plan.scopes.is_empty()
-                || plan.scopes.iter().any(|scope| !scope.valid())
-            {
-                return Err(LocalFenceError::Invalid);
+        self.transform(|next| {
+            if !next.isolated {
+                return Err(LocalFenceError::Conflict);
             }
-            let attempt = match next.operations.get(&plan.operation) {
-                Some(existing)
-                    if existing.digest != plan.digest
-                        || existing.scopes.as_slice() != plan.scopes =>
+            for plan in &plans {
+                if plan.operation.as_bytes() == &[0; 16]
+                    || plan.digest == [0; 32]
+                    || plan.scopes.is_empty()
+                    || plan.scopes.iter().any(|scope| !scope.valid())
                 {
-                    return Err(LocalFenceError::Conflict);
+                    return Err(LocalFenceError::Invalid);
                 }
-                Some(existing) if existing.state == OperationState::Active => continue,
-                Some(existing) if existing.state == OperationState::RolledBack => existing
-                    .attempt
-                    .checked_add(1)
-                    .ok_or(LocalFenceError::Capacity)?,
-                Some(_) => return Err(LocalFenceError::Conflict),
-                None => {
-                    if next.operations.len() >= self.max_operations {
-                        return Err(LocalFenceError::Capacity);
+                let attempt = match next.operations.get(&plan.operation) {
+                    Some(existing)
+                        if existing.digest != plan.digest
+                            || existing.scopes.as_slice() != plan.scopes =>
+                    {
+                        return Err(LocalFenceError::Conflict);
                     }
-                    1
+                    Some(existing) if existing.state == OperationState::Active => continue,
+                    Some(existing) if existing.state == OperationState::RolledBack => existing
+                        .attempt
+                        .checked_add(1)
+                        .ok_or(LocalFenceError::Capacity)?,
+                    Some(_) => return Err(LocalFenceError::Conflict),
+                    None => {
+                        if next.operations.len() >= self.max_operations {
+                            return Err(LocalFenceError::Capacity);
+                        }
+                        1
+                    }
+                };
+                let new_scopes = plan
+                    .scopes
+                    .iter()
+                    .filter(|scope| !next.scopes.contains_key(scope))
+                    .count();
+                if next.scopes.len().saturating_add(new_scopes) > self.max_scopes {
+                    return Err(LocalFenceError::Capacity);
                 }
-            };
-            let new_scopes = plan
-                .scopes
-                .iter()
-                .filter(|scope| !next.scopes.contains_key(scope))
-                .count();
-            if next.scopes.len().saturating_add(new_scopes) > self.max_scopes {
-                return Err(LocalFenceError::Capacity);
+                for scope in plan.scopes {
+                    let mut entry = next.scopes.get(scope).cloned().unwrap_or_default();
+                    entry.generation = entry
+                        .generation
+                        .checked_add(1)
+                        .ok_or(LocalFenceError::Capacity)?;
+                    entry.operations.insert(plan.operation);
+                    next.scopes.insert(*scope, entry);
+                }
+                next.operations.insert(
+                    plan.operation,
+                    Operation {
+                        digest: plan.digest,
+                        scopes: plan.scopes.to_vec(),
+                        state: OperationState::Active,
+                        attempt,
+                    },
+                );
             }
-            for scope in plan.scopes {
-                let mut entry = next.scopes.get(scope).cloned().unwrap_or_default();
-                entry.generation = entry
-                    .generation
-                    .checked_add(1)
-                    .ok_or(LocalFenceError::Capacity)?;
-                entry.operations.insert(plan.operation);
-                next.scopes.insert(*scope, entry);
-            }
-            next.operations.insert(
-                plan.operation,
-                Operation {
-                    digest: plan.digest,
-                    scopes: plan.scopes.to_vec(),
-                    state: OperationState::Active,
-                    attempt,
-                },
-            );
-        }
-        next.node_generation = next
-            .node_generation
-            .checked_add(1)
-            .ok_or(LocalFenceError::Capacity)?;
-        next.service_lease = None;
-        next.service_observed_at = None;
-        self.publish_writer_state(next)
+            next.node_generation = next
+                .node_generation
+                .checked_add(1)
+                .ok_or(LocalFenceError::Capacity)?;
+            next.qualification = None;
+            next.recovery_deadline = None;
+
+            Ok(())
+        })
     }
 
     /// Atomically open a local fence for all scopes of an operation. Exact
@@ -1517,6 +1419,17 @@ impl LocalRequestFence {
         operation: AuthorizationId,
         digest: [u8; 32],
         scopes: &[LocalFenceScope],
+    ) -> Result<LocalFenceBegin, LocalFenceError> {
+        self.begin_checked(operation, digest, scopes, None, None)
+    }
+
+    fn begin_checked(
+        &self,
+        operation: AuthorizationId,
+        digest: [u8; 32],
+        scopes: &[LocalFenceScope],
+        owner: Option<(&GenerationOwner, &[&LocalFenceObservation])>,
+        proposal: Option<[u8; 32]>,
     ) -> Result<LocalFenceBegin, LocalFenceError> {
         if operation.as_bytes() == &[0; 16]
             || digest == [0; 32]
@@ -1530,67 +1443,101 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Invalid);
         }
         let scopes: Vec<_> = unique.into_iter().collect();
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        let attempt = match next.operations.get(&operation) {
-            Some(existing) if existing.digest != digest || existing.scopes != scopes => {
-                return Err(LocalFenceError::Conflict);
-            }
-            Some(existing) if existing.state == OperationState::Active => {
-                return Ok(LocalFenceBegin::AlreadyOpen);
-            }
-            Some(existing) if existing.state == OperationState::RolledBack => existing
-                .attempt
-                .checked_add(1)
-                .ok_or(LocalFenceError::Capacity)?,
-            Some(_) => return Err(LocalFenceError::Conflict),
-            None => {
-                if next.operations.len() >= self.max_operations {
-                    return Err(LocalFenceError::Capacity);
+        let _cut = self.cut()?;
+        self.transform(|next| {
+            if let Some((generation, observations)) = owner {
+                if !generation.current(next) {
+                    return Err(LocalFenceError::Blocked);
                 }
-                1
+                for &observation in observations {
+                    if observation.review.is_some() || observation.owned_operation.is_some() {
+                        return Err(LocalFenceError::Changed);
+                    }
+                    self.recheck_in(next, observation)?;
+                }
+                let hold = next
+                    .holds
+                    .entry(operation)
+                    .or_insert_with(|| GenerationHold {
+                        installation: None,
+                        digest,
+                        proposal,
+                        cut: Instant::now(),
+                    });
+                if hold.digest != digest {
+                    return Err(LocalFenceError::Conflict);
+                }
+                if let Some(bound) = proposal {
+                    if bound == [0; 32] || hold.proposal.is_some_and(|p| p != bound) {
+                        return Err(LocalFenceError::Conflict);
+                    }
+                    hold.proposal = Some(bound);
+                }
             }
-        };
-        let new_scopes = scopes
-            .iter()
-            .filter(|scope| !next.scopes.contains_key(scope))
-            .count();
-        if next.scopes.len().saturating_add(new_scopes) > self.max_scopes {
-            return Err(LocalFenceError::Capacity);
-        }
-        if next.isolated {
-            next.service_lease = None;
-            next.service_observed_at = None;
-            next.node_generation = next
-                .node_generation
-                .checked_add(1)
-                .ok_or(LocalFenceError::Capacity)?;
-        }
-        for scope in &scopes {
-            let mut entry = next.scopes.get(scope).cloned().unwrap_or_default();
-            entry.generation = entry
-                .generation
-                .checked_add(1)
-                .ok_or(LocalFenceError::Capacity)?;
-            entry.operations.insert(operation);
-            next.scopes.insert(*scope, entry);
-        }
-        next.operations.insert(
-            operation,
-            Operation {
+            let attempt = match next.operations.get(&operation) {
+                Some(existing) if existing.digest != digest || existing.scopes != scopes => {
+                    return Err(LocalFenceError::Conflict);
+                }
+                Some(existing) if existing.state == OperationState::Active => {
+                    return Ok(LocalFenceBegin::AlreadyOpen);
+                }
+                Some(existing)
+                    if existing.state == OperationState::RolledBack && owner.is_none() =>
+                {
+                    existing
+                        .attempt
+                        .checked_add(1)
+                        .ok_or(LocalFenceError::Capacity)?
+                }
+                Some(_) => return Err(LocalFenceError::Conflict),
+                None => {
+                    if next.operations.len() >= self.max_operations {
+                        return Err(LocalFenceError::Capacity);
+                    }
+                    1
+                }
+            };
+            let new_scopes = scopes
+                .iter()
+                .filter(|scope| !next.scopes.contains_key(scope))
+                .count();
+            if next.scopes.len().saturating_add(new_scopes) > self.max_scopes {
+                return Err(LocalFenceError::Capacity);
+            }
+            if next.isolated {
+                next.qualification = None;
+                next.recovery_deadline = None;
+
+                next.node_generation = next
+                    .node_generation
+                    .checked_add(1)
+                    .ok_or(LocalFenceError::Capacity)?;
+            }
+            for scope in &scopes {
+                let mut entry = next.scopes.get(scope).cloned().unwrap_or_default();
+                entry.generation = entry
+                    .generation
+                    .checked_add(1)
+                    .ok_or(LocalFenceError::Capacity)?;
+                entry.operations.insert(operation);
+                next.scopes.insert(*scope, entry);
+            }
+            next.operations.insert(
+                operation,
+                Operation {
+                    digest,
+                    scopes: scopes.clone(),
+                    state: OperationState::Active,
+                    attempt,
+                },
+            );
+            Ok(LocalFenceBegin::Opened(LocalFenceLease {
+                owner: Arc::clone(&self.owner),
+                operation,
                 digest,
-                scopes,
-                state: OperationState::Active,
                 attempt,
-            },
-        );
-        self.publish_writer_state(next)?;
-        Ok(LocalFenceBegin::Opened(LocalFenceLease {
-            owner: Arc::clone(&self.owner),
-            operation,
-            digest,
-            attempt,
-        }))
+            }))
+        })
     }
 
     /// Inspect only this process's exact operation binding. A matching entry
@@ -1632,7 +1579,7 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Unavailable);
         }
         let state = self.snapshot.load();
-        if state.isolated || !self.service_lease_is_current(&state) {
+        if state.isolated || !self.qualified(&state) {
             return Err(LocalFenceError::Blocked);
         }
         let entry = state
@@ -1642,13 +1589,8 @@ impl LocalRequestFence {
         if entry.digest != digest || entry.state != OperationState::Active {
             return Err(LocalFenceError::Changed);
         }
-        let drained = !state.active().any(|(_, scopes)| {
-            entry
-                .scopes
-                .iter()
-                .any(|scope| scopes.binary_search(scope).is_ok())
-        });
-        if self.writer_unavailable() || !self.service_lease_is_current(&state) {
+        let drained = !state.has_readers(&entry.scopes, |_| false);
+        if self.writer_unavailable() || !self.qualified(&state) {
             return Err(LocalFenceError::Unavailable);
         }
         Ok(drained)
@@ -1671,7 +1613,7 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Unavailable);
         }
         let state = self.snapshot.load();
-        if state.isolated || !self.service_lease_is_current(&state) {
+        if state.isolated || !self.qualified(&state) {
             return Err(LocalFenceError::Blocked);
         }
         let operation = state
@@ -1690,12 +1632,7 @@ impl LocalRequestFence {
         {
             return Err(LocalFenceError::Changed);
         }
-        if state.active().any(|(_, scopes)| {
-            operation
-                .scopes
-                .iter()
-                .any(|scope| scopes.binary_search(scope).is_ok())
-        }) {
+        if state.has_readers(&operation.scopes, |_| false) {
             return Err(LocalFenceError::Blocked);
         }
         if state.node_generation == 0 || self.writer_unavailable() {
@@ -1740,7 +1677,7 @@ impl LocalRequestFence {
         }
         let state = self.snapshot.load();
         if state.isolated
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(&state)
             || evidence
                 .service_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1764,16 +1701,11 @@ impl LocalRequestFence {
         {
             return Err(LocalFenceError::Changed);
         }
-        if state.active().any(|(_, scopes)| {
-            operation
-                .scopes
-                .iter()
-                .any(|scope| scopes.binary_search(scope).is_ok())
-        }) {
+        if state.has_readers(&operation.scopes, |_| false) {
             return Err(LocalFenceError::Blocked);
         }
         if self.writer_unavailable()
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(&state)
             || evidence
                 .service_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1804,7 +1736,7 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Unavailable);
         }
         let state = self.snapshot.load();
-        if state.isolated || !self.service_lease_is_current(&state) {
+        if state.isolated || !self.qualified(&state) {
             return Err(LocalFenceError::Blocked);
         }
         let operation = state
@@ -1827,6 +1759,8 @@ impl LocalRequestFence {
             if !Arc::ptr_eq(&self.owner, &observation.owner)
                 || observation.owned_operation.as_ref() != Some(&expected)
                 || observation.node_generation != state.node_generation
+                || state.delivery_epoch & 1 != 0
+                || observation.delivery_epoch != state.delivery_epoch
                 || observation
                     .service_deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1858,15 +1792,9 @@ impl LocalRequestFence {
             }
             excluded_ids.insert(observation.registration.group.id);
         }
-        let drained = !state.active().any(|(id, scopes)| {
-            !excluded_ids.contains(id)
-                && operation
-                    .scopes
-                    .iter()
-                    .any(|scope| scopes.binary_search(scope).is_ok())
-        });
+        let drained = !state.has_readers(&operation.scopes, |id| excluded_ids.contains(id));
         if self.writer_unavailable()
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(&state)
             || excluded.iter().any(|observation| {
                 observation
                     .service_deadline
@@ -1908,7 +1836,7 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Unavailable);
         }
         let state = self.snapshot.load();
-        if state.isolated || !self.service_lease_is_current(&state) {
+        if state.isolated || !self.qualified(&state) {
             return Err(LocalFenceError::Blocked);
         }
         let operation = state
@@ -1922,18 +1850,10 @@ impl LocalRequestFence {
         {
             return Err(LocalFenceError::Changed);
         }
-        if state.active().any(|(_, scopes)| {
-            operation
-                .scopes
-                .iter()
-                .any(|scope| scopes.binary_search(scope).is_ok())
-        }) {
+        if state.has_readers(&operation.scopes, |_| false) {
             return Err(LocalFenceError::Blocked);
         }
-        if state.node_generation == 0
-            || self.writer_unavailable()
-            || !self.service_lease_is_current(&state)
-        {
+        if state.node_generation == 0 || self.writer_unavailable() || !self.qualified(&state) {
             return Err(LocalFenceError::Unavailable);
         }
         let evidence_digest = self.local_drain_digest(
@@ -1943,7 +1863,7 @@ impl LocalRequestFence {
             lease.attempt,
             state.node_generation,
         );
-        if self.writer_unavailable() || !self.service_lease_is_current(&state) {
+        if self.writer_unavailable() || !self.qualified(&state) {
             return Err(LocalFenceError::Unavailable);
         }
         Ok(LocalDrainEvidence {
@@ -1989,7 +1909,7 @@ impl LocalRequestFence {
         }
         let expected = LocalGovernanceFencePlan::from_fence_plan(plan)?;
         let state = self.snapshot.load();
-        if state.isolated || !self.service_lease_is_current(&state) {
+        if state.isolated || !self.qualified(&state) {
             return Err(LocalFenceError::Blocked);
         }
         let entry = state
@@ -2023,7 +1943,7 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Unavailable);
         }
         let state = self.snapshot.load();
-        if state.isolated || !self.service_lease_is_current(&state) {
+        if state.isolated || !self.qualified(&state) {
             return Err(LocalFenceError::Blocked);
         }
         let entry = state
@@ -2096,7 +2016,7 @@ impl LocalRequestFence {
         }
         let state = self.snapshot.load();
         if state.isolated
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(&state)
             || evidence
                 .service_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -2116,16 +2036,11 @@ impl LocalRequestFence {
         {
             return Err(LocalFenceError::Changed);
         }
-        if state.active().any(|(_, scopes)| {
-            operation
-                .scopes
-                .iter()
-                .any(|scope| scopes.binary_search(scope).is_ok())
-        }) {
+        if state.has_readers(&operation.scopes, |_| false) {
             return Err(LocalFenceError::Blocked);
         }
         if self.writer_unavailable()
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(&state)
             || evidence
                 .service_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -2133,6 +2048,116 @@ impl LocalRequestFence {
             return Err(LocalFenceError::Unavailable);
         }
         Ok(())
+    }
+
+    /// A background delivery can outlive the original observation. Obtain
+    /// independent live proof of the exact same drain. This neither extends
+    /// the old proof nor refreshes a caller's permit, deadline or response.
+    pub fn confirm_delivery_drain(
+        &self,
+        prior: &LocalDrainEvidence,
+        plan: &FencePlan,
+    ) -> Result<(), LocalFenceError> {
+        let live = self.drain_active_plan(plan)?;
+        if !Arc::ptr_eq(&prior.owner, &live.owner)
+            || prior.operation != live.operation
+            || prior.plan_digest != live.plan_digest
+            || prior.batch_digest != live.batch_digest
+            || prior.attempt != live.attempt
+            || prior.node_generation != live.node_generation
+            || prior.digest() != live.digest()
+        {
+            return Err(LocalFenceError::Changed);
+        }
+        self.recheck_drain_evidence(&live, plan)
+    }
+
+    // PREPARE has no owned operation yet. Require a fresh registration
+    // over the exact scope generations, retaining the prior one throughout.
+    pub(crate) fn observe_prepare(
+        &self,
+        prior: &LocalFenceObservation,
+    ) -> Result<LocalFenceObservation, LocalFenceError> {
+        if prior.owned_operation.is_some() || !Arc::ptr_eq(&prior.owner, &self.owner) {
+            return Err(LocalFenceError::Changed);
+        }
+        let scopes: Vec<_> = prior.scopes.iter().map(|(scope, _)| *scope).collect();
+        let live = self.observe(&scopes)?;
+        if live.node_generation != prior.node_generation
+            || live.delivery_epoch != prior.delivery_epoch
+            || live.scopes != prior.scopes
+            || !prior.registration.group.active.active()
+        {
+            return Err(LocalFenceError::Changed);
+        }
+        self.recheck(&live)?;
+        Ok(live)
+    }
+
+    // Internal to the transaction check. A renewal may span a locked write,
+    // but a generation change, isolation or a new attempt invalidates it.
+    // Never replace the observation used for delivering the response.
+    pub(crate) fn observe_owned_write(
+        &self,
+        prior: &LocalDrainEvidence,
+        plan: &FencePlan,
+        permit: &LocalFenceEvaluationPermit,
+        readers: &mut [LocalFenceObservation],
+    ) -> Result<LocalDrainEvidence, LocalFenceError> {
+        let state = self.snapshot.load();
+        if state.isolated
+            || !self.qualified(&state)
+            || prior.node_generation != state.node_generation
+            || prior.evidence_digest
+                != self.local_drain_digest(
+                    plan,
+                    prior.operation,
+                    prior.batch_digest,
+                    prior.attempt,
+                    state.node_generation,
+                )
+        {
+            return Err(LocalFenceError::Changed);
+        }
+        let live = LocalDrainEvidence {
+            owner: Arc::clone(&prior.owner),
+            operation: prior.operation,
+            batch_digest: prior.batch_digest,
+            attempt: prior.attempt,
+            node_generation: prior.node_generation,
+            service_deadline: state.service_deadline(),
+            plan_digest: prior.plan_digest,
+            evidence_digest: prior.evidence_digest,
+        };
+        for reader in readers.iter_mut() {
+            reader.service_deadline = live.service_deadline;
+        }
+        self.recheck_drain_for_owned_commit(
+            &live,
+            plan,
+            permit,
+            &readers.iter().collect::<Vec<_>>(),
+        )?;
+        Ok(live)
+    }
+
+    /// Session notices follow the same owner, generation and attempt rule.
+    pub fn confirm_session_delivery_drain(
+        &self,
+        prior: &LocalSessionDrainEvidence,
+        plan: &LocalSessionFencePlan,
+    ) -> Result<(), LocalFenceError> {
+        let live = self.drain_active_session_plan(plan)?;
+        if !Arc::ptr_eq(&prior.owner, &live.owner)
+            || prior.operation != live.operation
+            || prior.plan_digest != live.plan_digest
+            || prior.attempt != live.attempt
+            || prior.node_generation != live.node_generation
+            || prior.digest() != live.digest()
+        {
+            return Err(LocalFenceError::Changed);
+        }
+        self.recheck_session_drain_evidence(&live, plan)
     }
 
     /// Validate an earlier strict drain observation for its own source
@@ -2285,46 +2310,57 @@ impl LocalRequestFence {
         terminal: OperationState,
         check: impl Fn() -> Result<(), LocalFenceError>,
     ) -> Result<(), LocalFenceError> {
-        let _guard = self.lock_writer()?;
-        let mut next = (**self.snapshot.load()).clone();
-        let mut existing = next
-            .operations
-            .get(&operation)
-            .cloned()
-            .ok_or(LocalFenceError::Changed)?;
-        if existing.state != OperationState::Active
-            || existing.digest != digest
-            || attempt.is_some_and(|value| value != existing.attempt)
-        {
-            return Err(LocalFenceError::Changed);
-        }
-        if next.isolated {
-            next.service_lease = None;
-            next.service_observed_at = None;
-            next.node_generation = next
-                .node_generation
-                .checked_add(1)
-                .ok_or(LocalFenceError::Capacity)?;
-        }
-        for scope in &existing.scopes {
-            let mut entry = next
-                .scopes
-                .get(scope)
+        self.transform(|next| {
+            let mut existing = next
+                .operations
+                .get(&operation)
                 .cloned()
                 .ok_or(LocalFenceError::Changed)?;
-            if !entry.operations.remove(&operation) {
+            if existing.state != OperationState::Active
+                || existing.digest != digest
+                || attempt.is_some_and(|value| value != existing.attempt)
+            {
                 return Err(LocalFenceError::Changed);
             }
-            entry.generation = entry
-                .generation
-                .checked_add(1)
-                .ok_or(LocalFenceError::Capacity)?;
-            next.scopes.insert(*scope, entry);
-        }
-        existing.state = terminal;
-        next.operations.insert(operation, existing);
-        self.publish_checked_writer_state(next, check)?;
-        self.publication_changed.send_replace(());
+            if next.isolated {
+                next.qualification = None;
+                next.recovery_deadline = None;
+
+                next.node_generation = next
+                    .node_generation
+                    .checked_add(1)
+                    .ok_or(LocalFenceError::Capacity)?;
+            }
+            if next.holds.contains_key(&operation) {
+                // The source callback proved application or rollback locally.
+                // Keep the deny-only scope until the replicated conclusion.
+                existing.state = terminal;
+                next.operations.insert(operation, existing);
+                next.changed_sources.insert(operation);
+                return check();
+            }
+            for scope in &existing.scopes {
+                let mut entry = next
+                    .scopes
+                    .get(scope)
+                    .cloned()
+                    .ok_or(LocalFenceError::Changed)?;
+                if !entry.operations.remove(&operation) {
+                    return Err(LocalFenceError::Changed);
+                }
+                entry.generation = entry
+                    .generation
+                    .checked_add(1)
+                    .ok_or(LocalFenceError::Capacity)?;
+                next.scopes.insert(*scope, entry);
+            }
+            existing.state = terminal;
+            next.operations.insert(operation, existing);
+            // Only a replicated hold needs the binding after local closure.
+            next.prepared.remove(&operation);
+            check()
+        })?;
+        self.source_ready.notify_one();
         Ok(())
     }
 
@@ -2335,7 +2371,7 @@ impl LocalRequestFence {
         rule_set: AuthorizationId,
     ) -> Result<bool, LocalFenceError> {
         let state = self.snapshot.load();
-        if self.writer_unavailable() || state.isolated || !self.service_lease_is_current(&state) {
+        if self.writer_unavailable() || state.isolated || !self.qualified(&state) {
             return Err(LocalFenceError::Blocked);
         }
         Ok([
@@ -2357,7 +2393,33 @@ impl LocalRequestFence {
         &self,
         scopes: &[LocalFenceScope],
     ) -> Result<LocalFenceObservation, LocalFenceError> {
-        self.observe_inner(scopes, None)
+        self.observe_inner(scopes, None, false)
+    }
+
+    /// Register a candidate read without holding up a writer. Before any
+    /// response can be emitted, the owner must call `admit_delivery` and
+    /// retain its token through the actual emission.
+    pub(crate) fn observe_pending(
+        &self,
+        scopes: &[LocalFenceScope],
+    ) -> Result<LocalFenceObservation, LocalFenceError> {
+        self.observe_inner(scopes, None, true)
+    }
+
+    /// Publish a delivery registration before rechecking the candidate.
+    /// A concurrent writer either sees this registration during its drain,
+    /// or its barrier is visible to the recheck. Failure drops the token.
+    pub(crate) fn admit_delivery(
+        &self,
+        observation: &LocalFenceObservation,
+    ) -> Result<LocalDeliveryRegistration, LocalFenceError> {
+        if !Arc::ptr_eq(&self.owner, &observation.owner) {
+            return Err(LocalFenceError::Changed);
+        }
+        let delivery = observation.registration.group.enter_delivery()?;
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.recheck(observation)?;
+        Ok(delivery)
     }
 
     /// Observe while holding the exact active writer attempt. This only
@@ -2379,6 +2441,7 @@ impl LocalRequestFence {
                 digest: lease.digest,
                 attempt: lease.attempt,
             }),
+            false,
         )
     }
 
@@ -2386,6 +2449,16 @@ impl LocalRequestFence {
         &self,
         scopes: &[LocalFenceScope],
         owned_operation: Option<OwnedFenceStamp>,
+        pending: bool,
+    ) -> Result<LocalFenceObservation, LocalFenceError> {
+        self.register_observation(scopes, owned_operation, pending, None)
+    }
+    fn register_observation(
+        &self,
+        scopes: &[LocalFenceScope],
+        owned_operation: Option<OwnedFenceStamp>,
+        pending: bool,
+        review: Option<Arc<BTreeSet<AuthorizationId>>>,
     ) -> Result<LocalFenceObservation, LocalFenceError> {
         if self.writer_unavailable() {
             return Err(LocalFenceError::Unavailable);
@@ -2435,7 +2508,7 @@ impl LocalRequestFence {
                 return Err(LocalFenceError::Unavailable);
             }
             let state = self.snapshot.load_full();
-            if state.isolated || !self.service_lease_is_current(&state) {
+            if state.isolated || !self.qualified(&state) {
                 return Err(LocalFenceError::Blocked);
             }
             if !owned_fence_is_current(&state, owned_operation.as_ref()) {
@@ -2447,8 +2520,7 @@ impl LocalRequestFence {
             let mut observed = Vec::with_capacity(dependencies.len());
             for scope in dependencies.iter() {
                 let entry = state.scopes.get(scope);
-                if entry.is_some_and(|entry| has_other_operations(entry, owned_operation.as_ref()))
-                {
+                if blocked_observation(entry, owned_operation.as_ref(), review.as_deref()) {
                     return Err(LocalFenceError::Blocked);
                 }
                 observed.push((*scope, entry.map_or(0, |entry| entry.generation)));
@@ -2457,16 +2529,17 @@ impl LocalRequestFence {
                 return Err(LocalFenceError::Unavailable);
             }
             let mut next = (*state).clone();
-            let active = Arc::new(ActiveGroup::new(dependencies.clone()));
-            next.active_requests.insert(id, active.clone());
+            let active = Arc::new(ActiveGroup::new(dependencies.clone(), !pending));
+            next.track_group(id, active.clone());
             let previous = self.snapshot.compare_and_swap(&state, Arc::new(next));
             if Arc::ptr_eq(&*previous, &state) {
                 let registration = Arc::new(RequestRegistration {
                     group: Arc::new(RegistrationGroup {
                         id,
                         active,
-                        snapshot: Arc::clone(&self.snapshot),
+                        snapshot: Arc::downgrade(&self.snapshot),
                     }),
+                    eager: !pending,
                 });
                 if self.writer_unavailable() {
                     return Err(LocalFenceError::Unavailable);
@@ -2474,10 +2547,12 @@ impl LocalRequestFence {
                 let observation = LocalFenceObservation {
                     owner: Arc::clone(&self.owner),
                     node_generation: state.node_generation,
+                    delivery_epoch: state.delivery_epoch,
                     service_deadline: state.service_deadline(),
                     scopes: observed.into(),
                     registration,
                     owned_operation,
+                    review,
                 };
                 self.recheck(&observation)?;
                 return Ok(observation);
@@ -2486,35 +2561,62 @@ impl LocalRequestFence {
         Err(LocalFenceError::Unavailable)
     }
 
+    pub fn terminal_gate(&self) -> Arc<TerminalGate> {
+        self.terminal.clone()
+    }
+
+    fn cut(&self) -> Result<terminal::Cut<'_>, LocalFenceError> {
+        self.terminal
+            .cut()
+            .inspect_err(|_| self.writer_failed.store(true, Ordering::Release))
+    }
+
+    /// Registration retains drain ownership, never a right to finish after Cut.
+    pub fn can_finish_response(&self, observation: &LocalFenceObservation) -> bool {
+        self.recheck(observation).is_ok()
+    }
+
     /// Recheck before returning a candidate decision. This is an additional
     /// deny-only condition, not a replacement for the authoritative rechecks.
     pub fn recheck(&self, observation: &LocalFenceObservation) -> Result<(), LocalFenceError> {
+        self.recheck_in(&self.snapshot.load(), observation)
+    }
+
+    fn recheck_in(
+        &self,
+        state: &State,
+        observation: &LocalFenceObservation,
+    ) -> Result<(), LocalFenceError> {
         if self.writer_unavailable() {
             return Err(LocalFenceError::Unavailable);
         }
         if !Arc::ptr_eq(&self.owner, &observation.owner) {
             return Err(LocalFenceError::Changed);
         }
-        let state = self.snapshot.load();
         if state.isolated
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(state)
             || observation
                 .service_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return Err(LocalFenceError::Blocked);
         }
-        if state.node_generation != observation.node_generation {
+        if state.node_generation != observation.node_generation
+            || state.delivery_epoch & 1 != 0
+            || observation.delivery_epoch != state.delivery_epoch
+        {
             return Err(LocalFenceError::Changed);
         }
-        if !owned_fence_is_current(&state, observation.owned_operation.as_ref()) {
+        if !owned_fence_is_current(state, observation.owned_operation.as_ref()) {
             return Err(LocalFenceError::Changed);
         }
         for (scope, generation) in observation.scopes.iter() {
             let entry = state.scopes.get(scope);
-            if entry.is_some_and(|entry| {
-                has_other_operations(entry, observation.owned_operation.as_ref())
-            }) {
+            if blocked_observation(
+                entry,
+                observation.owned_operation.as_ref(),
+                observation.review.as_deref(),
+            ) {
                 return Err(LocalFenceError::Blocked);
             }
             if entry.map_or(0, |entry| entry.generation) != *generation {
@@ -2522,7 +2624,7 @@ impl LocalRequestFence {
             }
         }
         if self.writer_unavailable()
-            || !self.service_lease_is_current(&state)
+            || !self.qualified(state)
             || observation
                 .service_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -2532,49 +2634,41 @@ impl LocalRequestFence {
         Ok(())
     }
 
-    // Writers serialize scope changes with the mutex. Group installation and
-    // removal use CAS. Resident requests only change the group counter.
-    fn publish_writer_state(&self, next: State) -> Result<(), LocalFenceError> {
-        self.publish_checked_writer_state(next, || Ok(()))
-    }
-
-    fn publish_checked_writer_state(
+    // Only pure in-memory transformations are retried. Registration changes
+    // also replace this pointer, so drain conditions are rechecked on collision.
+    fn transform<T>(
         &self,
-        mut next: State,
-        check: impl Fn() -> Result<(), LocalFenceError>,
-    ) -> Result<(), LocalFenceError> {
+        mut apply: impl FnMut(&mut State) -> Result<T, LocalFenceError>,
+    ) -> Result<T, LocalFenceError> {
+        let _failure = FailOnPanic(&self.writer_failed);
         for _ in 0..MAX_SNAPSHOT_RETRIES {
+            if self.writer_unavailable() {
+                return Err(LocalFenceError::Unavailable);
+            }
             let current = self.snapshot.load_full();
-            next.active_requests = current.active_requests.clone();
-            // Registrations racing the check change the snapshot pointer and
-            // force another check, including the captured service deadline.
-            check()?;
-            let previous = self
-                .snapshot
-                .compare_and_swap(&current, Arc::new(next.clone()));
-            if Arc::ptr_eq(&*previous, &current) {
-                return Ok(());
+            let mut next = (*current).clone();
+            let result = apply(&mut next)?;
+            if Arc::ptr_eq(
+                &current,
+                &*self.snapshot.compare_and_swap(&current, Arc::new(next)),
+            ) {
+                return Ok(result);
             }
         }
         Err(LocalFenceError::Unavailable)
     }
 
-    fn lock_writer(&self) -> Result<MutexGuard<'_, ()>, LocalFenceError> {
-        if self.writer_unavailable() {
-            return Err(LocalFenceError::Unavailable);
-        }
-        self.writer.lock().map_err(|_| {
-            self.writer_failed.store(true, Ordering::Release);
-            LocalFenceError::Unavailable
-        })
-    }
-
     fn writer_unavailable(&self) -> bool {
-        if self.writer_failed.load(Ordering::Acquire) || self.writer.is_poisoned() {
-            self.writer_failed.store(true, Ordering::Release);
-            return true;
+        self.writer_failed.load(Ordering::Acquire)
+    }
+}
+
+struct FailOnPanic<'a>(&'a AtomicBool);
+impl Drop for FailOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
         }
-        false
     }
 }
 
@@ -2588,6 +2682,21 @@ fn owned_fence_is_current(state: &State, owned: Option<&OwnedFenceStamp>) -> boo
                 && operation.digest == owned.digest
                 && operation.attempt == owned.attempt
         })
+}
+
+fn blocked_observation(
+    entry: Option<&Entry>,
+    owned: Option<&OwnedFenceStamp>,
+    review: Option<&BTreeSet<AuthorizationId>>,
+) -> bool {
+    match review {
+        Some(exact) => {
+            exact.is_empty()
+                || owned.is_some()
+                || entry.is_none_or(|item| &item.operations != exact)
+        }
+        None => entry.is_some_and(|item| has_other_operations(item, owned)),
+    }
 }
 
 fn has_other_operations(entry: &Entry, owned: Option<&OwnedFenceStamp>) -> bool {

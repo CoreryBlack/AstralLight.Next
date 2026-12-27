@@ -28,6 +28,9 @@ use sqlx::mysql::{MySqlPoolOptions, MySqlSslMode};
 
 use super::*;
 
+#[path = "unified_initialization/session_node.rs"]
+mod session_node;
+
 #[cfg(unix)]
 #[path = "unified_initialization/process_runtime.rs"]
 mod process_runtime;
@@ -45,9 +48,9 @@ fn initial_spec(now: i64, password: &str) -> UnifiedInitialSpec {
         confirmed_at: now, evidence_reference: "isolated-review".into(),
         resources: vec![
             UnifiedInitialResource { resource: "user_profile".into(), actions: vec!["read".into()] },
-            UnifiedInitialResource { resource: "binding".into(), actions: vec!["create".into(), "confirm".into(), "remove".into(), "create-overlay-only".into()] },
-            UnifiedInitialResource { resource: "rule_set".into(), actions: vec!["version-publish".into(), "confirm-change".into(), "create".into(), "read".into()] },
-            UnifiedInitialResource { resource: "user_card".into(), actions: vec!["create".into(), "read".into()] },
+            UnifiedInitialResource { resource: "binding".into(), actions: vec!["create".into(), "confirm".into(), "remove".into(), "revoke-confirmation".into(),"create-overlay-only".into()] },
+            UnifiedInitialResource { resource: "rule_set".into(), actions: vec!["version-publish".into(), "retire".into(),"confirm-change".into(), "create".into(), "read".into()] },
+            UnifiedInitialResource { resource: "user_card".into(), actions: vec!["create".into(), "read".into(),"enable".into(),"disable".into()] },
         ],
     }
 }
@@ -144,7 +147,8 @@ async fn lose_creation_commit_response(
         UnifiedGovernanceGateway::new(
             access_profile,
             vec![42; 32],
-            &format!("http://{fault_address}"),
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{fault_address}"))
+                .unwrap(),
         )
         .unwrap(),
     );
@@ -272,7 +276,7 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
     // Existing unified tables with source rows must still block first-time
     // initialization, regardless of whether the schema contains new tables.
     let stray_user = id();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(stray_user.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -281,7 +285,7 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
         apply_unified_initialization(&pool, &plan, &digest, timeout).await,
         Err(UnifiedInitialError::Conflict)
     ));
-    sqlx::query("DELETE FROM unified_auth_user WHERE user_id=?")
+    sqlx::query("DELETE FROM memory_user WHERE user_id=?")
         .bind(stray_user.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -289,7 +293,7 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
 
     // Inject a deterministic SQL failure after earlier source rows were
     // inserted. None of them, nor either publication anchor, may commit.
-    sqlx::raw_sql("CREATE TRIGGER unified_auth_rehearsal_fail BEFORE INSERT ON unified_auth_rule_set FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rehearsal failure'")
+    sqlx::raw_sql("CREATE TRIGGER unified_auth_rehearsal_fail BEFORE INSERT ON memory_rule_set FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rehearsal failure'")
         .execute(&pool).await.unwrap();
     assert!(matches!(
         apply_unified_initialization(&pool, &plan, &digest, timeout).await,
@@ -300,7 +304,7 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
         .await
         .unwrap();
     let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_user_card), (SELECT COUNT(*) FROM unified_auth_resource), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
+        "SELECT (SELECT COUNT(*) FROM memory_user), (SELECT COUNT(*) FROM memory_user_card), (SELECT COUNT(*) FROM unified_auth_resource), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (0, 0, 0, 0, 0));
 
@@ -313,38 +317,34 @@ async fn initial_plan_checks_empty_schema_rolls_back_and_serializes_races() {
     assert_eq!(left.unwrap().plan_digest(), digest);
     assert_eq!(right.unwrap().plan_digest(), digest);
     let counts: (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
+        "SELECT (SELECT COUNT(*) FROM memory_user), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (2, 2, 2));
 
     // A changed source confirmation is not proof of the original plan.
     let original_scope: Vec<u8> = sqlx::query_scalar(
-        "SELECT scope_bytes FROM unified_auth_binding_confirmation WHERE confirmation_id=?",
+        "SELECT scope_bytes FROM memory_binding_confirmation WHERE confirmation_id=?",
     )
     .bind(spec.binding_confirmation_id.as_bytes().as_slice())
     .fetch_one(&pool)
     .await
     .unwrap();
-    sqlx::query(
-        "UPDATE unified_auth_binding_confirmation SET scope_bytes=? WHERE confirmation_id=?",
-    )
-    .bind(b"different-scope".as_slice())
-    .bind(spec.binding_confirmation_id.as_bytes().as_slice())
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE memory_binding_confirmation SET scope_bytes=? WHERE confirmation_id=?")
+        .bind(b"different-scope".as_slice())
+        .bind(spec.binding_confirmation_id.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(matches!(
         reconcile_unified_initialization(&pool, &plan, &digest, timeout).await,
         Err(UnifiedInitialError::Unknown)
     ));
-    sqlx::query(
-        "UPDATE unified_auth_binding_confirmation SET scope_bytes=? WHERE confirmation_id=?",
-    )
-    .bind(&original_scope)
-    .bind(spec.binding_confirmation_id.as_bytes().as_slice())
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE memory_binding_confirmation SET scope_bytes=? WHERE confirmation_id=?")
+        .bind(&original_scope)
+        .bind(spec.binding_confirmation_id.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         reconcile_unified_initialization(&pool, &plan, &digest, timeout)
             .await
@@ -393,12 +393,6 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             "effect": "ALLOW", "ownerScope": "all"
         }));
     spec.rule_content = initial_rules.to_string();
-    spec.resources
-        .iter_mut()
-        .find(|entry| entry.resource == "rule_set")
-        .unwrap()
-        .actions
-        .extend(["create".into(), "read".into()]);
     let plan = UnifiedInitialPlan::prepare(authority.clone(), spec.clone()).unwrap();
     let digest = plan.digest();
     let preview = serde_json::to_string(&plan.preview()).unwrap();
@@ -460,7 +454,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     assert_eq!(a.unwrap().plan_digest(), digest);
     assert_eq!(b.unwrap().plan_digest(), digest);
     let counts: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user), (SELECT COUNT(*) FROM unified_auth_user_card), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
+        "SELECT (SELECT COUNT(*) FROM memory_user), (SELECT COUNT(*) FROM memory_user_card), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap), (SELECT COUNT(*) FROM unified_auth_atomic_scope_head)"
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (2, 1, 2, 2));
     let mut changed = spec.clone();
@@ -478,64 +472,13 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     ));
 
     let access_profile = token_profile("bootstrap-access", "gateway", 1200);
-    let refresh_profile = token_profile("bootstrap-refresh", "session", 1800);
-    let login_service = Arc::new(
-        UnifiedLoginService::new(
-            pool.clone(),
-            authority.clone(),
-            &access_profile,
-            &refresh_profile,
-            CAPTURE_DEADLINE,
-        )
-        .unwrap(),
-    );
-    let identity = Arc::new(
-        UnifiedLoginHttp::new(login_service, vec![42; 32], "test-region".into(), None).unwrap(),
-    );
-    let identity_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let identity_address = identity_listener.local_addr().unwrap();
-    let (identity_stop, identity_stopped) = tokio::sync::oneshot::channel::<()>();
-    let identity_task = tokio::spawn(async move {
-        axum::serve(identity_listener, identity.router())
-            .with_graceful_shutdown(async {
-                let _ = identity_stopped.await;
-            })
-            .await
-            .unwrap();
-    });
-    let policy = Arc::new(
-        UnifiedBootstrapSelfAuthority::new(
-            pool.clone(),
-            UnifiedBootstrapAuthorityConfig {
-                database: authority.clone(),
-                gateway_secret: vec![42; 32],
-                signing_seed: [43; 32],
-                route: UnifiedBootstrapSelfRoute::new(
-                    "trustgraph".into(),
-                    UNIFIED_SELF_CONTEXT_PATH.into(),
-                    UNIFIED_SELF_CONTEXT_RESOURCE.into(),
-                    "read".into(),
-                )
-                .unwrap(),
-                registry_generation: NonZeroU64::MIN,
-                registry_hash: plan.registry_hash(),
-                anchors: plan.anchors().to_vec(),
-                limits: UnifiedSnapshotLimits {
-                    max_bindings: 8,
-                    max_scopes: 8,
-                    max_revisions: 8,
-                    max_events: 8,
-                    max_batches: 8,
-                    max_batch_items: 16,
-                    timeout: CAPTURE_DEADLINE,
-                },
-                max_gateway_skew_ms: 60_000,
-            },
-        )
-        .unwrap(),
-    );
+    let LoginFixture {
+        participant,
+        login_gateway,
+        identity_stop,
+        identity_task,
+    } = login_fixture(&pool, &authority, &plan, &access_profile).await;
+    let policy = Arc::new(test_policy(&pool, &authority, &plan));
     let policy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -556,14 +499,12 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .await
             .unwrap();
     });
-    let login_gateway = Arc::new(
-        UnifiedLoginGateway::new(vec![42; 32], &format!("http://{identity_address}")).unwrap(),
-    );
     let read_gateway = Arc::new(
         UnifiedSelfReadGateway::new(
             &access_profile,
             vec![42; 32],
-            &format!("http://{policy_address}"),
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{policy_address}"))
+                .unwrap(),
             UNIFIED_SELF_CONTEXT_PATH.into(),
         )
         .unwrap(),
@@ -572,7 +513,8 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         UnifiedGovernanceGateway::new(
             &access_profile,
             vec![42; 32],
-            &format!("http://{policy_address}"),
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{policy_address}"))
+                .unwrap(),
         )
         .unwrap(),
     );
@@ -621,12 +563,14 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     assert_eq!(body["userId"], spec.admin_user_id.to_string());
     assert_eq!(body["userCardId"], spec.admin_user_card_id.to_string());
 
-    // Create an empty, unconfirmed rule set through the exact canonical
+    // Create a confirmed, unbound rule set through the exact canonical
     // Gateway path. Creation alone must not bind it to anyone.
     let created_set = id();
     let set_operation = id();
+    let initial_rules = r#"{"rules":[{"ruleId":"initial","resource":"user_profile","action":"read","effect":"ALLOW","ownerScope":"all"}]}"#;
+    let creation_confirmation = id();
     let set_body = serde_json::json!({"schemaVersion": 1, "operationId": set_operation,
-        "ruleSetId": created_set});
+        "ruleSetId": created_set,"version":"1","content":initial_rules,"changeConfirmationId":creation_confirmation,"affectedScope":"tenant"});
     let set_url = format!("http://{gateway_address}{UNIFIED_RULE_SET_CREATION_PATH}");
     let set_reconcile_url =
         format!("http://{gateway_address}{UNIFIED_RULE_SET_CREATION_RECONCILE_PATH}");
@@ -642,7 +586,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
     let absent_set: (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
+        "SELECT (SELECT COUNT(*) FROM memory_rule_set WHERE rule_set_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
     ).bind(created_set.as_bytes().as_slice()).bind(set_operation.as_bytes().as_slice())
         .fetch_one(&pool).await.unwrap();
     assert_eq!(absent_set, (0, 0));
@@ -691,7 +635,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     assert_eq!(set_receipt["operationId"], set_operation.to_string());
     assert_eq!(set_receipt["ruleSetId"], created_set.to_string());
     assert_eq!(set_receipt["initialVersion"], "1");
-    assert_eq!(set_receipt["initialState"], "EMPTY_UNCONFIRMED");
+    assert_eq!(set_receipt["initialState"], "CONFIRMED");
     let detail_url = format!("http://{gateway_address}/main/api/v1/rule-sets/{created_set}");
     assert_eq!(
         client.get(&detail_url).send().await.unwrap().status(),
@@ -709,7 +653,11 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     assert_eq!(detail["tenantId"], spec.tenant_id.to_string());
     assert_eq!(detail["generation"], 1);
     assert_eq!(detail["version"], "1");
-    assert_eq!(detail["content"], r#"{"rules":[]}"#);
+    assert_eq!(detail["content"], initial_rules);
+    assert_eq!(
+        set_receipt["changeConfirmationId"],
+        creation_confirmation.to_string()
+    );
     assert_eq!(detail["hash"], set_receipt["initialHash"]);
     assert_eq!(
         client.get(&set_url).send().await.unwrap().status(),
@@ -772,12 +720,12 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     // requested ID exists there. No unpublished or missing object is exposed.
     let other_tenant = id();
     let other_set = id();
-    sqlx::query("INSERT INTO unified_auth_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_tenant (tenant_id,tenant_state) VALUES (?,'ACTIVE')")
         .bind(other_tenant.as_bytes().as_slice())
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(other_set.as_bytes().as_slice()).bind(other_tenant.as_bytes().as_slice())
         .bind(b"1".as_slice()).execute(&pool).await.unwrap();
     let collection = client
@@ -795,7 +743,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         .iter()
         .all(|item| item["tenantId"] == spec.tenant_id.to_string()));
     let unpublished = id();
-    sqlx::query("INSERT INTO unified_auth_rule_set (rule_set_id,owner_tenant_id,current_version,rule_set_state,generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_rule_set (rule_set_id,owner_tenant_id,current_version_bytes,status,generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(unpublished.as_bytes().as_slice()).bind(spec.tenant_id.as_bytes().as_slice())
         .bind(b"1".as_slice()).execute(&pool).await.unwrap();
     assert_eq!(
@@ -808,7 +756,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .status(),
         reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
-    sqlx::query("DELETE FROM unified_auth_rule_set WHERE rule_set_id=?")
+    sqlx::query("DELETE FROM memory_rule_set WHERE rule_set_id=?")
         .bind(unpublished.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -828,10 +776,10 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         );
     }
     let (content, confirmations, bindings): (Vec<u8>, i64, i64) = sqlx::query_as(
-        "SELECT v.content_bytes, (SELECT COUNT(*) FROM unified_auth_rule_set_change_confirmation c WHERE c.rule_set_id=v.rule_set_id), (SELECT COUNT(*) FROM unified_auth_card_rule_set_binding b WHERE b.rule_set_id=v.rule_set_id) FROM unified_auth_rule_set_version v WHERE v.rule_set_id=? AND v.version_bytes=X'31'"
+        "SELECT v.content_bytes, (SELECT COUNT(*) FROM memory_rule_set_change_confirmation c WHERE c.rule_set_id=v.rule_set_id), (SELECT COUNT(*) FROM memory_card_rule_set_binding b WHERE b.rule_set_id=v.rule_set_id) FROM memory_rule_set_version v WHERE v.rule_set_id=? AND v.version_bytes=X'31'"
     ).bind(created_set.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-    assert_eq!(content, br#"{"rules":[]}"#);
-    assert_eq!((confirmations, bindings), (0, 0));
+    assert_eq!(content, initial_rules.as_bytes());
+    assert_eq!((confirmations, bindings), (1, 0));
     let replay = client
         .post(&set_url)
         .bearer_auth(access)
@@ -904,7 +852,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
     let absent: (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
+        "SELECT (SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
     ).bind(issued_card.as_bytes().as_slice()).bind(issuance_operation.as_bytes().as_slice())
         .fetch_one(&pool).await.unwrap();
     assert_eq!(absent, (0, 0));
@@ -975,7 +923,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         reqwest::StatusCode::CREATED
     );
     let (card_count, binding_count, genesis_count): (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?), (SELECT COUNT(*) FROM unified_auth_card_rule_set_binding WHERE user_card_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
+        "SELECT (SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?), (SELECT COUNT(*) FROM memory_card_rule_set_binding WHERE user_card_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
     ).bind(issued_card.as_bytes().as_slice()).bind(issued_card.as_bytes().as_slice())
         .bind(issuance_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
     assert_eq!((card_count, binding_count, genesis_count), (1, 0, 1));
@@ -1033,7 +981,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         reqwest::StatusCode::CONFLICT
     );
     let missing_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?")
             .bind(missing_card.as_bytes().as_slice())
             .fetch_one(&pool)
             .await
@@ -1048,7 +996,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     let failed_set = id();
     let failed_set_operation = id();
     let failed_set_body = serde_json::json!({"schemaVersion": 1, "operationId": failed_set_operation,
-        "ruleSetId": failed_set});
+        "ruleSetId": failed_set,"version":"1","content":initial_rules,"changeConfirmationId":id(),"affectedScope":"tenant"});
     sqlx::raw_sql("CREATE TRIGGER unified_auth_rehearsal_card_failure BEFORE INSERT ON unified_auth_atomic_scope_head FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rehearsal failure'")
         .execute(&pool).await.unwrap();
     assert_eq!(
@@ -1078,12 +1026,12 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         .await
         .unwrap();
     let (failed_cards, failed_bootstraps): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_user_card WHERE user_card_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
+        "SELECT (SELECT COUNT(*) FROM memory_user_card WHERE user_card_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
     ).bind(failed_card.as_bytes().as_slice()).bind(failed_operation.as_bytes().as_slice())
         .fetch_one(&pool).await.unwrap();
     assert_eq!((failed_cards, failed_bootstraps), (0, 0));
     let (failed_sets, failed_versions, failed_set_bootstraps): (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM unified_auth_rule_set WHERE rule_set_id=?), (SELECT COUNT(*) FROM unified_auth_rule_set_version WHERE rule_set_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
+        "SELECT (SELECT COUNT(*) FROM memory_rule_set WHERE rule_set_id=?), (SELECT COUNT(*) FROM memory_rule_set_version WHERE rule_set_id=?), (SELECT COUNT(*) FROM unified_auth_publication_bootstrap WHERE bootstrap_id=?)"
     ).bind(failed_set.as_bytes().as_slice()).bind(failed_set.as_bytes().as_slice())
         .bind(failed_set_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
     assert_eq!(
@@ -1146,8 +1094,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             .status(),
         reqwest::StatusCode::FORBIDDEN
     );
-    let denied_set =
-        serde_json::json!({"schemaVersion": 1, "operationId": id(), "ruleSetId": id()});
+    let denied_set = serde_json::json!({"schemaVersion": 1, "operationId": id(), "ruleSetId": id(),"version":"1","content":initial_rules,"changeConfirmationId":id(),"affectedScope":"tenant"});
     assert_eq!(
         client
             .post(&set_url)
@@ -1221,17 +1168,23 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(deny_count_before, 4);
+    // Both historical receipt lookups and both new creations were denied,
+    // followed by the detail and collection reads. Failed audit writes add no rows.
+    assert_eq!(deny_count_before, 6);
+    let denials: Vec<(String,String,i64)> = sqlx::query_as(
+        "SELECT CAST(resource_type AS CHAR), CAST(action_code AS CHAR), CAST(COUNT(*) AS SIGNED) FROM unified_auth_deny_audit WHERE tenant_id=? GROUP BY resource_type,action_code ORDER BY resource_type,action_code"
+    ).bind(spec.tenant_id.as_bytes().as_slice()).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        denials,
+        vec![
+            ("rule_set".into(), "create".into(), 2),
+            ("rule_set".into(), "read".into(), 2),
+            ("user_card".into(), "create".into(), 2)
+        ]
+    );
 
-    // Only an explicitly governed and published successor to the empty
-    // version can be used by the subsequent confirmed binding.
+    // Publish a successor to the confirmed genesis before binding that version.
     let set_content = r#"{"rules":[{"ruleId":"profile","resource":"user_profile","action":"read","effect":"ALLOW","ownerScope":"all"},{"ruleId":"create-card","resource":"user_card","action":"create","effect":"ALLOW","ownerScope":"all"}]}"#;
-    let set_timestamp = set_receipt["initialTimestamp"].as_str().unwrap();
-    let set_hash = rule_set_version_digest(b"2", set_content.as_bytes(), set_timestamp.as_bytes());
-    let confirmed_at: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
     let version_body = serde_json::json!({
         "schemaVersion": 1, "batchId": id(), "targetTenantId": spec.tenant_id,
         "changes": [{"operationId": id(), "messageId": id(),
@@ -1239,10 +1192,8 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
                 "currentVersion": "1", "currentHash": set_receipt["initialHash"]},
             "expectedBindingSet": null,
             "action": {"kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": created_set,
-                "version": "2", "content": set_content, "timestamp": set_timestamp,
-                "hash": hex::encode(set_hash),
-                "confirmation": {"confirmationId": id(), "affectedScope": "tenant",
-                    "confirmedAt": confirmed_at.to_string()}}
+                "version": "2", "content": set_content,
+                "confirmation": {"confirmationId": id(), "affectedScope": "tenant"}}
         }]
     });
     assert_eq!(
@@ -1305,10 +1256,9 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         .unwrap();
     assert_eq!(publication.status(), reqwest::StatusCode::OK);
     let publication: serde_json::Value = publication.json().await.unwrap();
-    assert!(matches!(
-        publication["state"].as_str(),
-        Some("COMMITTED_PENDING_APPLICATION" | "COMPLETED")
-    ));
+    // This loopback router has no distributed membership. Its ledger
+    // receipt must not claim application by any remote member.
+    assert_eq!(publication["state"], "COMMITTED");
     assert_eq!(publication["batchId"], version_body["batchId"]);
     assert_ne!(
         client
@@ -1345,6 +1295,11 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     assert_eq!(detail["generation"], 2);
     assert_eq!(detail["version"], "2");
     assert_eq!(detail["content"], set_content);
+    let set_hash = rule_set_version_digest(
+        b"2",
+        set_content.as_bytes(),
+        detail["timestamp"].as_str().unwrap().as_bytes(),
+    );
     assert_eq!(detail["hash"], hex::encode(set_hash));
     let replay = client
         .post(&set_url)
@@ -1360,10 +1315,6 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     );
 
     // Bind the governed dynamic rule set to the actually issued card.
-    let grant_time: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
     let grant_batch = id();
     let grant_body = serde_json::json!({"schemaVersion": 1, "batchId": grant_batch,
     "targetTenantId": spec.tenant_id, "changes": [{"operationId": id(), "messageId": id(),
@@ -1373,8 +1324,7 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     "action": {"kind": "BIND_RULE_SET", "beneficiaryUserId": spec.confirmer_user_id,
         "binding": {"bindingId": id(), "userCardId": issued_card, "ruleSetId": created_set,
             "layer": "BASE", "validity": null, "ownerScope": "all", "tenantScope": "self"},
-        "confirmation": {"confirmationId": id(), "observedVersion": "2", "scope": "tenant",
-            "confirmedAt": grant_time.to_string()}}
+        "confirmation": {"confirmationId": id(), "observedVersion": "2", "scope": "tenant"}}
     }]});
     let response = client
         .post(format!(
@@ -1415,15 +1365,12 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     // Switching to another real, unbound card must not carry the first card's
     // published permissions, and switching back must use a fresh token.
     let switch_url = format!("http://{gateway_address}/api/v1/auth/sessions/switch-card");
-    let response = client
-        .post(&switch_url)
-        .json(&serde_json::json!({
-            "operationId": id(), "refreshToken": beneficiary_tokens["refreshToken"],
-            "targetUserCardId": another_card, "targetTenantId": spec.tenant_id,
-        }))
-        .send()
-        .await
-        .unwrap();
+    let operation = id();
+    let request = client.post(&switch_url).json(&serde_json::json!({
+        "operationId": operation, "refreshToken": beneficiary_tokens["refreshToken"],
+        "targetUserCardId": another_card, "targetTenantId": spec.tenant_id,
+    }));
+    let response = participant.switch(&pool, operation, request).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let unbound_tokens: serde_json::Value = response.json().await.unwrap();
     assert_eq!(unbound_tokens["userCardId"], another_card.to_string());
@@ -1459,15 +1406,12 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
             | reqwest::StatusCode::FORBIDDEN
             | reqwest::StatusCode::SERVICE_UNAVAILABLE
     ));
-    let response = client
-        .post(&switch_url)
-        .json(&serde_json::json!({
-            "operationId": id(), "refreshToken": unbound_tokens["refreshToken"],
-            "targetUserCardId": issued_card, "targetTenantId": spec.tenant_id,
-        }))
-        .send()
-        .await
-        .unwrap();
+    let operation = id();
+    let request = client.post(&switch_url).json(&serde_json::json!({
+        "operationId": operation, "refreshToken": unbound_tokens["refreshToken"],
+        "targetUserCardId": issued_card, "targetTenantId": spec.tenant_id,
+    }));
+    let response = participant.switch(&pool, operation, request).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let beneficiary_tokens: serde_json::Value = response.json().await.unwrap();
     let beneficiary_access = beneficiary_tokens["accessToken"].as_str().unwrap();
@@ -1587,15 +1531,6 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     );
     let new_content = r#"{"rules":[{"ruleId":"profile","resource":"user_profile","action":"read","effect":"DENY","ownerScope":"all"},{"ruleId":"publish","resource":"rule_set","action":"version-publish","effect":"ALLOW","ownerScope":"all"},{"ruleId":"confirm","resource":"rule_set","action":"confirm-change","effect":"ALLOW","ownerScope":"all"},{"ruleId":"issue","resource":"user_card","action":"create","effect":"ALLOW","ownerScope":"all"},{"ruleId":"bind","resource":"binding","action":"create","effect":"ALLOW","ownerScope":"all"},{"ruleId":"confirm-bind","resource":"binding","action":"confirm","effect":"ALLOW","ownerScope":"all"}]}"#;
     let new_version = "v2";
-    let new_hash = rule_set_version_digest(
-        new_version.as_bytes(),
-        new_content.as_bytes(),
-        timestamp.as_bytes(),
-    );
-    let confirmed_at: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
     let batch_id = id();
     let governance_body = serde_json::json!({
         "schemaVersion": 1, "batchId": batch_id, "targetTenantId": spec.tenant_id,
@@ -1604,9 +1539,8 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
                 "currentVersion": spec.rule_version, "currentHash": hex::encode(original_hash)},
             "expectedBindingSet": null,
             "action": {"kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": spec.rule_set_id,
-                "version": new_version, "content": new_content, "timestamp": timestamp,
-                "hash": hex::encode(new_hash),
-                "confirmation": {"confirmationId": id(), "affectedScope": "tenant", "confirmedAt": confirmed_at.to_string()}}
+                "version": new_version, "content": new_content,
+                "confirmation": {"confirmationId": id(), "affectedScope": "tenant"}}
         }]
     });
     let response = client
@@ -1653,9 +1587,8 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    // One denial belongs to the unbound switch target; the other is the
-    // later published DENY for the initial administrator's request.
-    assert_eq!(audit_count, deny_count_before + 2);
+    // One unbound switch target and two distinct denied administrator reads.
+    assert_eq!(audit_count, deny_count_before + 3);
     // This receipt checks the exact initial source and is intentionally not a
     // historical-success proof once an authorized later change has landed.
     assert!(matches!(
@@ -1668,4 +1601,310 @@ async fn initial_plan_recovers_lost_commit_and_authorizes_real_login() {
     identity_task.await.unwrap();
     policy_stop.send(()).unwrap();
     policy_task.await.unwrap();
+}
+
+fn test_policy(
+    pool: &MySqlPool,
+    authority: &UnifiedDatabaseAuthority,
+    plan: &UnifiedInitialPlan,
+) -> UnifiedBootstrapSelfAuthority {
+    UnifiedBootstrapSelfAuthority::new(
+        pool.clone(),
+        UnifiedBootstrapAuthorityConfig {
+            database: authority.clone(),
+            gateway_secret: vec![42; 32],
+            signing_seed: [43; 32],
+            route: UnifiedBootstrapSelfRoute::new(
+                "trustgraph".into(),
+                UNIFIED_SELF_CONTEXT_PATH.into(),
+                UNIFIED_SELF_CONTEXT_RESOURCE.into(),
+                "read".into(),
+            )
+            .unwrap(),
+            registry_generation: NonZeroU64::MIN,
+            registry_hash: plan.registry_hash(),
+            anchors: plan.anchors().to_vec(),
+            limits: UnifiedSnapshotLimits {
+                max_bindings: 8,
+                max_scopes: 8,
+                max_revisions: 8,
+                max_events: 8,
+                max_batches: 8,
+                max_batch_items: 16,
+                timeout: CAPTURE_DEADLINE,
+            },
+            max_gateway_skew_ms: 60_000,
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires guarded fresh MySQL with session barrier state"]
+async fn consecutive_card_switches_require_separate_node_receipts() {
+    let pool = isolated_pool().await;
+    let authority = UnifiedDatabaseAuthority::new(
+        env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
+    )
+    .unwrap();
+    let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let password = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+
+    let spec = initial_spec(now, &password);
+    let plan = UnifiedInitialPlan::prepare(authority.clone(), spec.clone()).unwrap();
+    apply_unified_initialization(&pool, &plan, &plan.digest(), Duration::from_secs(100))
+        .await
+        .unwrap();
+    let other = id();
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)").bind(other.as_bytes().as_slice()).bind(spec.admin_user_id.as_bytes().as_slice()).bind(spec.tenant_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    let access_profile = token_profile("bootstrap-access", "gateway", 1200);
+    let LoginFixture {
+        participant,
+        login_gateway,
+        identity_stop,
+        identity_task,
+    } = login_fixture(&pool, &authority, &plan, &access_profile).await;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let gateway =
+        tokio::spawn(async move { axum::serve(listener, login_gateway.router()).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{address}/api/v1/auth/sessions");
+    let mut tokens:serde_json::Value=client.post(&base).json(&serde_json::json!({"operationId":id(),"loginName":spec.login_name,"password":password,"userCardId":spec.admin_user_card_id})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    for card in [other, spec.admin_user_card_id] {
+        let operation = id();
+        let request=client.post(format!("{base}/switch-card")).json(&serde_json::json!({"operationId":operation,"refreshToken":tokens["refreshToken"],"targetUserCardId":card,"targetTenantId":spec.tenant_id}));
+        let fresh: serde_json::Value = participant
+            .switch(&pool, operation, request)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fresh["userCardId"], card.to_string());
+        assert_ne!(fresh["refreshToken"], tokens["refreshToken"]);
+        tokens = fresh;
+    }
+    gateway.abort();
+    identity_stop.send(()).unwrap();
+    identity_task.await.unwrap();
+}
+
+struct LoginFixture {
+    participant: session_node::Participant,
+    login_gateway: Arc<UnifiedLoginGateway>,
+    identity_stop: tokio::sync::oneshot::Sender<()>,
+    identity_task: tokio::task::JoinHandle<()>,
+}
+
+async fn login_fixture(
+    pool: &MySqlPool,
+    authority: &UnifiedDatabaseAuthority,
+    plan: &UnifiedInitialPlan,
+    access_profile: &JwtTokenProfile,
+) -> LoginFixture {
+    let refresh_profile = token_profile("bootstrap-refresh", "session", 1800);
+    let login_service = Arc::new(
+        UnifiedLoginService::new(
+            pool.clone(),
+            authority.clone(),
+            access_profile,
+            &refresh_profile,
+            CAPTURE_DEADLINE,
+        )
+        .unwrap(),
+    );
+    let (pins, participant) =
+        session_node::setup(pool, authority, test_policy(pool, authority, plan)).await;
+    let identity = Arc::new(
+        UnifiedLoginHttp::new(
+            login_service,
+            vec![42; 32],
+            "test-region".into(),
+            Some(pins),
+        )
+        .unwrap(),
+    );
+    let identity_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let identity_address = identity_listener.local_addr().unwrap();
+    let (identity_stop, identity_stopped) = tokio::sync::oneshot::channel::<()>();
+    let identity_task = tokio::spawn(async move {
+        axum::serve(identity_listener, identity.router())
+            .with_graceful_shutdown(async {
+                let _ = identity_stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let login_gateway = Arc::new(
+        UnifiedLoginGateway::new(
+            vec![42; 32],
+            astral_gateway::GatewayTarget::loopback_fixture(&format!("http://{identity_address}"))
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+
+    LoginFixture {
+        participant,
+        login_gateway,
+        identity_stop,
+        identity_task,
+    }
+}
+
+#[tokio::test]
+#[ignore = "two dedicated empty MySQL instances, including the independent witness"]
+async fn distributed_replica_cold_roots_agree() {
+    use astral_db::{
+        memory_v1_candidate_loader::CaptureBudget as RootBudget,
+        unified_rollback_request_guard::UnifiedRollbackRequestGuard,
+        unified_rollback_roots::RootKeySchedule,
+    };
+    use ed25519_dalek::SigningKey;
+    let pool = isolated_pool().await;
+    let authority = UnifiedDatabaseAuthority::new(
+        env::var("ASTRAL_UNIFIED_TEST_SERVER_UUID")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        env::var("ASTRAL_UNIFIED_TEST_DATABASE").unwrap(),
+    )
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../../astral-db/fresh-schema/unified_authorization.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let spec = initial_spec(now, &Uuid::new_v4().to_string());
+    let plan = UnifiedInitialPlan::prepare(authority.clone(), spec.clone()).unwrap();
+    let deadline = Duration::from_secs(100);
+    apply_unified_initialization(&pool, &plan, &plan.digest(), deadline)
+        .await
+        .unwrap();
+    let (other, witness) = rollback_witness::witness_pool().await;
+    let root = SigningKey::from_bytes(&[31; 32]);
+    let roots = RootKeySchedule::single_root(
+        authority.fingerprint(),
+        witness.fingerprint(),
+        root.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    rollback_witness::provision_process_witness(
+        (other.clone(), witness.clone()),
+        &pool,
+        &authority,
+        root,
+        SigningKey::from_bytes(&[51; 32]),
+        plan.digest(),
+    )
+    .await;
+    let guard = UnifiedRollbackRequestGuard::new(
+        pool.clone(),
+        authority.clone(),
+        other,
+        witness,
+        roots,
+        CAPTURE_DEADLINE,
+    )
+    .unwrap();
+    let capture = || {
+        guard.capture_replica(
+            RootBudget {
+                max_rows: 10000,
+                max_bytes: 16 * 1024 * 1024,
+            },
+            || Some(256 * 1024 * 1024),
+            deadline,
+        )
+    };
+    let (a, b) = tokio::try_join!(capture(), capture()).unwrap();
+    assert_eq!(a.head(), b.head());
+    assert_eq!(a.digest(), b.digest());
+    // Admission now compares the entire root at the Raft barrier.
+    for replica in [&a, &b] {
+        let subject = astral_types::unified_authorization::CandidateIdentity {
+            user_id: spec.admin_user_id,
+            identity_card_id: spec.admin_identity_card_id,
+            user_card_id: spec.admin_user_card_id,
+            tenant_id: spec.tenant_id,
+        };
+        let projection = replica
+            .card_source(subject, now)
+            .unwrap()
+            .projection_candidate(now)
+            .unwrap();
+        assert_eq!(projection.shared_rule_sets.len(), 1);
+        for anchor in plan.anchors() {
+            let head = anchor.boundary();
+            if head.scope.aggregate_id == subject.user_card_id {
+                assert_eq!(head.artifact_hash, projection.relation_hash);
+                assert_eq!(head.source_generation, projection.binding_set_generation);
+            } else {
+                let set = &projection.shared_rule_sets[0];
+                assert_eq!(head.scope.aggregate_id, set.rule_set_id);
+                assert_eq!(head.artifact_hash, set.facts_hash);
+                assert_eq!(head.source_generation, set.version.generation);
+            }
+        }
+        assert!(replica.active_subject(
+            *spec.admin_user_id.as_bytes(),
+            *spec.admin_identity_card_id.as_bytes(),
+            *spec.tenant_id.as_bytes(),
+            *spec.admin_user_card_id.as_bytes(),
+            now
+        ));
+        assert!(!replica.active_subject(
+            *spec.confirmer_user_id.as_bytes(),
+            *spec.admin_identity_card_id.as_bytes(),
+            *spec.tenant_id.as_bytes(),
+            *spec.admin_user_card_id.as_bytes(),
+            now
+        ));
+    }
+
+    use astral_db::unified_rollback_request_guard::replica::{
+        inventory::{record_creation, Creation},
+        ReplicaError,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    record_creation(&mut tx, Creation::Card([9; 16]))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        guard.inventory_revision().await.unwrap(),
+        a.inventory_revision()
+    );
+    let mut tx = pool.begin().await.unwrap();
+    record_creation(&mut tx, Creation::Card([9; 16]))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        guard.inventory_revision().await.unwrap(),
+        a.inventory_revision() + 1
+    );
+    assert!(matches!(
+        // A phantom inventory update cannot seed a cold authority, and
+        // does not advance the current immutable root.
+        capture().await,
+        Err(ReplicaError::Incomplete)
+    ));
 }

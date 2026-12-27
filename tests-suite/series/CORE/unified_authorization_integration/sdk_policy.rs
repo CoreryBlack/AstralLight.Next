@@ -31,8 +31,9 @@ use astral_sdk_contracts::{
     ApplicationManifest, ExternalSubject, ManifestRoute, ResourceOperation, ResourceResolver,
     SignedUnifiedAuthorizationRequest, SignedUnifiedWriteBundle, UnifiedAuthorizationRequest,
     UnifiedResourceFacts, UnifiedSdkBusinessRecoveryLookup, UnifiedSdkWriteExecution,
-    UnifiedTargetChallenge, UnifiedWriteContext, UnifiedWriteIntent, AUTHORIZATION_PATH,
-    UNIFIED_AUTHORIZATION_SCHEMA_VERSION, UNIFIED_SDK_WRITE_EXECUTION_PATH,
+    UnifiedTargetChallenge, UnifiedWriteContext, UnifiedWriteIntent,
+    UNIFIED_AUTHORIZATION_SCHEMA_VERSION, UNIFIED_SDK_READ_EXECUTION_PATH,
+    UNIFIED_SDK_WRITE_EXECUTION_PATH,
 };
 use astral_trustgraph::service::{
     unified_bootstrap_authority::{
@@ -55,6 +56,12 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 use super::*;
 
+#[cfg(any(unix, feature = "sdk-mapping-test-support"))]
+#[path = "sdk_policy/host.rs"]
+mod host;
+#[cfg(any(unix, feature = "sdk-mapping-test-support"))]
+use host::dispatch_from_independent_host;
+
 #[cfg(feature = "sdk-mapping-test-support")]
 #[path = "sdk_policy/http.rs"]
 mod http;
@@ -64,6 +71,23 @@ mod http;
 mod case_2;
 
 const PURCHASE: &[u8] = br#"{"vendor":"north","currency":"EUR","amount_cents":175000}"#;
+
+/// Decode the persisted policy v1 receipt independently of the SDK response.
+fn policy_audit_fields<'a>(payload: &'a [u8], digest: &[u8]) -> Vec<&'a [u8]> {
+    assert_eq!(Sha256::digest(payload).as_slice(), digest);
+    let mut bytes = payload
+        .strip_prefix(b"astrallight/unified-policy-deny-audit/1\0")
+        .unwrap();
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let len = u64::from_be_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let (value, rest) = bytes[8..].split_at(len);
+        fields.push(value);
+        bytes = rest;
+    }
+    assert_eq!(fields.len(), 12);
+    fields
+}
 
 #[path = "sdk_policy/case_3b.rs"]
 mod case_3b;
@@ -197,8 +221,6 @@ impl metrics::Recorder for SnapshotPauseRecorder {
 
 struct OwnerData {
     facts: UnifiedResourceFacts,
-    #[cfg(feature = "sdk-mapping-test-support")]
-    value: String,
 }
 
 struct Owner {
@@ -576,11 +598,14 @@ impl Harness {
                 operation: ResourceOperation::Object,
             },
         };
-        let signed = SignedUnifiedAuthorizationRequest::sign(&self.app_key, request).unwrap();
-        let body = serde_json::to_vec(&signed).unwrap();
+        let read =
+            astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest::sign(&self.app_key, request)
+                .unwrap();
+        let body = serde_json::to_vec(&read).unwrap();
+        let signed = read.authorization;
         let mut context = self.context.clone();
         context.method = "POST".into();
-        context.path_and_query = AUTHORIZATION_PATH.into();
+        context.path_and_query = UNIFIED_SDK_READ_EXECUTION_PATH.into();
         context.body_digest = unified_gateway_body_digest(&body);
         context.issued_at_ms = now as i64;
         let headers = encode_unified_gateway_headers(&self.secret, &context).unwrap();
@@ -592,11 +617,14 @@ impl Harness {
         let actual = ObservedGatewayRequest {
             audience: "trustgraph",
             method: "POST",
-            path_and_query: AUTHORIZATION_PATH,
+            path_and_query: UNIFIED_SDK_READ_EXECUTION_PATH,
             body: &body,
             operation_id: None,
         };
-        self.admission.begin(&headers, &actual).await.unwrap()
+        self.admission
+            .begin_read_execution(&headers, &actual)
+            .await
+            .unwrap()
     }
 
     async fn admit_write(&self) -> UnifiedSdkAdmittedWrite {
@@ -619,21 +647,32 @@ impl Harness {
             UnifiedWriteIntent::from_actual(request, payload, b"if-match:7").unwrap(),
         )
         .unwrap();
-        let body = serde_json::to_vec(&bundle).unwrap();
+        let body = serde_json::to_vec(
+            &astral_sdk_contracts::UnifiedSdkWriteExecution::new(bundle, payload, b"if-match:7")
+                .unwrap(),
+        )
+        .unwrap();
         let mut context = self.context.clone();
         context.method = "POST".into();
-        context.path_and_query = AUTHORIZATION_PATH.into();
+        context.path_and_query = UNIFIED_SDK_WRITE_EXECUTION_PATH.into();
         context.body_digest = unified_gateway_body_digest(&body);
         context.issued_at_ms = now as i64;
         let headers = encode_unified_gateway_headers(&self.secret, &context).unwrap();
         let actual = ObservedGatewayRequest {
             audience: "trustgraph",
             method: "POST",
-            path_and_query: AUTHORIZATION_PATH,
+            path_and_query: UNIFIED_SDK_WRITE_EXECUTION_PATH,
             body: &body,
             operation_id: None,
         };
-        self.admission.begin_write(&headers, &actual).await.unwrap()
+        let (write, bytes, metadata) = self
+            .admission
+            .begin_write_execution(&headers, &actual)
+            .await
+            .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(metadata, b"if-match:7");
+        write
     }
 
     async fn evaluate(
@@ -752,8 +791,6 @@ async fn harness_routes(
             revision: 7,
             operation: ResourceOperation::Object,
         },
-        #[cfg(feature = "sdk-mapping-test-support")]
-        value: "business-owner data".into(),
     }));
     let owner = Arc::new(Owner {
         data: owner_data.clone(),
@@ -1744,7 +1781,12 @@ async fn exercise_transaction(lose_commit_reply: bool, purchase: bool) {
         };
         assert!(committed);
         assert!(matches!(&result, Err(UnifiedSdkWriteAttemptError::Unknown)));
-        assert_eq!(commit_fence.as_ref().unwrap().is_isolated(), Ok(true));
+        assert_eq!(commit_fence.as_ref().unwrap().is_isolated(), Ok(false));
+        let original = attempt.operation().unwrap().original();
+        assert_eq!(
+            original.request_digest(),
+            protected_original.request_digest()
+        );
     }
     assert!(attempt.commit_dispatched());
     assert!(attempt.operation().is_some());

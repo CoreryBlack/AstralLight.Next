@@ -31,11 +31,8 @@
 
 set -euo pipefail
 
-# 迁移版本：与 migrations/20260922000001_org_scope_authority.sql 一致。源码侧同名
-# 基准是 astral-db/src/migration.rs 测试模块（#[cfg(test)]）中的
-# ORG_SCOPE_AUTHORITY_VERSION——它仅由测试用于断言内嵌 migrator 的链尾与迁移在列，
-# 不是生产代码常量；生产侧应用入口仍是 apply_migrations（sqlx 内嵌 migrator，
-# 成功记录写入 _sqlx_migrations，由本脚本 preflight 只读核验）。
+# 只读核验历史库的 _sqlx_migrations 记录，版本对应
+# astral-db/historical-business/20260922000001_org_scope_authority.sql。当前新库不运行该迁移。
 readonly ORG_MIGRATION_VERSION=20260922000001
 readonly SQLX_MIGRATIONS_TABLE="_sqlx_migrations"
 

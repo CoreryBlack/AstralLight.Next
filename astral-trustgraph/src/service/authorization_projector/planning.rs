@@ -658,9 +658,7 @@ fn plan_stage_segments_with_store(
         };
         match lookup.take(&digest_hex) {
             Some(parent_ordinal) => plan.push(StagedSegmentContent::ReuseParent { parent_ordinal }),
-            None => plan.push(StagedSegmentContent::New(
-                segment.grants.as_slice().to_vec(),
-            )),
+            None => plan.push(StagedSegmentContent::New(segment.grants.clone())),
         }
     }
     Ok(plan)

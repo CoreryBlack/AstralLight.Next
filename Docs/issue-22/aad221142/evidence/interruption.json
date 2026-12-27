@@ -1,0 +1,46 @@
+[
+  {
+    "initial": {
+      "as_of_us": 1798343450605131,
+      "decided_us": 1798343450687062,
+      "decision": "HOLD",
+      "effect": "UNKNOWN",
+      "id": "A",
+      "retry": false,
+      "sha256": "6e73eeb10ee68be4a463dd05c8f614f413c3cc33da705db4936e7e528592f4d2",
+      "timestamp_authority": null
+    },
+    "review": {
+      "as_of_us": 1798343450935703,
+      "discovery_us": 1798343450935703,
+      "event_us": 1798343450596609,
+      "finding": "OBSERVED_MARKER",
+      "original": "6e73eeb10ee68be4a463dd05c8f614f413c3cc33da705db4936e7e528592f4d2",
+      "receipt": "pending",
+      "retry": false,
+      "scope": "single synthetic receiver marker"
+    }
+  },
+  {
+    "initial": {
+      "as_of_us": 1798343450778340,
+      "decided_us": 1798343450858387,
+      "decision": "HOLD",
+      "effect": "UNKNOWN",
+      "id": "B",
+      "retry": false,
+      "sha256": "0543e0e83067f11945b21c520e82b2d2cdc355dbdb988fdd61757633827df8b1",
+      "timestamp_authority": null
+    },
+    "review": {
+      "as_of_us": 1798343451090437,
+      "discovery_us": 1798343451090437,
+      "event_us": null,
+      "finding": "UNKNOWN",
+      "original": "0543e0e83067f11945b21c520e82b2d2cdc355dbdb988fdd61757633827df8b1",
+      "receipt": "pending",
+      "retry": false,
+      "scope": "single synthetic receiver marker"
+    }
+  }
+]

@@ -23,12 +23,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
-    # The platform-v4 schema is the integration-test baseline. Rust-owned
-    # incremental DDL is applied explicitly by astral-migrate.
+    # Same table definitions and order as astral-unified-fresh-schema.
     volumes:
-      - ./Docs/sql/full_schema_v4.sql:/docker-entrypoint-initdb.d/00-platform-v4.sql:ro
-      # The adopted Java-era history includes MFA, absent from the v4 dump.
-      - ./astral-db/migrations/20240630000012_user_mfa.sql:/docker-entrypoint-initdb.d/01-mfa-baseline.sql:ro
+      - ./astral-db/fresh-schema/unified_authorization.sql:/docker-entrypoint-initdb.d/00-unified.sql:ro
+      - ./astral-db/fresh-schema/monitor.sql:/docker-entrypoint-initdb.d/01-monitor.sql:ro
+      - ./astral-db/fresh-schema/monitor_operation.sql:/docker-entrypoint-initdb.d/02-monitor-operation.sql:ro
 
   rabbitmq:
     profiles: ["rabbit"]

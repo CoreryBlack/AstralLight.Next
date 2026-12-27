@@ -246,7 +246,7 @@ async fn run_loop<D: Driver, H: Health>(
         if !health.connected() {
             return Err(());
         }
-        fence.isolate_if_service_lease_expired().map_err(|_| ())?;
+        fence.isolate_on_qualification_loss().map_err(|_| ())?;
         if fence.is_isolated().map_err(|_| ())? {
             observation.send_replace(NodeSubscriptionObservation::WaitingRecovery);
             tokio::select! {
@@ -265,7 +265,7 @@ async fn run_loop<D: Driver, H: Health>(
             result = driver.next() => result?.ok_or(())?,
         };
         if !health.connected()
-            || fence.isolate_if_service_lease_expired().map_err(|_| ())?
+            || fence.isolate_on_qualification_loss().map_err(|_| ())?
             || fence.is_isolated().map_err(|_| ())?
         {
             return Err(());
@@ -277,7 +277,7 @@ async fn run_loop<D: Driver, H: Health>(
                 changed = stop.changed() => if changed.is_err() || *stop.borrow() { return Ok(()); },
                 _ = tokio::time::sleep(HEALTH_INTERVAL) => {
                     if !health.connected()
-                        || fence.isolate_if_service_lease_expired().map_err(|_| ())?
+                        || fence.isolate_on_qualification_loss().map_err(|_| ())?
                         || fence.is_isolated().map_err(|_| ())?
                     {
                         return Err(());
@@ -286,7 +286,7 @@ async fn run_loop<D: Driver, H: Health>(
                 result = &mut handling => {
                     result?;
                     if !health.connected()
-                        || fence.isolate_if_service_lease_expired().map_err(|_| ())?
+                        || fence.isolate_on_qualification_loss().map_err(|_| ())?
                         || fence.is_isolated().map_err(|_| ())?
                     {
                         return Err(());
@@ -304,28 +304,12 @@ impl GovernanceFenceNode {
     pub fn node_id(&self) -> AuthorizationId {
         self.node
     }
-    pub(crate) fn membership(&self) -> &astral_types::unified_authorization::FenceMembership {
-        &self.membership
-    }
     pub(crate) fn incarnation(&self) -> AuthorizationId {
         self.incarnation
     }
     pub(crate) fn fence_isolate(&self) -> Result<(), GovernanceFenceNodeError> {
         self.fence
             .isolate()
-            .map_err(|_| GovernanceFenceNodeError::Unknown)
-    }
-    pub(crate) fn fence_requires_service_lease(&self) -> bool {
-        self.fence.requires_service_lease()
-    }
-    pub(crate) fn fence_service_lease_epoch(
-        &self,
-    ) -> Result<
-        policy_engine::unified_request_fence::LocalServiceLeaseEpoch,
-        GovernanceFenceNodeError,
-    > {
-        self.fence
-            .service_lease_epoch()
             .map_err(|_| GovernanceFenceNodeError::Unknown)
     }
     pub(crate) fn runtime_generation(&self) -> NonZeroU64 {
@@ -352,7 +336,6 @@ impl GovernanceFenceNode {
 
 pub struct GovernanceFenceNodeWorker {
     fence: Arc<LocalRequestFence>,
-    node_owner: Option<Arc<()>>,
     stop: watch::Sender<bool>,
     observation: watch::Receiver<NodeSubscriptionObservation>,
     join: Option<JoinHandle<Result<(), ()>>>,
@@ -473,25 +456,17 @@ impl GovernanceFenceNodeWorker {
             return Err(GovernanceFenceNodeError::Unknown);
         }
         let fence = Arc::clone(&node.fence);
-        let node_owner = Arc::clone(&node.owner);
         let driver = RabbitDriver {
             subscription: Some(subscription),
             node,
             session,
             session_publication,
         };
-        Ok(Self::spawn(
-            fence,
-            Some(node_owner),
-            driver,
-            health,
-            timeout,
-        ))
+        Ok(Self::spawn(fence, driver, health, timeout))
     }
 
     fn spawn<D: Driver, H: Health>(
         fence: Arc<LocalRequestFence>,
-        node_owner: Option<Arc<()>>,
         driver: D,
         health: H,
         message_timeout: Duration,
@@ -508,7 +483,6 @@ impl GovernanceFenceNodeWorker {
         ));
         Self {
             fence,
-            node_owner,
             stop,
             observation,
             join: Some(join),
@@ -517,15 +491,6 @@ impl GovernanceFenceNodeWorker {
 
     pub fn observation(&self) -> watch::Receiver<NodeSubscriptionObservation> {
         self.observation.clone()
-    }
-
-    pub(super) fn belongs_to(&self, node: &GovernanceFenceNode) -> bool {
-        Arc::ptr_eq(&self.fence, &node.fence)
-            && self
-                .node_owner
-                .as_ref()
-                .is_some_and(|owner| Arc::ptr_eq(owner, &node.owner))
-            && self.join.as_ref().is_some_and(|join| !join.is_finished())
     }
 
     /// Stop admissions synchronously, then wait for the consumer to close.

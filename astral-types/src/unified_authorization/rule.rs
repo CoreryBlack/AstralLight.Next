@@ -1,7 +1,8 @@
 //! Closed rule grammar and DarkStar-compatible rule-set version hashing.
 
 use super::{RegistryLookup, RegistrySnapshot};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 const HASH_DOMAIN: &[u8] = b"astrallight/memory-v1/rule-set-version/1\0";
 const MAX_RULES: usize = 4096;
-const MAX_RULE_ID_BYTES: usize = 64;
+pub const MAX_RULE_ID_BYTES: usize = 64;
 const MAX_TEXT_BYTES: usize = 256;
 const MAX_VERSION_FIELD_BYTES: usize = 255;
 const MAX_CONTENT_BYTES: usize = 16 * 1024 * 1024;
@@ -21,25 +22,38 @@ pub enum RuleEffect {
     Deny,
 }
 
+/// memory—v1 §4.10: owner visibility scope; absent entries default to the
+/// strictest form (`self`), per the fail-closed default.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum OwnerScope {
+    /// Only objects whose trusted owner attribute equals the session user.
     #[default]
     #[serde(rename = "self")]
     SelfUser,
+    /// No owner constraint.
     #[serde(rename = "all")]
     AllUsers,
 }
 
+/// memory—v1 §4.10: tenant visibility scope; absent entries default to the
+/// strictest form (`self`). Descendant resolution happens in the root tenant
+/// tree, never here.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum TenantScope {
+    /// Only objects whose trusted tenant attribute equals the card tenant.
     #[default]
     #[serde(rename = "self")]
     SelfTenant,
+    /// The card tenant plus its resolved descendants in the root tenant tree.
     #[serde(rename = "self+descendants")]
     SelfAndDescendants,
 }
 
-/// An inclusive start and exclusive end in trusted Unix seconds.
+/// memory—v1 §4.4: entry-level validity window in trusted Unix seconds.
+///
+/// Both bounds are optional; `from` is inclusive and `until` exclusive. An
+/// absent window is an open interval. A window where both bounds are present
+/// with `from >= until` fails content parsing.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ValidityWindow {
@@ -68,7 +82,11 @@ impl ValidityWindow {
     }
 }
 
-/// Rule fields do not prove resource registration or a valid authorization.
+/// memory—v1 §4.4: one closed rule entry.
+///
+/// `rule_id` is required and unique within its rule-set version. Absent
+/// `validity` is an open interval; absent scopes default to the strictest
+/// `self`/`self` combination.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -110,12 +128,31 @@ pub struct RuleSetContent {
     data: Arc<IndexedRules>,
 }
 
+const LINEAR_MAX: usize = 8;
+const SORTED_MAX: usize = 128;
+type PairIndex = HashMap<String, HashMap<String, Range<usize>>>;
+
+#[derive(Debug)]
+enum MatchPlan {
+    Linear,
+    Indexed {
+        positions: Box<[u16]>,
+        // First occurrences in canonical order; validates even nonmatching pairs.
+        registry_positions: Box<[u16]>,
+        ranges: Option<Box<PairIndex>>,
+    },
+}
+
+// memory—v1: All three lanes match the same exact, case-sensitive key.
+fn pair(rule: &Rule) -> (&str, &str) {
+    (&rule.resource, &rule.action)
+}
+
 #[derive(Debug)]
 struct IndexedRules {
     rules: Vec<Arc<Rule>>,
     // Positions only. Keep the wire order and the original strings intact.
-    by_action: Vec<usize>,
-    distinct: Vec<usize>,
+    plan: MatchPlan,
     // One immutable registry stamp per parsed version. This is derived state.
     registered: OnceLock<(u64, [u8; 32])>,
 }
@@ -152,12 +189,18 @@ pub enum RuleSetContentError {
 
 impl RuleSetContent {
     pub fn parse(bytes: &[u8]) -> Result<Self, RuleSetContentError> {
+        Ok(Self::index_validated(Self::parse_entries(bytes)?))
+    }
+
+    /// Single grammar for the shared root and distributed rule indexes.
+    pub fn parse_entries(bytes: &[u8]) -> Result<Vec<Rule>, RuleSetContentError> {
         if bytes.len() > MAX_CONTENT_BYTES {
             return Err(RuleSetContentError::FieldTooLarge);
         }
         let wire: RuleSetContentWire = serde_json::from_slice(bytes)
             .map_err(|error| RuleSetContentError::InvalidContent(error.to_string()))?;
-        Self::from_rules(wire.rules)
+        Self::validate_rules(&wire.rules)?;
+        Ok(wire.rules)
     }
 
     /// Construct content without allowing a writer to bypass grammar checks.
@@ -188,22 +231,48 @@ impl RuleSetContent {
 
     pub fn from_rules(rules: Vec<Rule>) -> Result<Self, RuleSetContentError> {
         Self::validate_rules(&rules)?;
-        let mut by_action: Vec<_> = (0..rules.len()).collect();
-        by_action.sort_by_key(|&i| (rules[i].resource.as_str(), rules[i].action.as_str()));
-        let distinct = by_action
-            .chunk_by(|&a, &b| {
-                rules[a].resource == rules[b].resource && rules[a].action == rules[b].action
-            })
-            .map(|group| group[0])
-            .collect();
-        Ok(Self {
+        Ok(Self::index_validated(rules))
+    }
+
+    fn index_validated(rules: Vec<Rule>) -> Self {
+        let plan = if rules.len() <= LINEAR_MAX {
+            MatchPlan::Linear
+        } else {
+            let mut groups = BTreeMap::<(&str, &str), Vec<u16>>::new();
+            for (position, rule) in rules.iter().enumerate() {
+                groups
+                    .entry(pair(rule))
+                    .or_default()
+                    .push(u16::try_from(position).expect("validated rule count fits u16"));
+            }
+            let mut positions = Vec::with_capacity(rules.len());
+            let mut registry_positions = Vec::with_capacity(groups.len());
+            let mut ranges = (rules.len() > SORTED_MAX).then(PairIndex::new);
+            for ((resource, action), group) in groups {
+                registry_positions.push(group[0]);
+                let start = positions.len();
+                positions.extend(group);
+                if let Some(ranges) = &mut ranges {
+                    ranges
+                        .entry(resource.to_owned())
+                        .or_default()
+                        .insert(action.to_owned(), start..positions.len());
+                }
+            }
+            registry_positions.sort_unstable();
+            MatchPlan::Indexed {
+                positions: positions.into_boxed_slice(),
+                registry_positions: registry_positions.into_boxed_slice(),
+                ranges: ranges.map(Box::new),
+            }
+        };
+        Self {
             data: Arc::new(IndexedRules {
                 rules: rules.into_iter().map(Arc::new).collect(),
-                by_action,
-                distinct,
+                plan,
                 registered: OnceLock::new(),
             }),
-        })
+        }
     }
 
     /// Move parsed rules into the local publication owner without copying any
@@ -223,31 +292,63 @@ impl RuleSetContent {
     }
 
     /// Exact matches in original rule order, including every matching DENY.
-    pub fn matching(&self, resource: &str, action: &str) -> impl Iterator<Item = &Rule> {
-        let data = &self.data;
-        let key = |&i: &usize| {
-            (
-                data.rules[i].resource.as_str(),
-                data.rules[i].action.as_str(),
-            )
+    pub fn matching<'a>(
+        &'a self,
+        resource: &'a str,
+        action: &'a str,
+    ) -> impl Iterator<Item = &'a Rule> + 'a {
+        let rules = &self.data.rules;
+        let positions = match &self.data.plan {
+            MatchPlan::Linear => None,
+            MatchPlan::Indexed {
+                positions, ranges, ..
+            } => {
+                let selected = if let Some(ranges) = ranges {
+                    ranges
+                        .get(resource)
+                        .and_then(|actions| actions.get(action))
+                        .cloned()
+                } else {
+                    let key = (resource, action);
+                    let start = positions.partition_point(|&i| pair(&rules[usize::from(i)]) < key);
+                    let end = start
+                        + positions[start..]
+                            .partition_point(|&i| pair(&rules[usize::from(i)]) == key);
+                    Some(start..end)
+                };
+                Some(selected.map_or(&[][..], |range| &positions[range]))
+            }
         };
-        let target = (resource, action);
-        let start = data.by_action.partition_point(|i| key(i) < target);
-        let end = data.by_action.partition_point(|i| key(i) <= target);
-        data.by_action[start..end]
-            .iter()
-            .map(|&i| data.rules[i].as_ref())
-    }
-
-    /// Registration is a property of the whole version, including unrelated keys.
-    pub fn resource_actions(&self) -> impl Iterator<Item = (&str, &str)> {
-        let data = &self.data;
-        data.distinct.iter().map(|&i| {
-            let rule = &data.rules[i];
-            (rule.resource.as_str(), rule.action.as_str())
+        let mut linear = rules.iter();
+        let mut indexed = positions.map(<[_]>::iter);
+        std::iter::from_fn(move || {
+            let rule = match &mut indexed {
+                Some(positions) => &rules[usize::from(*positions.next()?)],
+                None => linear.find(|rule| pair(rule) == (resource, action))?,
+            };
+            Some(rule.as_ref())
         })
     }
 
+    // memory—v1: Deduplication is valid because all checks in a call hold one
+    // registry read guard, and only (resource, action) affects registry status.
+    pub fn resource_actions(&self) -> impl Iterator<Item = (&str, &str)> {
+        let rules = &self.data.rules;
+        let mut linear = rules.iter();
+        let mut indexed = match &self.data.plan {
+            MatchPlan::Linear => None,
+            MatchPlan::Indexed {
+                registry_positions, ..
+            } => Some(registry_positions.iter()),
+        };
+        std::iter::from_fn(move || {
+            let rule = match &mut indexed {
+                Some(positions) => &rules[usize::from(*positions.next()?)],
+                None => linear.next()?,
+            };
+            Some(pair(rule))
+        })
+    }
     /// Reuse the complete registration check only for the same registry.
     /// A changed registry must validate even unrelated keys again.
     pub fn registered_in(&self, registry: &RegistrySnapshot) -> bool {

@@ -2,7 +2,7 @@
 
 use astral_types::{PolicyContext, PolicyDecision};
 
-use super::{PolicyEngine, RuleRepository};
+use super::PolicyEngine;
 
 pub(super) mod sealed {
     use super::PolicyEngine;
@@ -19,16 +19,16 @@ pub trait PolicyInput<R: Send + Sync>: sealed::Evaluator<R, Output = Self::Decis
     type Decision: Send;
 }
 
-impl<R: RuleRepository> PolicyInput<R> for PolicyContext {
+impl<R: Send + Sync> PolicyInput<R> for PolicyContext {
     type Decision = PolicyDecision;
 }
 
 #[async_trait::async_trait]
-impl<R: RuleRepository> sealed::Evaluator<R> for PolicyContext {
+impl<R: Send + Sync> sealed::Evaluator<R> for PolicyContext {
     type Output = PolicyDecision;
 
-    async fn evaluate_by_engine(&self, engine: &PolicyEngine, repository: &R) -> Self::Output {
-        engine.evaluate_v6(self, repository).await
+    async fn evaluate_by_engine(&self, engine: &PolicyEngine, _repository: &R) -> Self::Output {
+        engine.retired_evaluation_pending(self)
     }
 }
 

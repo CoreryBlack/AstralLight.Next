@@ -4,13 +4,14 @@ use astral_db::unified_governance_fence::{
     lock_fence_membership_in_transaction, recover_published_fence_ledger_in_transaction,
     verify_preparing_plan_under_membership,
 };
+use astral_db::UnifiedConnection;
 use astral_mq::unified_governance_fence::{
     GovernanceFenceNoticePhase, GovernanceFencePublishOutcome, UnifiedGovernanceFenceNotice,
 };
 use astral_mq::unified_session_fence::SessionFenceContext;
 use astral_types::unified_authorization::{AuthorizationId, FencePlan, GovernanceBatch};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, MySql, Row, Transaction};
+use sqlx::{MySql, Row, Transaction};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -28,21 +29,6 @@ struct OutboxRow {
     until: Option<i64>,
     available: i64,
     wire: Vec<u8>,
-}
-
-async fn clock(tx: &mut Transaction<'_, MySql>) -> Result<i64, Error> {
-    sqlx::query("SET timestamp=DEFAULT")
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    if now <= 0 {
-        return Err(Error::Unknown);
-    }
-    Ok(now)
 }
 
 fn instance(authority: &UnifiedBootstrapSelfAuthority, attempt: &Attempt) -> Result<(), Error> {
@@ -70,7 +56,7 @@ async fn verify_original(
     let governance = authority
         .governance_admission_verifier()
         .map_err(|_| Error::Unknown)?;
-    match attempt.phase {
+    let (created, updated) = match attempt.phase {
         GovernanceFenceNoticePhase::Prepare => {
             let mut locked = lock_fence_membership_in_transaction(
                 tx,
@@ -83,7 +69,7 @@ async fn verify_original(
             if locked.active_barriers() == 0 {
                 return Err(Error::Unknown);
             }
-            verify_preparing_plan_under_membership(
+            let times = verify_preparing_plan_under_membership(
                 &mut locked,
                 &attempt.plan,
                 &attempt.request_digest,
@@ -92,7 +78,7 @@ async fn verify_original(
             )
             .await
             .map_err(|_| Error::Unknown)?;
-            drop(locked);
+            times
         }
         GovernanceFenceNoticePhase::Published => {
             recover_published_fence_ledger_in_transaction(
@@ -110,18 +96,19 @@ async fn verify_original(
                 .verify_atomic_governance_plan(tx, &attempt.plan, &governance)
                 .await
                 .map_err(|_| Error::Unknown)?;
-        }
-        GovernanceFenceNoticePhase::Cancelled => return Err(Error::Invalid),
-    }
-    let row = sqlx::query(
+            let row = sqlx::query(
         "SELECT created_at,updated_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE",
     )
     .bind(attempt.plan.batch_id().as_bytes().as_slice())
     .fetch_one(&mut **tx)
     .await
     .map_err(|_| Error::Unknown)?;
-    let created: i64 = row.try_get("created_at").map_err(|_| Error::Unknown)?;
-    let updated: i64 = row.try_get("updated_at").map_err(|_| Error::Unknown)?;
+            let created: i64 = row.try_get("created_at").map_err(|_| Error::Unknown)?;
+            let updated: i64 = row.try_get("updated_at").map_err(|_| Error::Unknown)?;
+            (created, updated)
+        }
+        GovernanceFenceNoticePhase::Cancelled => return Err(Error::Invalid),
+    };
     verify_notice_in_transaction(
         tx,
         &attempt.plan,
@@ -263,14 +250,16 @@ pub(super) async fn recover_expired(
     // reconstructed and checked later using the locked barrier timestamp.
     let notice = UnifiedGovernanceFenceNotice::new(plan, phase, transition, context, 1)
         .map_err(|_| Error::Invalid)?;
-    let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = UnifiedConnection::acquire(&authority.pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     authority
         .database
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
+    let observed = async {
     let hint = sqlx::query("SELECT lease_generation,lease_owner,lease_token,wire_sha256 FROM unified_auth_gf_outbox WHERE message_id=?")
         .bind(notice.message_id().as_bytes().as_slice()).fetch_optional(&mut *tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Unknown)?;
     let generation: u64 = hint
@@ -317,7 +306,11 @@ pub(super) async fn recover_expired(
     };
     verify_original(authority, &mut tx, &attempt).await?;
     let row = load(&mut tx, &attempt).await?;
-    let now = clock(&mut tx).await?;
+    let now = authority
+        .database
+        .verified_time(&mut tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
     if !matches!(row.state.as_str(), "LEASED" | "SENDING")
         || !owner(&row, &attempt)
         || row.until.is_none_or(|until| until > now)
@@ -329,58 +322,27 @@ pub(super) async fn recover_expired(
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    tx.rollback().await.map_err(|_| Error::Unknown)?;
     Ok(attempt)
+    }.await;
+    tx.rollback().await.map_err(|_| Error::Unknown)?;
+    connection.release();
+    observed
 }
 
-pub(super) async fn claim(
-    authority: &UnifiedBootstrapSelfAuthority,
-    attempt: &Attempt,
-) -> Result<(), Error> {
-    instance(authority, attempt)?;
-    let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
-    let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
-    authority
-        .database
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    verify_original(authority, &mut tx, attempt).await?;
-    let row = load(&mut tx, attempt).await?;
-    let now = clock(&mut tx).await?;
-    if row.state != "PENDING"
-        || row.generation != attempt.expected_generation
-        || row.available > now
-        || row.token.as_deref() == Some(attempt.token.as_bytes().as_slice())
-    {
-        return Err(Error::Unknown);
-    }
-    let until = now
-        .checked_add(i64::from(attempt.ttl_seconds))
-        .ok_or(Error::Unknown)?;
-    let updated = sqlx::query("UPDATE unified_auth_gf_outbox SET delivery_state='LEASED',lease_owner=?,lease_token=?,lease_generation=lease_generation+1,attempt_count=attempt_count+1,lease_until=? WHERE message_id=? AND delivery_state='PENDING' AND lease_generation=? AND attempt_count=?")
-        .bind(attempt.owner.as_bytes().as_slice()).bind(attempt.token.as_bytes().as_slice()).bind(until)
-        .bind(attempt.message_id.as_bytes().as_slice()).bind(attempt.expected_generation).bind(row.attempts)
-        .execute(&mut *tx).await.map_err(|_| Error::Unknown)?;
-    if updated.rows_affected() != 1 {
-        return Err(Error::Unknown);
-    }
-    authority
-        .database
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
-    tx.commit().await.map_err(|_| Error::Unknown)
+pub(super) enum SendStart {
+    Claim,
+    Resume,
 }
 
 pub(super) async fn begin_send(
     authority: &UnifiedBootstrapSelfAuthority,
     attempt: &Attempt,
+    start: SendStart,
 ) -> Result<(Vec<u8>, Instant), Error> {
     instance(authority, attempt)?;
-    let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = UnifiedConnection::acquire(&authority.pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     authority
         .database
@@ -388,9 +350,43 @@ pub(super) async fn begin_send(
         .await
         .map_err(|_| Error::Unknown)?;
     verify_original(authority, &mut tx, attempt).await?;
+    // A fresh claim and SENDING share the original plan locks. Re-read the
+    // claimed row under those locks and commit before contacting the broker.
+    // Resuming an observed LEASED row still verifies the full plan above.
+    if matches!(start, SendStart::Claim) {
+        let row = load(&mut tx, attempt).await?;
+        let now = authority
+            .database
+            .verified_time(&mut tx)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if row.state != "PENDING"
+            || row.generation != attempt.expected_generation
+            || row.available > now
+            || row.token.as_deref() == Some(attempt.token.as_bytes().as_slice())
+        {
+            tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
+            return Err(Error::Unknown);
+        }
+        let until = now
+            .checked_add(i64::from(attempt.ttl_seconds))
+            .ok_or(Error::Unknown)?;
+        let updated = sqlx::query("UPDATE unified_auth_gf_outbox SET delivery_state='LEASED',lease_owner=?,lease_token=?,lease_generation=lease_generation+1,attempt_count=attempt_count+1,lease_until=? WHERE message_id=? AND delivery_state='PENDING' AND lease_generation=? AND attempt_count=?")
+        .bind(attempt.owner.as_bytes().as_slice()).bind(attempt.token.as_bytes().as_slice()).bind(until)
+        .bind(attempt.message_id.as_bytes().as_slice()).bind(attempt.expected_generation).bind(row.attempts)
+        .execute(&mut *tx).await.map_err(|_| Error::Unknown)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Unknown);
+        }
+    }
     let row = load(&mut tx, attempt).await?;
     let clock_started = Instant::now();
-    let now = clock(&mut tx).await?;
+    let now = authority
+        .database
+        .verified_time(&mut tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let publish_deadline = now
         .checked_add(PUBLISH_BUDGET.as_secs() as i64)
         .ok_or(Error::Unknown)?;
@@ -403,6 +399,8 @@ pub(super) async fn begin_send(
             .is_none_or(|start| now < start)
         || now < row.available
     {
+        tx.rollback().await.map_err(|_| Error::Unknown)?;
+        connection.release();
         return Err(Error::Unknown);
     }
     let seconds = row
@@ -428,6 +426,7 @@ pub(super) async fn begin_send(
         .await
         .map_err(|_| Error::Unknown)?;
     tx.commit().await.map_err(|_| Error::Unknown)?;
+    connection.release();
     if Instant::now()
         .checked_add(PUBLISH_BUDGET)
         .is_none_or(|end| end >= local_deadline)
@@ -443,8 +442,9 @@ pub(super) async fn settle(
     outcome: GovernanceFencePublishOutcome,
 ) -> Result<State, Error> {
     instance(authority, attempt)?;
-    let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = UnifiedConnection::acquire(&authority.pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     authority
         .database
@@ -452,7 +452,11 @@ pub(super) async fn settle(
         .await
         .map_err(|_| Error::Unknown)?;
     let row = load(&mut tx, attempt).await?;
-    let now = clock(&mut tx).await?;
+    let now = authority
+        .database
+        .verified_time(&mut tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
     if row.state != "SENDING"
         || !owner(&row, attempt)
         || row.until.is_none_or(|v| v <= now)
@@ -462,6 +466,8 @@ pub(super) async fn settle(
             .is_none_or(|start| now < start)
         || now < row.available
     {
+        tx.rollback().await.map_err(|_| Error::Unknown)?;
+        connection.release();
         return Err(Error::Unknown);
     }
     let (state, result, available) = match outcome {
@@ -489,6 +495,7 @@ pub(super) async fn settle(
         .await
         .map_err(|_| Error::Unknown)?;
     tx.commit().await.map_err(|_| Error::Unknown)?;
+    connection.release();
     Ok(result)
 }
 
@@ -497,36 +504,42 @@ pub(super) async fn reconcile(
     attempt: &Attempt,
 ) -> Result<State, Error> {
     instance(authority, attempt)?;
-    let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = UnifiedConnection::acquire(&authority.pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     authority
         .database
         .verify_in_tx(&mut tx)
         .await
         .map_err(|_| Error::Unknown)?;
-    let row = load(&mut tx, attempt).await?;
-    if !exact(&row, attempt)
-        || (matches!(row.state.as_str(), "LEASED" | "SENDING") && !owner(&row, attempt))
-    {
-        return Err(Error::Unknown);
+    let observed = async {
+        let row = load(&mut tx, attempt).await?;
+        if !exact(&row, attempt)
+            || (matches!(row.state.as_str(), "LEASED" | "SENDING") && !owner(&row, attempt))
+        {
+            return Err(Error::Unknown);
+        }
+        let result = match row.state.as_str() {
+            "LEASED" => State::Leased,
+            "SENDING" => State::Sending,
+            "DELIVERED" => State::BrokerConfirmed,
+            "PENDING" => State::RetryScheduled,
+            "IN_DOUBT" => State::InDoubt,
+            "QUARANTINED" => State::Quarantined,
+            _ => return Err(Error::Unknown),
+        };
+        authority
+            .database
+            .verify_in_tx(&mut tx)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        Ok(result)
     }
-    let result = match row.state.as_str() {
-        "LEASED" => State::Leased,
-        "SENDING" => State::Sending,
-        "DELIVERED" => State::BrokerConfirmed,
-        "PENDING" => State::RetryScheduled,
-        "IN_DOUBT" => State::InDoubt,
-        "QUARANTINED" => State::Quarantined,
-        _ => return Err(Error::Unknown),
-    };
-    authority
-        .database
-        .verify_in_tx(&mut tx)
-        .await
-        .map_err(|_| Error::Unknown)?;
+    .await;
     tx.rollback().await.map_err(|_| Error::Unknown)?;
-    Ok(result)
+    connection.release();
+    observed
 }
 
 pub(super) async fn expire(
@@ -534,8 +547,9 @@ pub(super) async fn expire(
     attempt: &Attempt,
 ) -> Result<State, Error> {
     instance(authority, attempt)?;
-    let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-    connection.close_on_drop();
+    let mut connection = UnifiedConnection::acquire(&authority.pool)
+        .await
+        .map_err(|_| Error::Unknown)?;
     let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
     authority
         .database
@@ -543,7 +557,11 @@ pub(super) async fn expire(
         .await
         .map_err(|_| Error::Unknown)?;
     let row = load(&mut tx, attempt).await?;
-    let now = clock(&mut tx).await?;
+    let now = authority
+        .database
+        .verified_time(&mut tx)
+        .await
+        .map_err(|_| Error::Unknown)?;
     if !owner(&row, attempt) || row.until.is_none_or(|v| v > now) {
         return Err(Error::Unknown);
     }
@@ -570,5 +588,6 @@ pub(super) async fn expire(
         .await
         .map_err(|_| Error::Unknown)?;
     tx.commit().await.map_err(|_| Error::Unknown)?;
+    connection.release();
     Ok(result)
 }

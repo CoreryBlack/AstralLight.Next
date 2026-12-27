@@ -8,8 +8,8 @@ use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
 mod authorization;
 pub use authorization::{
-    check_card_active_cached, check_card_active_cached_with_options, CardActiveContext,
-    SqlxRuleRepository,
+    check_card_active_cached, check_card_active_cached_with_options, load_org_authorization,
+    CardActiveContext,
 };
 
 /// 数据库操作错误
@@ -943,40 +943,6 @@ pub async fn query_system_stats(pool: &MySqlPool) -> Result<SystemStatsResult, D
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn user_visible_audit_queries_exclude_internal_scheduler_rows() {
-        assert_eq!(USER_VISIBLE_AUDIT_PREDICATE, "decision <> 'INTERNAL'");
-        let from_clause = user_visible_audit_from_clause();
-        assert_eq!(from_clause, "FROM audit_log WHERE decision <> 'INTERNAL'");
-        let requests_today_sql = format!(
-            "SELECT COUNT(*) {} AND created_at >= CURDATE()",
-            user_visible_audit_from_clause()
-        );
-        assert!(requests_today_sql.contains("decision <> 'INTERNAL'"));
-        assert!(requests_today_sql.contains("created_at >= CURDATE()"));
-
-        let source = include_str!("repository.rs");
-        for function_name in [
-            "pub async fn query_system_stats",
-            "pub async fn query_audit_logs",
-            "pub async fn count_audit_logs",
-        ] {
-            let body = source
-                .split(function_name)
-                .nth(1)
-                .expect("user-visible audit reader must exist");
-            assert!(
-                body.contains("user_visible_audit_from_clause()"),
-                "{function_name} must exclude INTERNAL audit rows"
-            );
-        }
-    }
-}
-
 /// 审计日志条目查询结果（对齐 admin.rs AuditLogEntry）
 #[derive(Debug, sqlx::FromRow)]
 pub struct AuditLogQueryRow {
@@ -1210,4 +1176,43 @@ pub async fn find_school_by_code(
         status: r.status,
         created_at: r.created_at,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_visible_audit_queries_exclude_internal_scheduler_rows() {
+        assert_eq!(USER_VISIBLE_AUDIT_PREDICATE, "decision <> 'INTERNAL'");
+        let from_clause = user_visible_audit_from_clause();
+        assert_eq!(from_clause, "FROM audit_log WHERE decision <> 'INTERNAL'");
+        let requests_today_sql = format!(
+            "SELECT COUNT(*) {} AND created_at >= CURDATE()",
+            user_visible_audit_from_clause()
+        );
+        assert!(requests_today_sql.contains("decision <> 'INTERNAL'"));
+        assert!(requests_today_sql.contains("created_at >= CURDATE()"));
+
+        let (source, _) = include_str!("repository.rs")
+            .split_once("#[cfg(test)]")
+            .unwrap();
+        for function_name in [
+            "pub async fn query_system_stats",
+            "pub async fn query_audit_logs",
+            "pub async fn count_audit_logs",
+        ] {
+            let body = source
+                .split_once(function_name)
+                .expect("user-visible audit reader must exist")
+                .1
+                .split_once("\n}")
+                .expect("audit reader must have a body")
+                .0;
+            assert!(
+                body.contains("user_visible_audit_from_clause()"),
+                "{function_name} must exclude INTERNAL audit rows"
+            );
+        }
+    }
 }

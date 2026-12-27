@@ -1,0 +1,79 @@
+{
+  "4": {
+    "current": "limit-v2",
+    "installed_by": "board",
+    "prior": "limit-v1",
+    "step": 2,
+    "unavailable_or_self_approved": false
+  },
+  "5": {
+    "depth": 3,
+    "issuer_active": 2,
+    "negative_checks": 6
+  },
+  "5a": {
+    "aggregate": 5,
+    "east": [
+      0,
+      2
+    ],
+    "issuer": "budget-board",
+    "unused": {
+      "east": 0,
+      "west": 3
+    },
+    "west": [
+      2,
+      5
+    ]
+  },
+  "5b": {
+    "attempts": 12,
+    "budget": "exercise-pool",
+    "cap": 4,
+    "details": "Thread selection varies. Only counts and invariants are recorded.",
+    "replay": "refused",
+    "reservations": 4,
+    "used": 4
+  },
+  "7": {
+    "inside": "identity and intermediaries visible to synthetic origin",
+    "outside": {
+      "accountable": true,
+      "assurance": "verified"
+    },
+    "residual": "no unlinkability or production privacy claim"
+  },
+  "8": {
+    "events": [
+      [
+        "issued",
+        1
+      ],
+      [
+        "revoked",
+        2
+      ],
+      [
+        "contested",
+        3
+      ],
+      [
+        "reviewed",
+        4
+      ],
+      [
+        "fresh-grant",
+        5
+      ]
+    ],
+    "prior_actions": [
+      "settled-before-revocation"
+    ],
+    "reissued": [
+      3
+    ],
+    "restored": []
+  },
+  "scope": "synthetic comparison logic only, no production subsystem"
+}

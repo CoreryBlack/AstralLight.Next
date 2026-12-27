@@ -1,14 +1,11 @@
 //! One-shot SDK business write; inconclusive outcomes must be reconciled.
-use crate::{read_bounded_response, AccessToken, SdkClient, SdkError};
+use crate::{transport, AccessToken, SdkClient, SdkError};
 use astral_sdk_contracts::{
-    ApiResponseEnvelope, SignedUnifiedSdkBusinessObservation, SignedUnifiedWriteBundle,
-    UnifiedSdkBusinessRecoveryLookup, UnifiedSdkBusinessRecoveryObservation,
-    UnifiedSdkWriteExecution, MAX_UNIFIED_WRITE_TRANSPORT_BYTES, UNIFIED_SDK_WRITE_EXECUTION_PATH,
+    SignedUnifiedSdkBusinessObservation, UnifiedSdkBusinessRecoveryLookup,
+    UnifiedSdkBusinessRecoveryObservation, UnifiedSdkWriteExecution,
+    MAX_UNIFIED_WRITE_TRANSPORT_BYTES, UNIFIED_SDK_WRITE_EXECUTION_PATH,
 };
-use reqwest::{
-    header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE},
-    StatusCode,
-};
+use reqwest::StatusCode;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SdkWriteExecutionError {
@@ -26,13 +23,12 @@ impl SdkClient {
     /// Send exactly once. A successful result is an observed durable outcome;
     /// UNKNOWN includes any malformed or failed response after dispatch and
     /// must never cause an automatic replay. Keep the original app/operation.
-    pub async fn execute_unified_business_write(
+    pub(super) async fn dispatch_write(
         &self,
-        bundle: &SignedUnifiedWriteBundle,
-        body: &[u8],
-        metadata: &[u8],
+        execution: UnifiedSdkWriteExecution,
         access_token: &AccessToken,
     ) -> Result<UnifiedSdkBusinessRecoveryObservation, SdkWriteExecutionError> {
+        let bundle = &execution.bundle;
         let lookup = UnifiedSdkBusinessRecoveryLookup {
             app_id: bundle.authorization.request.app_id.clone(),
             operation_id: bundle.authorization.request.operation_id.clone(),
@@ -43,22 +39,13 @@ impl SdkClient {
             .request
             .validate_at(crate::unix_millis()?)
             .map_err(SdkError::Contract)?;
-        let execution = UnifiedSdkWriteExecution::new(bundle.clone(), body, metadata)
-            .map_err(SdkError::Contract)?;
         let payload = serde_json::to_vec(&execution).map_err(|_| SdkError::ResponseFormat)?;
         if payload.len() > MAX_UNIFIED_WRITE_TRANSPORT_BYTES {
             return Err(SdkError::ResponseTooLarge.into());
         }
-        let url = self
-            .endpoint
-            .join(UNIFIED_SDK_WRITE_EXECUTION_PATH)
-            .map_err(|_| SdkError::Configuration("invalid SDK business execution path"))?;
+        let payload = bytes::Bytes::from(payload);
         let response = self
-            .http
-            .post(url)
-            .header(CONTENT_TYPE, "application/json")
-            .bearer_auth(access_token.expose())
-            .body(payload.clone())
+            .post_once(UNIFIED_SDK_WRITE_EXECUTION_PATH, access_token, &payload)?
             .send()
             .await
             .map_err(|_| SdkWriteExecutionError::Unknown)?;
@@ -79,38 +66,10 @@ impl SdkClient {
         if response.status() != StatusCode::OK {
             return Err(SdkWriteExecutionError::Unknown);
         }
-        let mut cache = response.headers().get_all(CACHE_CONTROL).iter();
-        if cache.next().and_then(|value| value.to_str().ok()) != Some("no-store")
-            || cache.next().is_some()
-        {
-            return Err(SdkWriteExecutionError::Unknown);
-        }
-        let mut types = response.headers().get_all(CONTENT_TYPE).iter();
-        if types.next().and_then(|v| v.to_str().ok()) != Some("application/json")
-            || types.next().is_some()
-        {
-            return Err(SdkWriteExecutionError::Unknown);
-        }
-        let mut encodings = response.headers().get_all(CONTENT_ENCODING).iter();
-        if encodings
-            .next()
-            .is_some_and(|v| v.as_bytes() != b"identity")
-            || encodings.next().is_some()
-        {
-            return Err(SdkWriteExecutionError::Unknown);
-        }
-        let bytes = read_bounded_response(response, self.max_response_bytes)
-            .await
-            .map_err(|_| SdkWriteExecutionError::Unknown)?;
-        let envelope: ApiResponseEnvelope<SignedUnifiedSdkBusinessObservation> =
-            serde_json::from_slice(&bytes).map_err(|_| SdkWriteExecutionError::Unknown)?;
-        if !envelope.success
-            || envelope.code != 200
-            || envelope.trace_id.as_deref() != Some(lookup.operation_id.as_str())
-        {
-            return Err(SdkWriteExecutionError::Unknown);
-        }
-        let observation = envelope.data.ok_or(SdkWriteExecutionError::Unknown)?;
+        let observation: SignedUnifiedSdkBusinessObservation =
+            transport::success(response, self.max_response_bytes, &lookup.operation_id)
+                .await
+                .map_err(|_| SdkWriteExecutionError::Unknown)?;
         observation
             .verify_current(
                 &self.decision_key,

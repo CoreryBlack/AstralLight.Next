@@ -256,7 +256,8 @@ async fn verify_checks(tx: &mut Transaction<'_, MySql>) -> Result<(), SessionOpe
         ),
         (
             "ck_unified_session_op_kind".to_owned(),
-            "(operation_kind in ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV'))".to_owned(),
+            "(operation_kind in ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','FACTOR'))"
+                .to_owned(),
         ),
         (
             "ck_unified_session_op_time".to_owned(),

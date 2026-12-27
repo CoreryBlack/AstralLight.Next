@@ -1,0 +1,117 @@
+{
+  "entries": [
+    {
+      "declared": "not_measured",
+      "name": "case-1",
+      "path": "current/al-next/case-1.json",
+      "sha256": "eda846886fc9b0563b27ad69e35999c664034b43991bef4879a8d364176b428b",
+      "tier": "engine"
+    },
+    {
+      "declared": "not_applicable",
+      "name": "case-2",
+      "path": "current/al-next/case-2.json",
+      "sha256": "0bb33537020c1331d9d314051db0a75e39c01e6e9d835231bc30234a07f139e6",
+      "tier": "engine and adapted controls"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-3",
+      "path": "current/al-next/case-3.json",
+      "sha256": "636d1bd0e0bf4b536062106260cb7e8a9fed0bd1a589b32fadc61b0b40316b7e",
+      "tier": "engine"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-3a",
+      "path": "current/al-next/case-3a.json",
+      "sha256": "e25a1da15d6235e1f992491cdbb6a12c872e897a686fa3e1273fc4a3e4175a20",
+      "tier": "database fixture"
+    },
+    {
+      "declared": "not_measured",
+      "name": "statement-case-3b",
+      "path": "current/al-next/statement-case-3b.json",
+      "sha256": "4586ab841d8a67c99c80c432bf93b85df455df22a3214385556b92657ea0660a",
+      "tier": "mixed, includes failures"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-4",
+      "path": "current/al-next/case-4.json",
+      "sha256": "5462508b7ba2d201b28fa32b88956f451c4ff97c9d0e0e1eaa77b4b0c44ceae2",
+      "tier": "engine and exercise"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-5",
+      "path": "current/al-next/case-5.json",
+      "sha256": "a8e5fb87adfa538fc7d40bfdb8f783e6f285f366092f96e22212a9fe09e73f45",
+      "tier": "model"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-5a",
+      "path": "current/al-next/case-5a.json",
+      "sha256": "224989921e6df860aba30983873092df638f5fe260dee39baf3645dbf55aab79",
+      "tier": "model"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-5b",
+      "path": "current/al-next/case-5b.json",
+      "sha256": "29cff1605699749e7ee6b32b61348991019fd4b1f246f14a12bd5555de54babd",
+      "tier": "model"
+    },
+    {
+      "declared": "not_applicable",
+      "name": "case-6",
+      "path": "current/al-next/case-6.json",
+      "sha256": "36852db66435988700a5d9d06cfcd36d2ec48f1203ef1e9b614104be9dad2bb6",
+      "tier": "engine"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-7",
+      "path": "current/al-next/case-7.json",
+      "sha256": "91b6f2637a32bad0953a2c4ae070135525470994d09317022e5a4457bd030a80",
+      "tier": "model"
+    },
+    {
+      "declared": "not_measured",
+      "name": "case-8",
+      "path": "current/al-next/case-8.json",
+      "sha256": "8fa3124787c61ae050a55d16b296592b8430e534edd74bd19473b15ac5294dda",
+      "tier": "model and engine comparison"
+    },
+    {
+      "declared": "not_applicable",
+      "name": "statement-responsibility",
+      "path": "current/al-next/statement-responsibility.json",
+      "sha256": "2ba20a46eb0907b84a527ce863801c19d824999846aa66e78431d131364aa484",
+      "tier": "engine and exercise"
+    },
+    {
+      "declared": "not_applicable",
+      "name": "statement-interruption",
+      "path": "current/al-next/statement-interruption.json",
+      "sha256": "bcc99a0e86706a77de0acf6273e81b3e6e29f9c7051f1bc61f3865023821c4ee",
+      "tier": "process and exercise"
+    },
+    {
+      "declared": "not_applicable",
+      "name": "statement-reader",
+      "path": "current/al-next/statement-reader.json",
+      "sha256": "f89ef8e803aaf5b53fe3423a10ecdfebe27e99457ea3009d19098d31fd7e6a7c",
+      "tier": "offline reader"
+    },
+    {
+      "declared": "not_applicable",
+      "name": "statement-lost-reply",
+      "path": "current/al-next/statement-lost-reply.json",
+      "sha256": "fad15dcf20e4cda227cfff6beeca996345b43c7eb81e2549771c4acbae4f19d3",
+      "tier": "engine fixture, includes failures"
+    }
+  ],
+  "state": "local supplementary only"
+}

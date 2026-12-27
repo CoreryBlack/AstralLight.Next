@@ -101,27 +101,16 @@ json_escape() {
 }
 
 mysql_container="${MYSQL_CONTAINER:-astral_bench_mysql}"
-schema_sql="${SCHEMA_SQL:-$SCRIPT_DIR/full_schema_v4.sql}"
-projection_ddl="${PROJECTION_DDL:-$SCRIPT_DIR/projection_tables_ddl.sql}"
 
-# ---- per-node schema creation -------------------------------------------
+# ---- per-node historical schema availability -------------------------------------------
 for node_id in node-a node-b node-c; do
     db_name="astrallight_${run_id}_${node_id}"
     if ! docker exec "$mysql_container" env MYSQL_PWD="$DB_PASSWORD" \
-            mysql -h 127.0.0.1 -P 3306 -u "$DB_USER" \
-            -e "CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" >/dev/null 2>&1; then
-        write_aborted_marker "$campaign_dir" "SCHEMA_CREATE_FAILED:$node_id"
+        mysql -h 127.0.0.1 -P 3306 -u "$DB_USER" "$db_name" \
+        -e "SELECT 1 FROM authorization_projection_head LIMIT 0; SELECT 1 FROM authorization_projection_outbox LIMIT 0" >/dev/null 2>&1; then
+        write_aborted_marker "$campaign_dir" "HISTORICAL_SCHEMA_REQUIRED:$node_id"
         exit 78
     fi
-    tmp_schema="/tmp/schema_cmp_${run_id}_${node_id}.sql"
-    if ! sed "s/platform_v4/${db_name}/g" "$schema_sql" "$projection_ddl" > "$tmp_schema" 2>/dev/null \
-            || ! docker cp "$tmp_schema" "$mysql_container:/tmp/schema_import.sql" >/dev/null 2>&1 \
-            || ! docker exec "$mysql_container" env MYSQL_PWD="$DB_PASSWORD" \
-                mysql -h 127.0.0.1 -P 3306 -u "$DB_USER" "$db_name" -e "source /tmp/schema_import.sql" >/dev/null 2>&1; then
-        write_aborted_marker "$campaign_dir" "SCHEMA_IMPORT_FAILED:$node_id"
-        exit 78
-    fi
-    rm -f "$tmp_schema"
 done
 
 # ---- per-node launch ----------------------------------------------------

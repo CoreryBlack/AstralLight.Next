@@ -118,12 +118,27 @@ async fn lock_inner(
     observed_at: i64,
 ) -> Result<Vec<BindingConfirmationStepCandidate>, GovernanceBindingLockError> {
     authority.verify_in_tx(transaction).await.map_err(unknown)?;
+    let rows = lock_rows(transaction, batch, observed_at).await?;
+    authority.verify_in_tx(transaction).await.map_err(unknown)?;
+    Ok(rows)
+}
+
+pub(super) async fn lock_rows(
+    transaction: &mut Transaction<'_, MySql>,
+    batch: &GovernanceBatch,
+    observed_at: i64,
+) -> Result<Vec<BindingConfirmationStepCandidate>, GovernanceBindingLockError> {
     let mut new_bindings = BTreeSet::new();
     let mut new_binding_confirmations = BTreeSet::new();
     let mut new_rule_confirmations = BTreeSet::new();
     for change in batch.changes() {
         match &change.draft().action {
-            GovernanceAction::BindRuleSet {
+            GovernanceAction::ConfirmBinding {
+                binding,
+                confirmation,
+                ..
+            }
+            | GovernanceAction::BindRuleSet {
                 binding,
                 confirmation,
                 ..
@@ -132,7 +147,8 @@ async fn lock_inner(
                     &confirmation.confirmed_at,
                     confirmation.revocation,
                     observed_at,
-                ) || !new_bindings.insert(binding.binding_id)
+                ) || (matches!(change.draft().action, GovernanceAction::BindRuleSet { .. })
+                    && !new_bindings.insert(binding.binding_id))
                     || !new_binding_confirmations.insert(confirmation.confirmation_id)
                 {
                     return Err(GovernanceBindingLockError::Conflict);
@@ -148,7 +164,12 @@ async fn lock_inner(
                     return Err(GovernanceBindingLockError::Conflict);
                 }
             }
-            GovernanceAction::UnbindRuleSet { removed_at, .. } => {
+            GovernanceAction::SetUserCardState { .. } | GovernanceAction::RetireRuleSet => {}
+            GovernanceAction::RevokeConfirmation {
+                revoked_at: removed_at,
+                ..
+            }
+            | GovernanceAction::UnbindRuleSet { removed_at, .. } => {
                 if *removed_at > observed_at {
                     return Err(GovernanceBindingLockError::Conflict);
                 }
@@ -157,7 +178,13 @@ async fn lock_inner(
     }
     let mut existing = BTreeMap::new();
     for change in batch.changes() {
-        if let GovernanceAction::UnbindRuleSet { binding_before, .. } = &change.draft().action {
+        if let GovernanceAction::ConfirmBinding {
+            binding: binding_before,
+            ..
+        }
+        | GovernanceAction::RevokeConfirmation { binding_before, .. }
+        | GovernanceAction::UnbindRuleSet { binding_before, .. } = &change.draft().action
+        {
             if !new_bindings.contains(&binding_before.binding_id)
                 && existing
                     .insert(binding_before.binding_id, binding_before.rule_set_id)
@@ -170,7 +197,7 @@ async fn lock_inner(
     let mut candidates = Vec::with_capacity(existing.len());
     let mut remaining = MAX_TOTAL_BYTES;
     for (binding_id, rule_set_id) in existing {
-        let rows = sqlx::query("SELECT LEFT(confirmation_id,17) AS confirmation_id, LEFT(binding_id,17) AS binding_id, LEFT(rule_set_id,17) AS rule_set_id, LEFT(observed_version,256) AS observed_version, LEFT(confirmer_user_id,17) AS confirmer_user_id, LEFT(scope_bytes,65537) AS scope_bytes, LEFT(operation_id,256) AS operation_id, LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes, revoked_at, LEFT(revoked_by,17) AS revoked_by FROM unified_auth_binding_confirmation WHERE binding_id=? ORDER BY confirmation_id LIMIT ? FOR UPDATE")
+        let rows = sqlx::query("SELECT LEFT(confirmation_id,17) AS confirmation_id, LEFT(binding_id,17) AS binding_id, LEFT(rule_set_id,17) AS rule_set_id, LEFT(version_bytes,256) AS version_bytes, LEFT(confirmer_user_id,17) AS confirmer_user_id, LEFT(scope_bytes,65537) AS scope_bytes, LEFT(operation_id,256) AS operation_id, LEFT(confirmed_at_bytes,256) AS confirmed_at_bytes, revoked_at, LEFT(revoked_by,17) AS revoked_by FROM memory_binding_confirmation WHERE binding_id=? ORDER BY confirmation_id LIMIT ? FOR UPDATE")
             .bind(binding_id.as_bytes().as_slice()).bind((MAX_CONFIRMATIONS_PER_BINDING + 1) as i64)
             .fetch_all(&mut **transaction).await.map_err(unknown)?;
         if rows.len() > MAX_CONFIRMATIONS_PER_BINDING {
@@ -178,7 +205,7 @@ async fn lock_inner(
         }
         let mut confirmations = Vec::with_capacity(rows.len());
         for row in rows {
-            let observed_version: Vec<u8> = row.try_get("observed_version").map_err(unknown)?;
+            let observed_version: Vec<u8> = row.try_get("version_bytes").map_err(unknown)?;
             let scope: Vec<u8> = row.try_get("scope_bytes").map_err(unknown)?;
             let operation_id: Vec<u8> = row.try_get("operation_id").map_err(unknown)?;
             let confirmed_at: Vec<u8> = row.try_get("confirmed_at_bytes").map_err(unknown)?;
@@ -221,14 +248,14 @@ async fn lock_inner(
         });
     }
     for confirmation_id in new_binding_confirmations {
-        let existing = sqlx::query("SELECT confirmation_id FROM unified_auth_binding_confirmation WHERE confirmation_id=? FOR UPDATE")
+        let existing = sqlx::query("SELECT confirmation_id FROM memory_binding_confirmation WHERE confirmation_id=? FOR UPDATE")
             .bind(confirmation_id.as_bytes().as_slice()).fetch_optional(&mut **transaction).await.map_err(unknown)?;
         if existing.is_some() {
             return Err(GovernanceBindingLockError::Conflict);
         }
     }
     for confirmation_id in new_rule_confirmations {
-        let existing = sqlx::query("SELECT confirmation_id FROM unified_auth_rule_set_change_confirmation WHERE confirmation_id=? FOR UPDATE")
+        let existing = sqlx::query("SELECT confirmation_id FROM memory_rule_set_change_confirmation WHERE confirmation_id=? FOR UPDATE")
             .bind(confirmation_id.as_bytes().as_slice()).fetch_optional(&mut **transaction).await.map_err(unknown)?;
         if existing.is_some() {
             return Err(GovernanceBindingLockError::Conflict);
@@ -241,6 +268,5 @@ async fn lock_inner(
             | ConfirmationSequenceError::Incomplete
             | ConfirmationSequenceError::Conflict => GovernanceBindingLockError::Conflict,
         })?;
-    authority.verify_in_tx(transaction).await.map_err(unknown)?;
     Ok(steps)
 }

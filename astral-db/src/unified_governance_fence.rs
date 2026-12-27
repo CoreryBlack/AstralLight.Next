@@ -29,7 +29,7 @@ mod preparing_history;
 mod recovery_preparing_ack;
 mod recovery_set;
 mod replacement;
-pub use replacement::{lock_replacement_coverage, stage_replacement_receipt};
+pub use replacement::stage_replacement_receipt;
 mod session_verifier;
 pub use ack_reconcile::{reconcile_fenced_ack, FenceAckReceipt, FenceAckReconcileError};
 pub use active_snapshot::{
@@ -63,6 +63,7 @@ pub use member_transition::{
     reconcile_member_transition, stage_member_transition_in_transaction,
     FenceMemberTransitionError, MemberTransitionReceipt, UncommittedMemberTransition,
 };
+pub(crate) use membership::share_session_membership;
 pub use membership::{
     lock_fence_membership_in_transaction, FenceMembershipCaptureError, FenceNodeState,
     LockedFenceMembership, LockedFenceNode,
@@ -72,8 +73,8 @@ pub use pending_snapshot::{
     LockedPreparingFenceSnapshot, PendingFenceSnapshotError, PreparingFenceSnapshotStamp,
 };
 pub use preparing_history::{
-    verify_preparing_participant_history_in_transaction, PreparingParticipantHistory,
-    PreparingParticipantHistoryError, PreparingParticipantState,
+    verify_preparing_histories, verify_preparing_participant_history_in_transaction,
+    PreparingParticipantHistory, PreparingParticipantHistoryError, PreparingParticipantState,
 };
 pub use recovery_preparing_ack::{
     read_recovered_preparing_acks_in_transaction, stage_recovered_preparing_acks_in_transaction,
@@ -147,25 +148,6 @@ impl VerifiedFenceAck {
 }
 
 impl GovernanceFenceVerifier {
-    /// Lock the unresolved ranges for this pinned cluster until business COMMIT.
-    /// Requires REPEATABLE READ on the same InnoDB writer. The shared next-key
-    /// locks serialize a later PREPARE with this write even for empty ranges.
-    pub async fn lock_sdk_write_order(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
-    ) -> Result<bool, sqlx::Error> {
-        let pending = sqlx::query_scalar::<_, i32>(
-            "SELECT 1 FROM unified_auth_gf_barrier FORCE INDEX (ix_gf_barrier_state)
-             WHERE cluster_id=? AND barrier_state IN
-             ('PREPARING','FENCED','COMMIT_UNKNOWN','COMMITTED','QUARANTINED')
-             LIMIT 1 FOR SHARE",
-        )
-        .bind(self.membership.cluster_id().as_bytes().as_slice())
-        .fetch_optional(&mut **tx)
-        .await?;
-        Ok(pending.is_none())
-    }
-
     pub fn verify_recovery_set(
         &self,
         signed: &SignedFenceRecoverySet,

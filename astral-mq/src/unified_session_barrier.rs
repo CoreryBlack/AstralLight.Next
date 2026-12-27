@@ -293,7 +293,7 @@ mod tests {
             id(9),
             [2; 32],
             one,
-            [FenceMember::new(id(10), [11; 32]).unwrap()],
+            [FenceMember::new(id(10), id(10), [11; 32]).unwrap()],
         )
         .unwrap();
         let context = SessionFenceContext::new("region-a".into(), "trace-a".into()).unwrap();
@@ -327,7 +327,7 @@ mod tests {
             id(9),
             [3; 32],
             one,
-            [FenceMember::new(id(10), [11; 32]).unwrap()],
+            [FenceMember::new(id(10), id(10), [11; 32]).unwrap()],
         )
         .unwrap();
         assert!(UnifiedSessionBarrierNotice::new(

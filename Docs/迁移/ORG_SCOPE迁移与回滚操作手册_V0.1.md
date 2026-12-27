@@ -1,7 +1,7 @@
 # ORG_SCOPE 迁移与回滚操作手册（V0.1）
 
 > 状态：**文档就绪；目标数据库是否已应用迁移未知；本次未执行真实迁移。真实 preflight、备份/恢复、回滚演练与集成验收仍未执行，后续执行须满足 Exec-L3 门禁。**
-> 对象：additive 迁移 [20260922000001_org_scope_authority.sql](../../astral-db/migrations/20260922000001_org_scope_authority.sql)（多租户改造 Phase 2，ORG_SCOPE 行政授权链 DB owner 切片）。
+> 对象：additive 迁移 [20260922000001_org_scope_authority.sql](../../astral-db/historical-business/20260922000001_org_scope_authority.sql)（多租户改造 Phase 2，ORG_SCOPE 行政授权链 DB owner 切片）。
 > 交付状态校准（2026-10-26）：2026-09-22 的原交付快照称这些 ORG_SCOPE 文件未跟踪；经当前仓库 `HEAD` 对象核对，迁移、源码、preflight 脚本及本手册现已进入提交历史。该仓库状态不证明任何目标数据库已应用迁移：真实数据库应用状态仍未知，本手册记录的真实 preflight、备份恢复、回滚演练及集成验收仍未执行。回滚由 `scripts/org_scope_preflight.sh rollback --i-understand-data-loss` 子命令完成，不存在独立 rollback 脚本。本手册不记录服务器地址、凭据或连接串，数据库目标一律经 `ORG_MYSQL_URL` 环境变量注入。
 > 关联：[Rust多租户聚合分区与组织层级设计_V0.1.md](../架构/Rust架构设计/Rust多租户聚合分区与组织层级设计_V0.1.md)（§4/§7 目标合同与 M2 状态）、[Rust后端编码规范_V1.0.md](../规范/Rust后端编码规范_V1.0.md)、[AGENTS.md](../../AGENTS.md)（Exec 分层、五链审查与迁移门禁）。
 
@@ -10,7 +10,7 @@
 - **全增量（ADDITIVE）**：只创建 13 张新表，无 `ALTER`、无回填、无删除，不触碰任何既有表；`CREATE TABLE IF NOT EXISTS` 语义。
 - **不写旧链事件**：不写 `authorization_delta_event` / `authorization_grant_revision`。旧 worker 以 `CanonicalGrant`（user_id 绑定）解码，org 载荷是独立 typed 合同，混入会被旧链误读；org 事件走 `org_scope_outbox`，由新的 org projector 消费。**当前工作区已完成 TrustGraph 的 default-off、显式 tenant allowlist 源码接线与 typed 覆盖；未在任何服务进程启动，未进行真实集成或部署验收，不得把源码接线写成运行时验收完成。**
 - **应用迁移 ≠ 启用特性**：运行时默认关闭，由 `ASTRAL_ORG_SCOPE_ENABLED` 门控（严格 bool：unset/空 = 关闭；非法值 = 启动拒绝）。
-- **应用入口**：既有显式迁移入口 `astral_db::migration::apply_migrations`（sqlx 内嵌 migrator，成功记录写入 `_sqlx_migrations`）。服务启动路径 `connect_and_validate_schema` 只做契约校验、不应用迁移。**本手册不新增、不调用任何迁移 API 端点。**
+- 原迁移入口已退役。下文只记录历史环境，禁止用作统一新库的初始化步骤。
 
 ## 2. 13 表 additive 模型
 
@@ -67,7 +67,7 @@
 1. **Exec-L3 审批**：批准对象、`runId`、allowlist、preflight、postcondition 与人工终审（[AGENTS.md §0C/§3.5](../../AGENTS.md)）；变更关联 Issue 或文档；确认目标 MySQL 为 8.0.16 或更高版本。
 2. **只读 preflight（应用前）**：`ORG_MYSQL_URL=... bash scripts/org_scope_preflight.sh preflight`。脚本接受无 query/fragment 的 `mysql://user:percent-encoded-password@host:port/database` URI，通过 `--host/--port/--user/--database` 调用经典 `mysql` 客户端，密码经 `MYSQL_PWD` 环境变量传递，不放入客户端参数；为避免 shell/client 解析歧义，用户名、密码和库名仅接受 URI 未保留字符或 percent-encoded 保留字符。可先离线运行 `bash scripts/org_scope_preflight.sh self-test` 检查 URI 解析。期望输出：`_sqlx_migrations` 无 20260922000001 记录、13 表全部 `[missing]`、`schema state: UNMANAGED`。preflight 只读，不应用迁移、不做任何 DDL/DML；缺少 `mysql` 客户端时会 fail-closed。
 3. **备份/恢复演练**：新表暂无业务数据，演练重点是迁移可重入（`IF NOT EXISTS` + `_sqlx_migrations` 历史行）与回滚边界（§6）；演练结果留档。
-4. **应用迁移**：通过既有显式迁移入口执行 sqlx 内嵌 migrator（见 §1）。`apply_migrations` 在建立数据库连接前要求 `ASTRAL_MIGRATION_ENV=isolated`，数据库名只能是 `astral_test`、`astral_rehearsal` 或符合 `astral_rehearsal_<suffix>` 的 lowercase run-scoped 名（suffix 为 1–47 个 ASCII 小写字母、数字或下划线），且目标为 localhost/127.0.0.1/::1:3308；`astral-migrate --apply` 复用该守卫。因此本步骤仅适用于经批准的本机隔离演练库，不构成生产迁移流程；执行过程与 `_sqlx_migrations` 记录留证据。
+4. 原执行步骤已退役，暂停业务的表定义只作参考。
 5. **postcondition（应用后）**：再次运行 preflight，期望 13 表全部 `[ok]`、`org_scope_membership idx_osmem_user_active(user_id,active)` `[ok]`、`org_scope_membership idx_osmem_card(card_id,active)` `[ok]`、`identity_card uk_ic_user(user_id)` 唯一用户锚点 `[ok]`、`_sqlx_migrations` `[ok]` 记录 20260922000001、`schema state: MANAGED-CAPABLE`、`managed tenants: 0`、outbox 各状态计数为 0；`ASTRAL_ORG_SCOPE_ENABLED` 保持 false。
 6. **启用前 tenant 覆盖证明**：设置冻结的 `ASTRAL_ORG_SCOPE_TENANTS`（每个现存 `org_scope_node.tenant_id` 都在内，含 inactive node；最多 64 个），以启用配置启动实例只读验证 coverage。遗漏任一管理态 tenant 会在 worker/路由启动前失败；准备 ROOT_INIT、ATTACH/MOVE 或其他可能新增受管 tenant 的操作时，先扩 allowlist 并滚动重启，不能依赖进程内动态刷新。
 7. **资源属主 resolver 验收**：对每个受保护资源路径，服务器端 resolver 必须能在 `PolicyEngine.evaluate()` 前设置权威 `resource_tenant_id` / `resource_domain_id`，并覆盖跨 tenant 子单位请求、撤销和 source/resource tenant 不匹配反例。普通签名 actor tenant、请求 header/body 均不构成资源属主事实；在此验收完成前不得启用跨 tenant ORG_SCOPE 生产流量。

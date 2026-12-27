@@ -29,48 +29,110 @@ fn wire_binding(binding: &BindingRecord) -> Value {
 
 /// Create an exact signed-body round trip and a matching active DB session.
 /// The HMAC key and policy digests in these fixtures are not deployment proof.
+fn wire_change(change: &astral_types::unified_authorization::PreparedGovernanceChange) -> Value {
+    let draft = change.draft();
+    let head = |h: &astral_types::unified_authorization::ExpectedRuleSet| {
+        json!({
+            "ruleSetId": h.rule_set_id,
+            "generation": h.generation,
+            "currentVersion": bytes_text(&h.current_version),
+            "currentHash": hex::encode(h.current_hash)})
+    };
+    let action = match &draft.action {
+        GovernanceAction::RetireRuleSet => json!({
+            "kind": "RETIRE_RULE_SET"
+        }),
+        GovernanceAction::SetUserCardState {
+            user_card_id,
+            beneficiary_user_id,
+            enable,
+            rule_sets,
+        } => json!({
+            "kind": "SET_USER_CARD_STATE",
+            "userCardId": user_card_id,
+            "beneficiaryUserId": beneficiary_user_id,
+            "enable": enable,
+            "ruleSets": rule_sets.iter().map(head).collect::<Vec<_>>()
+        }),
+        GovernanceAction::RevokeConfirmation {
+            binding_before,
+            confirmation_id,
+            confirmation_set_digest,
+            revoked_at: _,
+            beneficiary_user_id,
+        } => json!({
+            "kind": "REVOKE_CONFIRMATION",
+            "bindingBefore": wire_binding(binding_before),
+            "confirmationId": confirmation_id,
+            "confirmationSetDigest": hex::encode(confirmation_set_digest),
+            "beneficiaryUserId": beneficiary_user_id
+        }),
+        GovernanceAction::ConfirmBinding {
+            binding,
+            confirmation,
+            confirmation_set_digest,
+            beneficiary_user_id,
+        } => json!({
+            "kind": "CONFIRM_BINDING",
+            "binding": wire_binding(binding),
+            "confirmationSetDigest": hex::encode(confirmation_set_digest),
+            "beneficiaryUserId": beneficiary_user_id,
+            "confirmation": {
+                "confirmationId": confirmation.confirmation_id,
+                "observedVersion": bytes_text(&confirmation.observed_version),
+                "scope": bytes_text(&confirmation.scope)
+            }
+        }),
+        GovernanceAction::BindRuleSet {
+            beneficiary_user_id,
+            binding,
+            confirmation,
+        } => json!({
+            "kind": "BIND_RULE_SET", "beneficiaryUserId": beneficiary_user_id,
+            "binding": wire_binding(binding),
+            "confirmation": {"confirmationId": confirmation.confirmation_id,
+                "observedVersion": bytes_text(&confirmation.observed_version),
+                "scope": bytes_text(&confirmation.scope)},
+        }),
+        GovernanceAction::UnbindRuleSet {
+            beneficiary_user_id,
+            binding_before,
+            confirmation_set_digest,
+            affected_scope,
+            removed_at: _,
+        } => json!({
+            "kind": "UNBIND_RULE_SET", "beneficiaryUserId": beneficiary_user_id,
+            "bindingBefore": wire_binding(binding_before),
+            "confirmationSetDigest": hex::encode(confirmation_set_digest),
+            "affectedScope": bytes_text(affected_scope),
+        }),
+        GovernanceAction::ReplaceRuleSetVersion {
+            rule_set_id,
+            version,
+            confirmation,
+        } => json!({
+            "kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": rule_set_id,
+            "version": bytes_text(version.version()), "content": bytes_text(version.content()),
+            "confirmation": {"confirmationId": confirmation.confirmation_id,
+                "affectedScope": bytes_text(&confirmation.affected_scope)},
+        }),
+    };
+    json!({
+        "operationId": draft.operation_id, "messageId": draft.message_id,
+        "expectedRuleSet":draft.expected_rule_set.as_ref().map(head),
+        "expectedBindingSet": draft.expected_binding_set.map(|set| json!({
+            "userCardId": set.user_card_id, "generation": set.generation,
+        })),
+        "action": action,
+    })
+}
+
 pub(super) async fn signed_request(
     pool: &MySqlPool,
     batch: &GovernanceBatch,
 ) -> BoundUnifiedGovernanceRequest {
-    let changes: Vec<_> = batch.changes().iter().map(|change| {
-        let draft = change.draft();
-        let action = match &draft.action {
-            GovernanceAction::BindRuleSet { beneficiary_user_id, binding, confirmation } => json!({
-                "kind": "BIND_RULE_SET", "beneficiaryUserId": beneficiary_user_id,
-                "binding": wire_binding(binding),
-                "confirmation": {"confirmationId": confirmation.confirmation_id,
-                    "observedVersion": bytes_text(&confirmation.observed_version),
-                    "scope": bytes_text(&confirmation.scope),
-                    "confirmedAt": bytes_text(&confirmation.confirmed_at)},
-            }),
-            GovernanceAction::UnbindRuleSet { beneficiary_user_id, binding_before, confirmation_set_digest, affected_scope, removed_at } => json!({
-                "kind": "UNBIND_RULE_SET", "beneficiaryUserId": beneficiary_user_id,
-                "bindingBefore": wire_binding(binding_before),
-                "confirmationSetDigest": hex::encode(confirmation_set_digest),
-                "affectedScope": bytes_text(affected_scope), "removedAt": removed_at,
-            }),
-            GovernanceAction::ReplaceRuleSetVersion { rule_set_id, version, confirmation } => json!({
-                "kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": rule_set_id,
-                "version": bytes_text(version.version()), "content": bytes_text(version.content()),
-                "timestamp": bytes_text(version.timestamp()), "hash": hex::encode(version.hash()),
-                "confirmation": {"confirmationId": confirmation.confirmation_id,
-                    "affectedScope": bytes_text(&confirmation.affected_scope),
-                    "confirmedAt": bytes_text(&confirmation.confirmed_at)},
-            }),
-        };
-        json!({
-            "operationId": draft.operation_id, "messageId": draft.message_id,
-            "expectedRuleSet": {"ruleSetId": draft.expected_rule_set.rule_set_id,
-                "generation": draft.expected_rule_set.generation,
-                "currentVersion": bytes_text(&draft.expected_rule_set.current_version),
-                "currentHash": hex::encode(draft.expected_rule_set.current_hash)},
-            "expectedBindingSet": draft.expected_binding_set.map(|set| json!({
-                "userCardId": set.user_card_id, "generation": set.generation,
-            })),
-            "action": action,
-        })
-    }).collect();
+    let changes: Vec<_> = batch.changes().iter().map(wire_change).collect();
+
     let body = serde_json::to_vec(&json!({
         "schemaVersion": 1, "batchId": batch.batch_id(),
         "targetTenantId": batch.target_tenant_id(), "changes": changes,
@@ -108,10 +170,10 @@ pub(super) async fn signed_request(
         token_digest,
         audience: "trustgraph".into(),
         method: "POST".into(),
-        path_and_query: "/main/api/v1/governance/batches".into(),
+        path_and_query: astral_common::unified_gateway::UNIFIED_GOVERNANCE_BATCH_PATH.into(),
         body_digest: unified_gateway_body_digest(&body),
         operation_id: Some(batch.batch_id()),
-        issued_at_ms: 100_000,
+        issued_at_ms: 200_000,
     };
     let signature = sign_unified_gateway_context(&[42; 32], &context).unwrap();
     let observed = ObservedGatewayRequest {
@@ -126,7 +188,7 @@ pub(super) async fn signed_request(
         context.clone(),
         &signature,
         &observed,
-        100_000,
+        200_000,
         30_000,
         MAX_UNIFIED_GOVERNANCE_BODY_BYTES,
     )

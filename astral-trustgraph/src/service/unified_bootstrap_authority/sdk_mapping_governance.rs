@@ -23,15 +23,13 @@ use astral_db::{
         SdkMappingState, SdkMappingTransition, SdkMappingValue, SdkMappingWriteError,
         SignedSdkMappingAdmission, VerifiedSdkMappingDeployment,
     },
-    unified_session_candidate::{lock_access_session_candidate, SessionCandidateError},
     UnifiedDatabaseAuthority,
 };
 use astral_types::unified_authorization::AuthorizationId;
 use axum::http::HeaderMap;
 use ed25519_dalek::Signer;
 use policy_engine::{
-    UnifiedMutationCandidate, UnifiedMutationProbe, UnifiedMutationProbeDecision,
-    UnifiedMutationRecheck, UnifiedMutationRecheckDecision, UnifiedPolicyDecision,
+    UnifiedGroupRecheck, UnifiedMutationCandidate, UnifiedMutationPlan, UnifiedPolicyDecision,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -151,6 +149,7 @@ impl MappingCommand {
 }
 
 struct TrustedMappingChange {
+    material: Vec<u8>,
     gateway: VerifiedUnifiedGatewayContext,
     transition: SdkMappingTransition,
     authority_digest: [u8; 32],
@@ -173,19 +172,6 @@ pub(super) enum SdkMappingGovernanceError {
     Denied(Box<UnifiedPolicyDecision>, Instant),
     Conflict,
     Unknown,
-}
-
-fn session_error(error: SessionCandidateError) -> SdkMappingGovernanceError {
-    use SdkMappingGovernanceError as Error;
-    match error {
-        SessionCandidateError::InvalidBudget
-        | SessionCandidateError::Missing
-        | SessionCandidateError::Invalid
-        | SessionCandidateError::Inactive => Error::Conflict,
-        SessionCandidateError::Timeout
-        | SessionCandidateError::AuthorityUnavailable
-        | SessionCandidateError::Database(_) => Error::Unknown,
-    }
 }
 
 fn mapping_error(error: SdkMappingWriteError) -> SdkMappingGovernanceError {
@@ -284,21 +270,30 @@ impl UnifiedSdkMappingGovernance {
         global_registration_tenant: AuthorizationId,
         deployment: SdkMappingDeploymentGate,
     ) -> Result<Self, UnifiedBootstrapAuthorityError> {
-        if global_registration_tenant.as_bytes() == &[0; 16] {
+        if global_registration_tenant.as_bytes() == &[0; 16]
+            || authority
+                .platform_tenant
+                .is_some_and(|tenant| tenant != global_registration_tenant)
+        {
             return Err(UnifiedBootstrapAuthorityError::Configuration);
         }
         verify_unified_sdk_mapping_schema(
-            &authority.pool,
-            &authority.database,
+            authority.sdk_pool(),
+            authority.sdk_database(),
             authority.limits.timeout,
         )
         .await
         .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)?;
         let verifier = SdkMappingAdmissionVerifier::new(
-            authority.database.clone(),
+            authority.sdk_database().clone(),
             authority.signer.verifying_key().to_bytes(),
         )
         .map_err(|_| UnifiedBootstrapAuthorityError::Configuration)?;
+        let verifier = if authority.sdk_writer.get().is_some() {
+            verifier.with_replica(authority.sdk_provider())
+        } else {
+            verifier
+        };
         Ok(Self {
             authority,
             global_registration_tenant,
@@ -346,8 +341,8 @@ impl UnifiedSdkMappingGovernance {
             }
         }
         let deployment = verify_sdk_mapping_deployment(
-            &authority.pool,
-            &authority.database,
+            authority.sdk_pool(),
+            authority.sdk_database(),
             global_registration_tenant,
             deployment_public_key,
             signed_deployment,
@@ -406,6 +401,7 @@ impl UnifiedSdkMappingGovernance {
             .transport_deadline(clock_started, now_ms, authority.max_gateway_skew_ms)
             .map_err(|_| Error::Unknown)?;
         Ok(TrustedMappingChange {
+            material: actual.body.to_vec(),
             gateway,
             transition,
             authority_digest: authority.authority_digest,
@@ -520,8 +516,8 @@ impl UnifiedSdkMappingGovernance {
             request_digest: trusted.gateway.context().body_digest,
         };
         let receipt = reconcile_sdk_mapping(
-            &authority.pool,
-            &authority.database,
+            authority.sdk_pool(),
+            authority.sdk_database(),
             &self.verifier,
             &expected,
             authority.limits.timeout,
@@ -543,6 +539,18 @@ impl UnifiedSdkMappingGovernance {
         {
             return Err(Error::Unknown);
         }
+        if let Some(stage) = authority.replica_stage.get() {
+            stage
+                .control
+                .complete_mutation(
+                    receipt.operation_id(),
+                    expected.request_digest,
+                    receipt.record_digest(),
+                    deadline,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
+        }
         Ok((
             SdkMappingReceipt {
                 operation_id: receipt.operation_id(),
@@ -562,29 +570,24 @@ impl UnifiedSdkMappingGovernance {
         use SdkMappingGovernanceError as Error;
         let authority = &self.authority;
         let observed_at = trusted.gateway.context().issued_at_ms / 1_000;
-        let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
+        let mut connection = authority
+            .sdk_pool()
+            .acquire()
+            .await
+            .map_err(|_| Error::Unknown)?;
         connection.close_on_drop();
         let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
         let (final_now, identity_deadline) = {
-            let mut session = lock_access_session_candidate(
-                &mut tx,
-                &authority.database,
-                &trusted.gateway,
-                observed_at,
-                authority.limits.timeout,
-            )
-            .await
-            .map_err(session_error)?;
-            let session_valid_until = session.dependency().dependency.valid_until;
-            let mut actor = session
-                .lock_actor_policy_scope(&authority.database, authority.limits.timeout)
+            let mut actor = authority
+                .sdk_actor(&mut tx, &trusted.gateway)
                 .await
-                .map_err(session_error)?;
+                .map_err(|_| Error::Unknown)?;
+            let session_valid_until = actor.until;
             if actor.actor() != trusted.gateway.context().identity {
                 return Err(Error::Conflict);
             }
             self.deployment
-                .check_in_tx(actor.transaction(), &authority.database)
+                .check_in_tx(actor.transaction(), authority.sdk_database())
                 .await?;
             sqlx::query("SET timestamp=DEFAULT")
                 .execute(&mut **actor.transaction())
@@ -598,22 +601,19 @@ impl UnifiedSdkMappingGovernance {
                 return Err(Error::Conflict);
             }
             self.deployment.check_time(now)?;
-            let mut identity = session
-                .lock_current_actor_identity(&authority.database, authority.limits.timeout)
+            let final_now = authority
+                .sdk_database()
+                .verified_time(actor.transaction())
                 .await
-                .map_err(session_error)?;
-            self.deployment
-                .check_in_tx(identity.transaction(), &authority.database)
-                .await?;
-            let (final_now, deadline) = identity
-                .recheck_time_with_deadline(&authority.database, authority.limits.timeout)
-                .await
-                .map_err(session_error)?;
-            self.deployment.check_time(final_now)?;
+                .map_err(|_| Error::Unknown)?;
+            if final_now < now || final_now >= session_valid_until {
+                return Err(Error::Conflict);
+            }
+            let deadline = actor.deadline;
             (final_now, deadline)
         };
         authority
-            .database
+            .sdk_database()
             .verify_in_tx(&mut tx)
             .await
             .map_err(|_| Error::Unknown)?;
@@ -643,235 +643,304 @@ impl UnifiedSdkMappingGovernance {
         {
             return Err(Error::Conflict);
         }
-        let mut connection = authority.pool.acquire().await.map_err(|_| Error::Unknown)?;
-        connection.close_on_drop();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| Error::Unknown)?;
-        let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
-        let staged: Result<Vec<policy_engine::UnifiedMutationCandidate>, Error> = async {
-            self.deployment
-                .check_in_tx(&mut tx, &authority.database)
-                .await?;
-            let context = trusted.gateway.context();
-            let mut session = lock_access_session_candidate(
-                &mut tx,
-                &authority.database,
-                &trusted.gateway,
-                context.issued_at_ms / 1_000,
-                authority.limits.timeout,
-            )
-            .await
-            .map_err(session_error)?;
-            let mut actor = session
-                .lock_actor_policy_scope(&authority.database, authority.limits.timeout)
+        use astral_generation::mutation::{ChangeRequest, Pass};
+        let mut decided = false;
+        let record = trusted.transition.record();
+        let op = record.operation_id;
+        loop {
+            let mut connection = authority
+                .sdk_pool()
+                .acquire()
                 .await
-                .map_err(session_error)?;
-            let mut scope = lock_sdk_mapping_scope(
-                &mut actor,
-                &authority.database,
-                &self.verifier,
-                &trusted.gateway,
-                self.global_registration_tenant,
-                &trusted.transition,
-                authority.limits.timeout,
-            )
-            .await
-            .map_err(mapping_error)?;
-            let engine = authority.policy_engine().map_err(|_| Error::Unknown)?;
-            let targets = scope.targets().to_vec();
-            let mut decisions: Vec<(
-                astral_common::unified_gateway::BoundUnifiedRequest,
-                policy_engine::UnifiedPolicyRequest,
-                Box<UnifiedMutationCandidate>,
-            )> = Vec::with_capacity(targets.len());
-            for (index, target) in targets.into_iter().enumerate() {
-                let tenant = match &target {
-                    UnifiedTargetCandidate::TenantObject { tenant, .. } => *tenant,
-                    _ => return Err(Error::Conflict),
-                };
-                let bound = prepare_unified_authorization_request(
+                .map_err(|_| Error::Unknown)?;
+            connection.close_on_drop();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *connection)
+                .await
+                .map_err(|_| Error::Unknown)?;
+            let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
+            let staged: Result<Pass<Vec<policy_engine::UnifiedMutationCandidate>>, Error> = async {
+                self.deployment
+                    .check_in_tx(&mut tx, authority.sdk_database())
+                    .await?;
+                let context = trusted.gateway.context();
+                let mut actor = authority
+                    .sdk_actor(&mut tx, &trusted.gateway)
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+                let mut scope = lock_sdk_mapping_scope(
+                    &mut actor,
+                    authority.sdk_database(),
+                    &self.verifier,
                     &trusted.gateway,
-                    scope.transition().record().value.governance_resource(),
-                    scope.action().as_str(),
-                    target,
+                    self.global_registration_tenant,
+                    &trusted.transition,
+                    authority.limits.timeout,
                 )
-                .map_err(|_| Error::Conflict)?;
-                let request = bound
-                    .policy_request(
-                        audit_id(trusted.transition.record().operation_id, tenant),
-                        authority.limits.timeout,
+                .await
+                .map_err(mapping_error)?;
+                let engine = authority
+                    .policy_engine()
+                    .map_err(|_| Error::Unknown)?
+                    .with_unified_platform_tenant(self.global_registration_tenant);
+                let targets = scope.targets().to_vec();
+                let audit_ids = targets
+                    .iter()
+                    .map(|target| match target {
+                        UnifiedTargetCandidate::TenantObject { tenant, .. } => {
+                            Ok(audit_id(trusted.transition.record().operation_id, *tenant))
+                        }
+                        _ => Err(Error::Conflict),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut planned = Vec::new();
+                let mut requests = Vec::new();
+                let rejection = |decision: Box<UnifiedPolicyDecision>| {
+                    if decision.is_denial() {
+                        Error::Denied(decision, trusted.gateway_deadline)
+                    } else {
+                        Error::Unknown
+                    }
+                };
+                for (target, audit) in targets.into_iter().zip(audit_ids) {
+                    let bound = prepare_unified_authorization_request(
+                        &trusted.gateway,
+                        scope.transition().record().value.governance_resource(),
+                        scope.action().as_str(),
+                        target,
+                    )
+                    .map_err(|_| Error::Conflict)?;
+                    let request = bound
+                        .policy_request(audit, authority.limits.timeout)
+                        .map_err(|_| Error::Unknown)?;
+                    planned.push(bound);
+                    requests.push(request);
+                }
+                let plan = UnifiedMutationPlan::new(requests).map_err(rejection)?;
+                let repository = authority
+                    .sdk_mapping_policy_repository(
+                        &mut scope,
+                        &trusted.gateway,
+                        planned.iter().collect(),
                     )
                     .map_err(|_| Error::Unknown)?;
-                let repository = authority
-                    .sdk_mapping_policy_repository(&mut scope, &trusted.gateway, &bound, index)
-                    .map_err(|_| Error::Unknown)?;
-                let probe = UnifiedMutationProbe::new(&request).map_err(|_| Error::Unknown)?;
-                let candidate = match engine.evaluate(&probe, &repository).await {
-                    UnifiedMutationProbeDecision::Candidate(candidate) => candidate,
-                    UnifiedMutationProbeDecision::Rejected(
-                        decision @ UnifiedPolicyDecision::Deny { .. },
-                    ) => return Err(Error::Denied(Box::new(decision), trusted.gateway_deadline)),
-                    UnifiedMutationProbeDecision::Rejected(_) => return Err(Error::Unknown),
-                };
+                let drafts = engine
+                    .evaluate(&plan, &repository)
+                    .await
+                    .map_err(rejection)?;
                 drop(repository);
-                decisions.push((bound, request, candidate));
-            }
-            let now = scope
-                .database_time(&authority.database, authority.limits.timeout)
-                .await
-                .map_err(mapping_error)?;
-            let mut valid_until = now
-                .checked_add(120)
-                .ok_or(Error::Unknown)?
-                .min(trusted.transition.record().valid_until);
-            let mut digest = Sha256::new();
-            digest.update(b"astrallight/unified-sdk/mapping-governance-decisions/1\0");
-            digest.update(scope.scope_digest());
-            for (_, request, candidate) in &decisions {
-                if !candidate.matches_request_at(request, now) {
+                let decisions = planned
+                    .into_iter()
+                    .zip(drafts)
+                    .map(|(context, (r, c))| (context, r, c))
+                    .collect::<Vec<_>>();
+                let now = scope
+                    .database_time(authority.sdk_database(), authority.limits.timeout)
+                    .await
+                    .map_err(mapping_error)?;
+                let mut valid_until = now
+                    .checked_add(120)
+                    .ok_or(Error::Unknown)?
+                    .min(trusted.transition.record().valid_until);
+                let mut digest = Sha256::new();
+                digest.update(b"astrallight/unified-sdk/mapping-governance-decisions/1\0");
+                digest.update(scope.scope_digest());
+                let current = |at| {
+                    UnifiedMutationCandidate::all_current_at(
+                        decisions
+                            .iter()
+                            .map(|(_, request, candidate)| (request, candidate.as_ref())),
+                        at,
+                    )
+                };
+                if !current(now) {
                     return Err(Error::Conflict);
                 }
-                valid_until = valid_until.min(candidate.valid_until());
-                digest.update(candidate.request_digest());
-                digest.update(candidate.evidence_digest());
-                digest.update(candidate.observed_at().to_be_bytes());
-                digest.update(candidate.valid_until().to_be_bytes());
+                for (_, _, candidate) in &decisions {
+                    valid_until = valid_until.min(candidate.valid_until());
+                    digest.update(candidate.request_digest());
+                    digest.update(candidate.evidence_digest());
+                    digest.update(candidate.observed_at().to_be_bytes());
+                    digest.update(candidate.valid_until().to_be_bytes());
+                }
+                if valid_until <= now {
+                    return Err(Error::Conflict);
+                }
+                if !decided && authority.replica_stage.get().is_some() {
+                    return Ok(Pass::Authorized(
+                        decisions.into_iter().map(|(_, _, c)| *c).collect(),
+                    ));
+                }
+                let record = trusted.transition.record().clone();
+                let target_tenant_id = match &record.value {
+                    SdkMappingValue::Application { .. } => self.global_registration_tenant,
+                    SdkMappingValue::Subject {
+                        scope_tenant_id, ..
+                    } => *scope_tenant_id,
+                    SdkMappingValue::Tenant { tenant_id, .. } => *tenant_id,
+                };
+                let material = SdkMappingAdmission {
+                    record,
+                    actor: context.identity,
+                    target_tenant_id,
+                    scope_id: scope.scope_id(),
+                    database_fingerprint: authority.sdk_database().fingerprint(),
+                    scope_digest: scope.scope_digest(),
+                    request_digest: context.body_digest,
+                    decisions_digest: digest.finalize().into(),
+                    issued_at: now,
+                    valid_until,
+                    recorded_at: now,
+                };
+                let signature = authority
+                    .signer
+                    .sign(&material.signature_message().map_err(|_| Error::Conflict)?)
+                    .to_bytes();
+                let signed = SignedSdkMappingAdmission {
+                    material,
+                    signature,
+                };
+                stage_sdk_mapping(
+                    &mut scope,
+                    authority.sdk_database(),
+                    &self.verifier,
+                    &signed,
+                    authority.limits.timeout,
+                )
+                .await
+                .map_err(mapping_error)?;
+                let repository = authority
+                    .sdk_mapping_policy_repository(
+                        &mut scope,
+                        &trusted.gateway,
+                        decisions.iter().map(|(b, _, _)| b).collect(),
+                    )
+                    .map_err(|_| Error::Unknown)?;
+                let recheck =
+                    UnifiedGroupRecheck::new(decisions.iter().map(|(_, r, c)| (r, c.as_ref())))
+                        .map_err(|_| Error::Unknown)?;
+                engine
+                    .evaluate(&recheck, &repository)
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+                drop(repository);
+                self.deployment
+                    .check_in_tx(scope.transaction(), authority.sdk_database())
+                    .await?;
+                let later = scope
+                    .database_time(authority.sdk_database(), authority.limits.timeout)
+                    .await
+                    .map_err(mapping_error)?;
+                if later < now || later >= valid_until || !current(later) {
+                    return Err(Error::Conflict);
+                }
+                self.deployment.check_time(later)?;
+                Ok(Pass::Staged(
+                    decisions
+                        .into_iter()
+                        .map(|(_, _, candidate)| *candidate)
+                        .collect(),
+                ))
             }
-            if decisions.is_empty() || valid_until <= now {
-                return Err(Error::Conflict);
+            .await;
+            let candidates = match staged {
+                Ok(Pass::Authorized(candidates)) => {
+                    tx.rollback().await.map_err(|_| Error::Unknown)?;
+                    drop(connection);
+                    let stage = authority.replica_stage.get().ok_or(Error::Unknown)?;
+                    let app = Sha256::digest(record.app_id.as_bytes()).into();
+                    let spec = ChangeRequest {
+                        id: op,
+                        digest: trusted.gateway.context().body_digest,
+                        actor: trusted.gateway.context().identity.user_id,
+                        deadline: trusted.gateway_deadline,
+                        material: &trusted.material,
+                        scopes: vec![astral_generation::Scope::SdkApplication { app }],
+                        kind: astral_generation::Change::Mapping,
+                    };
+                    stage
+                        .control
+                        .decide_mutation(spec, candidates)
+                        .await
+                        .map_err(|_| Error::Unknown)?;
+                    decided = true;
+                    continue;
+                }
+                Ok(Pass::Staged(candidates))
+                    if Instant::now() < trusted.gateway_deadline
+                        && candidates
+                            .iter()
+                            .all(|candidate| candidate.remaining().is_some()) =>
+                {
+                    candidates
+                }
+                Ok(_) => {
+                    tx.rollback().await.map_err(|_| Error::Unknown)?;
+                    return Err(Error::Unknown);
+                }
+                Err(error) => {
+                    return match tx.rollback().await {
+                        Ok(()) => Err(error),
+                        Err(_) => Err(Error::Unknown),
+                    };
+                }
+            };
+            // Declared after the candidates so cancellation isolates the node
+            // before their request registrations can be released.
+            let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
+                authority.local_request_fence.as_ref(),
+            );
+            if let Some(stage) = authority.replica_stage.get() {
+                stage.control.check_write(op).map_err(|_| Error::Unknown)?;
             }
-            let record = trusted.transition.record().clone();
-            let target_tenant_id = match &record.value {
-                SdkMappingValue::Application { .. } => self.global_registration_tenant,
-                SdkMappingValue::Subject {
-                    scope_tenant_id, ..
-                } => *scope_tenant_id,
-                SdkMappingValue::Tenant { tenant_id, .. } => *tenant_id,
+            pending_commit.arm();
+            tx.commit().await.map_err(|_| Error::Unknown)?;
+            drop(connection);
+            let expected = SdkMappingReconcileExpectation {
+                record: trusted.transition.record().clone(),
+                actor: trusted.gateway.context().identity,
+                request_digest: trusted.gateway.context().body_digest,
             };
-            let material = SdkMappingAdmission {
-                record,
-                actor: context.identity,
-                target_tenant_id,
-                scope_id: scope.scope_id(),
-                database_fingerprint: authority.database.fingerprint(),
-                scope_digest: scope.scope_digest(),
-                request_digest: context.body_digest,
-                decisions_digest: digest.finalize().into(),
-                issued_at: now,
-                valid_until,
-                recorded_at: now,
-            };
-            let signature = authority
-                .signer
-                .sign(&material.signature_message().map_err(|_| Error::Conflict)?)
-                .to_bytes();
-            let signed = SignedSdkMappingAdmission {
-                material,
-                signature,
-            };
-            stage_sdk_mapping(
-                &mut scope,
-                &authority.database,
+            let receipt = reconcile_sdk_mapping(
+                authority.sdk_pool(),
+                authority.sdk_database(),
                 &self.verifier,
-                &signed,
+                &expected,
                 authority.limits.timeout,
             )
             .await
-            .map_err(mapping_error)?;
-            for (index, (bound, request, candidate)) in decisions.iter().enumerate() {
-                let repository = authority
-                    .sdk_mapping_policy_repository(&mut scope, &trusted.gateway, bound, index)
+            .map_err(|_| Error::Unknown)?;
+            pending_commit.resolved();
+            if let Some(stage) = authority.replica_stage.get() {
+                stage
+                    .control
+                    .complete_mutation(
+                        op,
+                        trusted.gateway.context().body_digest,
+                        receipt.record_digest(),
+                        trusted.gateway_deadline,
+                    )
+                    .await
                     .map_err(|_| Error::Unknown)?;
-                let recheck =
-                    UnifiedMutationRecheck::new(request, candidate).map_err(|_| Error::Unknown)?;
-                if engine.evaluate(&recheck, &repository).await
-                    != UnifiedMutationRecheckDecision::Unchanged
-                {
-                    return Err(Error::Unknown);
-                }
             }
-            self.deployment
-                .check_in_tx(scope.transaction(), &authority.database)
-                .await?;
-            let later = scope
-                .database_time(&authority.database, authority.limits.timeout)
-                .await
-                .map_err(mapping_error)?;
-            if later < now
-                || later >= valid_until
-                || decisions
-                    .iter()
-                    .any(|(_, request, candidate)| !candidate.matches_request_at(request, later))
-            {
-                return Err(Error::Conflict);
+            if let Some(deployment_run_id) = self.deployment.run_id() {
+                tracing::info!(
+                    %deployment_run_id,
+                    operation_id = %receipt.operation_id(),
+                    generation = receipt.generation(),
+                    "SDK mapping commit independently reconciled"
+                );
             }
-            self.deployment.check_time(later)?;
-            Ok(decisions
-                .into_iter()
-                .map(|(_, _, candidate)| *candidate)
-                .collect())
+            return Ok((
+                SdkMappingReceipt {
+                    operation_id: receipt.operation_id(),
+                    generation: receipt.generation(),
+                    record_digest: hex::encode(receipt.record_digest()),
+                },
+                candidates,
+            ));
         }
-        .await;
-        let candidates = match staged {
-            Ok(candidates)
-                if Instant::now() < trusted.gateway_deadline
-                    && candidates
-                        .iter()
-                        .all(|candidate| candidate.remaining().is_some()) =>
-            {
-                candidates
-            }
-            Ok(_) => {
-                tx.rollback().await.map_err(|_| Error::Unknown)?;
-                return Err(Error::Unknown);
-            }
-            Err(error) => {
-                return match tx.rollback().await {
-                    Ok(()) => Err(error),
-                    Err(_) => Err(Error::Unknown),
-                };
-            }
-        };
-        // Declared after the candidates so cancellation isolates the node
-        // before their request registrations can be released.
-        let mut pending_commit = super::commit_uncertainty::PendingCommitIsolation::new(
-            authority.local_request_fence.as_ref(),
-        );
-        pending_commit.arm();
-        tx.commit().await.map_err(|_| Error::Unknown)?;
-        drop(connection);
-        let expected = SdkMappingReconcileExpectation {
-            record: trusted.transition.record().clone(),
-            actor: trusted.gateway.context().identity,
-            request_digest: trusted.gateway.context().body_digest,
-        };
-        let receipt = reconcile_sdk_mapping(
-            &authority.pool,
-            &authority.database,
-            &self.verifier,
-            &expected,
-            authority.limits.timeout,
-        )
-        .await
-        .map_err(|_| Error::Unknown)?;
-        pending_commit.resolved();
-        if let Some(deployment_run_id) = self.deployment.run_id() {
-            tracing::info!(
-                %deployment_run_id,
-                operation_id = %receipt.operation_id(),
-                generation = receipt.generation(),
-                "SDK mapping commit independently reconciled"
-            );
-        }
-        Ok((
-            SdkMappingReceipt {
-                operation_id: receipt.operation_id(),
-                generation: receipt.generation(),
-                record_digest: hex::encode(receipt.record_digest()),
-            },
-            candidates,
-        ))
     }
 }
+
+use astral_db::unified_sdk_mapping::SdkActor;

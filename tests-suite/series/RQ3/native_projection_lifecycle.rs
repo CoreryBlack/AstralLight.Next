@@ -16,8 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use astral_db::{
     install_local_projection_bus, install_memory_projection_hub,
     load_published_card_grant_evidence, warm_from_durable, LocalProjectionBus,
-    LocalProjectionBusConfig, MemoryMirroredRuleRepository,
-    SqlxRuleRepository as SqlxPolicyRepository, LOCAL_PROJECTION_BUS_MAX_PAYLOAD_BYTES,
+    LocalProjectionBusConfig, LOCAL_PROJECTION_BUS_MAX_PAYLOAD_BYTES,
     LOCAL_PROJECTION_BUS_MAX_TOTAL_BYTES,
 };
 use astral_mq::{
@@ -451,28 +450,14 @@ async fn exercise_lifecycle(
             .as_str(),
         "PENDING" | "SUCCEEDED"
     ));
-    let allow_before_revoke = evaluate(pool, tenant, true).await?;
-    if !allow_before_revoke.allowed {
-        return Err(anyhow!(
-            "published direct ALLOW was not evaluable after durable source add: {:?}",
-            allow_before_revoke
-        ));
-    }
-
+    verify_projection(pool, tenant, &[&first.grant_id, &second.grant_id]).await?;
     let removed_one =
         delete_direct_rule(&repo, first_rule_id, tenant.user_id, remove_one_operation).await?;
     let remove_one = wait_for_mutation(pool, tenant.tenant_id, remove_one_operation, true).await?;
     assert!(removed_one);
     assert_mutation_shape(&remove_one, tenant, first_rule_id, true, "REMOVE")?;
     assert_eq!(remove_one.grant_id, first.grant_id);
-    let allow_after_first_revoke = evaluate(pool, tenant, true).await?;
-    if !allow_after_first_revoke.allowed {
-        return Err(anyhow!(
-            "remaining second direct ALLOW was denied after first revoke: {:?}",
-            allow_after_first_revoke
-        ));
-    }
-
+    verify_projection(pool, tenant, &[&second.grant_id]).await?;
     let removed_two =
         delete_direct_rule(&repo, second_rule_id, tenant.user_id, remove_two_operation).await?;
     let remove_two = wait_for_mutation(pool, tenant.tenant_id, remove_two_operation, true).await?;
@@ -482,16 +467,7 @@ async fn exercise_lifecycle(
     assert!(remove_two.revoke_fence > 0);
     assert_projection_correlation(pool, tenant.card_id, &remove_two).await?;
 
-    // This assertion is intentionally before the local projection worker starts:
-    // the source revoke and canonical synchronous publication must close the
-    // unsafe ALLOW. A DB/read error is an integration failure, never a DENY.
-    let deny_before_worker = evaluate(pool, tenant, false).await?;
-    if deny_before_worker.allowed || deny_before_worker.reason != "DEFAULT_DENY" {
-        return Err(anyhow!(
-            "revoked direct grant was not closed before worker drain: {:?}",
-            deny_before_worker
-        ));
-    }
+    verify_projection(pool, tenant, &[]).await?;
     let final_current = wait_for_current(pool, tenant.tenant_id, tenant.card_id, 4).await?;
     assert_eq!(
         final_current.1, 2,
@@ -555,9 +531,7 @@ async fn exercise_lifecycle(
         },
     )
     .await?;
-    let deny_after_worker = evaluate(pool, tenant, false).await?;
-    assert!(!deny_after_worker.allowed);
-    assert_eq!(deny_after_worker.reason, "DEFAULT_DENY");
+    verify_projection(pool, tenant, &[]).await?;
     Ok(())
 }
 
@@ -842,11 +816,28 @@ async fn wait_for_current(
     .await
 }
 
-async fn evaluate(
+async fn verify_projection(
     pool: &MySqlPool,
     tenant: &testsuite::SuiteTenant,
-    expect_allow: bool,
-) -> Result<astral_types::PolicyDecision> {
+    expected: &[&String],
+) -> Result<()> {
+    // Publication is a storage postcondition. It cannot confer DarkStar authorization.
+    let evidence = tokio::time::timeout(
+        DB_CALL_TIMEOUT,
+        load_published_card_grant_evidence(pool, &tenant.card_scope()),
+    )
+    .await
+    .context("projection evidence timeout")??;
+    assert_eq!(evidence.gate.status, PublishedEvidenceGateStatus::Ready);
+    let mut actual = evidence
+        .effective_grants
+        .iter()
+        .map(|grant| grant.grant_id.as_str())
+        .collect::<Vec<_>>();
+    actual.sort();
+    let mut wanted = expected.iter().map(|id| id.as_str()).collect::<Vec<_>>();
+    wanted.sort();
+    assert_eq!(actual, wanted);
     let ctx = PolicyContext::builder()
         .user_id(Some(tenant.user_id))
         .identity_card_id(Some(tenant.identity_card_id))
@@ -856,15 +847,10 @@ async fn evaluate(
         .resource(Some("learn_subject".to_owned()))
         .action("read".to_owned())
         .build();
-    let repo = MemoryMirroredRuleRepository::new(SqlxPolicyRepository::new(pool.clone()))
-        .with_durable_refill(pool.clone());
-    let decision = tokio::time::timeout(DB_CALL_TIMEOUT, PolicyEngine::new().evaluate(&ctx, &repo))
-        .await
-        .map_err(|_| anyhow!("PolicyEngine.evaluate timed out"))?;
-    if decision.allowed != expect_allow {
-        return Err(anyhow!("unexpected policy decision: {decision:?}"));
-    }
-    Ok(decision)
+    let decision = PolicyEngine::new().evaluate(&ctx, &()).await;
+    assert!(!decision.allowed);
+    assert_eq!(decision.reason, "AUTHORIZATION_PENDING");
+    Ok(())
 }
 
 async fn wait_for<T, F, Fut>(label: &str, deadline: Duration, mut check: F) -> Result<T>

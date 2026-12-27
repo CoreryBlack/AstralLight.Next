@@ -382,7 +382,7 @@ async fn lock_current_with_mode(
 pub(super) struct IdentityObservation {
     pub user_id: AuthorizationId,
     pub card_id: AuthorizationId,
-    generation: NonZeroU64,
+    pub(super) generation: NonZeroU64,
     user_state: String,
     card_state: String,
     valid_from: Option<i64>,
@@ -395,13 +395,12 @@ pub(super) async fn share_identity_matches(
     tx: &mut Transaction<'_, MySql>,
     expected: &IdentityObservation,
 ) -> Result<(), Error> {
-    let user =
-        sqlx::query("SELECT user_id,user_state FROM unified_auth_user WHERE user_id=? FOR SHARE")
-            .bind(expected.user_id.as_bytes().as_slice())
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|_| Error::Unknown)?
-            .ok_or(Error::Incomplete)?;
+    let user = sqlx::query("SELECT user_id,user_state FROM memory_user WHERE user_id=? FOR SHARE")
+        .bind(expected.user_id.as_bytes().as_slice())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| Error::Unknown)?
+        .ok_or(Error::Incomplete)?;
     if id(user.try_get("user_id").map_err(|_| Error::Unknown)?)? != expected.user_id
         || user
             .try_get::<Vec<u8>, _>("user_state")
@@ -410,7 +409,7 @@ pub(super) async fn share_identity_matches(
     {
         return Err(Error::Conflict);
     }
-    let card = sqlx::query("SELECT user_id,identity_card_id,generation,identity_state,valid_from,valid_until FROM unified_auth_identity_card WHERE identity_card_id=? AND user_id=? FOR SHARE")
+    let card = sqlx::query("SELECT user_id,identity_card_id,generation,identity_state,valid_from,valid_until FROM memory_identity_card WHERE identity_card_id=? AND user_id=? FOR SHARE")
         .bind(expected.card_id.as_bytes().as_slice())
         .bind(expected.user_id.as_bytes().as_slice())
         .fetch_optional(&mut **tx)
@@ -443,6 +442,32 @@ pub(super) async fn share_identity_matches(
 }
 
 impl IdentityObservation {
+    pub(super) fn from_replica(
+        root: &crate::unified_rollback_request_guard::replica::PublishedReplica,
+        user_id: AuthorizationId,
+        card_id: AuthorizationId,
+    ) -> Result<Self, Error> {
+        let (g, u, c, valid_from, valid_until) = root
+            .root()
+            .sdk_identity(user_id, card_id)
+            .map_err(|_| Error::Incomplete)?;
+        let label = |active| {
+            if active {
+                "ACTIVE".to_owned()
+            } else {
+                "INACTIVE".to_owned()
+            }
+        };
+        Ok(Self {
+            user_id,
+            card_id,
+            generation: NonZeroU64::new(g).ok_or(Error::Incomplete)?,
+            user_state: label(u),
+            card_state: label(c),
+            valid_from,
+            valid_until,
+        })
+    }
     pub fn active_at(&self, at: i64) -> bool {
         self.user_state == "ACTIVE"
             && self.card_state == "ACTIVE"
@@ -476,7 +501,7 @@ pub(super) async fn identity(
     user_id: AuthorizationId,
     card_id: AuthorizationId,
 ) -> Result<IdentityObservation, Error> {
-    let row = sqlx::query("SELECT i.user_id,i.identity_card_id,i.generation,i.identity_state,i.valid_from,i.valid_until,u.user_state FROM unified_auth_identity_card i JOIN unified_auth_user u ON u.user_id=i.user_id WHERE i.user_id=? AND i.identity_card_id=?")
+    let row = sqlx::query("SELECT i.user_id,i.identity_card_id,i.generation,i.identity_state,i.valid_from,i.valid_until,u.user_state FROM memory_identity_card i JOIN memory_user u ON u.user_id=i.user_id WHERE i.user_id=? AND i.identity_card_id=?")
         .bind(user_id.as_bytes().as_slice()).bind(card_id.as_bytes().as_slice())
         .fetch_optional(&mut **tx).await.map_err(|_| Error::Unknown)?.ok_or(Error::Incomplete)?;
     let observed = IdentityObservation {

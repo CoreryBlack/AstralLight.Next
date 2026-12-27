@@ -1,4 +1,4 @@
-//! Signed genesis for an unbound, empty rule set, never an authorization.
+//! Signed genesis for an unbound, confirmed rule set, never an authorization.
 //!
 //! Later content and binding changes must go through the governance and
 //! publication chain. A checked genesis does not prove a committed source,
@@ -8,8 +8,9 @@ use std::{num::NonZeroU64, time::Duration};
 
 use astral_types::unified_authorization::{
     canonical_rule_set_version_bytes, rule_set_version_digest, AuthorizationId, CandidateIdentity,
-    PublicationBootstrapAnchor, PublicationScope, PublicationScopeKind, RuleSetRecord,
-    RuleSetState, RuleSetVersionRecord,
+    PublicationBootstrapAnchor, PublicationScope, PublicationScopeKind,
+    RuleSetChangeConfirmationRecord, RuleSetContent, RuleSetRecord, RuleSetState,
+    RuleSetVersionRecord,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -28,18 +29,36 @@ pub use reconcile::{
 };
 pub use stage::stage_dynamic_rule_set_creation;
 
-const DOMAIN: &[u8] = b"astrallight/unified-authorization/dynamic-empty-rule-set/1\0";
-const EVIDENCE_PREFIX: &[u8; 6] = b"UALDR\x01";
-const EVIDENCE_LEN: usize = 238;
+const DOMAIN: &[u8] = b"astrallight/unified-authorization/dynamic-confirmed-rule-set/2\0";
+const EVIDENCE_PREFIX: &[u8; 6] = b"UALDR\x02";
+const EVIDENCE_LEN: usize = 254;
 const MAX_ADMISSION_WINDOW: i64 = 120;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
-const INITIAL_VERSION: &[u8] = b"1";
-const INITIAL_CONTENT: &[u8] = br#"{"rules":[]}"#;
-
-/// Exact candidate admission for an initially empty rule set. This material
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialRuleSet {
+    pub version: String,
+    pub content: String,
+    pub confirmation_id: AuthorizationId,
+    pub affected_scope: String,
+}
+impl InitialRuleSet {
+    pub fn validate(&self) -> Result<(), DynamicRuleSetBootstrapError> {
+        if !(1..=255).contains(&self.version.len())
+            || !(1..=4096).contains(&self.affected_scope.len())
+            || self.confirmation_id.as_bytes() == &[0; 16]
+            || self.content.len() > 1024 * 1024
+            || RuleSetContent::parse(self.content.as_bytes()).is_err()
+        {
+            return Err(DynamicRuleSetBootstrapError::Invalid);
+        }
+        Ok(())
+    }
+}
+/// Exact admission for the initial confirmed version. This material
 /// must be produced only after the engine checks the locked creation target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicRuleSetBootstrapMaterial {
+    pub initial: InitialRuleSet,
     pub database_fingerprint: [u8; 32],
     pub operation_id: AuthorizationId,
     pub tenant_id: AuthorizationId,
@@ -67,6 +86,7 @@ pub enum DynamicRuleSetBootstrapError {
 
 impl DynamicRuleSetBootstrapMaterial {
     fn validate(&self) -> Result<(), DynamicRuleSetBootstrapError> {
+        self.initial.validate()?;
         let ids = [
             self.operation_id,
             self.tenant_id,
@@ -95,8 +115,8 @@ impl DynamicRuleSetBootstrapMaterial {
     /// Canonical initial version fields. They are facts to reconcile, not a
     /// publication, confirmation, or authorization decision.
     pub fn initial_version(&self) -> RuleSetVersionRecord {
-        let version = INITIAL_VERSION.to_vec();
-        let content = INITIAL_CONTENT.to_vec();
+        let version = self.initial.version.as_bytes().to_vec();
+        let content = self.initial.content.as_bytes().to_vec();
         let timestamp = self.issued_at.to_string().into_bytes();
         let hash_input = canonical_rule_set_version_bytes(&version, &content, &timestamp);
         let hash = rule_set_version_digest(&version, &content, &timestamp).to_vec();
@@ -122,11 +142,20 @@ impl DynamicRuleSetBootstrapMaterial {
             }),
             generation: Some(NonZeroU64::MIN),
             current_version: Some(version),
-            change_confirmations: Vec::new(),
+            change_confirmations: vec![RuleSetChangeConfirmationRecord {
+                confirmation_id: self.initial.confirmation_id,
+                rule_set_id: self.rule_set_id,
+                version: self.initial.version.as_bytes().to_vec(),
+                confirmer_user_id: self.actor.user_id,
+                affected_scope: self.initial.affected_scope.as_bytes().to_vec(),
+                operation_id: self.operation_id.as_bytes().to_vec(),
+                confirmed_at: self.issued_at.to_string().into_bytes(),
+                revocation: None,
+            }],
         }
     }
 
-    /// The initial version contains no rules or confirmations. Creating it
+    /// The initial version and its confirmation are one artifact. Creation
     /// confers no permission and does not confirm a future version or binding.
     pub fn initial_artifact_hash(&self) -> [u8; 32] {
         shared_rule_set_hash(self.rule_set_id, &self.initial_source())
@@ -178,6 +207,7 @@ impl DynamicRuleSetBootstrapMaterial {
         evidence.extend_from_slice(&self.request_digest);
         evidence.extend_from_slice(&self.decisions_digest);
         evidence.extend_from_slice(&self.valid_until.to_be_bytes());
+        evidence.extend_from_slice(self.initial.confirmation_id.as_bytes());
         evidence.extend_from_slice(&signature);
         debug_assert_eq!(evidence.len(), EVIDENCE_LEN);
         PublicationBootstrapAnchor::prepare(
@@ -212,9 +242,10 @@ fn take<const N: usize>(
     Ok(result)
 }
 
-/// The issuer, configured writer and empty genesis are bound to the signed
+/// The issuer, configured writer and confirmed genesis are bound to the signed
 /// scope. Verifying this proof alone must never authorize a request.
 pub fn verify_dynamic_rule_set_bootstrap(
+    initial: &InitialRuleSet,
     anchor: &PublicationBootstrapAnchor,
     authority: &UnifiedDatabaseAuthority,
     pinned_key: [u8; 32],
@@ -239,11 +270,15 @@ pub fn verify_dynamic_rule_set_bootstrap(
     let request_digest = take(evidence, &mut offset)?;
     let decisions_digest = take(evidence, &mut offset)?;
     let valid_until = i64::from_be_bytes(take(evidence, &mut offset)?);
+    if AuthorizationId::from_bytes(take(evidence, &mut offset)?) != initial.confirmation_id {
+        return Err(DynamicRuleSetBootstrapError::Conflict);
+    }
     let signature = take(evidence, &mut offset)?;
     if offset != evidence.len() {
         return Err(DynamicRuleSetBootstrapError::Invalid);
     }
     let material = DynamicRuleSetBootstrapMaterial {
+        initial: initial.clone(),
         database_fingerprint: authority.fingerprint(),
         operation_id: anchor.bootstrap_id(),
         tenant_id: scope.tenant_id,
@@ -276,6 +311,17 @@ pub async fn resolve_dynamic_rule_set_bootstrap_in_transaction(
     scope: PublicationScope,
     pinned_key: [u8; 32],
 ) -> Result<PublicationBootstrapAnchor, DynamicRuleSetBootstrapError> {
+    Ok(load_genesis(tx, authority, scope, pinned_key).await?.0)
+}
+async fn load_genesis(
+    tx: &mut Transaction<'_, MySql>,
+    authority: &UnifiedDatabaseAuthority,
+    scope: PublicationScope,
+    pinned_key: [u8; 32],
+) -> Result<
+    (PublicationBootstrapAnchor, DynamicRuleSetBootstrapMaterial),
+    DynamicRuleSetBootstrapError,
+> {
     if scope.kind != PublicationScopeKind::SharedRuleSet {
         return Err(DynamicRuleSetBootstrapError::Invalid);
     }
@@ -287,8 +333,56 @@ pub async fn resolve_dynamic_rule_set_bootstrap_in_transaction(
             super::PublicationReadError::Unknown => DynamicRuleSetBootstrapError::Unknown,
             _ => DynamicRuleSetBootstrapError::Conflict,
         })?;
-    verify_dynamic_rule_set_bootstrap(&anchor, authority, pinned_key)?;
-    Ok(anchor)
+    use DynamicRuleSetBootstrapError as Error;
+    let evidence = anchor.evidence_reference();
+    if evidence.len() != EVIDENCE_LEN || !evidence.starts_with(EVIDENCE_PREFIX) {
+        return Err(Error::Invalid);
+    }
+    let mut offset = EVIDENCE_LEN - 64 - 16;
+    let confirmation_id = AuthorizationId::from_bytes(take(evidence, &mut offset)?);
+    // Locate genesis by its signed confirmation, even after the head has advanced.
+    type GenesisRow = (
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    );
+    let row: Option<GenesisRow> = sqlx::query_as(
+        "SELECT v.version_bytes,LEFT(v.content_bytes,1048577),LEFT(c.affected_scope_bytes,4097), \
+ c.confirmer_user_id,v.timestamp_bytes,LEFT(v.hash_input_bytes,1049600),v.hash_bytes \
+ FROM memory_rule_set_change_confirmation c JOIN memory_rule_set_version v \
+ ON v.rule_set_id=c.rule_set_id AND v.version_bytes=c.version_bytes \
+ WHERE c.confirmation_id=? AND c.rule_set_id=? AND c.operation_id=? \
+ AND c.confirmed_at_bytes=v.timestamp_bytes AND c.revoked_at IS NULL AND c.revoked_by IS NULL",
+    )
+    .bind(confirmation_id.as_bytes().as_slice())
+    .bind(scope.aggregate_id.as_bytes().as_slice())
+    .bind(anchor.bootstrap_id().as_bytes().as_slice())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| Error::Unknown)?;
+    let (version, content, affected_scope, actor, time, input, hash) =
+        row.ok_or(Error::Conflict)?;
+    let text = |bytes| String::from_utf8(bytes).map_err(|_| Error::Conflict);
+    let initial = InitialRuleSet {
+        confirmation_id,
+        version: text(version)?,
+        content: text(content)?,
+        affected_scope: text(affected_scope)?,
+    };
+    let material = verify_dynamic_rule_set_bootstrap(&initial, &anchor, authority, pinned_key)?;
+    let expected = material.initial_version();
+    if actor != material.actor.user_id.as_bytes()
+        || time != expected.timestamp
+        || input != expected.hash_input
+        || hash != expected.hash
+    {
+        return Err(Error::Conflict);
+    }
+    Ok((anchor, material))
 }
 
 pub async fn resolve_dynamic_rule_set_bootstrap(

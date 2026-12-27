@@ -196,10 +196,7 @@ async fn lock_all_applied_from_store_inner<'a, 'db>(
         let mut membership = lock_fence_membership_in_transaction(tx, authority, plan.membership(), timeout)
             .await.map_err(|_| Error::Unknown)?;
         if membership.active_barriers() == 0 { return Err(Error::Unknown); }
-        verify_published_plan_under_membership(&mut membership, plan, request_digest, verifier, governance)
-            .await.map_err(|_| Error::Unknown)?;
-        let published_at: i64 = sqlx::query_scalar("SELECT updated_at FROM unified_auth_gf_barrier WHERE batch_id=? FOR UPDATE")
-            .bind(plan.batch_id().as_bytes().as_slice()).fetch_one(&mut **membership.transaction())
+        let (_,published_at) = verify_published_plan_under_membership(&mut membership, plan, request_digest, verifier, governance)
             .await.map_err(|_| Error::Unknown)?;
         if published_at <= 0 { return Err(Error::Unknown); }
         let rows = sqlx::query("SELECT node_id,incarnation_id,node_generation,fenced_evidence,fenced_signature,applied_evidence,applied_signature FROM unified_auth_gf_participant WHERE batch_id=? ORDER BY node_id LIMIT ? FOR UPDATE")
@@ -238,9 +235,8 @@ async fn lock_all_applied_from_store_inner<'a, 'db>(
                 .await.map_err(|_| Error::Unknown)?;
             latest = latest.max(recorded);
         }
-        let now = crate::unified_authority::database_time(membership.transaction()).await.map_err(|_| Error::Unknown)?;
+        let now = authority.verified_time(membership.transaction()).await.map_err(|_| Error::Unknown)?;
         if now < latest { return Err(Error::Unknown); }
-        authority.verify_in_tx(membership.transaction()).await.map_err(|_| Error::Unknown)?;
         if Instant::now() >= deadline { return Err(Error::Unknown); }
         Ok(LockedAllApplied { node_count: pairs.len(), plan_digest: *plan.digest(), membership })
     }).await.unwrap_or(Err(Error::Unknown));

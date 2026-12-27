@@ -30,7 +30,7 @@ async fn captures_exact_card_content_and_rejects_a_truncated_capture() {
         .unwrap()
         .value
         .clone();
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
@@ -203,7 +203,7 @@ async fn captures_rule_version_content_and_rejects_hash_tampering() {
         .find(|row| row.key.starts_with(f.rule_set.as_bytes()))
         .expect("version row");
     assert!(!version.value.is_empty());
-    sqlx::query("UPDATE unified_auth_rule_set SET generation=generation+1 WHERE rule_set_id=?")
+    sqlx::query("UPDATE memory_rule_set SET generation=generation+1 WHERE rule_set_id=?")
         .bind(f.rule_set.as_bytes().as_slice())
         .execute(&mut *tx)
         .await
@@ -222,7 +222,7 @@ async fn captures_rule_version_content_and_rejects_hash_tampering() {
         .unwrap()
         .value;
     assert_ne!(&first, changed);
-    sqlx::query("UPDATE unified_auth_rule_set_version SET hash_bytes=? WHERE rule_set_id=?")
+    sqlx::query("UPDATE memory_rule_set_version SET hash_bytes=? WHERE rule_set_id=?")
         .bind([77_u8; 32].as_slice())
         .bind(f.rule_set.as_bytes().as_slice())
         .execute(&mut *tx)
@@ -248,7 +248,7 @@ async fn captures_binding_and_confirmation_revocation_history() {
         ContentMirrorLimits::new(100_000, 64 * 1024 * 1024, Duration::from_secs(60)).unwrap();
     let mut tx = pool.begin().await.unwrap();
     let confirmation: Vec<u8> = sqlx::query_scalar(
-        "SELECT confirmation_id FROM unified_auth_binding_confirmation WHERE binding_id=?",
+        "SELECT confirmation_id FROM memory_binding_confirmation WHERE binding_id=?",
     )
     .bind(f.binding.as_bytes().as_slice())
     .fetch_one(&mut *tx)
@@ -280,9 +280,15 @@ async fn captures_binding_and_confirmation_revocation_history() {
         .unwrap()
         .value
         .clone();
-    sqlx::query("UPDATE unified_auth_card_rule_set_binding SET removed_at=200,removed_by=? WHERE binding_id=?")
-        .bind(f.confirmer.as_bytes().as_slice()).bind(f.binding.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-    sqlx::query("UPDATE unified_auth_binding_confirmation SET revoked_at=200,revoked_by=? WHERE confirmation_id=?")
+    sqlx::query(
+        "UPDATE memory_card_rule_set_binding SET removed_at=200,removed_by=? WHERE binding_id=?",
+    )
+    .bind(f.confirmer.as_bytes().as_slice())
+    .bind(f.binding.as_bytes().as_slice())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE memory_binding_confirmation SET revoked_at=200,revoked_by=? WHERE confirmation_id=?")
         .bind(f.confirmer.as_bytes().as_slice()).bind(&confirmation).execute(&mut *tx).await.unwrap();
     let after = capture_binding_content_in_transaction(&mut tx, &owner, limits, CAPTURE_DEADLINE)
         .await
@@ -310,7 +316,7 @@ async fn captures_binding_and_confirmation_revocation_history() {
     assert_ne!(&old_binding, new_binding);
     assert_ne!(&old_confirmation, new_confirmation);
     sqlx::query(
-        "UPDATE unified_auth_binding_confirmation SET confirmed_at_bytes=? WHERE confirmation_id=?",
+        "UPDATE memory_binding_confirmation SET confirmed_at_bytes=? WHERE confirmation_id=?",
     )
     .bind(b"01".as_slice())
     .bind(&confirmation)
@@ -671,7 +677,7 @@ async fn complete_content_snapshot_checks_each_independently_pinned_publication(
     ));
     // A valid old publication chain must not cover a changed current source,
     // even if an unauthorized writer forgot to advance its generation.
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='DISABLED' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='DISABLED' WHERE user_card_id=?")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -689,7 +695,7 @@ async fn complete_content_snapshot_checks_each_independently_pinned_publication(
         .await,
         Err(FullContentCaptureError::Unknown)
     ));
-    sqlx::query("UPDATE unified_auth_user_card SET card_state='ACTIVE' WHERE user_card_id=?")
+    sqlx::query("UPDATE memory_user_card SET status='ACTIVE' WHERE user_card_id=?")
         .bind(f.identity.user_card_id.as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -697,7 +703,7 @@ async fn complete_content_snapshot_checks_each_independently_pinned_publication(
     // A newly created card without its own publication head is not covered by
     // an otherwise complete set of independently pinned historical heads.
     let extra_card = id();
-    sqlx::query("INSERT INTO unified_auth_user_card (user_card_id,user_id,tenant_id,card_state,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
+    sqlx::query("INSERT INTO memory_user_card (user_card_id,user_id,tenant_id,status,binding_set_generation) VALUES (?,?,?,'ACTIVE',1)")
         .bind(extra_card.as_bytes().as_slice()).bind(f.identity.user_id.as_bytes().as_slice())
         .bind(f.identity.tenant_id.as_bytes().as_slice()).execute(&pool).await.unwrap();
     assert!(matches!(
@@ -713,7 +719,7 @@ async fn complete_content_snapshot_checks_each_independently_pinned_publication(
         .await,
         Err(FullContentCaptureError::Unknown)
     ));
-    sqlx::query("DELETE FROM unified_auth_user_card WHERE user_card_id=?")
+    sqlx::query("DELETE FROM memory_user_card WHERE user_card_id=?")
         .bind(extra_card.as_bytes().as_slice())
         .execute(&pool)
         .await

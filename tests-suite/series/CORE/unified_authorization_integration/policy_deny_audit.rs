@@ -198,7 +198,7 @@ async fn legacy_audit_cannot_impersonate_engine_decision() {
         session_id: input.session_id,
         resource: input.resource.clone(),
         action: input.action.clone(),
-        reason: DenyReason::MatchingDeny,
+        reason: UnifiedDenyReason::MatchingDeny,
         target_digest: input.request_digest,
         dependencies_digest: input.evidence_digest,
         decided_at: input.decided_at,

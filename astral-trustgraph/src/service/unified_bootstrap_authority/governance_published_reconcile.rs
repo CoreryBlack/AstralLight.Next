@@ -11,7 +11,7 @@ use astral_mq::{
     unified_session_fence::SessionFenceContext,
 };
 use astral_types::unified_authorization::{AuthorizationId, FencePlan, GovernanceBatch};
-use sqlx::{Connection, MySql, Row, Transaction};
+use sqlx::{MySql, Row, Transaction};
 
 use super::{
     governance_published::{recover_prepare_context_in_transaction, verify_notice_in_transaction},
@@ -31,6 +31,7 @@ pub struct FencePublishedReceipt {
     committed: CommittedFenceReceipt,
     message_id: AuthorizationId,
     wire_digest: [u8; 32],
+    pub(super) scopes: Vec<astral_types::unified_authorization::PublicationScope>,
     pub(super) deltas: Vec<astral_types::unified_authorization::SignedRuleDelta>,
     recorded_at: i64,
     pub(super) authority_instance: AuthorizationId,
@@ -43,6 +44,7 @@ pub struct RecoveredFencePublishedReceipt {
     ledger: RecoveredPublishedFenceLedger,
     message_id: AuthorizationId,
     wire_digest: [u8; 32],
+    pub(super) scopes: Vec<astral_types::unified_authorization::PublicationScope>,
     pub(super) deltas: Vec<astral_types::unified_authorization::SignedRuleDelta>,
     pub(super) authority_instance: AuthorizationId,
     pub(super) request_digest: [u8; 32],
@@ -92,48 +94,8 @@ impl UnifiedBootstrapSelfAuthority {
         plan: &FencePlan,
         request_digest: &[u8; 32],
     ) -> Result<RecoveredFencePublishedReceipt, FencePublishedReconcileError> {
-        use FencePublishedReconcileError as Error;
-        let verifier = self
-            .governance_fence_verifier
-            .as_ref()
-            .ok_or(Error::Conflict)?;
-        if !verifier.matches_membership(plan.membership()) {
-            return Err(Error::Conflict);
-        }
         let started = Instant::now();
-        let result = tokio::time::timeout(self.limits.timeout, async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *connection)
-                .await
-                .map_err(|_| Error::Unknown)?;
-            let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
-            let governance = self
-                .governance_admission_verifier()
-                .map_err(|_| Error::Unknown)?;
-            let ledger = recover_published_fence_ledger_in_transaction(
-                &mut tx,
-                &self.database,
-                plan,
-                request_digest,
-                verifier,
-                &governance,
-                self.limits.timeout,
-            )
-            .await
-            .map_err(|_| Error::Unknown)?;
-            let context =
-                recover_prepare_context_in_transaction(&mut tx, plan, ledger.created_at())
-                    .await
-                    .map_err(|_| Error::Unknown)?;
-            tx.rollback().await.map_err(|_| Error::Unknown)?;
-            drop(connection);
-            self.recover_fence_published(plan, request_digest, &context)
-                .await
-        })
-        .await
-        .unwrap_or(Err(Error::Unknown));
+        let result = self.recover_publication(plan, request_digest, None).await;
         metrics::histogram!("astral_unified_fence_published_restart_reconcile_seconds")
             .record(started.elapsed().as_secs_f64());
         metrics::counter!("astral_unified_fence_published_restart_reconcile_total", "outcome" => if result.is_ok() { "verified" } else { "unknown" }).increment(1);
@@ -149,6 +111,18 @@ impl UnifiedBootstrapSelfAuthority {
         request_digest: &[u8; 32],
         context: &SessionFenceContext,
     ) -> Result<RecoveredFencePublishedReceipt, FencePublishedReconcileError> {
+        self.recover_publication(plan, request_digest, Some(context))
+            .await
+    }
+
+    // On restart both notices and the ledger must belong to the same locked
+    // barrier. Never release and reacquire it between context recovery and verification.
+    async fn recover_publication(
+        &self,
+        plan: &FencePlan,
+        request_digest: &[u8; 32],
+        supplied: Option<&SessionFenceContext>,
+    ) -> Result<RecoveredFencePublishedReceipt, FencePublishedReconcileError> {
         use FencePublishedReconcileError as Error;
         let verifier = self
             .governance_fence_verifier
@@ -159,10 +133,7 @@ impl UnifiedBootstrapSelfAuthority {
         }
         let started = Instant::now();
         let result = tokio::time::timeout(self.limits.timeout, async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *connection)
+            let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
@@ -181,6 +152,20 @@ impl UnifiedBootstrapSelfAuthority {
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
+                let recovered;
+                let context = match supplied {
+                    Some(context) => context,
+                    None => {
+                        recovered = recover_prepare_context_in_transaction(
+                            &mut tx,
+                            plan,
+                            ledger.created_at(),
+                        )
+                        .await
+                        .map_err(|_| Error::Unknown)?;
+                        &recovered
+                    }
+                };
                 verify_notice_in_transaction(
                     &mut tx,
                     plan,
@@ -203,12 +188,24 @@ impl UnifiedBootstrapSelfAuthority {
                 )
                 .await
                 .map_err(|_| Error::Unknown)?;
-                self.verify_atomic_governance_plan(&mut tx, plan, &governance)
+                let observed = self
+                    .verify_atomic_governance_batch(
+                        &mut tx,
+                        plan.batch_id(),
+                        plan.batch_digest(),
+                        &governance,
+                    )
                     .await
                     .map_err(|_| Error::Unknown)?;
                 Ok(RecoveredFencePublishedReceipt {
                     ledger,
                     message_id: published.message_id(),
+                    scopes: observed
+                        .plan()
+                        .scopes()
+                        .iter()
+                        .map(|item| item.change().scope)
+                        .collect(),
                     deltas: published.into_rule_deltas(),
                     wire_digest,
                     authority_instance: self.instance_id,
@@ -217,6 +214,7 @@ impl UnifiedBootstrapSelfAuthority {
             }
             .await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             observed
         })
         .await
@@ -246,10 +244,7 @@ impl UnifiedBootstrapSelfAuthority {
         }
         let started = Instant::now();
         let result = tokio::time::timeout(self.limits.timeout, async {
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unknown)?;
-            connection.close_on_drop();
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                .execute(&mut *connection)
+            let mut connection = astral_db::UnifiedConnection::acquire(&self.pool)
                 .await
                 .map_err(|_| Error::Unknown)?;
             let mut tx = connection.begin().await.map_err(|_| Error::Unknown)?;
@@ -263,6 +258,7 @@ impl UnifiedBootstrapSelfAuthority {
                 )
                 .await;
             tx.rollback().await.map_err(|_| Error::Unknown)?;
+            connection.release();
             result
         })
         .await
@@ -334,12 +330,19 @@ impl UnifiedBootstrapSelfAuthority {
         )
         .await
         .map_err(|_| Error::Unknown)?;
-        self.verify_atomic_governance_commit(tx, batch, &governance)
+        let observed = self
+            .verify_atomic_governance_batch(tx, batch.batch_id(), batch.digest(), &governance)
             .await
             .map_err(|_| Error::Unknown)?;
         Ok(FencePublishedReceipt {
             committed,
             message_id: published.message_id(),
+            scopes: observed
+                .plan()
+                .scopes()
+                .iter()
+                .map(|item| item.change().scope)
+                .collect(),
             deltas: published.into_rule_deltas(),
             wire_digest,
             recorded_at: published_at,

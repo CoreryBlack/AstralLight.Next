@@ -114,20 +114,6 @@ impl UnifiedBootstrapSelfAuthority {
         fence_verifier
             .verify_plan_admission(plan, &signed, &governance_verifier)
             .map_err(|_| Error::Conflict)?;
-        let locked = lock_fence_membership_in_transaction(
-            scope.transaction(),
-            &self.database,
-            plan.membership(),
-            self.limits.timeout,
-        )
-        .await
-        .map_err(|_| Error::Unknown)?;
-        let revision = locked.cluster_revision().get();
-        let active = locked.active_barriers();
-        if active >= 4096 || revision >= u64::MAX - 1 {
-            return Err(Error::Conflict);
-        }
-        drop(locked);
         let verified = governance_verifier
             .verify_locked(scope, trusted.request(), admission, self.limits.timeout)
             .await
@@ -154,6 +140,20 @@ impl UnifiedBootstrapSelfAuthority {
         let message_id = notice.message_id();
         let membership = plan.membership();
         let material = &signed.governance_admission.material;
+        let locked = lock_fence_membership_in_transaction(
+            scope.transaction(),
+            &self.database,
+            plan.membership(),
+            self.limits.timeout,
+        )
+        .await
+        .map_err(|_| Error::Unknown)?;
+        let revision = locked.cluster_revision().get();
+        let active = locked.active_barriers();
+        if active >= 4096 || revision >= u64::MAX - 1 {
+            return Err(Error::Conflict);
+        }
+        drop(locked);
         let tx = scope.transaction();
         let updated = sqlx::query("UPDATE unified_auth_gf_cluster SET barrier_count=barrier_count+1,revision=revision+1 WHERE cluster_id=? AND revision=? AND barrier_count=? AND barrier_count<4096")
             .bind(membership.cluster_id().as_bytes().as_slice()).bind(revision).bind(active)
@@ -161,7 +161,7 @@ impl UnifiedBootstrapSelfAuthority {
         if updated.rows_affected() != 1 {
             return Err(Error::Conflict);
         }
-        sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARING',1,?,?)")
+        sqlx::query("INSERT INTO unified_auth_gf_barrier (batch_id,cluster_id,batch_digest,plan_digest,membership_generation,membership_digest,expected_nodes,scope_count,actor_user_id,actor_identity_card_id,actor_user_card_id,actor_tenant_id,target_tenant_id,request_digest,admission_scope_id,admission_scope_digest,admission_decisions_digest,admission_observed_at,admission_issued_at,admission_valid_until,admission_signature,plan_signature,barrier_state,transition_generation,created_at,updated_at,action_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARING',1,?,?,?)")
             .bind(plan.batch_id().as_bytes().as_slice()).bind(membership.cluster_id().as_bytes().as_slice())
             .bind(plan.batch_digest().as_slice()).bind(plan.digest().as_slice()).bind(membership.generation().get()).bind(membership.digest().as_slice())
             .bind(membership.members().len() as u16).bind(plan.scopes().items().len() as u16)
@@ -171,22 +171,58 @@ impl UnifiedBootstrapSelfAuthority {
             .bind(material.scope_id.as_bytes().as_slice()).bind(material.scope_digest.as_slice()).bind(material.decisions_digest.as_slice())
             .bind(material.observed_at).bind(material.issued_at).bind(material.valid_until)
             .bind(signed.governance_admission.signature.as_slice()).bind(signed.plan_signature.as_slice())
-            .bind(now).bind(now).execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
-        for (index, item) in plan.scopes().items().iter().enumerate() {
-            let (kind, tenant, aggregate) = match item {
-                FenceScope::Card { tenant, card } => ("CARD", *tenant.as_bytes(), *card.as_bytes()),
-                FenceScope::SharedRuleSet { rule_set } => {
-                    ("RULE_SET", [0; 16], *rule_set.as_bytes())
-                }
-            };
-            sqlx::query("INSERT INTO unified_auth_gf_scope (batch_id,scope_ordinal,scope_kind,tenant_id,aggregate_id) VALUES (?,?,?,?,?)")
-                .bind(plan.batch_id().as_bytes().as_slice()).bind(index as u16).bind(kind).bind(tenant.as_slice()).bind(aggregate.as_slice())
-                .execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
+            .bind(now).bind(now).bind(trusted.request().gateway().context().issued_at_ms / 1000).execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
+        // Preserve the signed ordinal and pinned member order. The two
+        // bounded inserts avoid a round trip per scope and per participant.
+        let batch = plan.batch_id();
+        let cluster = membership.cluster_id();
+        let mut scopes=sqlx::QueryBuilder::<sqlx::MySql>::new("INSERT INTO unified_auth_gf_scope (batch_id,scope_ordinal,scope_kind,tenant_id,aggregate_id) ");
+        scopes.push_values(
+            plan.scopes().items().iter().enumerate(),
+            |mut row, (index, item)| {
+                let (kind, tenant, aggregate) = match item {
+                    FenceScope::Card { tenant, card } => {
+                        ("CARD", *tenant.as_bytes(), *card.as_bytes())
+                    }
+                    FenceScope::SharedRuleSet { rule_set } => {
+                        ("RULE_SET", [0; 16], *rule_set.as_bytes())
+                    }
+                };
+                row.push_bind(batch.as_bytes().as_slice())
+                    .push_bind(index as u16)
+                    .push_bind(kind)
+                    .push_bind(tenant.to_vec())
+                    .push_bind(aggregate.to_vec());
+            },
+        );
+        if scopes
+            .build()
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .rows_affected()
+            != plan.scopes().items().len() as u64
+        {
+            return Err(Error::Conflict);
         }
-        for member in membership.members() {
-            sqlx::query("INSERT INTO unified_auth_gf_participant (cluster_id,batch_id,node_id,participant_state,row_generation,updated_at) VALUES (?,?,?,'WAITING',1,?)")
-                .bind(membership.cluster_id().as_bytes().as_slice()).bind(plan.batch_id().as_bytes().as_slice())
-                .bind(member.node_id().as_bytes().as_slice()).bind(now).execute(&mut **tx).await.map_err(|_| Error::Unknown)?;
+        let mut participants=sqlx::QueryBuilder::<sqlx::MySql>::new("INSERT INTO unified_auth_gf_participant (cluster_id,batch_id,node_id,participant_state,row_generation,updated_at) ");
+        participants.push_values(membership.members(), |mut row, member| {
+            row.push_bind(cluster.as_bytes().as_slice())
+                .push_bind(batch.as_bytes().as_slice())
+                .push_bind(member.node_id().as_bytes().to_vec())
+                .push("'WAITING'")
+                .push("1")
+                .push_bind(now);
+        });
+        if participants
+            .build()
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .rows_affected()
+            != membership.members().len() as u64
+        {
+            return Err(Error::Conflict);
         }
         sqlx::query("INSERT INTO unified_auth_gf_outbox (message_id,batch_id,transition_generation,notice_kind,wire_bytes,wire_sha256,delivery_state,lease_owner,lease_token,lease_generation,lease_until,attempt_count,available_at) VALUES (?,?,1,'PREPARE',?,?,'PENDING',NULL,NULL,0,NULL,0,?)")
             .bind(message_id.as_bytes().as_slice()).bind(plan.batch_id().as_bytes().as_slice()).bind(&wire).bind(wire_digest.as_slice()).bind(now)

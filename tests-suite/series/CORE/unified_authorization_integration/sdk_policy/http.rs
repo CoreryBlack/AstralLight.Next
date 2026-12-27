@@ -1,215 +1,6 @@
-//! Real policy and owner observations behind the isolated candidate HTTP route.
-
 use super::*;
-use astral_common::contract::ApiResponse;
-use astral_sdk::{
-    consume_unified_locked_read, AccessToken, ClientConfig, SdkClient, SdkError, UnifiedLockedRead,
-    UnifiedOnlineReadError, UnifiedReadContext, UnifiedReadGuardError, UnifiedReadOwnerError,
-};
-use astral_sdk_contracts::{DecisionOutcome, SignedUnifiedAuthorizationDecision};
-use astral_trustgraph::service::unified_bootstrap_authority::CandidateUnifiedSdkReadApi;
-use axum::{
-    body::{to_bytes, Body},
-    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
-    response::Response,
-    Router,
-};
-use tower::ServiceExt;
-
-async fn call(router: &Router, mut headers: HeaderMap, body: Vec<u8>) -> Response {
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    let mut request = Request::builder()
-        .method("POST")
-        .uri(AUTHORIZATION_PATH)
-        .body(Body::from(body))
-        .unwrap();
-    *request.headers_mut() = headers;
-    router.clone().oneshot(request).await.unwrap()
-}
-
-fn router(harness: &Harness, decision_key: &SigningKey) -> Router {
-    Arc::new(
-        CandidateUnifiedSdkReadApi::new_for_test(
-            harness.authority.clone(),
-            harness.admission.clone(),
-            "decision_key".into(),
-            decision_key.clone(),
-        )
-        .unwrap(),
-    )
-    .router_for_test()
-}
-
-#[tokio::test]
-#[ignore = "requires isolated MySQL with the current unified schema"]
-async fn sdk_allow_and_deny_responses_retain_the_local_request_fence() {
-    use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
-    let pool = isolated_pool().await;
-    for (effect, expected) in [("ALLOW", StatusCode::OK), ("DENY", StatusCode::FORBIDDEN)] {
-        let mut fixture = harness(&pool, effect).await;
-        let fence = Arc::new(LocalRequestFence::new(32, 32).unwrap());
-        let checkpoint = fence.recovery_checkpoint().unwrap();
-        fence.record_externally_reconciled(&checkpoint).unwrap();
-        let config = fixture.fault_config.take().unwrap();
-        fixture.authority = Arc::new(
-            UnifiedBootstrapSelfAuthority::new(pool.clone(), config)
-                .unwrap()
-                .with_local_request_fence(Arc::clone(&fence)),
-        );
-        let app = router(&fixture, &key());
-        let (headers, _, body) = fixture.signed_request();
-        let response = call(&app, headers, body).await;
-        assert_eq!(response.status(), expected);
-        let operation = id();
-        let scope = LocalFenceScope::Card {
-            tenant: fixture.context.identity.tenant_id,
-            card: fixture.context.identity.user_card_id,
-        };
-        fence.begin(operation, [82; 32], &[scope]).unwrap();
-        assert_eq!(fence.operation_drained(operation, [82; 32]), Ok(false));
-        let _ = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        assert_eq!(fence.operation_drained(operation, [82; 32]), Ok(true));
-        fence
-            .finish_after_external_reconciliation(operation, [82; 32])
-            .unwrap();
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
-async fn read_http_uses_live_policy_replay_owner_and_durable_deny() {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
-        .with_test_writer()
-        .try_init();
-    let pool = isolated_pool().await;
-    let allow = harness(&pool, "ALLOW").await;
-    assert!(CandidateUnifiedSdkReadApi::new_for_test(
-        allow.authority.clone(),
-        allow.admission.clone(),
-        "decision_key".into(),
-        allow.app_key.clone(),
-    )
-    .is_err());
-    let decision_key = key();
-    let app = router(&allow, &decision_key);
-    let (headers, signed, body) = allow.signed_request();
-
-    let mut forged = headers.clone();
-    forged.insert(
-        "x-gateway-context-signature",
-        HeaderValue::from_static(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        ),
-    );
-    assert_eq!(
-        call(&app, forged, body.clone()).await.status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(allow.calls.load(Ordering::SeqCst), 0);
-
-    let response = call(&app, headers.clone(), body.clone()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-    let envelope: ApiResponse<SignedUnifiedAuthorizationDecision> =
-        serde_json::from_slice(&bytes).unwrap();
-    assert!(envelope.success);
-    assert_eq!(
-        envelope.trace_id.as_deref(),
-        Some(signed.request.request_id.as_str())
-    );
-    let decision = envelope.data.unwrap();
-    assert_eq!(decision.decision.mapping_revision.len(), 64);
-    assert!(decision.decision.expires_at_ms - decision.decision.issued_at_ms <= 5_000);
-    let verified = decision
-        .verify(
-            &decision_key.verifying_key(),
-            "decision_key",
-            &signed.request,
-            now_ms(),
-        )
-        .unwrap();
-    assert_eq!(verified.outcome(), &DecisionOutcome::Allow);
-    assert_eq!(verified.scope().facts, signed.request.facts);
-
-    let calls = allow.calls.load(Ordering::SeqCst);
-    assert_eq!(
-        call(&app, headers, body).await.status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(allow.calls.load(Ordering::SeqCst), calls);
-
-    let (headers, _, body) = allow.signed_request();
-    allow
-        .changed_at
-        .store(allow.calls.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
-    assert_eq!(
-        call(&app, headers, body).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    allow.changed_at.store(0, Ordering::SeqCst);
-
-    let (headers, mut signed, _) = allow.signed_request();
-    signed.request.method = "POST".into();
-    let signed = SignedUnifiedAuthorizationRequest::sign(&allow.app_key, signed.request).unwrap();
-    assert_eq!(
-        call(&app, headers, serde_json::to_vec(&signed).unwrap())
-            .await
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-
-    assert_audited_deny(&pool).await;
-}
-
-async fn assert_audited_deny(pool: &MySqlPool) {
-    let deny = harness(pool, "DENY").await;
-    let app = router(&deny, &key());
-    let (headers, _, body) = deny.signed_request();
-    let started = std::time::Instant::now();
-    let response = call(&app, headers, body).await;
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_deny_audit WHERE resource_type=?")
-            .bind(&deny.manifest.routes[0].resource_type)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::FORBIDDEN,
-        "deny audit count {count}, owner calls {}, elapsed {:?}, audit header {:?}",
-        deny.calls.load(Ordering::SeqCst),
-        started.elapsed(),
-        response.headers().get("x-authorization-audit-id")
-    );
-    let audit: AuthorizationId = response.headers()["x-authorization-audit-id"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let durable: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unified_auth_deny_audit WHERE audit_id=?")
-            .bind(audit.as_bytes().as_slice())
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(durable, 1);
-}
-
-#[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
-async fn read_http_denial_is_audited_before_the_response() {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
-        .with_test_writer()
-        .try_init();
-    let pool = isolated_pool().await;
-    assert_audited_deny(&pool).await;
-}
+use astral_sdk::{AccessToken, ClientConfig, SdkClient, UnifiedReadContext};
+use axum::{http::StatusCode, Router};
 
 pub(super) struct LoopbackServer(tokio::task::JoinHandle<()>);
 
@@ -321,10 +112,10 @@ async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
         UnifiedWriteIntent::from_actual(request, b"owner-write", b"if-match:7").unwrap(),
     )
     .unwrap();
-    let completed = client
-        .execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &bearer)
-        .await
-        .unwrap();
+    let completed =
+        dispatch_from_independent_host(&client, &bundle, b"owner-write", b"if-match:7", &bearer)
+            .await
+            .unwrap();
     completed.validate_for(&lookup).unwrap();
     let operation_digest = bundle.write.intent.operation_digest().unwrap();
     let request_digest = bundle.authorization.request.digest().unwrap();
@@ -346,8 +137,7 @@ async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
         .unwrap();
     assert_eq!(recovery.recorded_at, completed.recorded_at);
     assert!(matches!(
-        client
-            .execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &bearer)
+        dispatch_from_independent_host(&client, &bundle, b"owner-write", b"if-match:7", &bearer)
             .await,
         Err(SdkWriteExecutionError::Unknown)
     ));
@@ -374,7 +164,7 @@ async fn sdk_business_write_and_recovery_cross_gateway_and_same_writer() {
 #[ignore = "requires isolated MySQL with the current unified schema"]
 async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
     use astral_sdk::SdkBusinessReadError;
-    use astral_sdk_axum::{ApplicationBinding, AuthenticatedActor, UnifiedReadSigningInput};
+    use astral_sdk_axum::{ApplicationBinding, AuthenticatedActor, UnifiedSigningInput};
     use astral_sdk_contracts::SignedUnifiedSdkBusinessReadRequest;
     use astral_trustgraph::service::unified_bootstrap_authority::{
         CandidateUnifiedSdkBusinessReadApi, CandidateUnifiedSdkBusinessRegistry,
@@ -658,8 +448,7 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
     let gateway = astral_gateway::CandidateUnifiedSdkBusinessGateway::new(
         &profile,
         harness.secret.clone(),
-        &trustgraph_url,
-        true,
+        astral_gateway::GatewayTarget::loopback_fixture(&trustgraph_url).unwrap(),
     )
     .unwrap()
     .router();
@@ -683,12 +472,12 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
         session_token_id: token_id.clone(),
         gateway_access_token: bearer,
     };
-    let binding = ApplicationBinding {
-        app_id: harness.manifest.app_id.clone(),
-        key_id: "app_key".into(),
-        manifest: Arc::new(harness.manifest.clone()),
-        signing_key: harness.app_key.clone(),
-    };
+    let binding = ApplicationBinding::new(
+        Arc::new(harness.manifest.clone()),
+        "app_key".into(),
+        harness.app_key.clone(),
+    )
+    .unwrap();
     let parts = axum::http::Request::builder()
         .method("GET")
         .uri("/items/7")
@@ -750,14 +539,14 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let prepared = binding
-        .prepare_unified_read(UnifiedReadSigningInput {
+        .prepare_unified_read(UnifiedSigningInput {
             request: signed.request.clone(),
             parts: &parts,
             actor: &actor,
             operation_id: &signed.request.operation_id,
             facts: &signed.request.facts,
             body: b"",
-            semantic_metadata: b"",
+            metadata: b"",
         })
         .unwrap();
     let result = prepared.dispatch(&client, 1024).await.unwrap();
@@ -824,12 +613,37 @@ async fn sdk_business_read_crosses_gateway_with_signed_audited_output() {
     assert_eq!(second_result.body, b"source:7");
     assert_eq!(second_calls.load(Ordering::SeqCst), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The registered owner changing after request construction must stop
+    // delivery even when the Gateway bearer is still well formed.
+    let api = astral_sdk_axum::UnifiedBusinessClient {
+        binding: &binding,
+        client: &client,
+    };
+    let attempt = |operation_id| astral_sdk_axum::UnifiedRequestBuildInput {
+        actor: &actor,
+        parts: &parts,
+        facts: &signed.request.facts,
+        operation_id,
+    };
+    harness.owner_data.lock().unwrap().facts.revision += 1;
+    assert!(api
+        .read(attempt("stale-owner"), b"", b"", 1024)
+        .await
+        .is_err());
+    harness.owner_data.lock().unwrap().facts.revision -= 1;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let operation = id();
     let scope = policy_engine::unified_request_fence::LocalFenceScope::Card {
         tenant: harness.context.identity.tenant_id,
         card: harness.context.identity.user_card_id,
     };
     fence.begin(operation, [86; 32], &[scope]).unwrap();
+    assert_eq!(fence.operation_drained(operation, [86; 32]), Ok(true));
+    assert!(api
+        .read(attempt("closed-generation"), b"", b"", 1024)
+        .await
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(fence.operation_drained(operation, [86; 32]), Ok(true));
     sqlx::query("DROP TABLE unified_rehearsal_sdk_target")
         .execute(&pool)
@@ -903,9 +717,14 @@ async fn sdk_business_write_denial_carries_exact_durable_audit() {
         UnifiedWriteIntent::from_actual(request, b"owner-write", b"if-match:7").unwrap(),
     )
     .unwrap();
-    let audit = match client
-        .execute_unified_business_write(&bundle, b"owner-write", b"if-match:7", &bearer)
-        .await
+    let audit = match dispatch_from_independent_host(
+        &client,
+        &bundle,
+        b"owner-write",
+        b"if-match:7",
+        &bearer,
+    )
+    .await
     {
         Err(SdkWriteExecutionError::Denied { audit_id }) => {
             audit_id.parse::<AuthorizationId>().unwrap()
@@ -930,21 +749,6 @@ async fn sdk_business_write_denial_carries_exact_durable_audit() {
         .await
         .unwrap();
 }
-
-struct LockedOwnerRead<'a>(std::sync::MutexGuard<'a, OwnerData>);
-
-impl UnifiedLockedRead for LockedOwnerRead<'_> {
-    type Output = String;
-
-    fn facts(&self) -> &UnifiedResourceFacts {
-        &self.0.facts
-    }
-
-    fn read(self) -> Result<Self::Output, UnifiedReadOwnerError> {
-        Ok(self.0.value.clone())
-    }
-}
-
 fn local_context<'a>(
     harness: &'a Harness,
     subject: &'a ExternalSubject,
@@ -959,109 +763,4 @@ fn local_context<'a>(
         action: "read",
         body: b"",
     }
-}
-
-#[tokio::test]
-#[ignore = "requires guarded run-owned MySQL 8 with the current unified schema"]
-async fn sdk_gateway_and_authority_read_chain_rechecks_the_live_session() {
-    let pool = isolated_pool().await;
-    let harness = harness(&pool, "ALLOW").await;
-    let decision_key = key();
-    let (trustgraph_url, _trustgraph) = serve(router(&harness, &decision_key)).await;
-    let (profile, bearer) = super::super::sdk_mapping_governance::gateway_bearer(
-        &pool,
-        &harness.context,
-        harness.context.token_expires_at,
-    )
-    .await;
-    let gateway = astral_gateway::unified_sdk_router_for_test(
-        &profile,
-        harness.secret.clone(),
-        &trustgraph_url,
-    )
-    .unwrap();
-    let (gateway_url, _gateway) = serve(gateway).await;
-    let config = ClientConfig::new(
-        gateway_url.parse().unwrap(),
-        Duration::from_secs(30),
-        64 * 1024,
-        "decision_key",
-        decision_key.verifying_key(),
-    )
-    .with_insecure_loopback_http(true);
-    let client = SdkClient::new(config).unwrap();
-    let bearer = AccessToken::new(bearer).unwrap();
-    let (_, signed, _) = harness.signed_request();
-    let subject = ExternalSubject {
-        issuer: "issuer.example".into(),
-        subject: "subject-1".into(),
-    };
-    let token_id = harness.context.token_id.to_string();
-    let data = client
-        .authorize_and_read_unified(
-            &signed,
-            &bearer,
-            local_context(&harness, &subject, &token_id),
-            || async { Ok(LockedOwnerRead(harness.owner_data.lock().unwrap())) },
-        )
-        .await
-        .unwrap();
-    assert_eq!(data, "business-owner data");
-    let calls = harness.calls.load(Ordering::SeqCst);
-    assert!(matches!(
-        client.authorize_unified(&signed, &bearer).await,
-        Err(SdkError::HttpStatus(StatusCode::CONFLICT))
-    ));
-    assert_eq!(harness.calls.load(Ordering::SeqCst), calls);
-
-    let (_, stale_request, _) = harness.signed_request();
-    let stale_proof = client
-        .authorize_unified(&stale_request, &bearer)
-        .await
-        .unwrap();
-    harness.owner_data.lock().unwrap().facts.revision += 1;
-    assert_eq!(
-        consume_unified_locked_read(
-            stale_proof,
-            &stale_request.request,
-            local_context(&harness, &subject, &token_id),
-            LockedOwnerRead(harness.owner_data.lock().unwrap()),
-        ),
-        Err(UnifiedReadGuardError::TargetChanged)
-    );
-    // Fault injection only in the disposable database: the Gateway still has
-    // a valid JWT, so the downstream session owner must prevent an ALLOW.
-    let changed =
-        sqlx::query("UPDATE unified_auth_access_token SET token_state='REVOKED' WHERE token_id=?")
-            .bind(harness.context.token_id.as_bytes().as_slice())
-            .execute(&pool)
-            .await
-            .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
-    let (_, signed, _) = harness.signed_request();
-    let mut request = signed.request;
-    request.facts.revision = harness.owner_data.lock().unwrap().facts.revision;
-    let signed = SignedUnifiedAuthorizationRequest::sign(&harness.app_key, request).unwrap();
-    assert_eq!(
-        signed.request.facts,
-        harness.owner_data.lock().unwrap().facts
-    );
-    let acquired = AtomicBool::new(false);
-    assert!(matches!(
-        client
-            .authorize_and_read_unified(
-                &signed,
-                &bearer,
-                local_context(&harness, &subject, &token_id),
-                || async {
-                    acquired.store(true, Ordering::SeqCst);
-                    Ok(LockedOwnerRead(harness.owner_data.lock().unwrap()))
-                },
-            )
-            .await,
-        Err(UnifiedOnlineReadError::Sdk(SdkError::HttpStatus(
-            StatusCode::SERVICE_UNAVAILABLE
-        )))
-    ));
-    assert!(!acquired.load(Ordering::SeqCst));
 }

@@ -17,6 +17,11 @@ use tokio::{net::TcpListener, process::Child};
 const FRESH_SCHEMA: &str =
     include_str!("../../../../../astral-db/fresh-schema/unified_authorization.sql");
 
+fn generation_probe_enabled() -> bool {
+    std::env::var("ASTRAL_GENERATION_PROBE").is_ok_and(|s| s == "1")
+        || std::env::var("CASE3A_PARTITION").as_deref() == Ok("pressure")
+}
+
 struct TemporaryFiles(PathBuf, Mutex<Option<(PathBuf, Arc<Vec<String>>)>>);
 
 impl TemporaryFiles {
@@ -59,16 +64,39 @@ impl TemporaryFiles {
         }
     }
 
+    /// Count client-originated node RPCs on every process. Use the same
+    /// measurement before and after reads. Background votes and log
+    /// replication deliberately continue throughout this experiment.
+    fn generation_rpcs(&self) -> usize {
+        use std::io::BufRead;
+        ["composite-a", "composite-b", "composite-c"]
+            .iter()
+            .map(|node| {
+                let log = std::fs::File::open(self.0.join(format!("{node}.log"))).unwrap();
+                std::io::BufReader::new(log)
+                    .lines()
+                    .map(|l| l.unwrap())
+                    .filter(|l| l.contains("generation client RPC"))
+                    .count()
+            })
+            .sum()
+    }
+
     // Extract only the phase and timing of coordination events. Under
     // pressure, subsequent HTTP failures can hide the first cause of a stop.
-    fn report_partition_events(&self, name: &str) {
+    fn report_generation_events(&self, name: &str) {
         use std::io::BufRead;
         let Ok(log) = std::fs::File::open(self.0.join(format!("{name}.log"))) else {
             return;
         };
         let mut recent = std::collections::VecDeque::new();
+        let mut timings = std::collections::BTreeMap::<String, (Vec<u64>, usize)>::new();
+        let mut samples = 0;
         for line in std::io::BufReader::new(log).lines().map_while(Result::ok) {
-            if !line.contains("partition") && !line.contains("fence_node") {
+            if !line.contains("generation")
+                && !line.contains("fence_node")
+                && !line.contains("partition")
+            {
                 continue;
             }
             let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -78,17 +106,44 @@ impl TemporaryFiles {
             let Some(message) = fields["message"].as_str() else {
                 continue;
             };
+            if message == "generation timing" {
+                let (Some(phase), Some(ns), Some(completed)) = (
+                    fields["phase"].as_str(),
+                    fields["elapsed_ns"].as_u64(),
+                    fields["completed"].as_bool(),
+                ) else {
+                    continue;
+                };
+                if samples >= 16384
+                    || phase.len() > 64
+                    || !phase
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    eprintln!("GENERATION_PROBE_LIMIT {name}");
+                    break;
+                }
+                samples += 1;
+                let (durations, unfinished) = timings.entry(phase.to_owned()).or_default();
+                if completed {
+                    durations.push(ns)
+                } else {
+                    *unfinished += 1
+                }
+                if let Some(op) = fields["operation"]
+                    .as_str()
+                    .filter(|v| uuid::Uuid::parse_str(v).is_ok())
+                {
+                    eprintln!("GENERATION_POINT node={name} operation={op} phase={phase} elapsed_ns={ns} completed={completed}");
+                }
+                continue;
+            }
             if !matches!(
                 message,
-                "partition read baseline"
-                    | "partition read lease observation"
-                    | "partition read continuity lost"
-                    | "partition read renewal blocked"
-                    | "partition lease unavailable"
-                    | "partition publisher advanced after all applied"
-                    | "mixed recovery lease member check failed"
-                    | "mixed local service lease update rejected"
-                    | "owned mixed candidate service lease renewal failed"
+                "verified generation baseline"
+                    | "cannot install committed generation cut"
+                    | "rejected persistence delta"
+                    | "generation admission: trusted kernel sample unavailable"
                     | "governance publication delivery failed"
                     | "governance publication observation failed"
                     | "governance publication content failed"
@@ -97,15 +152,30 @@ impl TemporaryFiles {
             ) {
                 continue;
             }
-            let result = serde_json::json!({"node":name,"time":event["timestamp"],"event":message,
-                "stage":fields["stage"],"preparing":fields["preparing"],"outcome":fields["outcome"],"elapsed_ms":fields["elapsed_ms"],"epoch":fields["epoch"]});
             if recent.len() == 36 {
                 recent.pop_front();
             }
-            recent.push_back(result);
+            recent.push_back(
+                serde_json::json!({"node":name,"time":event["timestamp"],"event":message,
+                "position":fields["position"],"activation":fields["activation"]}),
+            );
         }
         for item in recent {
-            eprintln!("COORDINATION {item}");
+            eprintln!("COORDINATION {item}")
+        }
+        for (phase, (mut completed, unfinished)) in timings {
+            completed.sort_unstable();
+            let n = completed.len();
+            let percentile = |p: usize| {
+                completed
+                    .get((n * p).div_ceil(100).saturating_sub(1))
+                    .copied()
+            };
+            eprintln!(
+                "GENERATION_NS {}",
+                serde_json::json!({"node":name,"phase":phase,
+                "count":n,"unfinished":unfinished,"p50":percentile(50),"p95":percentile(95),"p99":percentile(99),"max":completed.last()})
+            );
         }
     }
 
@@ -125,68 +195,43 @@ impl TemporaryFiles {
 impl Drop for TemporaryFiles {
     fn drop(&mut self) {
         self.export_logs();
-        if std::thread::panicking() {
+        if std::thread::panicking() || generation_probe_enabled() {
             for name in [
-                "trustgraph",
-                "trustgraph-two",
-                "trustgraph-restart",
-                "trustgraph-two-restart",
+                "composite-a",
+                "composite-b",
+                "composite-c",
+                "composite-restart",
             ] {
-                self.report_partition_events(name);
+                self.report_generation_events(name);
             }
         }
-        for name in [
-            "application.yaml",
-            "manifest.json",
-            "root-schedule",
-            "rollback-signer",
-            "session-fence-node-one-restart.json",
-            "session-fence-node-one.json",
-            "session-fence-node-two.json",
-            "session-barrier-identity.json",
-            "trustgraph.log",
-            "trustgraph-two.log",
-            "trustgraph-two-restart.log",
-            "session-fence-node-two-restart.json",
-            "trustgraph-restart.log",
-            "identity.log",
-            "identity-two.log",
-            "gateway.log",
-            "gateway-two.log",
-            "invalid.log",
-            "invalid-schema.log",
-            "invalid-fence-identity.log",
-            "invalid-fence-trustgraph.log",
-            "invalid-revocation-profile-identity.log",
-            "invalid-revocation-profile-gateway.log",
-        ] {
-            let path = self.0.join(name);
-            if name.ends_with(".log") {
-                let _ = std::fs::remove_file(path.with_extension("stderr"));
-            }
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = std::fs::remove_dir(&self.0);
+        // Private, randomly created per-test directory. This also removes
+        // failed-start journals and SDK-only test material on unwinding.
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-async fn await_session_applied(
-    pool: &sqlx::MySqlPool,
-    operation: AuthorizationId,
-    first: &mut Service,
-    second: &mut Service,
-) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let applied: i64 = sqlx::query_scalar("SELECT CAST(COUNT(DISTINCT node_id) AS SIGNED) FROM unified_auth_sf_ack_history WHERE operation_id=? AND ack_phase='APPLIED'")
-                .bind(operation.as_bytes().as_slice()).fetch_one(pool).await.unwrap();
-            if applied == 2 { break; }
-            for node in [&mut *first, &mut *second] {
-                assert!(node.child.try_wait().unwrap().is_none(), "session APPLIED failed: {}", node.diagnostics());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.expect("both TrustGraph nodes did not attest session APPLIED");
+fn verified_claims(
+    access: &str,
+    secret: &str,
+) -> astral_common::unified_gateway::UnifiedAccessClaims {
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.set_audience(&["gateway"]);
+    validation.validate_nbf = true;
+    validation.leeway = 0;
+    jsonwebtoken::decode::<astral_common::unified_gateway::UnifiedAccessClaims>(
+        access,
+        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .unwrap()
+    .claims
+}
+
+fn issuer_boot(access: &str, secret: &str) -> AuthorizationId {
+    let claims = verified_claims(access, secret);
+    let boot = Uuid::parse_str(claims.issuer.strip_prefix("identity/").unwrap()).unwrap();
+    AuthorizationId::from_bytes(*boot.as_bytes())
 }
 
 struct Service {
@@ -222,7 +267,13 @@ impl Service {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(120);
+        // Serialized ownership recovery precedes the 180s witnessed rendezvous.
+        let deadline = Instant::now()
+            + Duration::from_secs(if self.name.starts_with("composite-") {
+                300
+            } else {
+                120
+            });
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!(
@@ -275,10 +326,6 @@ impl Service {
         );
     }
 
-    async fn stop(mut self) {
-        self.stop_graceful().await;
-    }
-
     /// Request graceful shutdown but return the observed exit instead of
     /// panicking. Used by R2 cleanup for a peer that may already be in a
     /// failed worker state after PUBLISHED rejection; the scenario assertions
@@ -302,7 +349,7 @@ impl Service {
     }
 }
 
-fn binary(name: &str) -> PathBuf {
+fn binary() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let target = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -310,7 +357,7 @@ fn binary(name: &str) -> PathBuf {
         .canonicalize()
         .unwrap();
     // Never report a release run against leftover debug services, or vice
-    // versa. The runner and all three binaries must share one build profile.
+    // versa. The runner and all three processes must share one build profile.
     let runner = std::env::current_exe().unwrap().canonicalize().unwrap();
     let target = ["debug", "release"]
         .into_iter()
@@ -318,9 +365,9 @@ fn binary(name: &str) -> PathBuf {
         .find(|dir| runner.starts_with(dir))
         .expect("the test binary must be inside the selected Cargo target");
     let path = target
-        .join(name)
+        .join("astral-single-node")
         .canonicalize()
-        .expect("build the service binaries before this test");
+        .expect("build the combined service before this test");
     assert_eq!(path.parent(), Some(target.as_path()));
     path
 }
@@ -328,7 +375,6 @@ fn binary(name: &str) -> PathBuf {
 fn spawn(
     temporary: &TemporaryFiles,
     name: &'static str,
-    executable: &str,
     address: std::net::SocketAddr,
     variables: &[(String, String)],
     redactions: Arc<Vec<String>>,
@@ -344,9 +390,12 @@ fn spawn(
             .open(path)
             .unwrap()
     };
-    let sdk = temporary.0.join("payment-test-keys").is_file()
-        && matches!(executable, "astral-trustgraph" | "astral-gateway");
-    let mut command = if sdk {
+    let sdk = temporary.0.join("payment-test-keys").is_file();
+    let paired = name == "composite-b" && paired::coordinator();
+    let mut command = if paired {
+        assert!(!sdk);
+        paired::controller(temporary, variables)
+    } else if sdk {
         let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--ignored",
@@ -356,21 +405,39 @@ fn spawn(
         ]);
         cmd
     } else {
-        tokio::process::Command::new(binary(executable))
+        tokio::process::Command::new(binary())
     };
-    command.env_clear();
-    if sdk {
-        command.env("PAYMENT_ROLE", executable);
-    }
-    if executable == "astral-trustgraph"
-        && env::var("CASE3A_PARTITION").as_deref() == Ok("pressure")
-    {
-        command.env("ASTRAL_TEST_RULE_LIFETIME", "1");
+    if !paired {
+        command.env_clear();
+        if sdk {
+            for name in [
+                "ASTRAL_SDK_BUSINESS_DATABASE_URL",
+                "ASTRAL_SDK_BUSINESS_SERVER_ID",
+                "ASTRAL_SDK_BUSINESS_DATABASE_NAME",
+            ] {
+                command.env(name, env::var(name).unwrap());
+            }
+        }
+        let restart = name == "composite-restart";
+        let wal = temporary.0.join(if restart { "composite-a" } else { name });
+        if !restart {
+            std::fs::DirBuilder::new().mode(0o700).create(&wal).unwrap();
+        }
+        command.env("ASTRAL_GENERATION_STATE_DIR", wal).env(
+            "ASTRAL_GENERATION_GENESIS",
+            if restart { "false" } else { "true" },
+        );
+        if name.starts_with("composite-")
+            && env::var("CASE3A_PARTITION").as_deref() == Ok("pressure")
+        {
+            command.env("ASTRAL_TEST_RULE_LIFETIME", "1");
+        }
+        command
+            .envs(variables.iter().map(|(key, value)| (key, value)))
+            .env("LISTEN_ADDR", address.to_string());
     }
     command
         .current_dir(&temporary.0)
-        .envs(variables.iter().map(|(key, value)| (key, value)))
-        .env("LISTEN_ADDR", address.to_string())
         .stdout(Stdio::from(capture(&path)))
         .stderr(Stdio::from(capture(&path.with_extension("stderr"))))
         .kill_on_drop(true);
@@ -396,9 +463,9 @@ fn random_signing_seed(label: u8) -> (String, String) {
     )
 }
 
-async fn free_addresses() -> [std::net::SocketAddr; 7] {
-    let mut listeners = Vec::with_capacity(7);
-    for _ in 0..7 {
+async fn free_addresses() -> [std::net::SocketAddr; 3] {
+    let mut listeners = Vec::with_capacity(3);
+    for _ in 0..3 {
         listeners.push(
             TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -410,45 +477,15 @@ async fn free_addresses() -> [std::net::SocketAddr; 7] {
 
 #[path = "cluster.rs"]
 mod cluster;
-
-// Only retry a read with the exact server-issued cold-start hint. No
-// mutation, steady-state wave or post-commit revocation probe uses this path.
-async fn initialized_get(request: reqwest::RequestBuilder, expect_cold: bool) -> reqwest::Response {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        for attempt in 0..12 {
-            let response = request.try_clone().unwrap().send().await.unwrap();
-            let cold = response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                && response
-                    .headers()
-                    .get_all(reqwest::header::RETRY_AFTER)
-                    .iter()
-                    .map(|v| v.as_bytes())
-                    .eq([b"1".as_slice()]);
-            if attempt == 0 && expect_cold {
-                assert!(
-                    cold,
-                    "first authenticated request must only enqueue a baseline, HTTP {}",
-                    response.status()
-                );
-            }
-            if !cold {
-                return response;
-            }
-            drop(response);
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        panic!("partition did not initialize after 12 cold responses")
-    })
-    .await
-    .expect("partition initialization timed out")
-}
+#[path = "paired.rs"]
+mod paired;
 
 async fn deny_profile(
     spec: &UnifiedInitialSpec,
     mut rules: serde_json::Value,
     now: i64,
-    pool: &MySqlPool,
-) -> (AuthorizationId, serde_json::Value, [u8; 32], String, String) {
+    _pool: &MySqlPool,
+) -> (AuthorizationId, serde_json::Value, String) {
     let timestamp = now.to_string();
     let original_hash = rule_set_version_digest(
         spec.rule_version.as_bytes(),
@@ -471,12 +508,7 @@ async fn deny_profile(
     }
     let content = rules.to_string();
     let version = "v2";
-    let next_hash =
-        rule_set_version_digest(version.as_bytes(), content.as_bytes(), timestamp.as_bytes());
-    let confirmed_at: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
-        .fetch_one(pool)
-        .await
-        .unwrap();
+
     let batch_id = id();
     let change = serde_json::json!({
         "schemaVersion": 1, "batchId": batch_id, "targetTenantId": spec.tenant_id,
@@ -485,13 +517,12 @@ async fn deny_profile(
                 "currentVersion": spec.rule_version, "currentHash": hex::encode(original_hash)},
             "expectedBindingSet": null,
             "action": {"kind": "REPLACE_RULE_SET_VERSION", "ruleSetId": spec.rule_set_id,
-                "version": version, "content": content, "timestamp": timestamp,
-                "hash": hex::encode(next_hash), "confirmation": {
-                    "confirmationId": id(), "affectedScope": "tenant", "confirmedAt": confirmed_at.to_string()
+                "version": version, "content": content, "confirmation": {
+                    "confirmationId": id(), "affectedScope": "tenant"
                 }}
         }]
     });
-    (batch_id, change, next_hash, content, timestamp)
+    (batch_id, change, content)
 }
 
 #[tokio::test]
@@ -500,9 +531,125 @@ async fn real_services_start_with_only_unified_schema_and_enforce_session_state(
     run_services(ServiceRun::Configured).await;
 }
 
+#[tokio::test]
+#[ignore = "requires run-owned MySQL, witness, RabbitMQ and composite binaries"]
+async fn composite_nodes_require_root_and_issuer_affinity() {
+    run_services(ServiceRun::Composite).await;
+}
+
+#[tokio::test]
+#[ignore = "requires run-owned MySQL, witness, RabbitMQ and composite binaries"]
+async fn composite_restart_and_governance() {
+    run_services(ServiceRun::Recovery).await;
+}
+
+#[path = "composite_business.rs"]
+mod composite_business;
+#[path = "source_link.rs"]
+mod source_link;
+
+#[tokio::test]
+#[ignore = "requires run-owned loopback MySQL, witness, RabbitMQ and composite binaries"]
+async fn composite_source_partition_preserves_qualified_reads() {
+    run_services(ServiceRun::SourcePartition).await;
+}
+
+#[path = "disputed_edits.rs"]
+mod disputed_edits;
+#[tokio::test]
+#[ignore = "requires isolated MySQL, witness, RabbitMQ and three generation nodes"]
+async fn composite_disputed_edits() {
+    run_services(ServiceRun::Disputes).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated live business writer, witness, Rabbit and three composite SDK processes"]
+async fn composite_sdk_payment() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::Normal)).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated SDK business writer, MySQL pair, Rabbit and three generation nodes"]
+async fn composite_sdk_staged_revocation() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::Staged)).await;
+}
+
+#[tokio::test]
+#[ignore = "three composite SDK processes and disposable isolated services"]
+async fn composite_sdk_crash_before_commit() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::BeforeCommit)).await;
+}
+#[tokio::test]
+#[ignore = "three composite SDK processes and disposable isolated services"]
+async fn composite_sdk_crash_after_commit() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::AfterCommit)).await;
+}
+
+#[path = "sdk_faults.rs"]
+mod sdk_faults;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated three-node RabbitMQ, MySQL business writer and archive pair"]
+async fn composite_sdk_propagation_window() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::Window)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated three-node RabbitMQ, MySQL business writer and archive pair"]
+async fn composite_case_3b_issue22_same_second_missing_order_evidence() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::Hold)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated three-node RabbitMQ, MySQL business writer and archive pair"]
+async fn composite_sdk_commit_reply_lost() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::CommitLost)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated three-node RabbitMQ, MySQL business writer and archive pair"]
+async fn composite_case_3b_full_g_governance_lost_reply() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::HttpLost)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "fresh three-node services, isolated RabbitMQ and three MySQL writers"]
+async fn composite_case_3b_issue22_same_second_status_first() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::RevokeFirst)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "fresh three-node services, isolated RabbitMQ and three MySQL writers"]
+async fn composite_case_3b_issue22_same_second_payment_first() {
+    run_services(ServiceRun::Sdk(sdk_faults::Mode::PaymentFirst)).await;
+}
+
+#[path = "issuer_rotation.rs"]
+mod issuer_rotation;
+#[tokio::test]
+#[ignore = "requires isolated MySQL, witness, RabbitMQ and three generation nodes"]
+async fn composite_rotations_require_issuer_activation() {
+    run_services(ServiceRun::Rotations).await;
+}
+
+#[path = "offline.rs"]
+mod offline;
+#[tokio::test]
+#[ignore = "run-owned MySQL pair, RabbitMQ and externally controlled database outage"]
+async fn composite_offline_http() {
+    assert_eq!(env::var("ASTRAL_OFFLINE_HTTP").as_deref(), Ok("1"));
+    run_services(ServiceRun::Offline).await
+}
 enum ServiceRun<'a> {
+    Offline,
+    Mapping(&'a cluster::Cluster),
+    Rotations,
+    Sdk(sdk_faults::Mode),
+    Disputes,
+    SourcePartition,
+    Recovery,
+    Composite,
     Configured,
-    Sessions(&'a cluster::Cluster),
     Partition(&'a cluster::Cluster),
     R2ProcessPublishedGap(&'a cluster::Cluster),
     R2ProcessDelayedStop(&'a cluster::Cluster),
@@ -512,8 +659,15 @@ enum ServiceRun<'a> {
 
 async fn run_services(run: ServiceRun<'_>) {
     let experiment = match run {
-        ServiceRun::Configured => None,
-        ServiceRun::Sessions(c)
+        ServiceRun::Configured
+        | ServiceRun::Offline
+        | ServiceRun::Rotations
+        | ServiceRun::Disputes
+        | ServiceRun::Sdk(_)
+        | ServiceRun::Composite
+        | ServiceRun::Recovery
+        | ServiceRun::SourcePartition => None,
+        ServiceRun::Mapping(c)
         | ServiceRun::Partition(c)
         | ServiceRun::R2ProcessPublishedGap(c)
         | ServiceRun::R2ProcessDelayedStop(c)
@@ -560,8 +714,19 @@ async fn run_services(run: ServiceRun<'_>) {
             env::var("ASTRAL_WITNESS_TEST_DATABASE").unwrap(),
         )
     };
-    let broker_url = rabbit_url.clone();
     sqlx::raw_sql(FRESH_SCHEMA).execute(&pool).await.unwrap();
+    for ddl in [
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../astral-db/fresh-schema/monitor.sql"
+        )),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../astral-db/fresh-schema/monitor_operation.sql"
+        )),
+    ] {
+        sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
+    }
     let authority =
         UnifiedDatabaseAuthority::new(server.parse().unwrap(), database.clone()).unwrap();
     let now: i64 = sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP() AS SIGNED)")
@@ -585,6 +750,9 @@ async fn run_services(run: ServiceRun<'_>) {
                 "effect": "ALLOW", "ownerScope": "all"
             }));
     }
+    if matches!(run, ServiceRun::Mapping(_)) {
+        cluster::mapping::register(&mut spec, &mut rules);
+    }
     if experiment.is_some() && env::var("CASE3A_PARTITION").as_deref() == Ok("pressure") {
         let rows = rules["rules"].as_array_mut().unwrap();
         for i in rows.len()..512 {
@@ -593,7 +761,8 @@ async fn run_services(run: ServiceRun<'_>) {
     }
     let payment_run = matches!(
         run,
-        ServiceRun::R2ProcessPublishedGap(_)
+        ServiceRun::Sdk(_)
+            | ServiceRun::R2ProcessPublishedGap(_)
             | ServiceRun::R2ProcessDelayedStop(_)
             | ServiceRun::R2ProcessAppliedRestart(_)
             | ServiceRun::R2ProcessReleaseBoth(_)
@@ -643,6 +812,41 @@ async fn run_services(run: ServiceRun<'_>) {
     let mut seed = [0u8; 32];
     seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let business = if payment_run {
+        let name = env::var("ASTRAL_SDK_BUSINESS_DATABASE_NAME").unwrap();
+        assert!(name.starts_with("astral_rehearsal_") && name.ends_with("_business"));
+        let endpoint = UnifiedDatabaseAuthority::new(
+            env::var("ASTRAL_SDK_BUSINESS_SERVER_ID")
+                .unwrap()
+                .parse()
+                .unwrap(),
+            name,
+        )
+        .unwrap();
+        assert_ne!(authority.server_id(), endpoint.server_id());
+        let pool = MySqlPool::connect(&env::var("ASTRAL_SDK_BUSINESS_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        endpoint.verify_in_tx(&mut tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        for ddl in FRESH_SCHEMA.split(';') {
+            if let Some((_, table)) = ddl.split_once("CREATE TABLE ") {
+                if table.starts_with("unified_auth_sdk_")
+                    || table.starts_with("unified_auth_sensitive_read_audit ")
+                    || table.starts_with("unified_auth_deny_audit ")
+                {
+                    sqlx::raw_sql(&format!("CREATE TABLE {table}"))
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        Some((pool, endpoint))
+    } else {
+        None
+    };
     let payments = if payment_run {
         let identity = astral_types::unified_authorization::CandidateIdentity {
             user_id: spec.admin_user_id,
@@ -652,10 +856,10 @@ async fn run_services(run: ServiceRun<'_>) {
         };
         Some(
             crate::snapshot::sdk_policy::payment_process::Payments::prepare(
-                &pool,
+                &business.as_ref().unwrap().0,
                 identity,
                 seed,
-                authority.fingerprint(),
+                business.as_ref().unwrap().1.fingerprint(),
             )
             .await,
         )
@@ -694,9 +898,14 @@ async fn run_services(run: ServiceRun<'_>) {
     let (session_identity_seed, session_identity_public) = random_signing_seed(1);
     let (fence_node_one_seed, fence_node_one_public) = random_signing_seed(2);
     let (fence_node_two_seed, fence_node_two_public) = random_signing_seed(3);
+    let fence_node_three = Uuid::new_v4();
+    let (fence_node_three_seed, fence_node_three_public) = random_signing_seed(4);
+    // Logical placement for the process fixture. This test cannot attest
+    // to three independent physical machines.
     let fence_member_manifest = serde_json::json!([
-        {"nodeId": fence_node_one.to_string(), "verificationKey": fence_node_one_public},
-        {"nodeId": fence_node_two.to_string(), "verificationKey": fence_node_two_public},
+        {"nodeId": fence_node_one.to_string(), "verificationKey": fence_node_one_public,"failureDomain":Uuid::new_v4()},
+        {"nodeId": fence_node_two.to_string(), "verificationKey": fence_node_two_public,"failureDomain":Uuid::new_v4()},
+        {"nodeId": fence_node_three.to_string(), "verificationKey": fence_node_three_public,"failureDomain":Uuid::new_v4()},
     ]);
     let fence_membership = serde_json::json!({
         "clusterId": fence_cluster.to_string(),
@@ -727,6 +936,16 @@ async fn run_services(run: ServiceRun<'_>) {
         }))
         .unwrap(),
     );
+    let fence_manifest_three = temporary.write(
+        "session-fence-node-three.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "clusterId":fence_membership["clusterId"],"membershipGeneration":1u64,
+            "members":fence_member_manifest,
+            "nodeId":fence_node_three.to_string(),"incarnationId":Uuid::new_v4().to_string(),
+            "nodeGeneration":1u64,
+        }))
+        .unwrap(),
+    );
     let barrier_manifest = temporary.write(
         "session-barrier-identity.json",
         &serde_json::to_vec(&fence_membership).unwrap(),
@@ -744,7 +963,37 @@ async fn run_services(run: ServiceRun<'_>) {
         }))
         .unwrap(),
     );
+    let source_link = if matches!(run, ServiceRun::SourcePartition | ServiceRun::Recovery) {
+        Some(tokio::join!(
+            source_link::SourceLink::connect(&db_url),
+            source_link::SourceLink::connect(&witness_url)
+        ))
+    } else {
+        None
+    };
+    let mapping = if let ServiceRun::Mapping(lab) = run {
+        Some(
+            cluster::mapping::Deployment::prepare(
+                &lab.source,
+                &authority,
+                spec.tenant_id,
+                &temporary,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let db_url = mapping.as_ref().map(|m| m.writer.clone()).unwrap_or(db_url);
     let redactions = Arc::new(vec![
+        source_link
+            .as_ref()
+            .map(|(link, _)| link.url.clone())
+            .unwrap_or_default(),
+        source_link
+            .as_ref()
+            .map(|(_, link)| link.url.clone())
+            .unwrap_or_default(),
         witness_url.clone(),
         db_url.clone(),
         rabbit_url.clone(),
@@ -758,8 +1007,17 @@ async fn run_services(run: ServiceRun<'_>) {
         experiment.map(|c| c.via_gate.clone()).unwrap_or_default(),
         experiment.map(|c| c.via_first.clone()).unwrap_or_default(),
     ]);
-    let [trustgraph_addr, identity_addr, gateway_addr, invalid_addr, trustgraph_two_addr, gateway_two_addr, identity_two_addr] =
-        free_addresses().await;
+    let [gateway_addr, invalid_addr, mut gateway_two_addr] = free_addresses().await;
+    if paired::coordinator() {
+        assert!(matches!(
+            run,
+            ServiceRun::Composite
+                | ServiceRun::Recovery
+                | ServiceRun::Disputes
+                | ServiceRun::Rotations
+        ));
+        gateway_two_addr = paired::address();
+    }
     let variables: Vec<(String, String)> = [
         (
             "ASTRAL_UNIFIED_WITNESS_SERVER_ID",
@@ -778,8 +1036,7 @@ async fn run_services(run: ServiceRun<'_>) {
         ("APP_PROFILE", "test".into()),
         (
             "RUST_LOG",
-            "error,astral_db=warn,astral_db::unified_partition_lease=debug,policy_engine::engine::unified=debug,astral_trustgraph::runtime::unified_runtime=info,astral_trustgraph::service::unified_bootstrap_authority::partition_reads=debug,astral_trustgraph::service::unified_governance_fence_node::published=info"
-                .into(),
+            format!("error,astral::generation_rpc=debug,astral::governance_progress=debug,astral_db=warn,astral_generation=info,policy_engine::engine::unified=debug,astral_trustgraph::runtime::unified_runtime=debug,astral_trustgraph::service::unified_bootstrap_authority::replica_reads=debug,astral_trustgraph::service::unified_governance_fence_node::published=info{}",if generation_probe_enabled() || matches!(run, ServiceRun::Disputes | ServiceRun::Sdk(_)){",astral::generation_phase=debug"}else{""}),
         ),
         ("METRICS_LISTEN_ADDR", "".into()),
         ("ASTRAL_UNIFIED_DISTRIBUTED_RUNTIME_ENABLED", "true".into()),
@@ -814,7 +1071,7 @@ async fn run_services(run: ServiceRun<'_>) {
             format!("node-{}", Uuid::new_v4().simple()),
         ),
         ("DATABASE_URL", db_url.clone()),
-        ("RABBITMQ_URL", rabbit_url),
+        ("RABBITMQ_URL", rabbit_url.clone()),
         ("ASTRAL_UNIFIED_DATABASE_URL", db_url),
         ("ASTRAL_UNIFIED_DATABASE_NAME", database),
         ("ASTRAL_UNIFIED_DATABASE_SERVER_ID", server),
@@ -826,7 +1083,7 @@ async fn run_services(run: ServiceRun<'_>) {
         ("GATEWAY_HMAC_SECRET", legacy_secret),
         ("ASTRAL_UNIFIED_AUTHORITY_SIGNING_SEED", signing_seed),
         ("ASTRAL_UNIFIED_GOVERNANCE_PUBLIC_KEY", governance_public),
-        ("JWT_ACCESS_SECRET", access_secret),
+        ("JWT_ACCESS_SECRET", access_secret.clone()),
         ("JWT_REFRESH_SECRET", refresh_secret),
         ("JWT_ACCESS_ISSUER", "identity".into()),
         ("JWT_REFRESH_ISSUER", "identity".into()),
@@ -834,8 +1091,6 @@ async fn run_services(run: ServiceRun<'_>) {
         ("JWT_REFRESH_AUDIENCE", "session".into()),
         ("JWT_ACCESS_KID", "process-access".into()),
         ("JWT_REFRESH_KID", "process-refresh".into()),
-        ("IDENTITY_SERVICE_URI", format!("http://{identity_addr}")),
-        ("TRUST_GRAPH_URI", format!("http://{trustgraph_addr}")),
         (
             "CORS_ALLOWED_ORIGINS",
             format!("http://{}", std::net::Ipv4Addr::LOCALHOST),
@@ -845,1148 +1100,726 @@ async fn run_services(run: ServiceRun<'_>) {
     .map(|(key, value)| (key.to_owned(), value))
     .collect();
 
-    let mut invalid_variables = variables.clone();
-    invalid_variables.push(("ASTRAL_UNIFIED_LOGIN_ENABLED".into(), "false".into()));
-    let mut invalid = spawn(
-        &temporary,
-        "invalid",
-        "astral-identity",
-        invalid_addr,
-        &invalid_variables,
-        redactions.clone(),
-    );
-    let status = tokio::time::timeout(Duration::from_secs(60), invalid.child.wait())
-        .await
-        .expect("invalid configuration did not stop")
-        .unwrap();
-    assert!(
-        !status.success(),
-        "missing unified login unexpectedly started"
-    );
-
-    let mut wrong_profile = variables.clone();
-    wrong_profile.push((
-        "ASTRAL_UNIFIED_DISTRIBUTED_RUNTIME_ENABLED".into(),
-        "false".into(),
-    ));
-    for (name, executable) in [
-        ("invalid-revocation-profile-identity", "astral-identity"),
-        ("invalid-revocation-profile-gateway", "astral-gateway"),
-    ] {
-        let mut service = spawn(
+    if matches!(run, ServiceRun::Configured) {
+        let mut pins = variables.clone();
+        pins.extend([
+            (
+                "ASTRAL_UNIFIED_ROLLBACK_SIGNER_FILE".into(),
+                signer_file.display().to_string(),
+            ),
+            (
+                "ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED".into(),
+                "true".into(),
+            ),
+            (
+                "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".into(),
+                fence_manifest_one.display().to_string(),
+            ),
+            (
+                "ASTRAL_UNIFIED_SESSION_FENCE_NODE_SIGNING_SEED".into(),
+                fence_node_one_seed.clone(),
+            ),
+        ]);
+        let mut invalid_variables = pins.clone();
+        invalid_variables.push(("ASTRAL_UNIFIED_LOGIN_ENABLED".into(), "false".into()));
+        let mut invalid = spawn(
             &temporary,
-            name,
-            executable,
+            "invalid",
             invalid_addr,
-            &wrong_profile,
+            &invalid_variables,
             redactions.clone(),
         );
-        let status = tokio::time::timeout(Duration::from_secs(60), service.child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(60), invalid.child.wait())
             .await
-            .expect("invalid revocation profile did not stop")
+            .expect("invalid configuration did not stop")
             .unwrap();
         assert!(
             !status.success(),
-            "legacy profile must reject explicit revocation"
+            "missing unified login unexpectedly started"
         );
-    }
 
-    sqlx::query("ALTER TABLE unified_auth_identity_security_audit DROP CHECK ck_unified_identity_sec_output")
-        .execute(&pool).await.unwrap();
-    let mut invalid_schema = spawn(
-        &temporary,
-        "invalid-schema",
-        "astral-identity",
-        invalid_addr,
-        &variables,
-        redactions.clone(),
-    );
-    let status = tokio::time::timeout(Duration::from_secs(60), invalid_schema.child.wait())
-        .await
-        .expect("unverified Identity security schema did not stop")
-        .unwrap();
-    assert!(
-        !status.success(),
-        "Identity started without the required audit constraint"
-    );
-    sqlx::query("ALTER TABLE unified_auth_identity_security_audit ADD CONSTRAINT ck_unified_identity_sec_output CHECK (OCTET_LENGTH(output_bytes) BETWEEN 1 AND 16384)")
-        .execute(&pool).await.unwrap();
-
-    if let Some(p) = &payments {
-        temporary.write("payment-test-keys", &p.config());
-    }
-    let mut trustgraph_variables = variables.clone();
-    // Only the TrustGraph processes receive the rollback writer's signing key
-    // file; Identity and Gateway never see it.
-    trustgraph_variables.push((
-        "ASTRAL_UNIFIED_ROLLBACK_SIGNER_FILE".into(),
-        signer_file.display().to_string(),
-    ));
-    trustgraph_variables.extend([
-        (
-            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED".to_string(),
-            "true".to_string(),
-        ),
-        (
-            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".to_string(),
-            fence_manifest_one.to_string_lossy().into_owned(),
-        ),
-        (
-            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_SIGNING_SEED".to_string(),
-            fence_node_one_seed.clone(),
-        ),
-    ]);
-    sqlx::query("ALTER TABLE unified_auth_credential_fence_inbox DROP CHECK ck_unified_cred_fence_inbox_state")
-        .execute(&pool).await.unwrap();
-    for (name, executable, expected) in [
-        (
-            "invalid-fence-identity",
-            "astral-identity",
-            "unified credential fence schema unavailable",
-        ),
-        (
-            "invalid-fence-trustgraph",
-            "astral-trustgraph",
-            "unified credential fence schema is not verified",
-        ),
-    ] {
-        let mut service = spawn(
-            &temporary,
-            name,
-            executable,
-            invalid_addr,
-            if executable == "astral-trustgraph" {
-                &trustgraph_variables
-            } else {
-                &variables
-            },
-            redactions.clone(),
-        );
-        let status = tokio::time::timeout(Duration::from_secs(60), service.child.wait())
-            .await
-            .expect("unverified credential fence schema did not stop")
-            .unwrap();
-        assert!(
-            !status.success(),
-            "{name} started with a corrupted fence schema"
-        );
-        assert!(
-            service.diagnostics().contains(expected),
-            "{name} failed for an unexpected reason: {}",
-            service.diagnostics()
-        );
-    }
-    sqlx::query("ALTER TABLE unified_auth_credential_fence_inbox ADD CONSTRAINT ck_unified_cred_fence_inbox_state CHECK (receipt_state IN ('PENDING','PROCESSING','APPLIED','QUARANTINED'))")
-        .execute(&pool).await.unwrap();
-
-    if let Some(c) = experiment {
-        trustgraph_variables.push(("RABBITMQ_URL".into(), c.via_first.clone()));
-    }
-    let mut trustgraph = spawn(
-        &temporary,
-        "trustgraph",
-        "astral-trustgraph",
-        trustgraph_addr,
-        &trustgraph_variables,
-        redactions.clone(),
-    );
-    trustgraph.ready(trustgraph_addr).await;
-    let mut second_variables = variables.clone();
-    second_variables.push((
-        "TRUST_GRAPH_URI".into(),
-        format!("http://{trustgraph_two_addr}"),
-    ));
-    second_variables.push((
-        "ASTRAL_NODE_ID".into(),
-        format!("node-{}", Uuid::new_v4().simple()),
-    ));
-    second_variables.push((
-        "IDENTITY_SERVICE_URI".into(),
-        format!("http://{identity_two_addr}"),
-    ));
-    let mut second_graph = second_variables.clone();
-    second_graph.extend([
-        (
-            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED".to_string(),
-            "true".to_string(),
-        ),
-        (
-            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".to_string(),
-            fence_manifest_two.to_string_lossy().into_owned(),
-        ),
-        (
-            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_SIGNING_SEED".to_string(),
-            fence_node_two_seed.clone(),
-        ),
-    ]);
-    second_graph.push((
-        "ASTRAL_UNIFIED_ROLLBACK_SIGNER_FILE".into(),
-        signer_file.display().to_string(),
-    ));
-    if let Some(c) = experiment {
-        second_graph.push(("RABBITMQ_URL".into(), c.via_gate.clone()));
-    }
-    let mut trustgraph_two = spawn(
-        &temporary,
-        "trustgraph-two",
-        "astral-trustgraph",
-        trustgraph_two_addr,
-        &second_graph,
-        redactions.clone(),
-    );
-    trustgraph_two.ready(trustgraph_two_addr).await;
-
-    // Leave a committed session fence pending before Identity starts. A
-    // different already-bound node makes Rabbit confirm the publication even
-    // if the starting node has failed to declare its own queue first.
-
-    let broker_uri: AMQPUri = broker_url.parse().unwrap();
-    assert!(
-        broker_uri.authority.host == "localhost"
-            || broker_uri
-                .authority
-                .host
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    );
-    let broker = Connection::connect(&broker_url, ConnectionProperties::default())
-        .await
-        .unwrap();
-    let channel = broker.create_channel().await.unwrap();
-    let other_node = astral_mq::config::NodeIdentity::try_from_parts(
-        "process-test",
-        format!("decoy-{}", Uuid::new_v4().simple()),
-    )
-    .unwrap();
-    astral_mq::unified_session_fence::declare_session_fence_node(&channel, &other_node)
-        .await
-        .unwrap();
-    let seed_access = JwtTokenProfile {
-        algorithm: "HS256".into(),
-        secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-        kid: "prestart-access".into(),
-        issuer: "identity".into(),
-        audience: "gateway".into(),
-        expiry_seconds: 600,
-        ..Default::default()
-    };
-    let seed_refresh = JwtTokenProfile {
-        algorithm: "HS256".into(),
-        secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-        kid: "prestart-refresh".into(),
-        issuer: "identity".into(),
-        audience: "session".into(),
-        expiry_seconds: 900,
-        ..Default::default()
-    };
-    let seed_authority = authority.clone();
-    let seed_service = astral_identity::auth::unified::UnifiedLoginService::new(
-        pool.clone(),
-        seed_authority,
-        &seed_access,
-        &seed_refresh,
-        Duration::from_secs(25),
-    )
-    .unwrap();
-    let seed_session = seed_service
-        .issue(
-            id(),
-            &spec.login_name,
-            password.clone(),
-            spec.admin_user_card_id,
-        )
-        .await
-        .unwrap();
-    let prestart_operation = id();
-    let seed_context = astral_mq::unified_session_fence::SessionFenceContext::new(
-        "process-test".into(),
-        prestart_operation.to_string(),
-    )
-    .unwrap();
-    seed_service
-        .logout(
-            prestart_operation,
-            seed_session.refresh_token(),
-            &seed_context,
-        )
-        .await
-        .unwrap();
-    let node_name = &variables
-        .iter()
-        .find(|(name, _)| name == "ASTRAL_NODE_ID")
-        .unwrap()
-        .1;
-    let mut identity = spawn(
-        &temporary,
-        "identity",
-        "astral-identity",
-        identity_addr,
-        &variables,
-        redactions.clone(),
-    );
-    identity.ready(identity_addr).await;
-    let receipt_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        let applied: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_session_fence_inbox WHERE node_region=? AND node_id=? AND message_id=? AND receipt_state='APPLIED'")
-            .bind(b"process-test".as_slice()).bind(node_name.as_bytes()).bind(prestart_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-        if applied == 1 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < receipt_deadline,
-            "starting Identity missed its committed pre-start fence"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    for queue in [
-        astral_mq::unified_session_fence::session_fence_queue_name(&other_node),
-        astral_mq::unified_session_fence::session_fence_dead_queue_name(&other_node),
-    ] {
-        channel
-            .queue_delete(
-                queue.as_str().into(),
-                lapin::options::QueueDeleteOptions::default(),
-            )
-            .await
-            .unwrap();
-    }
-    broker
-        .close(200, "prestart test complete".into())
-        .await
-        .unwrap();
-    let mut identity_two = spawn(
-        &temporary,
-        "identity-two",
-        "astral-identity",
-        identity_two_addr,
-        &second_variables,
-        redactions.clone(),
-    );
-    identity_two.ready(identity_two_addr).await;
-    let mut gateway = spawn(
-        &temporary,
-        "gateway",
-        "astral-gateway",
-        gateway_addr,
-        &variables,
-        redactions.clone(),
-    );
-    gateway.ready(gateway_addr).await;
-    let mut gateway_two = spawn(
-        &temporary,
-        "gateway-two",
-        "astral-gateway",
-        gateway_two_addr,
-        &second_variables,
-        redactions.clone(),
-    );
-    gateway_two.ready(gateway_two_addr).await;
-
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
-    let base = format!("http://{gateway_addr}");
-    let second_base = format!("http://{gateway_two_addr}");
-    let discovery_operation = id();
-    let discovery = client
-        .post(format!("{base}/api/v1/auth/sessions/card-options"))
-        .json(&serde_json::json!({
-            "operationId": discovery_operation,
-            "loginName": spec.login_name,
-            "password": password,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(discovery.status(), reqwest::StatusCode::OK);
-    assert_eq!(discovery.headers()["cache-control"], "no-store");
-    let options: serde_json::Value = discovery.json().await.unwrap();
-    assert_eq!(options["cards"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        options["cards"][0]["userCardId"],
-        spec.admin_user_card_id.to_string()
-    );
-    assert_eq!(options["cards"][0]["tenantId"], spec.tenant_id.to_string());
-    assert!(options.get("accessToken").is_none());
-    let audited: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_identity_security_audit WHERE operation_id=? AND event_kind='CARD_OPTIONS'")
-        .bind(discovery_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-    assert_eq!(audited, 1);
-    let wrong_password = client
-        .post(format!("{base}/api/v1/auth/sessions/card-options"))
-        .json(&serde_json::json!({
-            "operationId": id(), "loginName": spec.login_name, "password": "invalid",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong_password.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let login = client.post(format!("{base}/api/v1/auth/sessions"))
-        .json(&serde_json::json!({"operationId": id(), "loginName": spec.login_name, "password": password, "userCardId": spec.admin_user_card_id}))
-        .send().await.unwrap();
-    assert_eq!(login.status(), reqwest::StatusCode::OK);
-    let tokens: serde_json::Value = login.json().await.unwrap();
-    let access = tokens["accessToken"].as_str().unwrap();
-    let refresh = tokens["refreshToken"].as_str().unwrap();
-    let context = format!("{base}{UNIFIED_SELF_CONTEXT_PATH}");
-    let read = initialized_get(
-        client
-            .get(&context)
-            .bearer_auth(access)
-            .header("x-user-id", id().to_string()),
-        true,
-    )
-    .await;
-    let read_status = read.status();
-    let read_text = read.text().await.unwrap_or_default();
-    assert_eq!(
-        read_status,
-        reqwest::StatusCode::OK,
-        "self-context response: {read_text}\nTrustGraph status: {:?}\nTrustGraph: {}\nTrustGraph two status: {:?}\nTrustGraph two: {}\nGateway status: {:?}\nGateway: {}\nGateway two status: {:?}\nGateway two: {}",
-        trustgraph.child.try_wait().unwrap(),
-        trustgraph.diagnostics(),
-        trustgraph_two.child.try_wait().unwrap(),
-        trustgraph_two.diagnostics(),
-        gateway.child.try_wait().unwrap(),
-        gateway.diagnostics(),
-        gateway_two.child.try_wait().unwrap(),
-        gateway_two.diagnostics(),
-    );
-    let body: serde_json::Value = serde_json::from_str(&read_text).unwrap();
-    assert_eq!(body["userId"], spec.admin_user_id.to_string());
-    let second_context = format!("{second_base}{UNIFIED_SELF_CONTEXT_PATH}");
-    let second_read = initialized_get(client.get(&second_context).bearer_auth(access), true).await;
-    let second_status = second_read.status();
-    let second_body = second_read.text().await.unwrap_or_default();
-    assert_eq!(
-        second_status,
-        reqwest::StatusCode::OK,
-        "second Identity context returned {second_status}: {second_body}; identity: {}; identity-two: {}; Gateway-two: {}",
-        identity.diagnostics(),
-        identity_two.diagnostics(),
-        gateway_two.diagnostics(),
-    );
-
-    println!("CLUSTER {}", serde_json::json!({"event":"both_contexts"}));
-    if let Some((c, mode)) = match run {
-        ServiceRun::R2ProcessPublishedGap(c) => Some((c, cluster::R2ProcessMode::PublishedGap)),
-        ServiceRun::R2ProcessDelayedStop(c) => Some((c, cluster::R2ProcessMode::DelayedStop)),
-        ServiceRun::R2ProcessAppliedRestart(c) => Some((c, cluster::R2ProcessMode::AppliedRestart)),
-        ServiceRun::R2ProcessReleaseBoth(c) => Some((c, cluster::R2ProcessMode::ReleaseBoth)),
-        _ => None,
-    } {
-        let mut profile = token_profile("process-access", "gateway", 86400);
-        profile.secret = variables
-            .iter()
-            .find(|(k, _)| k == "JWT_ACCESS_SECRET")
-            .unwrap()
-            .1
-            .clone();
-        let token_id = astral_common::unified_gateway::UnifiedAccessVerifier::new(&profile)
-            .unwrap()
-            .verify(access)
-            .unwrap()
-            .claims()
-            .token_id
-            .to_string();
-        let mut log_redactions = (*redactions).clone();
-        for (key, value) in variables.iter().chain(trustgraph_variables.iter()) {
-            if !value.is_empty()
-                && (key.contains("SECRET")
-                    || key.contains("SEED")
-                    || key.contains("PASSWORD")
-                    || key.contains("HMAC")
-                    || key.ends_with("_URL")
-                    || key.ends_with("_URI"))
-            {
-                log_redactions.push(value.clone());
-            }
-        }
-        if let Some(dir) = env::var_os("CASE3B_R2_PROCESS_LOG_DIR") {
-            temporary.configure_log_export(PathBuf::from(dir), Arc::new(log_redactions.clone()));
-        }
-        let log_redactions = Arc::new(log_redactions);
-        let (batch, change, _, _, _) = deny_profile(&spec, rules, now, &pool).await;
-        let probe = cluster::Probe {
-            accepted_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            user: spec.admin_user_id,
-            rule: spec.rule_set_id,
-            c,
-            pool: &pool,
-            client: &client,
-            access,
-            urls: [&context, &second_context],
-            bases: [&base, &second_base],
-            members: [
-                (fence_node_one, fence_incarnation_one),
-                (fence_node_two, fence_incarnation_two),
-            ],
-            batch,
-            change,
-        };
-        probe
-            .r2_process(cluster::R2ProcessConfig {
-                mode,
-                payments: payments.as_ref().unwrap(),
-                token_id: &token_id,
-                services: cluster::R2ProcessServices {
-                    first: &mut trustgraph,
-                    second: &mut trustgraph_two,
-                    identity: &mut identity,
-                    identity_two: &mut identity_two,
-                    gateway: &mut gateway,
-                    gateway_two: &mut gateway_two,
-                },
-                temporary: &temporary,
-                restart_manifest: &fence_manifest_one_restart,
-                variables: &trustgraph_variables,
-                redactions: log_redactions,
-                fence_cluster,
-                fence_node_one,
-                fence_incarnation_one,
-                fence_incarnation_one_restart,
-                fence_node_two,
-                fence_incarnation_two,
-                trustgraph_addr,
-                trustgraph_two_addr,
-                gateway_addr,
-                gateway_two_addr,
-                spec: &spec,
-            })
-            .await;
-        return;
-    }
-    if let ServiceRun::Partition(c) = run {
-        let (batch, change, _, _, _) = deny_profile(&spec, rules, now, &pool).await;
-        let mut probe = cluster::Probe {
-            accepted_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            user: spec.admin_user_id,
-            rule: spec.rule_set_id,
-            c,
-            pool: &pool,
-            client: &client,
-            access,
-            urls: [&context, &second_context],
-            bases: [&base, &second_base],
-            members: [
-                (fence_node_one, fence_incarnation_one),
-                (fence_node_two, fence_incarnation_two),
-            ],
-            batch,
-            change,
-        };
-        let pressure = env::var("CASE3A_PARTITION").as_deref() == Ok("pressure");
-        let incremental = pressure || env::var("CASE3A_PARTITION").as_deref() == Ok("delta");
-        let protected = if incremental {
-            let run = async {
-                if pressure {
-                    probe.pressure(&spec, [&trustgraph, &trustgraph_two]).await;
-                } else {
-                    probe.incremental(&spec).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(180), run)
-                .await
-                .expect("incremental regression timed out");
-            true
-        } else {
-            probe.exercise(&spec, [&trustgraph, &trustgraph_two]).await
-        };
-        trustgraph.stop().await;
-        let mut restart = trustgraph_variables.clone();
-        restart.push((
-            "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".into(),
-            fence_manifest_one_restart.to_string_lossy().into_owned(),
+        let mut wrong_profile = pins.clone();
+        wrong_profile.push((
+            "ASTRAL_UNIFIED_DISTRIBUTED_RUNTIME_ENABLED".into(),
+            "false".into(),
         ));
-        let replacement = spawn(
+        {
+            let name = "invalid-revocation-profile-identity";
+            let mut service = spawn(
+                &temporary,
+                name,
+                invalid_addr,
+                &wrong_profile,
+                redactions.clone(),
+            );
+            let status = tokio::time::timeout(Duration::from_secs(60), service.child.wait())
+                .await
+                .expect("invalid revocation profile did not stop")
+                .unwrap();
+            assert!(
+                !status.success(),
+                "legacy profile must reject explicit revocation"
+            );
+        }
+
+        sqlx::query("ALTER TABLE unified_auth_identity_security_audit DROP CHECK ck_unified_identity_sec_output")
+        .execute(&pool).await.unwrap();
+        let mut invalid_schema = spawn(
             &temporary,
-            "trustgraph-restart",
-            "astral-trustgraph",
-            trustgraph_addr,
-            &restart,
+            "invalid-schema",
+            invalid_addr,
+            &pins,
             redactions.clone(),
         );
-        let restart_protected = if incremental {
+        let status = tokio::time::timeout(Duration::from_secs(60), invalid_schema.child.wait())
+            .await
+            .expect("unverified Identity security schema did not stop")
+            .unwrap();
+        assert!(
+            !status.success(),
+            "Identity started without the required audit constraint"
+        );
+        sqlx::query("ALTER TABLE unified_auth_identity_security_audit ADD CONSTRAINT ck_unified_identity_sec_output CHECK (OCTET_LENGTH(output_bytes) BETWEEN 1 AND 16384)")
+        .execute(&pool).await.unwrap();
+    }
+    {
+        if let Some(p) = &payments {
+            temporary.write("payment-test-keys", &p.config());
+        }
+        let mut restart = Vec::new();
+        let mut owners = Vec::new();
+        let faults = if let ServiceRun::Sdk(mode) = run {
+            Some(sdk_faults::Links::new(mode, &rabbit_url).await)
+        } else {
+            None
+        };
+
+        for (name, addr, manifest, key) in [
+            (
+                "composite-a",
+                gateway_addr,
+                &fence_manifest_one,
+                &fence_node_one_seed,
+            ),
+            (
+                "composite-b",
+                gateway_two_addr,
+                &fence_manifest_two,
+                &fence_node_two_seed,
+            ),
+            (
+                "composite-c",
+                invalid_addr,
+                &fence_manifest_three,
+                &fence_node_three_seed,
+            ),
+        ] {
+            let mut env = variables.clone();
+            if name == "composite-a" {
+                if let Some(links) = &faults {
+                    links.route(&mut env);
+                }
+            }
+            if let Ok(heartbeat) = std::env::var("ASTRAL_GENERATION_HEARTBEAT_MS") {
+                env.push(("ASTRAL_GENERATION_HEARTBEAT_MS".into(), heartbeat))
+            }
+            if let Some(lab) = experiment {
+                let broker = match name {
+                    "composite-a" => &lab.via_first,
+                    "composite-b" => &lab.via_gate,
+                    _ => &lab.broker,
+                };
+                env.push(("RABBITMQ_URL".into(), broker.clone()));
+            }
+            if let Some((primary, witness)) = &source_link {
+                for (name, value) in &mut env {
+                    match name.as_str() {
+                        "ASTRAL_UNIFIED_DATABASE_URL" | "DATABASE_URL" => {
+                            value.clone_from(&primary.url)
+                        }
+                        "ASTRAL_UNIFIED_WITNESS_DATABASE_URL" => value.clone_from(&witness.url),
+                        _ => {}
+                    }
+                }
+            }
+            env.extend([
+                (
+                    "ASTRAL_NODE_ID".into(),
+                    format!("node-{}", Uuid::new_v4().simple()),
+                ),
+                (
+                    "ASTRAL_UNIFIED_ROLLBACK_SIGNER_FILE".into(),
+                    signer_file.display().to_string(),
+                ),
+                (
+                    "ASTRAL_UNIFIED_SESSION_FENCE_NODE_ENABLED".into(),
+                    "true".into(),
+                ),
+                (
+                    "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".into(),
+                    manifest.display().to_string(),
+                ),
+                (
+                    "ASTRAL_UNIFIED_SESSION_FENCE_NODE_SIGNING_SEED".into(),
+                    key.clone(),
+                ),
+            ]);
+            if let Some(mapping) = &mapping {
+                mapping
+                    .configure(
+                        &mut env,
+                        &temporary,
+                        addr,
+                        redactions.clone(),
+                        owners.is_empty(),
+                    )
+                    .await;
+            }
+            if matches!(run,ServiceRun::Sdk(m) if m.crash() || m==sdk_faults::Mode::CommitLost) {
+                env.push(("AAD_RECOVERY_NODE".into(), name.into()));
+            }
+            let mut service = spawn(&temporary, name, addr, &env, redactions.clone());
+            if owners.is_empty() {
+                restart = env;
+                restart.push((
+                    "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".into(),
+                    fence_manifest_one_restart.display().to_string(),
+                ));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(
+                    service.child.try_wait().unwrap().is_none(),
+                    "{}",
+                    service.diagnostics()
+                );
+                assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+            }
+            owners.push(service);
+        }
+        let [a, b, c] = owners.as_mut_slice() else {
+            unreachable!()
+        };
+        tokio::join!(
+            a.ready(gateway_addr),
+            b.ready(gateway_two_addr),
+            c.ready(invalid_addr)
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap();
+        let evidence = offline::Evidence::new(&pool, &fence_membership, authority.fingerprint());
+        let mut login_ops = Vec::new();
+        let mut issued = Vec::new();
+        let mut refreshes = Vec::new();
+        let primary = format!("http://{gateway_addr}");
+        let secondary = format!("http://{gateway_two_addr}");
+        if matches!(run, ServiceRun::Offline) {
+            offline::wait_database(false).await;
+        }
+        if matches!(run, ServiceRun::Configured) {
+            composite_business::discover(&evidence, &client, &primary, &spec, &password).await;
+        }
+        for (here, other) in [
+            (gateway_addr, gateway_two_addr),
+            (gateway_two_addr, gateway_addr),
+            (invalid_addr, gateway_addr),
+        ] {
+            let login_op = id();
+            login_ops.push(login_op);
+            let login=client.post(format!("http://{here}/api/v1/auth/sessions"))
+                .json(&serde_json::json!({"operationId":login_op,"loginName":spec.login_name,"password":password,"userCardId":spec.admin_user_card_id}))
+                .send().await.unwrap();
+            assert_eq!(
+                login.status(),
+                reqwest::StatusCode::OK,
+                "{} {}",
+                a.diagnostics(),
+                b.diagnostics()
+            );
+            let tokens: serde_json::Value = login.json().await.unwrap();
+            let access = tokens["accessToken"].as_str().unwrap();
+            issued.push(access.to_owned());
+            refreshes.push(tokens["refreshToken"].as_str().unwrap().to_owned());
+            let get = |addr| {
+                client
+                    .get(format!("http://{addr}{UNIFIED_SELF_CONTEXT_PATH}"))
+                    .bearer_auth(access)
+                    .send()
+            };
+            let result = get(here).await.unwrap();
+            assert_eq!(
+                result.status(),
+                reqwest::StatusCode::OK,
+                "{} {}",
+                a.diagnostics(),
+                b.diagnostics()
+            );
+            assert_eq!(
+                result.json::<serde_json::Value>().await.unwrap()["userCardId"],
+                spec.admin_user_card_id.to_string()
+            );
+            assert_eq!(
+                get(other).await.unwrap().status(),
+                reqwest::StatusCode::UNAUTHORIZED
+            );
+        }
+        if matches!(run, ServiceRun::Offline) {
+            let outage = offline::exercise(
+                &client,
+                [&primary, &secondary],
+                &spec,
+                &password,
+                &issued,
+                &refreshes,
+                [a, b],
+            )
+            .await;
+            a.stop_graceful().await;
+            let mut replacement = spawn(
+                &temporary,
+                "composite-restart",
+                gateway_addr,
+                &restart,
+                redactions.clone(),
+            );
+            replacement.ready(gateway_addr).await;
+            let expected = offline::recovered(
+                &client,
+                [&primary, &secondary],
+                &spec,
+                &password,
+                &issued[0],
+                (&format!("http://{invalid_addr}"), &issued[2]),
+                outage,
+            )
+            .await;
+            offline::wait_database(true).await;
+            offline::verify_archive(&pool, expected, &fence_membership, authority.fingerprint())
+                .await;
+            tokio::join!(
+                replacement.stop_graceful(),
+                b.stop_graceful(),
+                c.stop_graceful()
+            );
+            return;
+        }
+        if mapping.is_some() {
+            cluster::mapping::exercise(&pool, spec.tenant_id, &client, &primary, &issued[0], a)
+                .await;
+            tokio::join!(a.stop_graceful(), b.stop_graceful(), c.stop_graceful());
+            return;
+        }
+        if matches!(run, ServiceRun::Configured) {
+            let bases = [primary.as_str(), secondary.as_str()];
+            cluster::mapping::disabled(&client, &primary, &issued[0]).await;
+            let card = composite_business::provision(
+                &pool,
+                &client,
+                bases,
+                &spec,
+                [&issued[0], &issued[1]],
+                a,
+                b,
+            )
+            .await;
+            composite_business::Cluster {
+                evidence: &evidence,
+                client: &client,
+                bases,
+                nodes: [a, b],
+                spec: &spec,
+                password: &password,
+            }
+            .revoke(&issued[0], &refreshes[0], card)
+            .await;
+            tokio::join!(a.stop_graceful(), b.stop_graceful(), c.stop_graceful());
+            return;
+        }
+        if matches!(run, ServiceRun::Rotations) {
+            issuer_rotation::run(
+                &evidence,
+                &client,
+                [&primary, &secondary],
+                &spec,
+                [&issued[0], &issued[1]],
+                &refreshes[1],
+                b,
+            )
+            .await;
+            tokio::join!(a.stop_graceful(), b.stop_graceful(), c.stop_graceful());
+            return;
+        }
+        if let Some(lab) = experiment {
+            let (batch, change, _) = deny_profile(&spec, rules, now, &pool).await;
+            let urls =
+                [&primary, &secondary].map(|base| format!("{base}{UNIFIED_SELF_CONTEXT_PATH}"));
+            let third = format!("http://{invalid_addr}{UNIFIED_SELF_CONTEXT_PATH}");
+            let mut probe = cluster::Probe {
+                accepted_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                user: spec.admin_user_id,
+                rule: spec.rule_set_id,
+                c: lab,
+                pool: &pool,
+                client: &client,
+                access: [&issued[0], &issued[1]],
+                urls: [&urls[0], &urls[1]],
+                bases: [&primary, &secondary],
+                members: [
+                    (fence_node_one, fence_incarnation_one),
+                    (fence_node_two, fence_incarnation_two),
+                ],
+                batch,
+                change,
+            };
+            if let Some(dir) = env::var_os("CASE3B_R2_PROCESS_LOG_DIR") {
+                let mut masked = redactions.as_ref().clone();
+                masked.extend(issued.iter().chain(&refreshes).cloned());
+                masked.extend([
+                    session_identity_seed,
+                    fence_node_one_seed,
+                    fence_node_two_seed,
+                    fence_node_three_seed,
+                ]);
+                temporary.configure_log_export(PathBuf::from(dir), Arc::new(masked));
+            }
+            let scenario = cluster::Scenario {
+                temporary: &temporary,
+                restart: &restart,
+                redactions: redactions.clone(),
+                addr: gateway_addr,
+                incarnation: fence_incarnation_one_restart,
+                spec: &spec,
+                password: &password,
+                third: (&third, &issued[2]),
+                cluster: fence_cluster,
+            };
+            let mode = match run {
+                ServiceRun::Partition(_) => {
+                    probe.partition(scenario, [a, b, c]).await;
+                    return;
+                }
+                ServiceRun::R2ProcessPublishedGap(_) => cluster::R2ProcessMode::PublishedGap,
+                ServiceRun::R2ProcessDelayedStop(_) => cluster::R2ProcessMode::DelayedStop,
+                ServiceRun::R2ProcessAppliedRestart(_) => cluster::R2ProcessMode::AppliedRestart,
+                ServiceRun::R2ProcessReleaseBoth(_) => cluster::R2ProcessMode::ReleaseBoth,
+                _ => unreachable!(),
+            };
             probe
-                .recovered(
-                    replacement,
-                    trustgraph_addr,
-                    fence_incarnation_one_restart,
-                    &spec,
+                .r2_process(
+                    scenario,
+                    [a, b, c],
+                    mode,
+                    payments.as_ref().unwrap(),
+                    &login_ops,
                 )
                 .await;
-            true
-        } else {
-            probe.restart(replacement, trustgraph_addr).await
-        };
-        for service in [gateway, gateway_two, identity, identity_two, trustgraph_two] {
-            service.stop().await;
+            return;
         }
-        assert!(
-            protected && restart_protected,
-            "Case 3a failed: expected witnessed V2, live rollback rejection and startup refusal"
-        );
-        return;
-    }
-
-    // The initial administrator can create a user and an empty card through
-    // the running Gateway/Identity/TrustGraph, without granting that card.
-    let beneficiary = id();
-    let identity_card = id();
-    let credential = id();
-    let beneficiary_card = id();
-    let identity_operation = id();
-    let beneficiary_password = Uuid::new_v4().to_string();
-    let identity_body = serde_json::json!({
-        "schemaVersion": 1, "operationId": identity_operation, "userId": beneficiary,
-        "identityCardId": identity_card, "credentialId": credential,
-        "loginName": format!("created-{}", Uuid::new_v4().simple()),
-        "passwordHash": astral_identity::auth::hash_password(&beneficiary_password).unwrap(),
-    });
-    let identity_started = Instant::now();
-    let created_user = client
-        .post(format!("{base}/api/v1/auth/users"))
-        .bearer_auth(access)
-        .json(&identity_body)
-        .send()
-        .await
-        .unwrap();
-    if created_user.status() != reqwest::StatusCode::CREATED {
-        let committed: i64 = sqlx::query_scalar(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_identity_creation WHERE operation_id=?",
-        )
-        .bind(identity_operation.as_bytes().as_slice())
-        .fetch_one(&pool)
-        .await
-        .expect("creation outcome must be read from the isolated writer");
-        panic!(
-            "identity creation returned {} after {:?}; owner returned operation: {}; committed records: {}; gateway: {}; identity: {}",
-            created_user.status(),
-            identity_started.elapsed(),
-            created_user.headers().contains_key("x-operation-id"),
-            committed,
-            gateway.diagnostics(),
-            identity.diagnostics(),
-        );
-    }
-    let issued_card = client
-        .post(format!("{base}{UNIFIED_USER_CARD_ISSUANCE_PATH}"))
-        .bearer_auth(access)
-        .json(&serde_json::json!({
-            "schemaVersion": 1, "operationId": id(),
-            "beneficiaryUserId": beneficiary, "userCardId": beneficiary_card,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(issued_card.status(), reqwest::StatusCode::CREATED);
-    let card_receipt: serde_json::Value = issued_card.json().await.unwrap();
-    assert_eq!(card_receipt["initialState"], "UNBOUND");
-
-    // The formal read route must use each running node's authorization and
-    // commit the exact returned metadata digest to the external writer.
-    for gateway_base in [&base, &second_base] {
-        let response = client
-            .get(format!(
-                "{gateway_base}/main/api/v1/user-cards/{beneficiary_card}"
-            ))
-            .bearer_auth(access)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let audit_id = Uuid::parse_str(
-            response.headers()["x-authorization-audit-id"]
-                .to_str()
-                .unwrap(),
-        )
-        .unwrap();
-        let body = response.bytes().await.unwrap();
-        let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(detail["userCardId"], beneficiary_card.to_string());
-        assert_eq!(detail["userId"], beneficiary.to_string());
-        assert_eq!(detail["tenantId"], spec.tenant_id.to_string());
-        let output: Vec<u8> = sqlx::query_scalar(
-            "SELECT output_sha256 FROM unified_auth_sensitive_read_audit WHERE audit_id=? AND actor_user_id=? AND target_id=?",
-        )
-        .bind(audit_id.as_bytes().as_slice())
-        .bind(spec.admin_user_id.as_bytes().as_slice())
-        .bind(beneficiary_card.as_bytes().as_slice())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(output, Sha256::digest(&body).as_slice());
-    }
-
-    // A rule set created through one node must be verifiable through the other.
-    let rule_set = id();
-    let created_set = client
-        .post(format!("{base}{UNIFIED_RULE_SET_CREATION_PATH}"))
-        .bearer_auth(access)
-        .json(&serde_json::json!({
-            "schemaVersion": 1, "operationId": id(), "ruleSetId": rule_set,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created_set.status(), reqwest::StatusCode::CREATED);
-    let detail = initialized_get(
-        client
-            .get(format!("{second_base}/main/api/v1/rule-sets/{rule_set}"))
-            .bearer_auth(access),
-        true,
-    )
-    .await;
-    assert_eq!(detail.status(), reqwest::StatusCode::OK);
-    let detail: serde_json::Value = detail.json().await.unwrap();
-    assert_eq!(detail["ruleSetId"], rule_set.to_string());
-    assert_eq!(
-        client
-            .get(format!("{base}/api/v1/auth/users/1/cards"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
-    );
-    println!("CLUSTER {}", serde_json::json!({"event":"new_rule_detail"}));
-    let logout_operation = id();
-    let logout = client
-        .post(format!("{base}/api/v1/auth/sessions/logout"))
-        .json(&serde_json::json!({"operationId": logout_operation, "refreshToken": refresh}))
-        .send()
-        .await
-        .unwrap();
-    let logout_status = logout.status();
-    assert_eq!(logout.headers()["cache-control"], "no-store");
-    let logout_body = logout.text().await.unwrap_or_default();
-    assert_eq!(
-        logout_status,
-        reqwest::StatusCode::OK,
-        "logout response was {logout_status}: {logout_body}; identity: {}; identity-two: {}; TrustGraph: {}; Gateway: {}",
-        identity.diagnostics(),
-        identity_two.diagnostics(),
-        trustgraph.diagnostics(),
-        gateway.diagnostics(),
-    );
-    let second_node_name = &second_variables
-        .iter()
-        .rev()
-        .find(|(name, _)| name == "ASTRAL_NODE_ID")
-        .unwrap()
-        .1;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            let applied: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_session_fence_inbox WHERE node_region=? AND node_id IN (?,?) AND message_id=? AND receipt_state='APPLIED'")
-                .bind(b"process-test".as_slice()).bind(node_name.as_bytes()).bind(second_node_name.as_bytes()).bind(logout_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-            if applied == 2 { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Some(links) = faults {
+            let (batch, change, _) = deny_profile(&spec, rules, now, &pool).await;
+            // Proxy sockets are part of the node transport until shutdown completes.
+            let third = format!("http://{invalid_addr}");
+            let scenario = sdk_faults::Scenario {
+                links: &links,
+                evidence: &evidence,
+                writer: &business.as_ref().unwrap().0,
+                payment: payments.as_ref().unwrap(),
+                client: &client,
+                bases: [&primary, &secondary, &third],
+                access: [&issued[0], &issued[1], &issued[2]],
+                secret: &access_secret,
+                nodes: [a, b, c],
+                temporary: &temporary,
+                batch,
+                change,
+            };
+            if matches!(run,ServiceRun::Sdk(m) if m.crash()) {
+                let replacement = async {
+                    while !temporary.0.join("restart-allowed").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let mut new_boot = spawn(
+                        &temporary,
+                        "composite-restart",
+                        gateway_addr,
+                        &restart,
+                        redactions.clone(),
+                    );
+                    let status =
+                        tokio::time::timeout(Duration::from_secs(35), new_boot.child.wait())
+                            .await
+                            .expect("replacement remained live")
+                            .unwrap();
+                    assert!(!status.success());
+                    let diagnostic = new_boot.diagnostics();
+                    assert!(
+                        diagnostic.contains("generation recovery blocked by unretired boot"),
+                        "{diagnostic}"
+                    );
+                    temporary.write("replacement-rejected", b"");
+                    println!("REJOIN batch={batch} old_boot_unretired=true serving=false");
+                };
+                tokio::join!(scenario.run(), replacement);
+                assert_eq!(a.child.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+                // A's boot was not retired. Do not forge a drain to obtain
+                // graceful departure of the remaining holders.
+                for service in [b, c] {
+                    service.child.kill().await.unwrap();
+                }
+                return;
+            }
+            scenario.run().await;
+            tokio::join!(a.stop_graceful(), b.stop_graceful(), c.stop_graceful());
+            return;
         }
-    }).await.expect("both Identity nodes did not apply the logout fence");
-    await_session_applied(
-        &pool,
-        logout_operation,
-        &mut trustgraph,
-        &mut trustgraph_two,
-    )
-    .await;
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&logout_body).unwrap()["revoked"],
-        true
-    );
-    // A committed logout is retried through the read-only reconciliation
-    // endpoint. Both gateways must independently return the same outcome.
-    let reconcile = astral_common::unified_login_transport::UNIFIED_SESSION_RECONCILE_PATH;
-    for gateway_base in [&base, &second_base] {
-        let replay = client
-            .post(format!("{gateway_base}{reconcile}"))
-            .json(&serde_json::json!({
-                "operationId": logout_operation, "refreshToken": refresh, "kind": "LOGOUT"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(replay.status(), reqwest::StatusCode::OK);
-        assert_eq!(replay.headers()["cache-control"], "no-store");
-        assert_eq!(
-            replay.json::<serde_json::Value>().await.unwrap()["status"],
-            "RECONCILED"
-        );
-    }
-    let effects: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_session_logout l
-         JOIN unified_auth_sf_barrier b USING(operation_id)
-         JOIN unified_auth_session_rotation_outbox o USING(operation_id)
-         WHERE l.operation_id=? AND b.barrier_state='PUBLISHED'",
-    )
-    .bind(logout_operation.as_bytes().as_slice())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(effects, 1, "logout must retain one published effect");
-    let after = client
-        .get(&context)
-        .bearer_auth(access)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        after.status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE,
-        "revoked session must not be authorized"
-    );
-    let second_after = client
-        .get(&second_context)
-        .bearer_auth(access)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        second_after.status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE,
-        "the other node must reject the revoked session"
-    );
-    for gateway_base in [&base, &second_base] {
-        assert_ne!(
-            client
-                .get(format!(
-                    "{gateway_base}/main/api/v1/user-cards/{beneficiary_card}"
-                ))
-                .bearer_auth(access)
+        if matches!(run, ServiceRun::Disputes) {
+            disputed_edits::run(
+                &pool,
+                &client,
+                [&primary, &secondary],
+                [&issued[0], &issued[1]],
+                &spec,
+                [a, b],
+            )
+            .await;
+            tokio::join!(a.stop_graceful(), b.stop_graceful(), c.stop_graceful());
+            return;
+        }
+        if matches!(run, ServiceRun::SourcePartition) {
+            let (link, witness) = source_link.expect("measured persistence proxy");
+            assert!(a.child.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let before = (link.bytes(), witness.bytes());
+            let rpcs = temporary.generation_rpcs();
+            assert!(
+                rpcs > 0,
+                "startup did not exercise the generation RPC probe"
+            );
+            assert!(
+                before.0 > 0 && before.1 > 0,
+                "both metered paths must have participated in recovery"
+            );
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let idle = (link.bytes(), witness.bytes());
+            assert_eq!(idle, before, "idle nodes still contacting persistence");
+            assert_eq!(
+                temporary.generation_rpcs(),
+                rpcs,
+                "idle authority used client RPC"
+            );
+            let mut latency = Vec::with_capacity(96);
+            let started = std::time::Instant::now();
+            for _ in 0..32 {
+                for (addr, token) in [
+                    (gateway_addr, &issued[0]),
+                    (gateway_two_addr, &issued[1]),
+                    (invalid_addr, &issued[2]),
+                ] {
+                    let begin = Instant::now();
+                    let r = client
+                        .get(format!("http://{addr}{UNIFIED_SELF_CONTEXT_PATH}"))
+                        .bearer_auth(token)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(r.status(), reqwest::StatusCode::OK, "{}", a.diagnostics());
+                    assert_eq!(
+                        r.json::<serde_json::Value>().await.unwrap()["userCardId"],
+                        spec.admin_user_card_id.to_string()
+                    );
+                    latency.push(begin.elapsed().as_nanos());
+                }
+            }
+            let wall = started.elapsed().as_nanos();
+            assert_eq!(
+                temporary.generation_rpcs(),
+                rpcs,
+                "ordinary reads used a node RPC"
+            );
+            assert_eq!(
+                (link.bytes(), witness.bytes()),
+                idle,
+                "hot reads still contacting persistence"
+            );
+            latency.sort_unstable();
+            assert_eq!(latency.len(), 96);
+            let percentile = |n: usize| latency[(latency.len() * n).div_ceil(100) - 1];
+            eprintln!("3 nodes, idle=6s, reads=96, primary_bytes=0, witness_bytes=0, client_rpc=0, reads_wall_ns={wall}, http_ns_p50={}, p95={}, p99={}, max={}",percentile(50),percentile(95),percentile(99),latency.last().unwrap());
+            tokio::join!(link.disconnect(), witness.disconnect());
+            // No SQL lease renewal is needed while the authority and
+            // control stream stay current. Outlive both retired intervals.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            for (addr, token) in [
+                (gateway_addr, &issued[0]),
+                (gateway_two_addr, &issued[1]),
+                (invalid_addr, &issued[2]),
+            ] {
+                let r = client
+                    .get(format!("http://{addr}{UNIFIED_SELF_CONTEXT_PATH}"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), reqwest::StatusCode::OK, "{}", a.diagnostics());
+            }
+            tokio::join!(a.stop_graceful(), b.stop_graceful(), c.stop_graceful());
+            return;
+        }
+        a.stop_graceful().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let survivor = format!("http://{gateway_two_addr}{UNIFIED_SELF_CONTEXT_PATH}");
+        for (token, expected) in issued
+            .iter()
+            .zip([reqwest::StatusCode::UNAUTHORIZED, reqwest::StatusCode::OK])
+        {
+            let response = client
+                .get(&survivor)
+                .bearer_auth(token)
                 .send()
                 .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK,
-            "revoked session must not read user-card metadata"
-        );
-    }
-
-    println!("CLUSTER {}", serde_json::json!({"event":"logout_applied"}));
-    // Restart node one through the pinned recovery state machine. Initial
-    // recovery left it READY at generation 2; SIGINT loses its process-local
-    // fence, and the replacement pins a new incarnation to generation 4 so
-    // startup must isolate generation 2, begin generation 4, compare content,
-    // and reach READY before HTTP accepts this probe again.
-    trustgraph.stop().await;
-    let mut restart_variables = trustgraph_variables.clone();
-    restart_variables.push((
-        "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".to_string(),
-        fence_manifest_one_restart.to_string_lossy().into_owned(),
-    ));
-    let mut trustgraph_restart = spawn(
-        &temporary,
-        "trustgraph-restart",
-        "astral-trustgraph",
-        trustgraph_addr,
-        &restart_variables,
-        redactions.clone(),
-    );
-    trustgraph_restart.ready(trustgraph_addr).await;
-    let restarted_state: (u64, u64, String, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT node_generation,membership_generation,CAST(node_state AS CHAR) AS node_state,incarnation_id FROM unified_auth_gf_member WHERE cluster_id=? AND node_id=?",
-    )
-    .bind(fence_cluster.as_bytes().as_slice())
-    .bind(fence_node_one.as_bytes().as_slice())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let (restarted_generation, restarted_membership, restarted_state, restarted_incarnation) =
-        restarted_state;
-    assert_eq!(restarted_generation, 5);
-    let transitions: Vec<(u64, u64, String)> = sqlx::query_as(
-        "SELECT from_generation,to_generation,CAST(to_state AS CHAR) FROM unified_auth_gf_member_transition WHERE cluster_id=? AND node_id=? AND from_generation>=2 ORDER BY expected_revision",
-    ).bind(fence_cluster.as_bytes().as_slice()).bind(fence_node_one.as_bytes().as_slice())
-        .fetch_all(&pool).await.unwrap();
-    assert_eq!(
-        transitions,
-        vec![
-            (2, 3, "ISOLATED".into()),
-            (3, 4, "RECOVERING".into()),
-            (4, 5, "READY".into())
-        ]
-    );
-    assert_eq!(restarted_membership, 1);
-    assert_eq!(restarted_state, "READY");
-    assert_eq!(
-        restarted_incarnation,
-        Some(fence_incarnation_one_restart.as_bytes().to_vec())
-    );
-    let restart_login = client
-        .post(format!("{base}/api/v1/auth/sessions"))
-        .json(&serde_json::json!({
-            "operationId": id(),
-            "loginName": spec.login_name,
-            "password": password,
-            "userCardId": spec.admin_user_card_id,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(restart_login.status(), reqwest::StatusCode::OK);
-    let restart_tokens: serde_json::Value = restart_login.json().await.unwrap();
-    let restart_access = restart_tokens["accessToken"].as_str().unwrap();
-    for url in [&context, &second_context] {
-        let response = initialized_get(client.get(url).bearer_auth(restart_access), true).await;
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::OK,
-            "restarted fence node must serve an unfenced session"
-        );
-    }
-
-    println!(
-        "CLUSTER {}",
-        serde_json::json!({"event":"restart_contexts"})
-    );
-    // A published DENY must be enforced by both independently running
-    // TrustGraph nodes, including while the applied receipts are pending.
-    let login = client.post(format!("{base}/api/v1/auth/sessions"))
-        .json(&serde_json::json!({"operationId": id(), "loginName": spec.login_name, "password": password, "userCardId": spec.admin_user_card_id}))
-        .send().await.unwrap();
-    assert_eq!(login.status(), reqwest::StatusCode::OK);
-    let tokens: serde_json::Value = login.json().await.unwrap();
-    let access = tokens["accessToken"].as_str().unwrap();
-    let refresh = tokens["refreshToken"].as_str().unwrap();
-    let (batch_id, change, next_hash, content, timestamp) =
-        deny_profile(&spec, rules, now, &pool).await;
-    let version = "v2";
-    let accepted = client
-        .post(format!("{base}{UNIFIED_GOVERNANCE_BATCH_PATH}"))
-        .bearer_auth(access)
-        .json(&change)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        accepted.status(),
-        reqwest::StatusCode::ACCEPTED,
-        "batch submission failed: {} / {}",
-        trustgraph_restart.diagnostics(),
-        trustgraph_two.diagnostics()
-    );
-    let submitted = accepted.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(submitted["state"], "COMMITTED_PENDING_APPLICATION");
-    assert_eq!(submitted["batchId"], batch_id.to_string());
-    for url in [&context, &second_context] {
-        let response = client.get(url).bearer_auth(access).send().await.unwrap();
-        assert_ne!(
-            response.status(),
-            reqwest::StatusCode::OK,
-            "a committed DENY must not allow while publication is pending"
-        );
-    }
-    let generation: u64 = sqlx::query_scalar("SELECT source_generation FROM unified_auth_atomic_scope_head WHERE tenant_id=? AND event_kind='RULE_SET_VERSION_CHANGED' AND aggregate_id=?")
-        .bind(spec.tenant_id.as_bytes().as_slice()).bind(spec.rule_set_id.as_bytes().as_slice())
-        .fetch_one(&pool).await.unwrap();
-    assert_eq!(generation, 2);
-    tokio::time::timeout(Duration::from_secs(60),async {
-        loop {
-            let count:i64=sqlx::query_scalar("SELECT CAST(COUNT(DISTINCT node_id) AS SIGNED) FROM unified_auth_gf_ack_history WHERE batch_id=? AND ack_phase='APPLIED'")
-                .bind(batch_id.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-            if count==2 {break}
-            for node in [&mut trustgraph_restart, &mut trustgraph_two] {
-                assert!(node.child.try_wait().unwrap().is_none(), "governance APPLIED failed: {}", node.diagnostics());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+                .unwrap();
+            assert_eq!(response.status(), expected, "{}", b.diagnostics());
         }
-        for url in [&context,&second_context]{
-            loop {
-                for node in [&mut trustgraph_restart, &mut trustgraph_two] {
-                    assert!(node.child.try_wait().unwrap().is_none(), "governance fence release failed: {}", node.diagnostics());
-                }
-                let response=client.get(url).bearer_auth(access).send().await.unwrap();
-                if response.status()==reqwest::StatusCode::FORBIDDEN {break}
-                assert_eq!(response.status(),reqwest::StatusCode::SERVICE_UNAVAILABLE);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        if matches!(run, ServiceRun::Recovery) {
+            let mut replacement = spawn(
+                &temporary,
+                "composite-restart",
+                gateway_addr,
+                &restart,
+                redactions.clone(),
+            );
+            replacement.ready(gateway_addr).await;
+            let base = format!("http://{gateway_addr}");
+            let context = format!("{base}{UNIFIED_SELF_CONTEXT_PATH}");
+            assert_eq!(
+                client
+                    .get(&context)
+                    .bearer_auth(&issued[0])
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::UNAUTHORIZED
+            );
+            let login=client.post(format!("{base}/api/v1/auth/sessions"))
+                .json(&serde_json::json!({"operationId":id(),"loginName":spec.login_name,"password":password,"userCardId":spec.admin_user_card_id})).send().await.unwrap();
+            assert_eq!(
+                login.status(),
+                reqwest::StatusCode::OK,
+                "{}",
+                replacement.diagnostics()
+            );
+            let tokens: serde_json::Value = login.json().await.unwrap();
+            let access = tokens["accessToken"].as_str().unwrap();
+            let third = format!("http://{invalid_addr}{UNIFIED_SELF_CONTEXT_PATH}");
+            let endpoints = [
+                (&context, access),
+                (&survivor, issued[1].as_str()),
+                (&third, issued[2].as_str()),
+            ];
+            for (url, token) in endpoints {
+                let r = client.get(url).bearer_auth(token).send().await.unwrap();
+                assert_eq!(
+                    r.status(),
+                    reqwest::StatusCode::OK,
+                    "{} {}",
+                    replacement.diagnostics(),
+                    b.diagnostics()
+                );
             }
+            let (batch, change, _) = deny_profile(&spec, rules, now, &pool).await;
+            let accepted = client
+                .post(format!("{base}{UNIFIED_GOVERNANCE_BATCH_PATH}"))
+                .bearer_auth(access)
+                .json(&change)
+                .send()
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "governance transport {e:?} {} {}",
+                        replacement.diagnostics(),
+                        b.diagnostics()
+                    )
+                });
+            assert_eq!(
+                accepted.status(),
+                reqwest::StatusCode::ACCEPTED,
+                "{} {}",
+                replacement.diagnostics(),
+                b.diagnostics()
+            );
+            let submitted = accepted.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(submitted["operationId"], batch.to_string());
+            assert_eq!(submitted["state"], "LOCAL_APPLIED");
+            assert_eq!(submitted["activation"], "PENDING");
+            assert_eq!(submitted["restrictionInstalled"], true);
+            let (activation, boots) = evidence.transition(batch).await;
+            let old = issuer_boot(&issued[0], &access_secret);
+            assert!(!boots.contains(&old));
+            assert_eq!(
+                boots,
+                endpoints
+                    .map(|(_, t)| issuer_boot(t, &access_secret))
+                    .into_iter()
+                    .collect()
+            );
+            for (url, token) in endpoints {
+                let r = client.get(url).bearer_auth(token).send().await.unwrap();
+                assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+            }
+            let path = astral_common::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH;
+            let result = client
+                .post(format!("{base}{path}"))
+                .bearer_auth(access)
+                .json(&change)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(result.status(), reqwest::StatusCode::OK);
+            let result = result.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(result["state"], "COMPLETED");
+            assert_eq!(result["batchId"], batch.to_string());
+            assert_eq!(result["activatedPosition"], activation);
+            // A durable local denial remains deliverable when both cold
+            // sinks are offline. Check the very same IDs after reconnection.
+            let (link, witness) = source_link.expect("isolated persistence proxies");
+            tokio::join!(link.suspend(true), witness.suspend(true));
+            if paired::coordinator() {
+                paired::suspend(true).await;
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            for (url, token) in endpoints {
+                let r = client.get(url).bearer_auth(token).send().await.unwrap();
+                assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+                let id = r.headers()["x-authorization-audit-id"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<AuthorizationId>()
+                    .unwrap();
+                assert!(ids.insert(id));
+                assert!(r.bytes().await.unwrap().is_empty());
+                let count:i64=sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_generation_archive WHERE operation_id=? AND phase='DENIED'")
+                    .bind(id.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
+                assert_eq!(count, 0);
+            }
+            tokio::join!(link.suspend(false), witness.suspend(false));
+            if paired::coordinator() {
+                paired::suspend(false).await;
+            }
+            for id in ids {
+                evidence.event(id, "DENIED").await;
+            }
+            println!("GENERATION_AUDIT disconnected=3 local_denial=403 archived_after_reconnect=3");
+            tokio::join!(
+                replacement.stop_graceful(),
+                b.stop_graceful(),
+                c.stop_graceful()
+            );
+        } else {
+            tokio::join!(b.stop_graceful(), c.stop_graceful());
         }
-    }).await.expect("both nodes must durably apply the version and enforce DENY");
-    let reconcile_path = astral_common::unified_gateway::UNIFIED_GOVERNANCE_RECONCILE_PATH;
-    let status = client
-        .post(format!("{second_base}{reconcile_path}"))
-        .bearer_auth(access)
-        .json(&change)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(status.status(), reqwest::StatusCode::OK);
-    let status = status.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(status["batchId"], batch_id.to_string());
-    assert_eq!(status["state"], "COMPLETED");
-    // Advance the same scope again. Recovery must verify the v2 history
-    // even though only v3 can be compared directly to current source.
-    let second_batch = id();
-    let mut next_change = change.clone();
-    next_change["batchId"] = serde_json::json!(second_batch);
-    let item = &mut next_change["changes"][0];
-    item["operationId"] = serde_json::json!(id());
-    item["messageId"] = serde_json::json!(id());
-    item["expectedRuleSet"]["generation"] = 2.into();
-    item["expectedRuleSet"]["currentVersion"] = version.into();
-    item["expectedRuleSet"]["currentHash"] = hex::encode(next_hash).into();
-    item["action"]["version"] = "v3".into();
-    item["action"]["hash"] = hex::encode(rule_set_version_digest(
-        b"v3",
-        content.as_bytes(),
-        timestamp.as_bytes(),
-    ))
-    .into();
-    item["action"]["confirmation"]["confirmationId"] = serde_json::json!(id());
-    let response = client
-        .post(format!("{second_base}{UNIFIED_GOVERNANCE_BATCH_PATH}"))
-        .bearer_auth(access)
-        .json(&next_change)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
-    tokio::time::timeout(Duration::from_secs(30),async {
-        loop {
-            let count:i64=sqlx::query_scalar("SELECT CAST(COUNT(DISTINCT node_id) AS SIGNED) FROM unified_auth_gf_ack_history WHERE batch_id=? AND ack_phase='APPLIED'")
-                .bind(second_batch.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-            for node in [&mut trustgraph_restart, &mut trustgraph_two] {
-                assert!(node.child.try_wait().unwrap().is_none(), "second batch failed: {}", node.diagnostics());
-            }
-            if count==2 {
-                let status=client.post(format!("{base}{reconcile_path}")).bearer_auth(access).json(&next_change).send().await.unwrap();
-                if status.status()==reqwest::StatusCode::OK && status.json::<serde_json::Value>().await.unwrap()["state"]=="COMPLETED" &&
-                    client.get(&second_context).bearer_auth(access).send().await.unwrap().status()==reqwest::StatusCode::FORBIDDEN {break}
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-    }).await.expect("second governance change did not complete");
-    trustgraph_two.stop().await;
-    let restart_manifest = temporary.write(
-        "session-fence-node-two-restart.json",
-        &serde_json::to_vec(&serde_json::json!({
-            "clusterId": fence_membership["clusterId"], "membershipGeneration": 1u64,
-            "members": fence_member_manifest, "nodeId": fence_node_two.to_string(),
-            "incarnationId": Uuid::new_v4().to_string(), "nodeGeneration": 4u64,
-        }))
-        .unwrap(),
-    );
-    // Reuse the original TrustGraph deployment, including its witness
-    // writer and its own AMQP path. Only the pinned incarnation advances.
-    let mut restart_variables = second_graph;
-    restart_variables.push((
-        "ASTRAL_UNIFIED_SESSION_FENCE_NODE_MANIFEST".into(),
-        restart_manifest.to_string_lossy().into_owned(),
-    ));
-    let mut trustgraph_two = spawn(
-        &temporary,
-        "trustgraph-two-restart",
-        "astral-trustgraph",
-        trustgraph_two_addr,
-        &restart_variables,
-        redactions.clone(),
-    );
-    trustgraph_two.ready(trustgraph_two_addr).await;
-    assert_eq!(
-        initialized_get(client.get(&second_context).bearer_auth(access), true)
-            .await
-            .status(),
-        reqwest::StatusCode::FORBIDDEN,
-        "recovered latest DENY must not remain blocked by historical fences"
-    );
-    println!("CLUSTER {}", serde_json::json!({"event":"recovered_deny"}));
-    for (original, expected) in [(&change, batch_id), (&next_change, second_batch)] {
-        let result = client
-            .post(format!("{second_base}{reconcile_path}"))
-            .bearer_auth(access)
-            .json(original)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            result.status(),
-            reqwest::StatusCode::OK,
-            "recover {expected}"
-        );
-        let status = result.json::<serde_json::Value>().await.unwrap();
-        assert_eq!(status["batchId"], expected.to_string());
-        assert_eq!(status["state"], "COMPLETED");
     }
-    let second_logout = id();
-    let logout = client
-        .post(format!("{second_base}/api/v1/auth/sessions/logout"))
-        .json(&serde_json::json!({"operationId": second_logout, "refreshToken": refresh}))
-        .send()
-        .await
-        .unwrap();
-    let logout_status = logout.status();
-    let logout_body = logout.text().await.unwrap_or_default();
-    assert_eq!(
-        logout_status,
-        reqwest::StatusCode::OK,
-        "logout response was {logout_status}: {logout_body}"
-    );
-
-    await_session_applied(
-        &pool,
-        second_logout,
-        &mut trustgraph_restart,
-        &mut trustgraph_two,
-    )
-    .await;
-    let final_login = client.post(format!("{base}/api/v1/auth/sessions"))
-        .json(&serde_json::json!({"operationId": id(), "loginName": spec.login_name, "password": password, "userCardId": spec.admin_user_card_id}))
-        .send().await.unwrap();
-    assert_eq!(final_login.status(), reqwest::StatusCode::OK);
-    let final_tokens: serde_json::Value = final_login.json().await.unwrap();
-    let final_refresh = final_tokens["refreshToken"].as_str().unwrap();
-    let credential_operation = id();
-    let revoke_body =
-        serde_json::json!({"operationId": credential_operation, "refreshToken": final_refresh});
-    let revoke_path = astral_common::unified_login_transport::UNIFIED_CREDENTIAL_REVOCATION_PATH;
-    let revoked = client
-        .post(format!("{base}{revoke_path}"))
-        .json(&revoke_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        revoked.status(),
-        reqwest::StatusCode::OK,
-        "credential revocation failed: {} / {}",
-        identity.diagnostics(),
-        trustgraph_restart.diagnostics()
-    );
-    assert_eq!(
-        revoked.json::<serde_json::Value>().await.unwrap()["revoked"],
-        true
-    );
-    let reconcile_path = astral_common::unified_login_transport::UNIFIED_CREDENTIAL_RECONCILE_PATH;
-    let reconciled = client
-        .post(format!("{second_base}{reconcile_path}"))
-        .json(&revoke_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reconciled.status(), reqwest::StatusCode::OK);
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            let applied: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM unified_auth_credential_fence_inbox WHERE node_region=? AND node_id IN (?,?) AND message_id=? AND receipt_state='APPLIED'")
-                .bind(b"process-test".as_slice()).bind(node_name.as_bytes()).bind(second_node_name.as_bytes()).bind(credential_operation.as_bytes().as_slice()).fetch_one(&pool).await.unwrap();
-            if applied == 2 { break; }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.expect("both Identity nodes did not apply the credential fence");
-    await_session_applied(
-        &pool,
-        credential_operation,
-        &mut trustgraph_restart,
-        &mut trustgraph_two,
-    )
-    .await;
-
-    gateway_two.stop().await;
-    gateway.stop().await;
-    identity_two.stop().await;
-    identity.stop().await;
-    trustgraph_restart.stop().await;
-    trustgraph_two.stop().await;
 }

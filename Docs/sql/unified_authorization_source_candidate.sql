@@ -1,4 +1,4 @@
 -- Unified authorization fresh schema is maintained in one place:
 -- ../../astral-db/fresh-schema/unified_authorization.sql
--- It has isolated test coverage and is deliberately excluded from the V6 migration runner.
+-- It has isolated test coverage and has no legacy migration runner.
 -- It does not establish a published authorization or an adoption decision.

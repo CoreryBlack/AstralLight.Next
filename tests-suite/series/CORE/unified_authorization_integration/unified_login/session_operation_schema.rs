@@ -41,7 +41,7 @@ async fn session_operation_schema_checks_drift_and_unique_keys() {
     .execute(&mut *connection)
     .await
     .unwrap();
-    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV'))")
+    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key ADD CONSTRAINT ck_unified_session_op_kind CHECK (operation_kind IN ('LOGIN','REFRESH','SWITCH','LOGOUT','CREDREV','FACTOR'))")
         .execute(&mut *connection).await.unwrap();
     sqlx::raw_sql("CREATE TRIGGER unified_rehearsal_session_op BEFORE INSERT ON unified_auth_session_operation_key FOR EACH ROW SET NEW.created_at=NEW.created_at")
         .execute(&mut *connection).await.unwrap();
@@ -52,7 +52,7 @@ async fn session_operation_schema_checks_drift_and_unique_keys() {
         .unwrap();
     assert_eq!(verify().await, Ok(()));
     // A foreign key here would take the user lock before session-family locks.
-    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key ADD CONSTRAINT unified_rehearsal_session_user FOREIGN KEY (user_id) REFERENCES unified_auth_user(user_id)")
+    sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key ADD CONSTRAINT unified_rehearsal_session_user FOREIGN KEY (user_id) REFERENCES memory_user(user_id)")
         .execute(&mut *connection).await.unwrap();
     assert!(verify().await.is_err());
     sqlx::raw_sql("ALTER TABLE unified_auth_session_operation_key DROP FOREIGN KEY unified_rehearsal_session_user")
@@ -60,7 +60,7 @@ async fn session_operation_schema_checks_drift_and_unique_keys() {
     assert_eq!(verify().await, Ok(()));
 
     let user = id();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(user.as_bytes().as_slice())
         .execute(&mut *connection)
         .await
@@ -144,7 +144,7 @@ async fn session_operation_schema_checks_drift_and_unique_keys() {
         .unwrap();
     assert_eq!(count, 0);
     let other_user = id();
-    sqlx::query("INSERT INTO unified_auth_user (user_id,user_state) VALUES (?,'ACTIVE')")
+    sqlx::query("INSERT INTO memory_user (user_id,user_state) VALUES (?,'ACTIVE')")
         .bind(other_user.as_bytes().as_slice())
         .execute(&mut *connection)
         .await

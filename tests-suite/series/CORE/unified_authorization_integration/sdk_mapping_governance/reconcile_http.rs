@@ -38,7 +38,7 @@ async fn reconcile(
 
 #[tokio::test]
 #[ignore = "requires run-owned MySQL 8 with the current unified schema"]
-async fn sdk_mapping_reconcile_holds_fence_and_original_service_lease() {
+async fn sdk_mapping_reconcile_holds_fence_and_original_deadline() {
     use policy_engine::unified_request_fence::{LocalFenceScope, LocalRequestFence};
     let pool = isolated_pool().await;
     let fixture = fixture_with_rules(
@@ -51,12 +51,12 @@ async fn sdk_mapping_reconcile_holds_fence_and_original_service_lease() {
     )
     .await;
     let (mut context, expiry) = database_clock::live_context(&pool, &fixture, 600).await;
-    let fence = Arc::new(LocalRequestFence::new_with_required_service_lease(64, 64).unwrap());
+    let fence = Arc::new(LocalRequestFence::new_generation_bound(64, 64).unwrap());
     let checkpoint = fence.recovery_checkpoint().unwrap();
     let observed_at = std::time::Instant::now();
     let original_deadline = observed_at + Duration::from_secs(3);
     fence
-        .install_recovery_service_lease(&checkpoint, observed_at, Duration::from_secs(3))
+        .install_recovery_window(&checkpoint, observed_at, Duration::from_secs(3))
         .unwrap();
     fence.record_externally_reconciled(&checkpoint).unwrap();
     let authority = owner_authority(&pool, &pool, &fixture, context.issued_at_ms / 1_000).await;
@@ -136,15 +136,8 @@ async fn sdk_mapping_reconcile_holds_fence_and_original_service_lease() {
     }
     let response = router.oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let epoch = fence.service_lease_epoch().unwrap();
-    fence
-        .renew_service_lease_for_plans(
-            &epoch,
-            std::time::Instant::now(),
-            Duration::from_secs(5),
-            &[],
-        )
-        .unwrap();
+    let end = original_deadline + Duration::from_secs(5);
+    fence.bind_generation(Arc::new(move || Some(end))).unwrap();
     let fence_operation = id();
     fence.begin(fence_operation, [97; 32], &[scope]).unwrap();
     assert_eq!(
